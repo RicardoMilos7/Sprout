@@ -6,6 +6,8 @@ priv use gpu.{
     BlendMode,
     Buffer,
     BufferUsage,
+    ColorTargetConfig,
+    ColorWrites,
     Compare,
     Device,
     GpuError,
@@ -67,7 +69,14 @@ priv fn flow_images(device: &Device, w: u32, h: u32): Result<FlowImages, GpuErro
         },
     )
 }
-priv fn build_pipe(device: &Device, shader: &ShaderModule, layout: &PipelineLayout, fragment: str, blend: bool): Result<
+priv fn build_pipe(
+    device: &Device,
+    shader: &ShaderModule,
+    layout: &PipelineLayout,
+    fragment: str,
+    blend: bool,
+    write_color: bool = true,
+): Result<
     RenderPipeline,
     GpuError,
 > {
@@ -82,8 +91,36 @@ priv fn build_pipe(device: &Device, shader: &ShaderModule, layout: &PipelineLayo
     cfg.depth_write = !blend
     cfg.compare = Compare.Less
     cfg.blend = if blend { BlendMode.Premultiplied } else { BlendMode.Replace }
+    if !write_color {
+        return device.render_pipeline_with_layout_color(
+            shader,
+            &cfg,
+            ColorTargetConfig { writes: ColorWrites.none(), blend: Option.None },
+            layout,
+        )
+    }
     device.render_pipeline_with_layout(shader, &cfg, layout)
 }
+priv fn opaque_depth_pipeline(d: &Device, shader: &ShaderModule, layout: &PipelineLayout, sided: bool): Result<
+    RenderPipeline,
+    GpuError,
+> {
+    let mut c = RenderConfig.new()
+    c.vertex_entry = "vs_ao_position".to_string()
+    c.stride = 48
+    c.attributes.push(VertexAttribute.new(0, .Float32x4, 0))
+    c.depth = Option.Some(.Depth24Plus)
+    c.compare = .Less
+    c.depth_write = true
+    c.cull = if sided { .Off } else { .Back }
+    d.render_depth_pipeline_with_layout(shader, &c, layout)
+}
+priv struct AmbientDepthPipes {
+    cutout: RenderPipeline,
+    one_sided: RenderPipeline,
+    two_sided: RenderPipeline,
+}
+
 /// Target-UV delta (current minus previous). Quantization bound for values
 /// inside [-1,1] is 1/65534; anything larger saturates. Zero pairs are invalid.
 fn unpack_motion(r: u8, g: u8, b: u8, a: u8): Option<(f32, f32)> {
@@ -100,6 +137,7 @@ struct ForwardStats : Copy, Clone, Debug {
     motion_draws: usize,
     uploaded_frame_bytes: usize,
     occlusion_depth_draws: usize,
+    occlusion_alpha_test: bool,
 }
 priv struct ResidentScene {
     data: Buffer,
@@ -121,7 +159,7 @@ struct ForwardRenderer {
     priv blend: RenderPipeline,
     priv flow: RenderPipeline,
     priv feature_pipes: [Option<ColorPipelines>; 4],
-    priv ao_prepass: Option<RenderPipeline>,
+    priv ao_prepass: Option<AmbientDepthPipes>,
     priv group: BindGroup,
     priv queue: Queue,
     priv view: Buffer,
@@ -133,6 +171,7 @@ struct ForwardRenderer {
     priv spots: Buffer,
     priv meshes: List<GpuMesh>,
     priv modes: List<AlphaMode>,
+    priv two_sided: List<bool>,
     priv resident: Option<ResidentScene>,
     priv sun: SunShadows,
     priv albedos: BaseColorMaps,
@@ -230,6 +269,7 @@ ForwardRenderer {
             spots,
             meshes: List<GpuMesh>.new(),
             modes: List<AlphaMode>.with_capacity(max_materials),
+            two_sided: List<bool>.with_capacity(max_materials),
             resident: Option.None,
             sun,
             albedos,
@@ -325,6 +365,7 @@ ForwardRenderer {
         let packed = m.pack_f32()
         self.queue.write_f32(&self.materials, id as u64 * 48, packed[0..12])?
         self.modes.push(m.alpha_mode)
+        self.two_sided.push(m.double_sided)
         self.albedos.add()
         Result.Ok(id)
     }
@@ -357,10 +398,13 @@ ForwardRenderer {
         if self.modes[id as usize].is_transparent() != m.alpha_mode.is_transparent() {
             self.resident = Option.None
         }
-        if self.modes[id as usize] != m.alpha_mode || m.alpha_mode == AlphaMode.Mask {
+        if self.modes[id as usize] != m.alpha_mode
+            || m.alpha_mode == AlphaMode.Mask
+            || self.two_sided[id as usize] != m.double_sided {
             self.sun.invalidate()
         }
         self.modes[id as usize] = m.alpha_mode
+        self.two_sided[id as usize] = m.double_sided
         Result.Ok(())
     }
     /// Do this on light changes, not for each draw. CPU packing validates
@@ -456,7 +500,13 @@ ForwardRenderer {
                 self.solid.bind_group_layout(2)?,
             ]
             let l = d.pipeline_layout(g[0..3])?
-            self.ao_prepass = Option.Some(build_pipe(d, &d.shader(STAGE_A_WGSL)?, &l, "fs_ao_depth", false)?)
+            let only = d.pipeline_layout(g[0..1])?
+            let shader = d.shader(STAGE_A_WGSL)?
+            self.ao_prepass = Option.Some(AmbientDepthPipes {
+                cutout: build_pipe(d, &shader, &l, "fs_ao_depth", false, false)?,
+                one_sided: opaque_depth_pipeline(d, &shader, &only, false)?,
+                two_sided: opaque_depth_pipeline(d, &shader, &only, true)?,
+            })
         }
         self.clusters.enable_ao(d, &self.solid.bind_group_layout(3)?, self.settings.width, self.settings.height, cfg)
     }
@@ -583,27 +633,53 @@ ForwardRenderer {
         batches: [OpaqueBatch],
         g: &BindGroup,
         sun: &BindGroup,
-    ): Result<usize, GpuError> {
-        let occ = self.clusters.ambient_depth() orelse return Result.Ok(0)
+    ): Result<(usize, bool), GpuError> {
+        let occ = self.clusters.ambient_depth() orelse return Result.Ok((0, false))
         occ.write_view(&self.queue, c)?
         let pipe = match self.ao_prepass {
             Option.Some(value) => &value,
             Option.None => return Result.Err(reject("SSAO prepass missing")),
         }
-        let mut p = d.command_encoder()?.begin_render_depth(&self.color, &occ.image, 0)?
-        if !batches.is_empty() {
-            p.set_pipeline(pipe)?
-            p.set_bind_group(0, g)?
-            p.set_bind_group(1, sun)?
-            for b in batches {
-                p.set_bind_group(2, self.albedos.get(b.material_id))?
-                let m = &self.meshes[b.mesh_id as usize]
-                p.set_vertex_buffer(m.buffer())?
-                p.draw(m.vertices(), b.instance_count, 0, b.first_instance)?
+        let mut cutout = false
+        for b in batches {
+            if self.modes[b.material_id as usize] == AlphaMode.Mask {
+                cutout = true
+                break
             }
         }
+        let cmd = d.command_encoder()?
+        let mut p = if cutout {
+            cmd.begin_render_depth(&self.color, &occ.image, 0)?
+        } else {
+            cmd.begin_depth_only(&occ.image)?
+        }
+        if cutout {
+            p.set_pipeline(&pipe.cutout)?
+            p.set_bind_group(0, g)?
+            p.set_bind_group(1, sun)?
+        }
+        let mut last: Option<bool> = Option.None
+        for b in batches {
+            if cutout {
+                p.set_bind_group(2, self.albedos.get(b.material_id))?
+            } else {
+                let both = self.two_sided[b.material_id as usize]
+                if last != Option.Some(both) {
+                    if both {
+                        p.set_pipeline(&pipe.two_sided)?
+                    } else {
+                        p.set_pipeline(&pipe.one_sided)?
+                    }
+                    p.set_bind_group(0, g)?
+                    last = Option.Some(both)
+                }
+            }
+            let m = &self.meshes[b.mesh_id as usize]
+            p.set_vertex_buffer(m.buffer())?
+            p.draw(m.vertices(), b.instance_count, 0, b.first_instance)?
+        }
         self.queue.submit(p.end()?.finish()?)?
-        Result.Ok(batches.len())
+        Result.Ok((batches.len(), cutout))
     }
     priv fn submit(
         &self,
@@ -802,7 +878,13 @@ ForwardRenderer {
         cam[41] = jitter[1]
         self.queue.write_f32(&self.view, 0, cam[0..44])?
         let shadow_group = self.sun.sampled(camera)
-        let occlusion_depth_draws = self.ambient_prepass(device, camera, batches, group, shadow_group)?
+        let (occlusion_depth_draws, occlusion_alpha_test) = self.ambient_prepass(
+            device,
+            camera,
+            batches,
+            group,
+            shadow_group,
+        )?
         let ao = self.clusters.ambient_depth().is_some()
         let cluster_group = self.clusters.sampled(camera)
         self.submit(
@@ -842,6 +924,7 @@ ForwardRenderer {
                 motion_draws,
                 uploaded_frame_bytes: 176 + uploaded + if ao { 32 } else { 0 },
                 occlusion_depth_draws,
+                occlusion_alpha_test,
             },
         )
     }
