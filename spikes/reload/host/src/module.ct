@@ -1,0 +1,194 @@
+// M0 is deliberately synchronous: none of these callbacks may escape a frame or submit jobs.
+// The owned Library is never retained. Its destructor unloads it after the last callback.
+use std.dylib.Library
+use std.mem
+
+struct Module {
+    priv path: String,
+    priv image: Library,
+    priv names: List<String>,
+    priv read_value: c fn(i32): i32,
+    priv write_value: c fn(i32, i32): i32,
+    priv run_tick: c fn(): i32,
+}
+
+struct Scalar {
+    name: String,
+    value: i32,
+}
+
+priv fn symbol(image: &Library, name: str): Result<CPtr<CVoid>, String> {
+    // SAFETY: this is a trusted module, the address is only cast to its declared ABI, and
+    // the Module owning this image outlives every invocation. Never hand a pointer to game code.
+    unsafe {
+        let address = image.symbol(name).map_err(|why| format("{why}"))?
+        if address.is_null() {
+            return Result.Err(format("null export: {name}"))
+        }
+        Result.Ok(address)
+    }
+}
+
+priv fn schema(image: &Library): Result<List<String>, String> {
+    // SAFETY: version 1 was accepted before entering. These two exports have exactly these
+    // scalar signatures and image is borrowed throughout the calls.
+    unsafe {
+        let count_fn = symbol(image, "sprout_field_count")? as c fn(): i32
+        let name_fn = symbol(image, "sprout_name_byte")? as c fn(i32, i32): i32
+        let count = count_fn()
+        if count < 0 || count > 32 {
+            return Result.Err(String.from("invalid field count (max 32)"))
+        }
+        let mut names = List<String>.new()
+        for field in 0..count {
+            let mut bytes = List<u8>.new()
+            for offset in 0..65 {
+                let b = name_fn(field, offset)
+                if b == 0 {
+                    break
+                }
+                if !valid_byte(b, offset) || offset == 64 {
+                    return Result.Err(String.from("invalid or oversized field name"))
+                }
+                bytes.push(b as u8)
+            }
+            if bytes.is_empty() {
+                return Result.Err(String.from("empty field name"))
+            }
+            let name = String.from_utf8_lossy(bytes.as_slice())
+            for i in 0..names.len() {
+                if names[i].as_str() == name.as_str() {
+                    return Result.Err(format("duplicate field name: {name}"))
+                }
+            }
+            names.push(name)
+        }
+        Result.Ok(names)
+    }
+}
+
+priv fn valid_byte(b: i32, index: i32): bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || (index > 0 && b >= 48 && b <= 57)
+}
+
+Module {
+    fn open(path: str): Result<Module, String> {
+        let image = Library.open(path).map_err(|why| format("{why}"))?
+        // SAFETY: every trusted Sprout module first exports exactly this scalar version query.
+        // Look up and call no other entry point before negotiating it.
+        unsafe {
+            let abi = symbol(&image, "sprout_abi_version")? as c fn(): i32
+            let version = abi()
+            if version != 1 {
+                return Result.Err(format("unsupported ABI {version}, expected 1"))
+            }
+        }
+        let names = schema(&image)?
+        // SAFETY: version 1 specifies these exact ABI signatures. The image is moved into
+        // the same private owner as the callbacks, so that owner prevents dangling use.
+        unsafe {
+            let read_value = symbol(&image, "sprout_read")? as c fn(i32): i32
+            let write_value = symbol(&image, "sprout_write")? as c fn(i32, i32): i32
+            let run_tick = symbol(&image, "sprout_tick")? as c fn(): i32
+            Result.Ok(
+                Module {
+                    path: path.to_string(),
+                    image: image,
+                    names: names,
+                    read_value: read_value,
+                    write_value: write_value,
+                    run_tick: run_tick,
+                },
+            )
+        }
+    }
+
+    fn tick(&self): i32 {
+        // SAFETY: self owns the live ABI-validated image for the entirety of this frame.
+        unsafe { (self.run_tick)() }
+    }
+
+    fn value(&self, name: str): Option<i32> {
+        for i in 0..self.names.len() {
+            if self.names[i].as_str() == name {
+                // SAFETY: i indexes this still-live image's own checked schema.
+                return Option.Some(unsafe { (self.read_value)(i as i32) })
+            }
+        }
+        Option.None
+    }
+
+    priv fn save(&self): List<Scalar> {
+        let mut state = List<Scalar>.new()
+        for i in 0..self.names.len() {
+            // SAFETY: the module is alive and i is within its validated schema.
+            let value = unsafe { (self.read_value)(i as i32) }
+            state.push(Scalar { name: self.names[i].clone(), value: value })
+        }
+        state
+    }
+
+    priv fn restore(&self, state: &List<Scalar>): Result<(), String> {
+        for i in 0..self.names.len() {
+            for j in 0..state.len() {
+                if self.names[i].as_str() == state[j].name.as_str() {
+                    // SAFETY: i belongs to the new module. Only signed 32-bit values cross this ABI.
+                    let accepted = unsafe { (self.write_value)(i as i32, state[j].value) }
+                    if accepted != 1 {
+                        return Result.Err(format("migration rejected field {}", state[j].name))
+                    }
+                    break
+                }
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+enum Reload {
+    Swapped(Module),
+    Kept(Module, String),
+    Stopped(String),
+}
+
+// The old artifact must remain on disk until commit. No reload is attempted for a failed build.
+fn at_frame_boundary(active: Module, candidate_path: str): Reload {
+    if candidate_path == active.path.as_str() {
+        return Reload.Kept(active, String.from("candidate must have a fresh filename"))
+    }
+    // A bad ABI, a missing symbol, or an invalid schema never unloads the old image.
+    match Module.open(candidate_path) {
+        Result.Err(why) => return Reload.Kept(active, why),
+        Result.Ok(probe) => mem.drop(probe),
+    }
+    let old_path = active.path.clone()
+    let state = active.save()
+    // All module work is synchronous in the spike: there are no jobs to join or external callback
+    // registrations. Drop their sole owner now, before installing the staged game binary.
+    mem.drop(active)
+    match load_restored(candidate_path, &state) {
+        Result.Ok(next) => Reload.Swapped(next),
+        Result.Err(why) => {
+            // Fail closed rather than continuing through a stale code pointer if the old file vanished.
+            match load_restored(old_path.as_str(), &state) {
+                Result.Ok(old) => Reload.Kept(old, why),
+                Result.Err(rollback) => Reload.Stopped(format("{why}; rollback failed: {rollback}")),
+            }
+        }
+    }
+}
+
+priv fn load_restored(path: str, state: &List<Scalar>): Result<Module, String> {
+    let candidate = Module.open(path)?
+    candidate.restore(state)?
+    Result.Ok(candidate)
+}
+
+test "field identifiers use bounded ASCII, not host-specific encoding" {
+    assert(valid_byte(65, 0))?
+    assert(valid_byte(95, 0))?
+    assert(valid_byte(48, 1))?
+    assert(!valid_byte(48, 0))?
+    assert(!valid_byte(0, 0))?
+    assert(!valid_byte(128, 1))?
+}
