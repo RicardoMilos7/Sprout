@@ -2,15 +2,18 @@
 import json
 import os
 import subprocess
+import sys
 
 from toolchain import ROOT, compiler
 
 
-def check_case(exe, arguments, setup, hot, *, single_unit=False):
+def check_case(exe, arguments, setup, hot, *, single_unit=False, max_allocs=None, max_bytes=None, rounds="10k"):
     cmd = [exe, "test", *arguments, "--release", "--locked", "--format", "json", "--metrics"]
     env = dict(os.environ, CARROT_NO_VERDICT_CACHE="1")
+    if max_allocs is not None:
+        cmd += ["--max-heap-allocs", str(max_allocs), "--max-heap-bytes", str(max_bytes)]
     if single_unit:
-        # The pinned compiler omits allocator counters on some multi-unit test
+        # BLOCKED(carrot#2126): the compiler omits counters on some multi-unit test
         # binaries. Instrument the same sources as one unit; never treat null as 0.
         env.update(CARROT_CODEGEN_UNITS="1", CARROT_DIRECT_ARCHIVES="0")
     result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env=env)
@@ -26,8 +29,8 @@ def check_case(exe, arguments, setup, hot, *, single_unit=False):
     for key in ("heap_allocs", "heap_bytes"):
         before, after = rows[setup][key], rows[hot][key]
         if not isinstance(before, int) or before <= 0 or before != after:
-            raise SystemExit(f"{hot}: {key}: setup={before}, setup+10k={after}; expected equal positive counters")
-        print(f"{hot}: {key}: setup={before}, setup+10k={after}, extra=0")
+            raise SystemExit(f"{hot}: {key}: setup={before}, setup+{rounds}={after}; expected equal positive counters")
+        print(f"{hot}: {key}: setup={before}, setup+{rounds}={after}, extra=0")
 
 
 def check():
@@ -37,6 +40,13 @@ def check():
                "reserved only", "reserved plus ten thousand frames")
     check_case(exe, ["games/replay", "replay hot loop", "--lib"],
                "replay hot loop setup", "replay hot loop setup plus ten thousand frames", single_unit=True)
+
+    if sys.platform.startswith("linux"):
+        # Native workers still have a real allocation blocker (carrot#2125).
+        # This checks only the reusable serial path; no parallel claim.
+        check_case(exe, ["packages/jobs", "serial allocation probe", "--lib"],
+                   "serial allocation probe one frame", "serial allocation probe one hundred frames",
+                   single_unit=True, max_allocs=3, max_bytes=4097, rounds="100 frames")
 
 
 if __name__ == "__main__":

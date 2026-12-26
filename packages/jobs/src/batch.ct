@@ -81,13 +81,19 @@ Batch<I, O> {
     /// where native threads are unavailable. Calling twice is a no-op until
     /// reset. No threads, locks or job erasure are used by this path.
     fn run_serial<G: FnMut(I): O>(&mut self, operation: G): JobStats {
+        let mut op = operation
+        self.run_serial_reusing(&mut op)
+    }
+
+    /// Reuse a handler constructed before the frame for zero steady-state
+    /// queue or handler allocations (assuming the operation itself allocates none).
+    fn run_serial_reusing<G: FnMut(I): O>(&mut self, operation: &mut G): JobStats {
         if self.complete {
             return self.stats
         }
-        let mut op = operation
         for index in 0..self.len() {
             let item = self.pop_slot(index)
-            let result = op(item)
+            let result = operation(item)
             self.store_result(index, result, 0)
         }
         self.finish()
@@ -132,6 +138,41 @@ priv struct Claimed<I> {
 priv enum Work<I> {
     Stop,
     Run(Claimed<I>),
+}
+
+// A small fixed stack packet amortizes the synchronization and closure cost
+// across multiple independent jobs. The packet never grows a heap queue.
+priv struct Group<I> {
+    items: [Option<Claimed<I>>; 8],
+    count: usize,
+}
+
+Group<I> {
+    priv fn empty(): Group<I> {
+        Group {
+            items: [
+                Option<Claimed<I>>.None,
+                Option<Claimed<I>>.None,
+                Option<Claimed<I>>.None,
+                Option<Claimed<I>>.None,
+                Option<Claimed<I>>.None,
+                Option<Claimed<I>>.None,
+                Option<Claimed<I>>.None,
+                Option<Claimed<I>>.None,
+            ],
+            count: 0,
+        }
+    }
+
+    priv fn add(&mut self, claim: Claimed<I>) {
+        self.items[self.count] = Option.Some(claim)
+        self.count += 1
+    }
+}
+
+priv enum WorkGroup<I> {
+    Stop,
+    Run(Group<I>),
 }
 
 priv struct Frame<I, O> {
@@ -187,6 +228,33 @@ Frame<I, O> {
         Option.None
     }
 
+    priv fn claim_group(&mut self, worker: usize): Option<WorkGroup<I>> {
+        if self.closed {
+            return Option.Some(WorkGroup.Stop)
+        }
+        let mut group = Group<I>.empty()
+        while group.count < 8 {
+            match self.claim(worker) {
+                Option.Some(Work.Run(claimed)) => { group.add(claimed) }
+                _ => { break }
+            }
+        }
+        if group.count == 0 {
+            Option.None
+        } else {
+            Option.Some(WorkGroup.Run(group))
+        }
+    }
+
+    priv fn finish_group(&mut self, group: Group<O>, worker: usize): bool {
+        let mut group = group
+        for index in 0..group.count {
+            let item = group.items[index].take().unwrap()
+            self.finish_job(item.index, item.item, worker)
+        }
+        self.in_flight == 0
+    }
+
     priv fn finish_job(&mut self, index: usize, result: O, worker: usize): bool {
         self.batch.store_result(index, result, worker)
         self.in_flight -= 1
@@ -211,16 +279,23 @@ priv fn work_loop<I: Send, O: Send, G: Fn(I): O + Send + Sync>(
     worker: usize,
 ) {
     loop {
-        let work = changed.get().wait_until(frame.get(), |state| state.claim(worker))
+        // BLOCKED(carrot#2125): std wait/lock callbacks allocate per invocation;
+        // the bounded packet amortizes this cost, not a zero-allocation claim.
+        let work = changed.get().wait_until(frame.get(), |state| state.claim_group(worker))
         match work {
-            Work.Stop => { return }
-            Work.Run(claimed) => {
-                let index = claimed.index
-                // The user callback runs with NO scheduler lock. It must not
-                // block indefinitely; errors are owned result values.
-                let result = op.get()(claimed.item)
-                // Only the final completion wakes the owner.
-                let last = frame.get().lock(|state| state.finish_job(index, result, worker))
+            WorkGroup.Stop => { return }
+            WorkGroup.Run(group) => {
+                let mut claimed = group
+                let mut results = Group<O>.empty()
+                // All user callbacks run with NO scheduler lock. One packet
+                // amortizes the claim and completion lock across up to 8 jobs.
+                for slot in 0..claimed.count {
+                    let job = claimed.items[slot].take().unwrap()
+                    let index = job.index
+                    let result = op.get()(job.item)
+                    results.add(Claimed { index: index, item: result })
+                }
+                let last = frame.get().lock(|state| state.finish_group(results, worker))
                 if last {
                     changed.get().notify_all()
                 }
@@ -241,7 +316,7 @@ struct JobPool<I: Send, O: Send> {
 JobPool<I, O> {
     /// The operation must own its captures and be Send + Sync. One handler
     /// stays alive for the lifetime of the pool. Valid worker count is 1..64.
-    fn new<G: Fn(I): O + Send + Sync>(workers: usize, operation: G): Result<
+    fn new(workers: usize, operation: Fn(I): O + Send + Sync): Result<
         JobPool<I, O>,
         PoolError,
     > {
@@ -484,12 +559,13 @@ test "returning typed failure is local to a job and pool remains usable" {
 priv fn serial_frames(frames: usize): usize {
     let mut batch = Batch<usize, usize>.new(128)
     let mut sum: usize = 0
+    let mut handler = |n: usize| n + 1
     for _ in 0..frames {
         batch.reset()
         for i in 0..128 as usize {
             batch.submit(i).unwrap()
         }
-        batch.run_serial(|n| n + 1)
+        batch.run_serial_reusing(&mut handler)
         for i in 0..128 as usize {
             sum += batch.take_result(i).unwrap()
         }
@@ -531,5 +607,27 @@ test "parallel allocation probe one frame" {
 test "parallel allocation probe one hundred frames" {
     if target.os != target.Os.Browser && target.os != target.Os.Wasi {
         assert_eq(parallel_frames(100), 825600)?
+    }
+}
+
+test "a persistent handler owns shared captured context" {
+    if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+        let count = Shared.new(AtomicUsize.new(0))
+        let captured = count.clone()
+        let mut pool = JobPool<usize, usize>
+            .new(4, |n| {
+                let _ = captured.get().fetch_add(1)
+                n * 2
+            })
+            .unwrap()
+        let mut batch = Batch<usize, usize>.new(16)
+        for n in 0..16 as usize {
+            batch.submit(n).unwrap()
+        }
+        batch = pool.run(batch)
+        assert_eq(count.get().load(), 16)?
+        for n in 0..16 as usize {
+            assert_eq(batch.take_result(n).unwrap(), n * 2)?
+        }
     }
 }
