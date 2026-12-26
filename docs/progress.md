@@ -13,9 +13,10 @@ The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each se
 - 3D and 2D views draw the authored shapes with shadows, contact shading and
   smooth edges. Objects can be dragged directly or by move arrows, with
   snapping and one undo step per drag.
-- The top bar holds the File and View menus on the left, the play controls at the
-  exact centre of the window, and Save, search and Settings on the right. Add
-  and the pointer tools sit above the scene, and the tile map is a tab below it.
+- The window title names the open project. The top bar holds the logo, File and
+  View on the left, the play controls at the exact centre of the window, and
+  Save, search and Settings on the right. Add and the pointer tools sit above
+  the scene, and the tile map is a tab below it.
 - Physics packages on Windows link the static MSVC runtime that Carrot uses;
   their tests failed to link before.
 - Checked on Windows 11 with a Radeon RX 7800 XT: 69 desktop tests in release
