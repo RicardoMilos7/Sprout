@@ -173,6 +173,9 @@ def run(args, temp: Path) -> dict:
             reply = p.send(candidate).split()
             require(len(reply) == 2 and reply[0] == "SWAPPED", f"swap failed: {reply}")
             # On Windows, unlink fails if FreeLibrary did not release this uniquely named DLL.
+            if sys.platform == "darwin":
+                require(p.send(f"!dyld {active}") == "UNMAPPED", f"dyld retained {active}")
+                require(p.send(f"!dyld {candidate}") == "MAPPED", f"dyld lost {candidate}")
             active.unlink()
             active, active_version = candidate, version
             tick()
@@ -202,6 +205,8 @@ def run(args, temp: Path) -> dict:
         "warmup_swaps": args.warmup, "measured_swaps": len(periods), "final_score": score,
         "failure_probes": ["real compiler failure", "same path", "missing path", *invalid],
         "linux_exact_live_image_checks": checked_mappings,
+        "darwin_dyld_pair_checks": args.warmup + args.cycles if sys.platform == "darwin" else 0,
+        "retired_artifacts_removed": args.warmup + args.cycles,
         "build_seconds_including_cache": round(build_time, 4), "soak_wall_seconds_including_warmup": round(wall, 4),
         "host_swap_us": {"p50": statistics.median(ordered) / 1000,
                          "p99": ordered[math.ceil(0.99 * len(ordered)) - 1] / 1000,

@@ -35,6 +35,11 @@ def main():
             run(exe, "lint", Path(package["manifest_path"]).parent, "--deny-warnings")
     sanitizer = ["--sanitize", args.sanitize] if args.sanitize else []
     run(exe, "test", ".", "--workspace", "--locked", *release, *sanitizer)
+    if args.profile == "release" and not args.sanitize:
+        # A named integration suite cannot silently turn green due to a typo in
+        # a substring filter, and does not constrain future unrelated core APIs.
+        run(exe, "test", ".", "-p", "sprout_core", "--test", "fixed_clock_alloc",
+            "--locked", "--release", "--max-heap-allocs", "0")
     # A downstream-style example catches regressions in public imports and linking.
     command = [exe, "run", "packages/core", "--example", "fixed_clock", "--locked", *release]
     actual = subprocess.check_output(command, cwd=ROOT, env=env, text=True).strip()

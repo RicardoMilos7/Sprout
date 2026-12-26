@@ -73,6 +73,13 @@ def main():
     exe, receipt = compiler(args.compiler)
     root = args.root.resolve()
     git = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    core_tree = subprocess.check_output(["git", "rev-parse", "HEAD:packages/core"], cwd=root, text=True).strip()
+    # Record a tree identity that still resolves after cherry-picking the measured change.
+    dirty = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--",
+                                     "carrot.toml", "toolchain/carrot.json", "packages/core"],
+                                    cwd=root, text=True)
+    if dirty:
+        parser.error("commit the workload and pin before recording its benchmark")
     with tempfile.TemporaryDirectory(prefix="sprout-build-bench-") as directory:
         tmp = Path(directory)
         home = tmp / "home"
@@ -88,7 +95,7 @@ def main():
     cold, warm = zip(*samples)
     result = dict(workload=WORKLOAD, machine_id=args.machine_id,
                   system=[platform.system(), platform.release(), platform.machine()],
-                  compiler=receipt, sprout_commit=git, sample_pairs=len(samples),
+                  compiler=receipt, sprout_commit=git, core_source_tree=core_tree, sample_pairs=len(samples),
                   cold_project=summarize(cold), warm_project=summarize(warm),
                   raw_ms=samples)
     args.out.parent.mkdir(parents=True, exist_ok=True)
