@@ -1,0 +1,449 @@
+//! 2-player authoritative multiplayer template built directly on `sprout_net`
+//! (`BidirectionalLink`, `ClientPredictor`, `InputCommand`, `WorldSnapshot`,
+//! `encode_input`/`decode_input`, `encode_snapshot`/`apply_delta`).
+//! Stays convergent under 150 ms one-way latency and 5% packet loss.
+priv use sprout_core.FixedClock
+priv use sprout_net.{
+    BidirectionalLink,
+    ClientPredictor,
+    INPUT_COMMAND_BYTES,
+    InputCommand,
+    NetEntityState,
+    NetSimConfig,
+    WorldSnapshot,
+    apply_delta,
+    decode_input,
+    encode_input,
+    encode_snapshot,
+    step_entity_state,
+}
+
+/// Fixed simulation rate in ticks per second (exact 20 ms tick interval).
+const MP_FIXED_HZ: u32 = 50
+/// Duration of one simulation tick in milliseconds.
+const MP_TICK_MS: u64 = 20
+/// Authoritative entity ID for player 1.
+const MP_PLAYER1_ID: u32 = 1
+/// Authoritative entity ID for player 2.
+const MP_PLAYER2_ID: u32 = 2
+
+priv const STEP_NS: u64 = 20_000_000
+priv const MAX_STEPS_PER_FRAME: u32 = 8
+priv const SPEED_PER_TICK: i32 = 4
+priv const PREDICTOR_HISTORY: usize = 128
+priv const REDUNDANT_INPUT_WINDOW: usize = 3
+
+/// High-level loop state.
+enum MultiplayerStatus : Copy, Clone, Eq, Debug {
+    Playing,
+    Won,
+}
+
+/// Configuration for the simulated network and cooperative goal.
+struct MultiplayerConfig : Copy, Clone, Eq, Debug {
+    net: NetSimConfig,
+    goal_x: i32,
+    goal_y: i32,
+    goal_radius: i32,
+}
+
+MultiplayerConfig {
+    /// Default template preset: 150 ms one-way latency, 5% packet loss, seeded determinism.
+    fn wan_default(seed: u64): MultiplayerConfig {
+        MultiplayerConfig {
+            net: NetSimConfig {
+                latency_ms: 150,
+                jitter_ms: 0,
+                loss_percent: 5,
+                reorder_percent: 0,
+                seed,
+            },
+            goal_x: 120,
+            goal_y: 80,
+            goal_radius: 24,
+        }
+    }
+}
+
+/// Telemetry collected across the authoritative server and both simulated links.
+struct MultiplayerStats : Copy, Clone, Eq, Debug {
+    packets_dropped: u64,
+    sent_inputs: u64,
+    sent_snapshots: u64,
+    p1_corrections: u64,
+    p2_corrections: u64,
+    p1_max_error: u64,
+    p2_max_error: u64,
+    p1_last_acked_tick: u32,
+    p2_last_acked_tick: u32,
+}
+
+/// Observable snapshot comparing authoritative server state with both clients.
+struct MultiplayerSnapshot : Copy, Clone, Eq, Debug {
+    tick: u32,
+    now_ms: u64,
+    server_p1: NetEntityState,
+    server_p2: NetEntityState,
+    client_p1_pred: NetEntityState,
+    client_p2_pred: NetEntityState,
+    client_p1_remote_p2: NetEntityState,
+    client_p2_remote_p1: NetEntityState,
+    status: MultiplayerStatus,
+}
+
+priv fn splitmix64(state: u64): u64 {
+    let mut z = state.wrapping_add(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+priv fn encode_input_bundle(recent: [InputCommand]): List<u8> {
+    let mut out = List<u8>.with_capacity(recent.len() * INPUT_COMMAND_BYTES)
+    for cmd in recent {
+        let encoded = encode_input(cmd)
+        for b in encoded.into_iter() {
+            out.push(b)
+        }
+    }
+    out
+}
+
+priv fn decode_input_bundle(bytes: [u8]): List<InputCommand> {
+    let mut out = List<InputCommand>.new()
+    if bytes.len() == 0 || (bytes.len() % INPUT_COMMAND_BYTES) != 0 {
+        return out
+    }
+    let mut offset: usize = 0
+    while offset + INPUT_COMMAND_BYTES <= bytes.len() {
+        let mut chunk = List<u8>.with_capacity(INPUT_COMMAND_BYTES)
+        let mut i: usize = 0
+        while i < INPUT_COMMAND_BYTES {
+            chunk.push(bytes[offset + i])
+            i += 1
+        }
+        match decode_input(chunk.as_slice()) {
+            Result.Ok(cmd) => out.push(cmd),
+            Result.Err(_) => {}
+        }
+        offset += INPUT_COMMAND_BYTES
+    }
+    out
+}
+
+priv fn find_entity_in(snapshot: &WorldSnapshot, entity_id: u32): Option<NetEntityState> {
+    for ent in snapshot.entities.iter() {
+        if ent.entity_id == entity_id {
+            return Option.Some(ent)
+        }
+    }
+    Option.None
+}
+
+priv fn within_radius(a_x: i32, a_y: i32, b_x: i32, b_y: i32, radius: i32): bool {
+    let dx = a_x as i64 - b_x as i64
+    let dy = a_y as i64 - b_y as i64
+    let r = radius as i64
+    dx * dx + dy * dy <= r * r
+}
+
+priv fn clamp_axis(v: i8): i8 {
+    if v < -1 {
+        -1
+    } else if v > 1 {
+        1
+    } else {
+        v
+    }
+}
+
+priv fn push_recent(recent: &mut List<InputCommand>, cmd: InputCommand) {
+    if recent.len() >= REDUNDANT_INPUT_WINDOW {
+        let _ = recent.remove(0)
+    }
+    recent.push(cmd)
+}
+
+priv fn apply_server_inputs(
+    state: &mut NetEntityState,
+    last_tick: &mut u32,
+    packets: List<List<u8>>,
+) {
+    let mut ordered = List<InputCommand>.new()
+    for pkt in packets.into_iter() {
+        let cmds = decode_input_bundle(pkt.as_slice())
+        for cmd in cmds.into_iter() {
+            if cmd.tick > *last_tick {
+                let mut exists = false
+                for existing in ordered.iter() {
+                    if existing.tick == cmd.tick {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    ordered.push(cmd)
+                }
+            }
+        }
+    }
+    ordered.sort_by(|a: &InputCommand, b: &InputCommand|: Ordering { a.tick.cmp(&b.tick) })
+    for cmd in ordered.into_iter() {
+        if cmd.tick > *last_tick {
+            *state = step_entity_state(*state, cmd, SPEED_PER_TICK)
+            *last_tick = cmd.tick
+        }
+    }
+}
+
+/// 2-player authoritative server + two predicting clients linked via `sprout_net`.
+struct MultiplayerTemplate {
+    priv config: MultiplayerConfig,
+    priv clock: FixedClock,
+    priv tick: u32,
+    priv now_ms: u64,
+    priv server_p1: NetEntityState,
+    priv server_p2: NetEntityState,
+    priv server_ack_p1: u32,
+    priv server_ack_p2: u32,
+    priv p1_predictor: ClientPredictor,
+    priv p2_predictor: ClientPredictor,
+    priv p1_recent_inputs: List<InputCommand>,
+    priv p2_recent_inputs: List<InputCommand>,
+    priv p1_remote_p2: NetEntityState,
+    priv p2_remote_p1: NetEntityState,
+    priv link_p1: BidirectionalLink,
+    priv link_p2: BidirectionalLink,
+    priv sent_inputs: u64,
+    priv sent_snapshots: u64,
+    priv status: MultiplayerStatus,
+}
+
+MultiplayerTemplate {
+    fn new(config: MultiplayerConfig): MultiplayerTemplate {
+        let init_p1 = NetEntityState {
+            entity_id: MP_PLAYER1_ID,
+            x: 0,
+            y: 0,
+            vx: 0,
+            vy: 0,
+            flags: 0,
+        }
+        let init_p2 = NetEntityState {
+            entity_id: MP_PLAYER2_ID,
+            x: 240,
+            y: 0,
+            vx: 0,
+            vy: 0,
+            flags: 0,
+        }
+        let cfg1 = config.net
+        let mut cfg2 = config.net
+        cfg2.seed = splitmix64(config.net.seed)
+        MultiplayerTemplate {
+            config,
+            clock: FixedClock.new(STEP_NS, MAX_STEPS_PER_FRAME).unwrap(),
+            tick: 0,
+            now_ms: 0,
+            server_p1: init_p1,
+            server_p2: init_p2,
+            server_ack_p1: 0,
+            server_ack_p2: 0,
+            p1_predictor: ClientPredictor.new(init_p1, SPEED_PER_TICK, PREDICTOR_HISTORY),
+            p2_predictor: ClientPredictor.new(init_p2, SPEED_PER_TICK, PREDICTOR_HISTORY),
+            p1_recent_inputs: List<InputCommand>.new(),
+            p2_recent_inputs: List<InputCommand>.new(),
+            p1_remote_p2: init_p2,
+            p2_remote_p1: init_p1,
+            link_p1: BidirectionalLink.new(cfg1),
+            link_p2: BidirectionalLink.new(cfg2),
+            sent_inputs: 0,
+            sent_snapshots: 0,
+            status: MultiplayerStatus.Playing,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = MultiplayerTemplate.new(self.config)
+    }
+
+    fn is_won(&self): bool {
+        self.status == MultiplayerStatus.Won
+    }
+
+    fn is_converged(&self): bool {
+        self.p1_predictor.state() == self.server_p1
+            && self.p2_predictor.state() == self.server_p2
+            && self.p1_remote_p2 == self.server_p2
+            && self.p2_remote_p1 == self.server_p1
+    }
+
+    fn stats(&self): MultiplayerStats {
+        let dropped =
+            self.link_p1.a_to_b.dropped_count() +
+            self.link_p1.b_to_a.dropped_count() +
+            self.link_p2.a_to_b.dropped_count() +
+            self.link_p2.b_to_a.dropped_count()
+        MultiplayerStats {
+            packets_dropped: dropped,
+            sent_inputs: self.sent_inputs,
+            sent_snapshots: self.sent_snapshots,
+            p1_corrections: self.p1_predictor.correction_count(),
+            p2_corrections: self.p2_predictor.correction_count(),
+            p1_max_error: self.p1_predictor.max_correction_manhattan(),
+            p2_max_error: self.p2_predictor.max_correction_manhattan(),
+            p1_last_acked_tick: self.server_ack_p1,
+            p2_last_acked_tick: self.server_ack_p2,
+        }
+    }
+
+    fn snapshot(&self): MultiplayerSnapshot {
+        MultiplayerSnapshot {
+            tick: self.tick,
+            now_ms: self.now_ms,
+            server_p1: self.server_p1,
+            server_p2: self.server_p2,
+            client_p1_pred: self.p1_predictor.state(),
+            client_p2_pred: self.p2_predictor.state(),
+            client_p1_remote_p2: self.p1_remote_p2,
+            client_p2_remote_p1: self.p2_remote_p1,
+            status: self.status,
+        }
+    }
+
+    priv fn build_snapshot(&self, ack_tick: u32): WorldSnapshot {
+        let mut entities = List<NetEntityState>.with_capacity(2)
+        entities.push(self.server_p1)
+        entities.push(self.server_p2)
+        WorldSnapshot { tick: ack_tick, entities }
+    }
+
+    priv fn server_broadcast(&mut self) {
+        let snap1 = self.build_snapshot(self.server_ack_p1)
+        let bytes1 = encode_snapshot(&snap1)
+        self.link_p1.send_b_to_a(self.now_ms, bytes1.as_slice())
+        self.sent_snapshots += 1
+
+        let snap2 = self.build_snapshot(self.server_ack_p2)
+        let bytes2 = encode_snapshot(&snap2)
+        self.link_p2.send_b_to_a(self.now_ms, bytes2.as_slice())
+        self.sent_snapshots += 1
+    }
+
+    priv fn poll_network(&mut self) {
+        // Server processes arriving client input bundles.
+        let p1_in = self.link_p1.poll_b(self.now_ms)
+        apply_server_inputs(&mut self.server_p1, &mut self.server_ack_p1, p1_in)
+        let p2_in = self.link_p2.poll_b(self.now_ms)
+        apply_server_inputs(&mut self.server_p2, &mut self.server_ack_p2, p2_in)
+
+        // Cooperative win condition: both authoritative players reach the goal beacon.
+        if self.status == MultiplayerStatus.Playing
+            && within_radius(
+                self.server_p1.x,
+                self.server_p1.y,
+                self.config.goal_x,
+                self.config.goal_y,
+                self.config.goal_radius,
+            )
+            && within_radius(
+                self.server_p2.x,
+                self.server_p2.y,
+                self.config.goal_x,
+                self.config.goal_y,
+                self.config.goal_radius,
+            ) {
+            self.status = MultiplayerStatus.Won
+        }
+
+        // Clients process arriving authoritative world snapshots.
+        let p1_snaps = self.link_p1.poll_a(self.now_ms)
+        for raw in p1_snaps.into_iter() {
+            match apply_delta(Option.None, raw.as_slice()) {
+                Result.Ok(snap) => {
+                    if let Option.Some(me) = find_entity_in(&snap, MP_PLAYER1_ID) {
+                        let _ = self.p1_predictor.reconcile(snap.tick, me)
+                    }
+                    if let Option.Some(other) = find_entity_in(&snap, MP_PLAYER2_ID) {
+                        self.p1_remote_p2 = other
+                    }
+                }
+                Result.Err(_) => {}
+            }
+        }
+
+        let p2_snaps = self.link_p2.poll_a(self.now_ms)
+        for raw in p2_snaps.into_iter() {
+            match apply_delta(Option.None, raw.as_slice()) {
+                Result.Ok(snap) => {
+                    if let Option.Some(me) = find_entity_in(&snap, MP_PLAYER2_ID) {
+                        let _ = self.p2_predictor.reconcile(snap.tick, me)
+                    }
+                    if let Option.Some(other) = find_entity_in(&snap, MP_PLAYER1_ID) {
+                        self.p2_remote_p1 = other
+                    }
+                }
+                Result.Err(_) => {}
+            }
+        }
+    }
+
+    fn advance_ns(&mut self, elapsed_ns: u64, p1_move: (i8, i8), p2_move: (i8, i8)): u32 {
+        let batch = self.clock.advance(elapsed_ns)
+        let mut i: u32 = 0
+        while i < batch.steps {
+            self.step(p1_move, p2_move)
+            i += 1
+        }
+        batch.steps
+    }
+
+    /// Advance one fixed authoritative tick with both players' inputs.
+    fn step(&mut self, p1_move: (i8, i8), p2_move: (i8, i8)) {
+        self.tick = self.tick.wrapping_add(1)
+        self.now_ms = self.now_ms.wrapping_add(MP_TICK_MS)
+
+        // Clients predict immediately and transmit compact redundant input bundles.
+        let cmd1 = InputCommand {
+            tick: self.tick,
+            move_x: clamp_axis(p1_move.0),
+            move_y: clamp_axis(p1_move.1),
+        }
+        let _ = self.p1_predictor.apply_input(cmd1)
+        push_recent(&mut self.p1_recent_inputs, cmd1)
+        let bundle1 = encode_input_bundle(self.p1_recent_inputs.as_slice())
+        self.link_p1.send_a_to_b(self.now_ms, bundle1.as_slice())
+        self.sent_inputs += 1
+
+        let cmd2 = InputCommand {
+            tick: self.tick,
+            move_x: clamp_axis(p2_move.0),
+            move_y: clamp_axis(p2_move.1),
+        }
+        let _ = self.p2_predictor.apply_input(cmd2)
+        push_recent(&mut self.p2_recent_inputs, cmd2)
+        let bundle2 = encode_input_bundle(self.p2_recent_inputs.as_slice())
+        self.link_p2.send_a_to_b(self.now_ms, bundle2.as_slice())
+        self.sent_inputs += 1
+
+        // Poll network queues and broadcast authoritative snapshots.
+        self.poll_network()
+        self.server_broadcast()
+    }
+
+    /// Advance simulated time without new inputs, resending authoritative snapshots
+    /// until both links drain and clients reconcile or `max_ms` elapses.
+    fn flush_links(&mut self, max_ms: u64) {
+        let mut elapsed: u64 = 0
+        while elapsed < max_ms {
+            self.now_ms = self.now_ms.wrapping_add(MP_TICK_MS)
+            elapsed = elapsed.wrapping_add(MP_TICK_MS)
+            self.poll_network()
+            self.server_broadcast()
+            if self.is_converged()
+                && self.link_p1.a_to_b.in_flight_count() == 0
+                && self.link_p2.a_to_b.in_flight_count() == 0 {
+                return
+            }
+        }
+    }
+}
