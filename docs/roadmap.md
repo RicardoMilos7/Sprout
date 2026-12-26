@@ -23,3 +23,12 @@ M14 deliberately follows M8: verify world/asset streaming and eviction on a real
 | [Build and iteration times (#5)](https://github.com/RicardoMilos7/Sprout/issues/5) | [Carrot-driven Jolt falling boxes (#9)](https://github.com/RicardoMilos7/Sprout/issues/9) |
 
 The `[M…] Gate:` links are **tracking issues**, not GitHub milestone objects. Assign them and their children to the corresponding GitHub milestones when those objects are available; keep [#3](https://github.com/RicardoMilos7/Sprout/issues/3) open until that is done. Reuse existing issues instead of recreating them.
+
+## M1: what can run in parallel?
+
+[M1 gate (#10)](https://github.com/RicardoMilos7/Sprout/issues/10) contains the detailed tasks. The dependency links, not issue-number order, determine what unblocks what:
+
+- Start [core/handles (#11)](https://github.com/RicardoMilos7/Sprout/issues/11) and [math (#12)](https://github.com/RicardoMilos7/Sprout/issues/12) independently. Stable world identities must outlive a cell unloading; live runtime handles must still reject stale generations.
+- Given core, build [persistent jobs (#13)](https://github.com/RicardoMilos7/Sprout/issues/13) and [ECS storage (#14)](https://github.com/RicardoMilos7/Sprout/issues/14) independently. [Query/access declarations (#15)](https://github.com/RicardoMilos7/Sprout/issues/15) make [scheduler conflict checks (#16)](https://github.com/RicardoMilos7/Sprout/issues/16) possible.
+- [Deferred changes and hierarchy (#17)](https://github.com/RicardoMilos7/Sprout/issues/17) and [reflection (#19)](https://github.com/RicardoMilos7/Sprout/issues/19) feed [shared commands (#20)](https://github.com/RicardoMilos7/Sprout/issues/20). [Application states and plugins (#18)](https://github.com/RicardoMilos7/Sprout/issues/18) then give the [CLI (#21)](https://github.com/RicardoMilos7/Sprout/issues/21) something real to run.
+- Finish with [the reference benchmark and sanitizer stress test (#22)](https://github.com/RicardoMilos7/Sprout/issues/22). A working API by itself does not prove that moving 100,000 entities takes less than 2 ms or that the parallel schedule is race-free.
