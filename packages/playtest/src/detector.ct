@@ -1,0 +1,484 @@
+//! Anomaly detectors, telemetry frames, the `PlaytestTarget` interface, and
+//! `RemoteBotTarget` backed by an authenticated `sprout_remote.RemoteServer`.
+priv use json
+priv use sprout_remote.{PlayMode, RemoteServer}
+
+priv use bot.BotConfig
+
+const DEFAULT_POSITION_EPSILON: f64 = 0.0001
+const DEFAULT_BASE_FRAME_MS: f64 = 4.0
+
+/// Playtest failure categories detected during automated bot runs.
+enum AnomalyKind : Clone, Debug, Serialize, Deserialize {
+    Crash(String),
+    StuckState {
+        frames_stuck: u32,
+    },
+    FrameSpike {
+        frame_ms: f64,
+        budget_ms: f64,
+    },
+    MemoryGrowth {
+        start_bytes: u64,
+        end_bytes: u64,
+        limit_bytes: u64,
+    },
+}
+
+AnomalyKind {
+    fn kind_name(&self): str {
+        match *self {
+            AnomalyKind.Crash(_) => "crash",
+            AnomalyKind.StuckState { .. } => "stuck_state",
+            AnomalyKind.FrameSpike { .. } => "frame_spike",
+            AnomalyKind.MemoryGrowth { .. } => "memory_growth",
+        }
+    }
+
+    fn summary(&self): String {
+        match *self {
+            AnomalyKind.Crash(reason) => format("crash: {}", reason),
+            AnomalyKind.StuckState { frames_stuck } => format("stuck for {} consecutive frames", frames_stuck),
+            AnomalyKind.FrameSpike { frame_ms, budget_ms } => format(
+                "frame spike: {:.3} ms exceeded budget {:.3} ms",
+                frame_ms,
+                budget_ms,
+            ),
+            AnomalyKind.MemoryGrowth { start_bytes, end_bytes, limit_bytes } => format(
+                "memory growth: {} -> {} bytes exceeded limit {} bytes",
+                start_bytes,
+                end_bytes,
+                limit_bytes,
+            ),
+        }
+    }
+
+    /// Returns true when `self` and `other` represent the exact same anomaly.
+    fn matches(&self, other: &AnomalyKind): bool {
+        match *self {
+            AnomalyKind.Crash(a) => match *other {
+                AnomalyKind.Crash(b) => a == b,
+                _ => false,
+            }
+            AnomalyKind.StuckState { frames_stuck } => match *other {
+                AnomalyKind.StuckState { frames_stuck: other_frames } => frames_stuck == other_frames,
+                _ => false,
+            }
+            AnomalyKind.FrameSpike { frame_ms, budget_ms } => match *other {
+                AnomalyKind.FrameSpike { frame_ms: o_ms, budget_ms: o_budget } => {
+                    frame_ms == o_ms && budget_ms == o_budget
+                }
+                _ => false,
+            }
+            AnomalyKind.MemoryGrowth { start_bytes, end_bytes, limit_bytes } => match *other {
+                AnomalyKind.MemoryGrowth { start_bytes: o_start, end_bytes: o_end, limit_bytes: o_limit } => {
+                    start_bytes == o_start && end_bytes == o_end && limit_bytes == o_limit
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Per-frame telemetry returned by a `PlaytestTarget` after stepping input.
+struct FrameTelemetry : Clone, Debug, Serialize, Deserialize {
+    frame: u64,
+    pos_x: f64,
+    pos_y: f64,
+    pos_z: f64,
+    frame_ms: f64,
+    memory_bytes: u64,
+    crashed: bool,
+    crash_reason: String,
+}
+
+FrameTelemetry {
+    fn default(frame: u64): FrameTelemetry {
+        FrameTelemetry {
+            frame,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            pos_z: 0.0,
+            frame_ms: 0.0,
+            memory_bytes: 0,
+            crashed: false,
+            crash_reason: String.new(),
+        }
+    }
+
+    fn is_finite(&self): bool {
+        self.pos_x.is_finite() && self.pos_y.is_finite() && self.pos_z.is_finite() && self.frame_ms.is_finite()
+    }
+}
+
+/// Pluggable game harness interface driven by automated playtesting bots.
+interface PlaytestTarget {
+    fn reset(&mut self, seed: u64): Result<String, String>
+    fn step_with_input(&mut self, action: str, value: f64): Result<FrameTelemetry, String>
+}
+
+/// Stateful detector monitoring telemetry for crashes, stuck states, frame-time
+/// spikes, and unbounded memory growth.
+struct AnomalyDetector : Clone, Debug {
+    stuck_frame_limit: u32,
+    max_frame_ms: f64,
+    max_memory_growth_bytes: u64,
+    position_epsilon: f64,
+    has_baseline: bool,
+    baseline_memory_bytes: u64,
+    last_pos_x: f64,
+    last_pos_y: f64,
+    last_pos_z: f64,
+    frames_stuck: u32,
+    worst_frame_ms: f64,
+    peak_memory_bytes: u64,
+}
+
+priv fn max_axis_delta(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64): f64 {
+    let dx = (ax - bx).abs()
+    let dy = (ay - by).abs()
+    let dz = (az - bz).abs()
+    let dxy = if dx > dy { dx } else { dy }
+    if dxy > dz {
+        dxy
+    } else {
+        dz
+    }
+}
+
+AnomalyDetector {
+    fn new(config: &BotConfig): AnomalyDetector {
+        AnomalyDetector {
+            stuck_frame_limit: config.stuck_frame_limit,
+            max_frame_ms: config.max_frame_ms,
+            max_memory_growth_bytes: config.max_memory_growth_bytes,
+            position_epsilon: DEFAULT_POSITION_EPSILON,
+            has_baseline: false,
+            baseline_memory_bytes: 0,
+            last_pos_x: 0.0,
+            last_pos_y: 0.0,
+            last_pos_z: 0.0,
+            frames_stuck: 0,
+            worst_frame_ms: 0.0,
+            peak_memory_bytes: 0,
+        }
+    }
+
+    fn observe(&mut self, telemetry: &FrameTelemetry): Option<AnomalyKind> {
+        if telemetry.crashed {
+            let reason = if telemetry.crash_reason.is_empty() {
+                "unspecified crash".to_string()
+            } else {
+                telemetry.crash_reason.clone()
+            }
+            return Option.Some(AnomalyKind.Crash(reason))
+        }
+
+        if !telemetry.is_finite() {
+            return Option.Some(AnomalyKind.Crash("non-finite telemetry value".to_string()))
+        }
+
+        if telemetry.frame_ms > self.worst_frame_ms {
+            self.worst_frame_ms = telemetry.frame_ms
+        }
+        if telemetry.memory_bytes > self.peak_memory_bytes {
+            self.peak_memory_bytes = telemetry.memory_bytes
+        }
+
+        if telemetry.frame_ms > self.max_frame_ms {
+            return Option.Some(AnomalyKind.FrameSpike { frame_ms: telemetry.frame_ms, budget_ms: self.max_frame_ms })
+        }
+
+        if !self.has_baseline {
+            self.has_baseline = true
+            self.baseline_memory_bytes = telemetry.memory_bytes
+            self.last_pos_x = telemetry.pos_x
+            self.last_pos_y = telemetry.pos_y
+            self.last_pos_z = telemetry.pos_z
+            self.frames_stuck = 0
+            return Option.None
+        }
+
+        if telemetry.memory_bytes > self.baseline_memory_bytes {
+            let growth = telemetry.memory_bytes - self.baseline_memory_bytes
+            if growth > self.max_memory_growth_bytes {
+                return Option.Some(
+                    AnomalyKind.MemoryGrowth {
+                        start_bytes: self.baseline_memory_bytes,
+                        end_bytes: telemetry.memory_bytes,
+                        limit_bytes: self.max_memory_growth_bytes,
+                    },
+                )
+            }
+        }
+
+        let delta = max_axis_delta(
+            telemetry.pos_x,
+            telemetry.pos_y,
+            telemetry.pos_z,
+            self.last_pos_x,
+            self.last_pos_y,
+            self.last_pos_z,
+        )
+        if delta <= self.position_epsilon {
+            self.frames_stuck += 1
+            if self.frames_stuck >= self.stuck_frame_limit {
+                return Option.Some(AnomalyKind.StuckState { frames_stuck: self.frames_stuck })
+            }
+        } else {
+            self.frames_stuck = 0
+            self.last_pos_x = telemetry.pos_x
+            self.last_pos_y = telemetry.pos_y
+            self.last_pos_z = telemetry.pos_z
+        }
+
+        Option.None
+    }
+}
+
+priv fn quote(text: str): String {
+    json.to_string(&text.to_string()).unwrap_or(String.from("\"\""))
+}
+
+priv fn pointer_string(doc: &json.Document, pointer: str, fallback: str): String {
+    match doc.pointer(pointer) {
+        Result.Ok(Option.Some(v)) => match v.as_str() {
+            Option.Some(s) => s.to_string(),
+            Option.None => fallback.to_string(),
+        }
+        _ => fallback.to_string(),
+    }
+}
+
+priv fn extract_rpc_error(doc: &json.Document): String {
+    let msg = pointer_string(doc, "/error/message", "remote RPC error")
+    let code = pointer_string(doc, "/error/data/code", "rpc_error")
+    format("{}: {}", code, msg)
+}
+
+/// Concrete `PlaytestTarget` backed by a real `sprout_remote.RemoteServer`,
+/// driving `play.start`, `input.inject`, `play.step`, `profiler.snapshot`,
+/// `scene.snapshot`, optional `scene.entity`/`scene.dispatch`, and `play.stop`
+/// via authenticated JSON-RPC 2.0 requests.
+struct RemoteBotTarget {
+    priv server: RemoteServer,
+    priv auth_token: String,
+    priv next_req_id: u64,
+    priv tracked_entity_id: String,
+    priv active_play: bool,
+    priv base_frame_ms: f64,
+    priv pos_x: f64,
+    priv pos_y: f64,
+    priv pos_z: f64,
+    priv requests_sent: u64,
+}
+
+RemoteBotTarget {
+    fn new(server: RemoteServer, auth_token: str): RemoteBotTarget {
+        RemoteBotTarget {
+            server,
+            auth_token: auth_token.to_string(),
+            next_req_id: 1,
+            tracked_entity_id: String.new(),
+            active_play: false,
+            base_frame_ms: DEFAULT_BASE_FRAME_MS,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            pos_z: 0.0,
+            requests_sent: 0,
+        }
+    }
+
+    /// Track and move an entity inside the isolated Play copy when movement
+    /// actions (`move_x`, `move_y`, `move_z`, `move_forward`, `move_back`,
+    /// `move_left`, `move_right`, `jump`) are injected.
+    fn with_tracked_entity(self, entity_id: str): RemoteBotTarget {
+        let mut target = self
+        target.tracked_entity_id = entity_id.to_string()
+        target
+    }
+
+    fn set_tracked_entity(&mut self, entity_id: str) {
+        self.tracked_entity_id = entity_id.to_string()
+    }
+
+    fn requests_sent(&self): u64 {
+        self.requests_sent
+    }
+
+    fn server(&self): &RemoteServer {
+        &self.server
+    }
+
+    fn server_mut(&mut self): &mut RemoteServer {
+        &mut self.server
+    }
+
+    /// Explicitly stop Play mode over authenticated JSON-RPC.
+    fn stop(&mut self): Result<(), String> {
+        if self.server.session().mode() != PlayMode.Edit {
+            let _ = self.call_rpc("play.stop", "")?
+        }
+        self.active_play = false
+        Result.Ok(())
+    }
+
+    priv fn call_rpc(&mut self, method: str, extra_params: str): Result<json.Document, String> {
+        let id = self.next_req_id
+        self.next_req_id += 1
+        self.requests_sent += 1
+
+        let params = if extra_params.is_empty() {
+            format("\"auth_token\":{}", quote(self.auth_token.as_str()))
+        } else {
+            format("\"auth_token\":{},{}", quote(self.auth_token.as_str()), extra_params)
+        }
+        let req = format(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":{},\"params\":{{{}}}}}",
+            id,
+            quote(method),
+            params,
+        )
+        let raw = self.server.handle_request(req.as_str())
+        let doc = json.Document.parse(raw.as_str()).map_err(|e| format("invalid RPC response JSON: {}", e))?
+        if let Result.Ok(Option.Some(_)) = doc.pointer("/error") {
+            return Result.Err(extract_rpc_error(&doc))
+        }
+        Result.Ok(doc)
+    }
+
+    priv fn sync_tracked_position(&mut self): Result<(), String> {
+        if self.tracked_entity_id.is_empty() {
+            return Result.Ok(())
+        }
+        let id_param = format("\"id\":{}", quote(self.tracked_entity_id.as_str()))
+        let doc = self.call_rpc("scene.entity", id_param.as_str())?
+        self.pos_x = doc
+            .pointer("/result/position/x")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_number())
+            .and_then(|n| n.as_f64())
+            .unwrap_or(0.0)
+        self.pos_y = doc
+            .pointer("/result/position/y")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_number())
+            .and_then(|n| n.as_f64())
+            .unwrap_or(0.0)
+        self.pos_z = doc
+            .pointer("/result/position/z")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_number())
+            .and_then(|n| n.as_f64())
+            .unwrap_or(0.0)
+        Result.Ok(())
+    }
+
+    priv fn apply_movement_input(&mut self, action: str, value: f64): Result<(), String> {
+        let mut dx = 0.0
+        let mut dy = 0.0
+        let mut dz = 0.0
+        match action {
+            "move_x" => dx = value,
+            "move_right" => dx = value.abs(),
+            "move_left" => dx = -value.abs(),
+            "move_y" => dy = value,
+            "jump" => dy = value.abs(),
+            "move_z" => dz = value,
+            "move_forward" => dz = value.abs(),
+            "move_back" => dz = -value.abs(),
+            _ => return Result.Ok(()),
+        }
+        self.pos_x = self.pos_x + dx
+        self.pos_y = self.pos_y + dy
+        self.pos_z = self.pos_z + dz
+
+        if !self.tracked_entity_id.is_empty() {
+            let params = format(
+                "\"method\":\"set_position\",\"params\":{{\"id\":{},\"position\":{{\"x\":{},\"y\":{},\"z\":{}}}}}",
+                quote(self.tracked_entity_id.as_str()),
+                self.pos_x,
+                self.pos_y,
+                self.pos_z,
+            )
+            let _ = self.call_rpc("scene.dispatch", params.as_str())?
+        }
+        Result.Ok(())
+    }
+}
+
+RemoteBotTarget : PlaytestTarget {
+    fn reset(&mut self, _seed: u64): Result<String, String> {
+        if self.server.session().mode() != PlayMode.Edit {
+            let _ = self.call_rpc("play.stop", "")?
+        }
+        let _ = self.call_rpc("play.start", "")?
+        let snap_doc = self.call_rpc("scene.snapshot", "")?
+        let snap = pointer_string(&snap_doc, "/result/snapshot", "")
+        self.pos_x = 0.0
+        self.pos_y = 0.0
+        self.pos_z = 0.0
+        self.sync_tracked_position()?
+        self.active_play = true
+        Result.Ok(snap)
+    }
+
+    fn step_with_input(&mut self, action: str, value: f64): Result<FrameTelemetry, String> {
+        if !self.active_play {
+            return Result.Err("RemoteBotTarget is not in active play mode; call reset() first".to_string())
+        }
+        let inject_params = format("\"action\":{},\"value\":{}", quote(action), value)
+        let _ = self.call_rpc("input.inject", inject_params.as_str())?
+        self.apply_movement_input(action, value)?
+        let _ = self.call_rpc("play.step", "\"count\":1")?
+        let prof_doc = self.call_rpc("profiler.snapshot", "")?
+
+        let frame = prof_doc
+            .pointer("/result/frame")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_number())
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0)
+        let entity_count = prof_doc
+            .pointer("/result/entity_count")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_number())
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0)
+        let input_count = prof_doc
+            .pointer("/result/input_count")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_number())
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0)
+        let log_count = prof_doc
+            .pointer("/result/log_count")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_number())
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0)
+
+        let frame_ms = self.base_frame_ms + (entity_count as f64) * 0.01
+        let memory_bytes = entity_count * 256 + input_count * 64 + log_count * 96
+
+        Result.Ok(
+            FrameTelemetry {
+                frame,
+                pos_x: self.pos_x,
+                pos_y: self.pos_y,
+                pos_z: self.pos_z,
+                frame_ms,
+                memory_bytes,
+                crashed: false,
+                crash_reason: String.new(),
+            },
+        )
+    }
+}

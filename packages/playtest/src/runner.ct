@@ -1,0 +1,342 @@
+//! Failure artifact preservation, exact deterministic replay, scenario runner,
+//! and nightly suite reporting (ENGINE.md §13.9, issue #90).
+priv use json
+
+priv use bot.{BotConfig, BotInputStep, BotPolicy, MAX_RECORDED_INPUTS, PolicyDriver}
+priv use detector.{AnomalyDetector, AnomalyKind, PlaytestTarget}
+
+const MAX_DIAGNOSTIC_LOG_ENTRIES: usize = 512
+
+priv fn push_bounded_log(logs: &mut List<String>, entry: String) {
+    if logs.len() >= MAX_DIAGNOSTIC_LOG_ENTRIES {
+        let _ = logs.remove(0)
+    }
+    logs.push(entry)
+}
+
+/// Self-contained, JSON-serializable record of a playtest failure enabling
+/// deterministic archival and exact CI replay.
+struct FailureArtifact : Clone, Debug, Serialize, Deserialize {
+    scenario_name: String,
+    seed: u64,
+    failing_frame: u64,
+    anomaly: AnomalyKind,
+    initial_snapshot: String,
+    recorded_inputs: List<BotInputStep>,
+    diagnostic_log: List<String>,
+}
+
+FailureArtifact {
+    fn to_json(&self): Result<String, String> {
+        json.to_string(self).map_err(|e| format("failed to serialize FailureArtifact: {}", e))
+    }
+
+    fn to_json_pretty(&self): Result<String, String> {
+        json.to_string_pretty(self).map_err(|e| format("failed to serialize FailureArtifact: {}", e))
+    }
+
+    fn from_json(text: str): Result<FailureArtifact, String> {
+        let artifact = json
+            .from_str<FailureArtifact>(text)
+            .map_err(|e| format("failed to parse FailureArtifact JSON: {}", e))?
+        artifact.validate()?
+        Result.Ok(artifact)
+    }
+
+    fn validate(&self): Result<(), String> {
+        if self.scenario_name.is_empty() {
+            return Result.Err("FailureArtifact scenario_name must not be empty".to_string())
+        }
+        if self.recorded_inputs.len() > MAX_RECORDED_INPUTS {
+            return Result.Err(
+                format(
+                    "FailureArtifact recorded_inputs count {} exceeds limit {}",
+                    self.recorded_inputs.len(),
+                    MAX_RECORDED_INPUTS,
+                ),
+            )
+        }
+        for step in self.recorded_inputs.iter() {
+            step.validate()?
+        }
+        Result.Ok(())
+    }
+}
+
+/// Outcome of executing or replaying a single playtest scenario.
+struct ScenarioResult : Clone, Debug, Serialize, Deserialize {
+    scenario_name: String,
+    passed: bool,
+    frames_executed: u64,
+    worst_frame_ms: f64,
+    peak_memory_bytes: u64,
+    failure: Option<FailureArtifact>,
+}
+
+/// Returns true when `replayed` reproduced the exact same anomaly kind,
+/// details, and failing frame captured in `expected`.
+fn reproduces_exact_failure(expected: &FailureArtifact, replayed: &ScenarioResult): bool {
+    match replayed.failure {
+        Option.Some(actual) => {
+            actual.failing_frame == expected.failing_frame && actual.anomaly.matches(&expected.anomaly)
+        }
+        Option.None => false,
+    }
+}
+
+/// Execute a single automated playtest scenario against `target`, recording
+/// every dispatched input and capturing a reproducible `FailureArtifact` on
+/// the first detected anomaly.
+fn run_bot_scenario<T: PlaytestTarget>(target: &mut T, config: &BotConfig, policy: &BotPolicy): ScenarioResult {
+    let seed = policy.effective_seed(config.seed)
+    let mut diagnostic_log: List<String> = .new()
+    let mut recorded_inputs: List<BotInputStep> = .new()
+
+    if let Result.Err(msg) = config.validate() {
+        let anomaly = AnomalyKind.Crash(format("invalid config: {}", msg))
+        push_bounded_log(&mut diagnostic_log, anomaly.summary())
+        return ScenarioResult {
+            scenario_name: config.scenario_name.clone(),
+            passed: false,
+            frames_executed: 0,
+            worst_frame_ms: 0.0,
+            peak_memory_bytes: 0,
+            failure: Option.Some(
+                FailureArtifact {
+                    scenario_name: config.scenario_name.clone(),
+                    seed,
+                    failing_frame: 0,
+                    anomaly,
+                    initial_snapshot: String.new(),
+                    recorded_inputs,
+                    diagnostic_log,
+                },
+            ),
+        }
+    }
+
+    if let Result.Err(msg) = policy.validate() {
+        let anomaly = AnomalyKind.Crash(format("invalid policy: {}", msg))
+        push_bounded_log(&mut diagnostic_log, anomaly.summary())
+        return ScenarioResult {
+            scenario_name: config.scenario_name.clone(),
+            passed: false,
+            frames_executed: 0,
+            worst_frame_ms: 0.0,
+            peak_memory_bytes: 0,
+            failure: Option.Some(
+                FailureArtifact {
+                    scenario_name: config.scenario_name.clone(),
+                    seed,
+                    failing_frame: 0,
+                    anomaly,
+                    initial_snapshot: String.new(),
+                    recorded_inputs,
+                    diagnostic_log,
+                },
+            ),
+        }
+    }
+
+    push_bounded_log(
+        &mut diagnostic_log,
+        format("start scenario={} seed={} max_frames={}", config.scenario_name, seed, config.max_frames),
+    )
+
+    let initial_snapshot = match target.reset(seed) {
+        Result.Ok(snap) => snap,
+        Result.Err(msg) => {
+            let anomaly = AnomalyKind.Crash(format("reset failed: {}", msg))
+            push_bounded_log(&mut diagnostic_log, anomaly.summary())
+            return ScenarioResult {
+                scenario_name: config.scenario_name.clone(),
+                passed: false,
+                frames_executed: 0,
+                worst_frame_ms: 0.0,
+                peak_memory_bytes: 0,
+                failure: Option.Some(
+                    FailureArtifact {
+                        scenario_name: config.scenario_name.clone(),
+                        seed,
+                        failing_frame: 0,
+                        anomaly,
+                        initial_snapshot: String.new(),
+                        recorded_inputs,
+                        diagnostic_log,
+                    },
+                ),
+            }
+        }
+    }
+
+    let mut detector = AnomalyDetector.new(config)
+    let mut driver = PolicyDriver.from_policy(policy)
+    let mut frames_executed: u64 = 0
+    let mut frame: u64 = 0
+
+    while frame < config.max_frames {
+        let step = driver.next_step(frame)
+        if recorded_inputs.len() < MAX_RECORDED_INPUTS {
+            recorded_inputs.push(step.clone())
+        }
+
+        let telemetry = match target.step_with_input(step.action.as_str(), step.value) {
+            Result.Ok(t) => t,
+            Result.Err(msg) => {
+                let anomaly = AnomalyKind.Crash(format("step failed: {}", msg))
+                push_bounded_log(&mut diagnostic_log, format("frame={} {}", frame, anomaly.summary()))
+                return ScenarioResult {
+                    scenario_name: config.scenario_name.clone(),
+                    passed: false,
+                    frames_executed,
+                    worst_frame_ms: detector.worst_frame_ms,
+                    peak_memory_bytes: detector.peak_memory_bytes,
+                    failure: Option.Some(
+                        FailureArtifact {
+                            scenario_name: config.scenario_name.clone(),
+                            seed,
+                            failing_frame: frame,
+                            anomaly,
+                            initial_snapshot,
+                            recorded_inputs,
+                            diagnostic_log,
+                        },
+                    ),
+                }
+            }
+        }
+
+        frames_executed = frame + 1
+        push_bounded_log(
+            &mut diagnostic_log,
+            format(
+                "frame={} action={} value={:.3} pos=({:.3},{:.3},{:.3}) ms={:.3} mem={}",
+                telemetry.frame,
+                step.action,
+                step.value,
+                telemetry.pos_x,
+                telemetry.pos_y,
+                telemetry.pos_z,
+                telemetry.frame_ms,
+                telemetry.memory_bytes,
+            ),
+        )
+
+        if let Option.Some(anomaly) = detector.observe(&telemetry) {
+            push_bounded_log(&mut diagnostic_log, format("anomaly frame={} {}", telemetry.frame, anomaly.summary()))
+            return ScenarioResult {
+                scenario_name: config.scenario_name.clone(),
+                passed: false,
+                frames_executed,
+                worst_frame_ms: detector.worst_frame_ms,
+                peak_memory_bytes: detector.peak_memory_bytes,
+                failure: Option.Some(
+                    FailureArtifact {
+                        scenario_name: config.scenario_name.clone(),
+                        seed,
+                        failing_frame: telemetry.frame,
+                        anomaly,
+                        initial_snapshot,
+                        recorded_inputs,
+                        diagnostic_log,
+                    },
+                ),
+            }
+        }
+
+        frame += 1
+    }
+
+    ScenarioResult {
+        scenario_name: config.scenario_name.clone(),
+        passed: true,
+        frames_executed,
+        worst_frame_ms: detector.worst_frame_ms,
+        peak_memory_bytes: detector.peak_memory_bytes,
+        failure: Option.None,
+    }
+}
+
+/// Replay a saved `FailureArtifact` verbatim and record in its diagnostic log
+/// whether the exact same anomaly reproduced at the exact same frame.
+fn replay_failure<T: PlaytestTarget>(
+    target: &mut T,
+    artifact: &FailureArtifact,
+    config: &BotConfig,
+): ScenarioResult {
+    let mut replay_cfg = (*config).clone()
+    replay_cfg.scenario_name = artifact.scenario_name.clone()
+    replay_cfg.seed = artifact.seed
+    let recorded_len = artifact.recorded_inputs.len() as u64
+    if recorded_len > replay_cfg.max_frames {
+        replay_cfg.max_frames = recorded_len
+    }
+
+    let policy = BotPolicy.Replay(artifact.recorded_inputs.clone())
+    let mut result = run_bot_scenario(target, &replay_cfg, &policy)
+
+    match result.failure {
+        Option.Some(mut actual) => {
+            if actual.failing_frame == artifact.failing_frame && actual.anomaly.matches(&artifact.anomaly) {
+                push_bounded_log(
+                    &mut actual.diagnostic_log,
+                    format("replay_confirmed: frame={} {}", artifact.failing_frame, artifact.anomaly.summary()),
+                )
+            } else {
+                push_bounded_log(
+                    &mut actual.diagnostic_log,
+                    format(
+                        "replay_mismatch: expected frame={} ({}) got frame={} ({})",
+                        artifact.failing_frame,
+                        artifact.anomaly.summary(),
+                        actual.failing_frame,
+                        actual.anomaly.summary(),
+                    ),
+                )
+            }
+            result.failure = Option.Some(actual)
+        }
+        Option.None => {}
+    }
+
+    result
+}
+
+/// Aggregated summary produced by a nightly automated playtesting suite.
+struct NightlyReport : Clone, Debug, Serialize, Deserialize {
+    total: usize,
+    passed: usize,
+    failed: usize,
+    results: List<ScenarioResult>,
+}
+
+NightlyReport {
+    fn from_results(results: List<ScenarioResult>): NightlyReport {
+        let mut passed: usize = 0
+        let mut failed: usize = 0
+        for r in results.iter() {
+            if r.passed {
+                passed += 1
+            } else {
+                failed += 1
+            }
+        }
+        NightlyReport { total: results.len(), passed, failed, results }
+    }
+
+    fn all_passed(&self): bool {
+        self.failed == 0
+    }
+
+    fn to_json(&self): Result<String, String> {
+        json.to_string(self).map_err(|e| format("failed to serialize NightlyReport: {}", e))
+    }
+
+    fn to_json_pretty(&self): Result<String, String> {
+        json.to_string_pretty(self).map_err(|e| format("failed to serialize NightlyReport: {}", e))
+    }
+
+    fn from_json(text: str): Result<NightlyReport, String> {
+        json.from_str<NightlyReport>(text).map_err(|e| format("failed to parse NightlyReport JSON: {}", e))
+    }
+}

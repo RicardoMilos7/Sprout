@@ -1,0 +1,357 @@
+priv use json
+priv use sprout_remote.{RemoteConfig, RemoteServer}
+
+priv use bot.{BotConfig, BotInputStep, BotPolicy}
+priv use detector.{AnomalyKind, FrameTelemetry, PlaytestTarget, RemoteBotTarget}
+priv use runner.{FailureArtifact, NightlyReport, replay_failure, reproduces_exact_failure, run_bot_scenario}
+
+priv const TEST_TOKEN: str = "sprout-playtest-token-0123456789"
+priv const WORLD_ID: str = "0000000000000001"
+priv const PLAYER_ID: str = "0000000000000001"
+
+priv fn make_remote_target(): RemoteBotTarget {
+    let cfg = RemoteConfig {
+        enabled: true,
+        bind_host: "127.0.0.1".to_string(),
+        port: 7421,
+        token: TEST_TOKEN.to_string(),
+        project_root: "F:/projects/demo".to_string(),
+        max_request_bytes: 262144,
+    }
+    let mut server = RemoteServer.new(cfg, WORLD_ID).unwrap()
+    let create_req = format(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"scene.dispatch\",\"params\":{{\"auth_token\":\"{}\",\"method\":\"create_entity\",\"params\":{{\"id\":\"{}\",\"name\":\"BotPlayer\",\"parent\":null,\"position\":{{\"x\":0,\"y\":0,\"z\":0}}}}}}}}",
+        TEST_TOKEN,
+        PLAYER_ID,
+    )
+    let _ = server.handle_request(create_req.as_str())
+    RemoteBotTarget.new(server, TEST_TOKEN).with_tracked_entity(PLAYER_ID)
+}
+
+priv enum FaultMode : Copy, Clone, Eq, Debug {
+    None,
+    CrashAtJump,
+    StuckAtFrame,
+    MemoryLeak,
+    FrameSpike,
+}
+
+priv struct FakeGameTarget {
+    mode: FaultMode,
+    seed: u64,
+    frame: u64,
+    pos_x: f64,
+    pos_y: f64,
+    pos_z: f64,
+    memory_bytes: u64,
+    trigger_frame: u64,
+    last_actions: List<String>,
+}
+
+FakeGameTarget {
+    fn new(mode: FaultMode, trigger_frame: u64): FakeGameTarget {
+        FakeGameTarget {
+            mode,
+            seed: 0,
+            frame: 0,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            pos_z: 0.0,
+            memory_bytes: 1024,
+            trigger_frame,
+            last_actions: .new(),
+        }
+    }
+}
+
+FakeGameTarget : PlaytestTarget {
+    fn reset(&mut self, seed: u64): Result<String, String> {
+        self.seed = seed
+        self.frame = 0
+        self.pos_x = 0.0
+        self.pos_y = 0.0
+        self.pos_z = 0.0
+        self.memory_bytes = 1024
+        self.last_actions.clear()
+        Result.Ok(format("{{\"seed\":{},\"mode\":\"{:?}\"}}", seed, self.mode))
+    }
+
+    fn step_with_input(&mut self, action: str, value: f64): Result<FrameTelemetry, String> {
+        let cur = self.frame
+        self.frame += 1
+        self.last_actions.push(action.to_string())
+
+        let mut crashed = false
+        let mut crash_reason = String.new()
+        let mut frame_ms = 5.0
+
+        match self.mode {
+            FaultMode.None => { self.pos_x = self.pos_x + 1.0 + value * 0.25 }
+            FaultMode.CrashAtJump => {
+                self.pos_x = self.pos_x + 1.0
+                if action == "jump" && cur == self.trigger_frame {
+                    crashed = true
+                    crash_reason = "null collider dereference on jump".to_string()
+                }
+            }
+            FaultMode.StuckAtFrame => {
+                if cur < self.trigger_frame {
+                    self.pos_x = self.pos_x + 1.0
+                }
+            }
+            FaultMode.MemoryLeak => {
+                self.pos_x = self.pos_x + 1.0
+                self.memory_bytes += 256
+            }
+            FaultMode.FrameSpike => {
+                self.pos_x = self.pos_x + 1.0
+                if cur == self.trigger_frame {
+                    frame_ms = 42.5
+                }
+            }
+        }
+
+        Result.Ok(
+            FrameTelemetry {
+                frame: cur,
+                pos_x: self.pos_x,
+                pos_y: self.pos_y,
+                pos_z: self.pos_z,
+                frame_ms,
+                memory_bytes: self.memory_bytes,
+                crashed,
+                crash_reason,
+            },
+        )
+    }
+}
+
+test "clean seeded exploration driving real RemoteBotTarget passes with zero anomalies" {
+    let mut target = make_remote_target()
+    let edit_before = target.server().session().edit_snapshot().unwrap()
+
+    let config = BotConfig {
+        scenario_name: "remote_seeded_smoke".to_string(),
+        max_frames: 20,
+        stuck_frame_limit: 12,
+        max_frame_ms: 16.667,
+        max_memory_growth_bytes: 1024 * 1024,
+        seed: 1337,
+    }
+    let policy = BotPolicy.SeededExplorer {
+        seed: 1337,
+        actions: List.from([
+            "move_right".to_string(),
+            "move_forward".to_string(),
+            "jump".to_string(),
+        ]),
+        hold_frames: 1,
+    }
+
+    let result = run_bot_scenario(&mut target, &config, &policy)
+    assert(result.passed)?
+    assert_eq(result.frames_executed, 20)?
+    assert(result.failure.is_none())?
+    assert(target.requests_sent() >= 80)?
+
+    // Stopping play leaves the edit scene completely untouched
+    target.stop().unwrap()
+    assert_eq(target.server().session().edit_snapshot().unwrap(), edit_before)?
+}
+
+test "planted crash is captured, round-trips through JSON, and replays identically" {
+    let mut target = FakeGameTarget.new(FaultMode.CrashAtJump, 7)
+    let config = BotConfig {
+        scenario_name: "planted_crash".to_string(),
+        max_frames: 30,
+        stuck_frame_limit: 15,
+        max_frame_ms: 16.667,
+        max_memory_growth_bytes: 1024 * 1024,
+        seed: 42,
+    }
+    let policy = BotPolicy.Scripted(
+        List.from([
+            BotInputStep.new(2, "move_right", 1.0),
+            BotInputStep.new(7, "jump", 1.0),
+        ]),
+    )
+
+    let first = run_bot_scenario(&mut target, &config, &policy)
+    assert(!first.passed)?
+    let artifact = first.failure.unwrap()
+    assert_eq(artifact.failing_frame, 7)?
+    assert_eq(artifact.seed, 42)?
+    assert_eq(artifact.recorded_inputs.len(), 8)?
+    assert_eq(artifact.anomaly.kind_name(), "crash")?
+
+    let archived_json = artifact.to_json().unwrap()
+    let restored = FailureArtifact.from_json(archived_json.as_str()).unwrap()
+    assert_eq(restored.scenario_name.as_str(), "planted_crash")?
+    assert_eq(restored.failing_frame, 7)?
+    assert_eq(restored.seed, 42)?
+    assert_eq(restored.recorded_inputs.len(), 8)?
+    assert(restored.anomaly.matches(&artifact.anomaly))?
+
+    let mut replay_target = FakeGameTarget.new(FaultMode.CrashAtJump, 7)
+    let replayed = replay_failure(&mut replay_target, &restored, &config)
+    assert(!replayed.passed)?
+    assert(reproduces_exact_failure(&restored, &replayed))?
+
+    // Fixed build no longer reproduces the failure
+    let mut fixed_target = FakeGameTarget.new(FaultMode.None, 0)
+    let fixed = replay_failure(&mut fixed_target, &restored, &config)
+    assert(fixed.passed)?
+    assert(fixed.failure.is_none())?
+}
+
+test "planted stuck state is detected, saved, and replayed at the exact frame" {
+    let mut target = FakeGameTarget.new(FaultMode.StuckAtFrame, 3)
+    let config = BotConfig {
+        scenario_name: "planted_stuck".to_string(),
+        max_frames: 30,
+        stuck_frame_limit: 5,
+        max_frame_ms: 16.667,
+        max_memory_growth_bytes: 1024 * 1024,
+        seed: 99,
+    }
+    let policy = BotPolicy.Scripted(.new())
+
+    let first = run_bot_scenario(&mut target, &config, &policy)
+    assert(!first.passed)?
+    let artifact = first.failure.unwrap()
+    assert_eq(artifact.anomaly.kind_name(), "stuck_state")?
+    // Movement stops after frame 2; frames 3..=7 keep position constant (5 stuck frames)
+    assert_eq(artifact.failing_frame, 7)?
+
+    let restored = FailureArtifact.from_json(artifact.to_json().unwrap().as_str()).unwrap()
+    let mut replay_target = FakeGameTarget.new(FaultMode.StuckAtFrame, 3)
+    let replayed = replay_failure(&mut replay_target, &restored, &config)
+    assert(reproduces_exact_failure(&restored, &replayed))?
+}
+
+test "planted memory growth leak is detected once growth exceeds budget" {
+    let mut target = FakeGameTarget.new(FaultMode.MemoryLeak, 0)
+    let config = BotConfig {
+        scenario_name: "planted_mem_leak".to_string(),
+        max_frames: 30,
+        stuck_frame_limit: 20,
+        max_frame_ms: 16.667,
+        max_memory_growth_bytes: 1024,
+        seed: 7,
+    }
+    let policy = BotPolicy.Scripted(.new())
+
+    let result = run_bot_scenario(&mut target, &config, &policy)
+    assert(!result.passed)?
+    let artifact = result.failure.unwrap()
+    assert_eq(artifact.anomaly.kind_name(), "memory_growth")?
+    // Frame 0 baseline=1280; +256/frame reaches +1024 (at limit) at frame 4 and +1280 (>1024) at frame 5
+    assert_eq(artifact.failing_frame, 5)?
+    assert_eq(result.peak_memory_bytes, 2560)?
+    match artifact.anomaly {
+        AnomalyKind.MemoryGrowth { start_bytes, end_bytes, limit_bytes } => {
+            assert_eq(start_bytes, 1280)?
+            assert_eq(end_bytes, 2560)?
+            assert_eq(limit_bytes, 1024)?
+        }
+        _ => assert(false)?,
+    }
+}
+
+test "planted frame spike is detected once frame_ms exceeds max_frame_ms" {
+    let mut target = FakeGameTarget.new(FaultMode.FrameSpike, 4)
+    let config = BotConfig {
+        scenario_name: "planted_spike".to_string(),
+        max_frames: 20,
+        stuck_frame_limit: 20,
+        max_frame_ms: 16.667,
+        max_memory_growth_bytes: 1024 * 1024,
+        seed: 12,
+    }
+    let policy = BotPolicy.Scripted(.new())
+
+    let result = run_bot_scenario(&mut target, &config, &policy)
+    assert(!result.passed)?
+    let artifact = result.failure.unwrap()
+    assert_eq(artifact.anomaly.kind_name(), "frame_spike")?
+    assert_eq(artifact.failing_frame, 4)?
+    assert_eq(result.worst_frame_ms, 42.5)?
+    match artifact.anomaly {
+        AnomalyKind.FrameSpike { frame_ms, budget_ms } => {
+            assert_eq(frame_ms, 42.5)?
+            assert_eq(budget_ms, 16.667)?
+        }
+        _ => assert(false)?,
+    }
+}
+
+test "nightly report aggregates passing and failing scenarios and round-trips JSON" {
+    let mut clean_target = FakeGameTarget.new(FaultMode.None, 0)
+    let mut crash_target = FakeGameTarget.new(FaultMode.CrashAtJump, 3)
+
+    let clean_cfg = BotConfig {
+        scenario_name: "clean_run".to_string(),
+        max_frames: 10,
+        stuck_frame_limit: 10,
+        max_frame_ms: 16.667,
+        max_memory_growth_bytes: 65536,
+        seed: 1,
+    }
+    let crash_cfg = BotConfig {
+        scenario_name: "jump_crash".to_string(),
+        max_frames: 10,
+        stuck_frame_limit: 10,
+        max_frame_ms: 16.667,
+        max_memory_growth_bytes: 65536,
+        seed: 2,
+    }
+
+    let r1 = run_bot_scenario(&mut clean_target, &clean_cfg, &BotPolicy.Scripted(.new()))
+    let r2 = run_bot_scenario(
+        &mut crash_target,
+        &crash_cfg,
+        &BotPolicy.Scripted(List.from([BotInputStep.new(3, "jump", 1.0)])),
+    )
+
+    let report = NightlyReport.from_results(List.from([r1, r2]))
+    assert_eq(report.total, 2)?
+    assert_eq(report.passed, 1)?
+    assert_eq(report.failed, 1)?
+    assert(!report.all_passed())?
+
+    let exported = report.to_json().unwrap()
+    let parsed_doc = json.Document.parse(exported.as_str()).unwrap()
+    assert_eq(parsed_doc.pointer("/total").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(2))?
+    assert_eq(parsed_doc.pointer("/passed").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1))?
+    assert_eq(parsed_doc.pointer("/failed").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1))?
+
+    let decoded = NightlyReport.from_json(exported.as_str()).unwrap()
+    assert_eq(decoded.total, 2)?
+    assert_eq(decoded.passed, 1)?
+    assert_eq(decoded.failed, 1)?
+    assert_eq(decoded.results[1].failure.unwrap().failing_frame, 3)?
+}
+
+test "seeded explorer produces identical input streams for the same seed" {
+    let actions = List.from(["move_left".to_string(), "move_right".to_string(), "jump".to_string()])
+    let policy = BotPolicy.SeededExplorer { seed: 987654321, actions, hold_frames: 2 }
+    let cfg = BotConfig {
+        scenario_name: "determinism".to_string(),
+        max_frames: 15,
+        stuck_frame_limit: 50,
+        max_frame_ms: 16.667,
+        max_memory_growth_bytes: 65536,
+        seed: 987654321,
+    }
+
+    let mut t1 = FakeGameTarget.new(FaultMode.None, 0)
+    let mut t2 = FakeGameTarget.new(FaultMode.None, 0)
+    let r1 = run_bot_scenario(&mut t1, &cfg, &policy)
+    let r2 = run_bot_scenario(&mut t2, &cfg, &policy)
+    assert(r1.passed)?
+    assert(r2.passed)?
+    assert_eq(t1.last_actions.len(), 15)?
+    for i in 0..t1.last_actions.len() {
+        assert_eq(t1.last_actions[i].as_str(), t2.last_actions[i].as_str())?
+    }
+}
