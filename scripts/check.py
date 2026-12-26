@@ -93,6 +93,9 @@ def main():
                                        cwd=ROOT, env=env, text=True).strip()
     if playback != "replay matched: fixed=8, updates=5, enter=2, exit=2, x=3, rng=1235366943":
         raise SystemExit(f"unexpected headless replay: {playback!r}")
+    # Run the actual public native Jolt controller example: it asserts stair,
+    # wall, jump, grounding and observed native worker calls before reporting.
+    run(exe, "run", "games/physics3d-demo", "--locked", *release)
     # Exercise process isolation and real bounded pipes, not only the pure
     # state-machine tests. This uses the same pinned binary on each host.
     with tempfile.TemporaryDirectory(prefix="sprout-preview-") as tmp:
