@@ -32,3 +32,22 @@ The `[M…] Gate:` links are **tracking issues**, not GitHub milestone objects. 
 - Given core, build [persistent jobs (#13)](https://github.com/RicardoMilos7/Sprout/issues/13) and [ECS storage (#14)](https://github.com/RicardoMilos7/Sprout/issues/14) independently. [Query/access declarations (#15)](https://github.com/RicardoMilos7/Sprout/issues/15) make [scheduler conflict checks (#16)](https://github.com/RicardoMilos7/Sprout/issues/16) possible.
 - [Deferred changes and hierarchy (#17)](https://github.com/RicardoMilos7/Sprout/issues/17) and [reflection (#19)](https://github.com/RicardoMilos7/Sprout/issues/19) feed [shared commands (#20)](https://github.com/RicardoMilos7/Sprout/issues/20). [Application states and plugins (#18)](https://github.com/RicardoMilos7/Sprout/issues/18) then give the [CLI (#21)](https://github.com/RicardoMilos7/Sprout/issues/21) something real to run.
 - Finish with [the reference benchmark and sanitizer stress test (#22)](https://github.com/RicardoMilos7/Sprout/issues/22). A working API by itself does not prove that moving 100,000 entities takes less than 2 ms or that the parallel schedule is race-free.
+
+## Milestones in execution order
+
+Open a gate to see its deliverables, their dependencies and their individual acceptance tests. The numbers below are live issue links, not completion scores.
+
+| Gate | Deliverables | What must be demonstrated |
+| --- | ---: | --- |
+| [M0 · Workspace and four feasibility spikes (#1)](https://github.com/RicardoMilos7/Sprout/issues/1) | 8 | Each spike passes or has a linked blocker and plan. |
+| [M1 · Core runtime, ECS and command layer (#10)](https://github.com/RicardoMilos7/Sprout/issues/10) | 12 | Move 100,000 entities in <2 ms; scheduler sanitizer stress is clean. |
+| [M2 · Window, input, 2D rendering and assets (#23)](https://github.com/RicardoMilos7/Sprout/issues/23) | 5 | Play Pong; draw 100,000 sprites at 60 FPS. |
+| [M3 · 2D physics, mixer and game UI (#29)](https://github.com/RicardoMilos7/Sprout/issues/29) | 4 | Play a platformer built only on public APIs. |
+| [M4 · Scripting and hot reload (#34)](https://github.com/RicardoMilos7/Sprout/issues/34) | 2 | Edit a running platformer without losing state. |
+| [M5 · Editor v1, 2D tools and remote API (#37)](https://github.com/RicardoMilos7/Sprout/issues/37) | 3 | Build the same level with the editor and with commands only. |
+| [M6 · 3D stage A, physics and tools (#41)](https://github.com/RicardoMilos7/Sprout/issues/41) | 3 | Play a third-person 3D demo. |
+| [M7 · Animation, navigation and authoring (#45)](https://github.com/RicardoMilos7/Sprout/issues/45) | 3 | Animated enemies pathfind through the demo. |
+| [M8 · Stage-B renderer and optimization (#49)](https://github.com/RicardoMilos7/Sprout/issues/49) | 2 | Meet §14 budgets and publish matched measurements. |
+| [M14 · World and asset streaming, budgets and LOD (#52)](https://github.com/RicardoMilos7/Sprout/issues/52) | 4 | Cross a large world without hitches or exceeding budgets. |
+| [M9 · Networking (#57)](https://github.com/RicardoMilos7/Sprout/issues/57) | 1 | Two players remain playable with 150 ms latency and 5% loss. |
+| [M10 · Web/mobile export (#59)](https://github.com/RicardoMilos7/Sprout/issues/59) | 2 | Run exported games in a browser, on Android and on iOS. |

@@ -15,6 +15,14 @@ feedback cue, no downloaded art/audio assets.
 - [Shared scene](scene/src/lib.ct): Carrot official `gpu` pipelines and
   official `audio` oscillator/PCM. `carrot test spikes/platforms/scene`
   checks bounds, amplitude, signal length and envelope endpoints.
+  On a desktop with the official native wgpu provider, run
+  `carrot run spikes/platforms/scene --example native_golden --release`.
+  It strictly checks the triangle against analytic geometry independent
+  of the shader; the verification readback is never on a presentation path.
+  Linux SwiftShader/Vulkan verified 7,236 of 7,680 pixel centers per frame
+  in each of the idle/pressed/released states. Only near-edge pixels are
+  excluded to allow rasterization rules. This was software Vulkan, not a
+  physical mobile GPU or a performance measurement.
 
 To verify this spike, record target, compiler pin, device/driver or software
 adapter, and whether a surface was actually presented. Cross-compiled

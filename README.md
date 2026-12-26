@@ -2,7 +2,7 @@
 
 A 2D and 3D game engine written in [Carrot](https://github.com/RicardoMilos7/carrot).
 The project is at the foundation stage, not a released engine. The
-[engine plan](ENGINE.md) defines the milestones and acceptance gates.
+[engine plan](ENGINE.md) defines the milestones and acceptance gates. Follow the [roadmap](docs/roadmap.md) and [verified progress](docs/progress.md).
 
 The first package, `sprout_core`, has no package dependencies. Its fixed-step
 clock lets a game or headless replay supply elapsed nanoseconds and choose how

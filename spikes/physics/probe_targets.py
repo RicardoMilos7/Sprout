@@ -72,6 +72,26 @@ def check_archive(carrot, ar, nm, triple, directory):
     return archive
 
 
+def check_android_image(path, machine):
+    """Check the final PIE, not just the input archive or successful linker exit."""
+    data = path.read_bytes()
+    require(len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01" and
+            struct.unpack_from("<HH", data, 16) == (3, machine), "not an Android PIE for this CPU")
+    pos = struct.unpack_from("<Q", data, 32)[0]
+    entry_size, count = struct.unpack_from("<HH", data, 54)
+    require(entry_size >= 56 and pos + entry_size * count <= len(data), "invalid ELF program headers")
+    loads, interpreter = 0, None
+    for _ in range(count):
+        kind, _, offset, vaddr, _, length, _, align = struct.unpack_from("<IIQQQQQQ", data, pos)
+        if kind == 1:  # PT_LOAD
+            require(align >= 16384 and (vaddr - offset) % 16384 == 0, "segment is not 16 KiB compatible")
+            loads += 1
+        if kind == 3:  # PT_INTERP
+            interpreter = data[offset:offset + length]
+        pos += entry_size
+    require(loads and interpreter == b"/system/bin/linker64\x00", "missing Android interpreter or load segments")
+
+
 def android_link(args, triple, directory, archive):
     ndk = args.ndk.resolve()
     abis = {"aarch64-linux-android": "arm64-v8a", "x86_64-linux-android": "x86_64"}
@@ -89,7 +109,8 @@ def android_link(args, triple, directory, archive):
     run(clang, target, "-c", HERE / "mobile/host.c", "-o", host)
     run(clangxx, target, "-static-libstdc++", host, archive, libs / "libsprout_jolt.a", libs / "libJolt.a",
         "-Wl,--no-undefined,-z,max-page-size=16384,-z,common-page-size=16384", "-o", directory / "sprout_probe")
-    print(f"PASS {triple}: API 29 NDK final executable linked (not a device run)", flush=True)
+    check_android_image(directory / "sprout_probe", TARGETS[triple][1])
+    print(f"PASS {triple}: API 29 Android PIE linked; 16 KiB segments (not a device run)", flush=True)
 
 
 def ios_link(args, triple, directory, archive):

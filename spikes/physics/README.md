@@ -79,6 +79,16 @@ With Carrot `831b822ad5d1`, a reachable `c fn` is refused with E0314 on
 `--link-lib` is rejected. This spike does not disguise a JavaScript or CPU
 approximation as Jolt. No browser build/runtime pass.
 
+### Recorded scope on Carrot `831b822ad5d1`
+
+| Target | Observed here | Still needs |
+| --- | --- | --- |
+| Linux x86-64 | Four Carrot tests and the eight-box demo passed in both compiler profiles; native C ABI and concurrent-caller tests passed. | Native run on each new toolchain pin. |
+| Windows x64, macOS Apple Silicon | Actual Carrot relocatable archives export the smoke function and import the Jolt C bridge. | Native MSVC and Apple Silicon executions of `verify.py`. |
+| Android ARM64, x86-64 | NDK r27d compiled Jolt and the wrapper for each ABI and linked both full API 29 Carrot executables. Each has the Android loader, 16 KiB-compatible load segments, and no shared Jolt or C++ runtime dependency. | Run the final binaries on a device and emulator. |
+| iOS ARM64 device and Simulator | Both Carrot archives have the right CPU, distinct platform tags, minimum OS 15.0, and the correct C symbols. | The corresponding Xcode SDK links and actual runtime checks. |
+| Browser | The pinned compiler explicitly refused a reachable C call and a compatible Wasm object. | Carrot #2117, then real Jolt browser execution. |
+
 ## Boundary and scope
 
 `src/falling.ct` exposes `falling_boxes(count, ticks, initial_y)`: 1–64 boxes,
