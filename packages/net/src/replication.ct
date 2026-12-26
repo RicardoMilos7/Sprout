@@ -1,0 +1,805 @@
+//! Deterministic snapshot replication, interest management, bit-packed
+//! ZigZag+varint delta compression, snapshot interpolation, lag-compensation
+//! history rewind, and client-side prediction with authoritative reconciliation.
+priv use packet.{BitReader, BitWriter, PacketError, push_u32_le, read_u32_le, read_u8_checked}
+
+/// Maximum entities permitted in a decoded snapshot or delta (DoS guard).
+const MAX_SNAPSHOT_ENTITIES: usize = 1024
+/// Encoded size of one `InputCommand` in bytes.
+const INPUT_COMMAND_BYTES: usize = 6
+
+priv const SNAPSHOT_KIND_FULL: u32 = 1
+priv const SNAPSHOT_KIND_DELTA: u32 = 2
+
+priv const FIELD_X: u32 = 0x01
+priv const FIELD_Y: u32 = 0x02
+priv const FIELD_VX: u32 = 0x04
+priv const FIELD_VY: u32 = 0x08
+priv const FIELD_FLAGS: u32 = 0x10
+
+/// Replicated integer/fixed-point entity state for deterministic simulation.
+struct NetEntityState : Copy, Clone, Eq, Debug {
+    entity_id: u32,
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    flags: u16,
+}
+
+/// World state captured at a discrete simulation tick.
+struct WorldSnapshot : Clone, Eq, Debug {
+    tick: u32,
+    entities: List<NetEntityState>,
+}
+
+/// Discrete player input stamped with the simulation tick it applies to.
+struct InputCommand : Copy, Clone, Eq, Debug {
+    tick: u32,
+    move_x: i8,
+    move_y: i8,
+}
+
+priv fn tick_greater_than(a: u32, b: u32): bool {
+    ((a > b) && (a - b <= 0x80000000)) || ((a < b) && (b - a > 0x80000000))
+}
+
+priv fn abs_i64(v: i64): u64 {
+    if v < 0 {
+        (0 - v) as u64
+    } else {
+        v as u64
+    }
+}
+
+priv fn distance_sq_i64(ax: i32, ay: i32, bx: i32, by: i32): i64 {
+    let dx = ax as i64 - bx as i64
+    let dy = ay as i64 - by as i64
+    dx * dx + dy * dy
+}
+
+/// Deterministic movement step shared by authoritative server and client prediction.
+fn step_entity_state(state: NetEntityState, cmd: InputCommand, speed_per_tick: i32): NetEntityState {
+    let vx = (cmd.move_x as i32).wrapping_mul(speed_per_tick)
+    let vy = (cmd.move_y as i32).wrapping_mul(speed_per_tick)
+    NetEntityState {
+        entity_id: state.entity_id,
+        x: state.x.wrapping_add(vx),
+        y: state.y.wrapping_add(vy),
+        vx,
+        vy,
+        flags: state.flags,
+    }
+}
+
+/// Encode an `InputCommand` into 6 little-endian bytes.
+fn encode_input(cmd: InputCommand): List<u8> {
+    let mut out = List<u8>.with_capacity(INPUT_COMMAND_BYTES)
+    push_u32_le(&mut out, cmd.tick)
+    out.push(cmd.move_x as u8)
+    out.push(cmd.move_y as u8)
+    out
+}
+
+/// Decode an untrusted byte slice into an `InputCommand`.
+fn decode_input(bytes: [u8]): Result<InputCommand, PacketError> {
+    if bytes.len() < INPUT_COMMAND_BYTES {
+        return Result.Err(PacketError.TooShort)
+    }
+    if bytes.len() > INPUT_COMMAND_BYTES {
+        return Result.Err(PacketError.LengthMismatch)
+    }
+    let tick = read_u32_le(bytes, 0).ok_or(PacketError.TooShort)?
+    let move_x = (read_u8_checked(bytes, 4).ok_or(PacketError.TooShort)?) as i8
+    let move_y = (read_u8_checked(bytes, 5).ok_or(PacketError.TooShort)?) as i8
+    Result.Ok(InputCommand { tick, move_x, move_y })
+}
+
+/// Return a snapshot containing only entities within `radius` (inclusive) of `(focus_x, focus_y)`.
+/// Uses `i64` distance math so large world coordinates never overflow.
+fn filter_by_interest(snapshot: &WorldSnapshot, focus_x: i32, focus_y: i32, radius: i32): WorldSnapshot {
+    let mut kept = List<NetEntityState>.new()
+    if radius < 0 {
+        return WorldSnapshot { tick: snapshot.tick, entities: kept }
+    }
+    let r64 = radius as i64
+    let r_sq = r64 * r64
+    for ent in snapshot.entities.iter() {
+        if distance_sq_i64(ent.x, ent.y, focus_x, focus_y) <= r_sq {
+            kept.push(ent)
+        }
+    }
+    WorldSnapshot { tick: snapshot.tick, entities: kept }
+}
+
+/// Select the closest `max_entities` entities to `(focus_x, focus_y)` ordered by
+/// squared distance (ties broken by `entity_id`) for bandwidth-budgeted replication.
+fn prioritize_by_interest(snapshot: &WorldSnapshot, focus_x: i32, focus_y: i32, max_entities: usize): WorldSnapshot {
+    let mut ranked = snapshot.entities.clone()
+    ranked.sort_by(|a: &NetEntityState, b: &NetEntityState|: Ordering {
+        let da = distance_sq_i64(a.x, a.y, focus_x, focus_y)
+        let db = distance_sq_i64(b.x, b.y, focus_x, focus_y)
+        da.cmp(&db).then(a.entity_id.cmp(&b.entity_id))
+    })
+    let limit = if ranked.len() > max_entities { max_entities } else { ranked.len() }
+    let mut kept = List<NetEntityState>.with_capacity(limit)
+    let mut i: usize = 0
+    while i < limit {
+        kept.push(ranked[i])
+        i += 1
+    }
+    WorldSnapshot { tick: snapshot.tick, entities: kept }
+}
+
+priv fn sort_entities(entities: &mut List<NetEntityState>) {
+    entities.sort_by(|a: &NetEntityState, b: &NetEntityState|: Ordering { a.entity_id.cmp(&b.entity_id) })
+}
+
+priv fn find_entity(entities: [NetEntityState], entity_id: u32): Option<NetEntityState> {
+    for ent in entities {
+        if ent.entity_id == entity_id {
+            return Option.Some(ent)
+        }
+    }
+    Option.None
+}
+
+priv fn find_entity_index(entities: [NetEntityState], entity_id: u32): Option<usize> {
+    let mut i: usize = 0
+    while i < entities.len() {
+        if entities[i].entity_id == entity_id {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn write_full_entity_bits(w: &mut BitWriter, prev_id: &mut u32, first: &mut bool, ent: NetEntityState) {
+    let id_delta = if *first {
+        *first = false
+        ent.entity_id
+    } else {
+        ent.entity_id.wrapping_sub(*prev_id)
+    }
+    *prev_id = ent.entity_id
+    w.write_varuint(id_delta)
+    w.write_zigzag_i32(ent.x)
+    w.write_zigzag_i32(ent.y)
+    w.write_zigzag_i32(ent.vx)
+    w.write_zigzag_i32(ent.vy)
+    w.write_varuint(ent.flags as u32)
+}
+
+priv fn read_full_entity_bits(r: &mut BitReader, prev_id: &mut u32, first: &mut bool): Result<
+    NetEntityState,
+    PacketError,
+> {
+    let id_delta = r.read_varuint()?
+    let entity_id = if *first {
+        *first = false
+        id_delta
+    } else {
+        if id_delta == 0 {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        (*prev_id).checked_add(id_delta).ok_or(PacketError.MalformedPayload)?
+    }
+    *prev_id = entity_id
+    let x = r.read_zigzag_i32()?
+    let y = r.read_zigzag_i32()?
+    let vx = r.read_zigzag_i32()?
+    let vy = r.read_zigzag_i32()?
+    let flags_u32 = r.read_varuint()?
+    if flags_u32 > u16.MAX as u32 {
+        return Result.Err(PacketError.MalformedPayload)
+    }
+    Result.Ok(NetEntityState {
+        entity_id,
+        x,
+        y,
+        vx,
+        vy,
+        flags: flags_u32 as u16,
+    })
+}
+
+priv fn diff_mask(prev: NetEntityState, curr: NetEntityState): u32 {
+    let mut mask: u32 = 0
+    if prev.x != curr.x {
+        mask = mask | FIELD_X
+    }
+    if prev.y != curr.y {
+        mask = mask | FIELD_Y
+    }
+    if prev.vx != curr.vx {
+        mask = mask | FIELD_VX
+    }
+    if prev.vy != curr.vy {
+        mask = mask | FIELD_VY
+    }
+    if prev.flags != curr.flags {
+        mask = mask | FIELD_FLAGS
+    }
+    mask
+}
+
+/// Encode a full (non-delta) bit-packed world snapshot.
+fn encode_snapshot(snapshot: &WorldSnapshot): List<u8> {
+    encode_delta(Option.None, snapshot)
+}
+
+/// Encode `current` either as a full snapshot (`baseline` is `None`) or as a
+/// bit-packed, ZigZag+varint delta encoding spawns, updates, and removals
+/// relative to `baseline`.
+fn encode_delta(baseline: Option<&WorldSnapshot>, current: &WorldSnapshot): List<u8> {
+    let mut curr_sorted = current.entities.clone()
+    sort_entities(&mut curr_sorted)
+    let mut w = BitWriter.with_capacity(64)
+
+    match baseline {
+        Option.None => {
+            w.write_bits(SNAPSHOT_KIND_FULL, 2)
+            w.write_bits(0, 6)
+            w.write_varuint(current.tick)
+            let count = if curr_sorted.len() > MAX_SNAPSHOT_ENTITIES {
+                MAX_SNAPSHOT_ENTITIES
+            } else {
+                curr_sorted.len()
+            }
+            w.write_varuint(count as u32)
+            let mut prev_id: u32 = 0
+            let mut first = true
+            let mut i: usize = 0
+            while i < count {
+                write_full_entity_bits(&mut w, &mut prev_id, &mut first, curr_sorted[i])
+                i += 1
+            }
+        }
+        Option.Some(base) => {
+            let mut base_sorted = base.entities.clone()
+            sort_entities(&mut base_sorted)
+
+            let mut removed = List<u32>.new()
+            let mut spawned = List<NetEntityState>.new()
+            let mut updated = List<(NetEntityState, NetEntityState, u32)>.new()
+
+            for prev in base_sorted.iter() {
+                if find_entity(curr_sorted.as_slice(), prev.entity_id).is_none() {
+                    removed.push(prev.entity_id)
+                }
+            }
+            for curr in curr_sorted.iter() {
+                match find_entity(base_sorted.as_slice(), curr.entity_id) {
+                    Option.None => spawned.push(curr),
+                    Option.Some(prev) => {
+                        let mask = diff_mask(prev, curr)
+                        if mask != 0 {
+                            updated.push((prev, curr, mask))
+                        }
+                    }
+                }
+            }
+
+            w.write_bits(SNAPSHOT_KIND_DELTA, 2)
+            w.write_bits(0, 6)
+            w.write_varuint(current.tick)
+            w.write_varuint(base.tick)
+
+            w.write_varuint(removed.len() as u32)
+            let mut prev_rem: u32 = 0
+            let mut first_rem = true
+            for id in removed.iter() {
+                let d = if first_rem {
+                    first_rem = false
+                    id
+                } else {
+                    id.wrapping_sub(prev_rem)
+                }
+                prev_rem = id
+                w.write_varuint(d)
+            }
+
+            w.write_varuint(spawned.len() as u32)
+            let mut prev_spawn: u32 = 0
+            let mut first_spawn = true
+            for ent in spawned.iter() {
+                write_full_entity_bits(&mut w, &mut prev_spawn, &mut first_spawn, ent)
+            }
+
+            w.write_varuint(updated.len() as u32)
+            let mut prev_upd: u32 = 0
+            let mut first_upd = true
+            for (prev, curr, mask) in updated.iter() {
+                let d = if first_upd {
+                    first_upd = false
+                    curr.entity_id
+                } else {
+                    curr.entity_id.wrapping_sub(prev_upd)
+                }
+                prev_upd = curr.entity_id
+                w.write_varuint(d)
+                w.write_bits(mask, 5)
+                if (mask & FIELD_X) != 0 {
+                    w.write_zigzag_i32(curr.x.wrapping_sub(prev.x))
+                }
+                if (mask & FIELD_Y) != 0 {
+                    w.write_zigzag_i32(curr.y.wrapping_sub(prev.y))
+                }
+                if (mask & FIELD_VX) != 0 {
+                    w.write_zigzag_i32(curr.vx.wrapping_sub(prev.vx))
+                }
+                if (mask & FIELD_VY) != 0 {
+                    w.write_zigzag_i32(curr.vy.wrapping_sub(prev.vy))
+                }
+                if (mask & FIELD_FLAGS) != 0 {
+                    w.write_varuint(curr.flags as u32)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Strictly validate and apply an untrusted bit-packed full or delta snapshot buffer.
+fn apply_delta(baseline: Option<&WorldSnapshot>, delta: [u8]): Result<WorldSnapshot, PacketError> {
+    if delta.len() < 2 {
+        return Result.Err(PacketError.TooShort)
+    }
+    let mut r = BitReader.new(delta)
+    let kind = r.read_bits(2)?
+    let reserved = r.read_bits(6)?
+    if reserved != 0 {
+        return Result.Err(PacketError.MalformedPayload)
+    }
+    let tick = r.read_varuint()?
+
+    if kind == SNAPSHOT_KIND_FULL {
+        let count_u32 = r.read_varuint()?
+        if count_u32 as usize > MAX_SNAPSHOT_ENTITIES {
+            return Result.Err(PacketError.TooLarge)
+        }
+        let count = count_u32 as usize
+        let mut entities = List<NetEntityState>.new()
+        let mut prev_id: u32 = 0
+        let mut first = true
+        let mut i: usize = 0
+        while i < count {
+            let ent = read_full_entity_bits(&mut r, &mut prev_id, &mut first)?
+            entities.push(ent)
+            i += 1
+        }
+        r.verify_eof()?
+        sort_entities(&mut entities)
+        return Result.Ok(WorldSnapshot { tick, entities })
+    }
+
+    if kind != SNAPSHOT_KIND_DELTA {
+        return Result.Err(PacketError.MalformedPayload)
+    }
+
+    let base = baseline.ok_or(PacketError.MalformedPayload)?
+    let base_tick = r.read_varuint()?
+    if base.tick != base_tick {
+        return Result.Err(PacketError.MalformedPayload)
+    }
+
+    let mut entities = base.entities.clone()
+
+    let removed_count = r.read_varuint()? as usize
+    if removed_count > MAX_SNAPSHOT_ENTITIES {
+        return Result.Err(PacketError.TooLarge)
+    }
+    let mut prev_rem: u32 = 0
+    let mut first_rem = true
+    let mut rem_i: usize = 0
+    while rem_i < removed_count {
+        let id_delta = r.read_varuint()?
+        let id = if first_rem {
+            first_rem = false
+            id_delta
+        } else {
+            if id_delta == 0 {
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            prev_rem.checked_add(id_delta).ok_or(PacketError.MalformedPayload)?
+        }
+        prev_rem = id
+        let idx = find_entity_index(entities.as_slice(), id).ok_or(PacketError.MalformedPayload)?
+        let _ = entities.remove(idx)
+        rem_i += 1
+    }
+
+    let spawned_count = r.read_varuint()? as usize
+    if spawned_count > MAX_SNAPSHOT_ENTITIES || entities.len() + spawned_count > MAX_SNAPSHOT_ENTITIES {
+        return Result.Err(PacketError.TooLarge)
+    }
+    let mut prev_spawn: u32 = 0
+    let mut first_spawn = true
+    let mut sp_i: usize = 0
+    while sp_i < spawned_count {
+        let ent = read_full_entity_bits(&mut r, &mut prev_spawn, &mut first_spawn)?
+        if find_entity_index(entities.as_slice(), ent.entity_id).is_some() {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        entities.push(ent)
+        sp_i += 1
+    }
+
+    let updated_count = r.read_varuint()? as usize
+    if updated_count > MAX_SNAPSHOT_ENTITIES {
+        return Result.Err(PacketError.TooLarge)
+    }
+    let mut prev_upd: u32 = 0
+    let mut first_upd = true
+    let mut up_i: usize = 0
+    while up_i < updated_count {
+        let id_delta = r.read_varuint()?
+        let id = if first_upd {
+            first_upd = false
+            id_delta
+        } else {
+            if id_delta == 0 {
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            prev_upd.checked_add(id_delta).ok_or(PacketError.MalformedPayload)?
+        }
+        prev_upd = id
+        let mask = r.read_bits(5)?
+        if mask == 0 {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let idx = find_entity_index(entities.as_slice(), id).ok_or(PacketError.MalformedPayload)?
+        let mut ent = entities[idx]
+        if (mask & FIELD_X) != 0 {
+            let dx = r.read_zigzag_i32()?
+            ent.x = ent.x.wrapping_add(dx)
+        }
+        if (mask & FIELD_Y) != 0 {
+            let dy = r.read_zigzag_i32()?
+            ent.y = ent.y.wrapping_add(dy)
+        }
+        if (mask & FIELD_VX) != 0 {
+            let dvx = r.read_zigzag_i32()?
+            ent.vx = ent.vx.wrapping_add(dvx)
+        }
+        if (mask & FIELD_VY) != 0 {
+            let dvy = r.read_zigzag_i32()?
+            ent.vy = ent.vy.wrapping_add(dvy)
+        }
+        if (mask & FIELD_FLAGS) != 0 {
+            let flags_u32 = r.read_varuint()?
+            if flags_u32 > u16.MAX as u32 {
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            ent.flags = flags_u32 as u16
+        }
+        entities[idx] = ent
+        up_i += 1
+    }
+
+    r.verify_eof()?
+    sort_entities(&mut entities)
+    Result.Ok(WorldSnapshot { tick, entities })
+}
+
+priv fn lerp_i32(a: i32, b: i32, elapsed: u64, span: u64): i32 {
+    if span == 0 {
+        return b
+    }
+    let diff = b as i64 - a as i64
+    let step = (diff * elapsed as i64) / span as i64
+    (a as i64 + step) as i32
+}
+
+priv fn interpolate_snapshots(prev: &WorldSnapshot, next: &WorldSnapshot, elapsed: u64, span: u64): WorldSnapshot {
+    let mut entities = List<NetEntityState>.new()
+    for a in prev.entities.iter() {
+        match find_entity(next.entities.as_slice(), a.entity_id) {
+            Option.Some(b) => { entities.push(NetEntityState {
+                    entity_id: a.entity_id,
+                    x: lerp_i32(a.x, b.x, elapsed, span),
+                    y: lerp_i32(a.y, b.y, elapsed, span),
+                    vx: lerp_i32(a.vx, b.vx, elapsed, span),
+                    vy: lerp_i32(a.vy, b.vy, elapsed, span),
+                    flags: if elapsed * 2 >= span { b.flags } else { a.flags },
+                }) }
+            Option.None => {
+                if elapsed < span {
+                    entities.push(a)
+                }
+            }
+        }
+    }
+    if elapsed >= span {
+        for b in next.entities.iter() {
+            if find_entity(entities.as_slice(), b.entity_id).is_none() {
+                entities.push(b)
+            }
+        }
+    }
+    sort_entities(&mut entities)
+    WorldSnapshot {
+        tick: if elapsed * 2 >= span { next.tick } else { prev.tick },
+        entities,
+    }
+}
+
+priv struct TimedSnapshot {
+    time_ms: u64,
+    snapshot: WorldSnapshot,
+}
+
+/// Bounded snapshot interpolation buffer for smooth remote entity playback.
+struct SnapshotInterpolator {
+    priv max_snapshots: usize,
+    priv entries: List<TimedSnapshot>,
+}
+
+SnapshotInterpolator {
+    fn new(max_snapshots: usize): SnapshotInterpolator {
+        let min_two: usize = 2
+        let cap = if max_snapshots < min_two { min_two } else { max_snapshots }
+        SnapshotInterpolator {
+            max_snapshots: cap,
+            entries: List<TimedSnapshot>.new(),
+        }
+    }
+
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    /// Push a received authoritative snapshot; ignores stale/duplicate timestamps.
+    fn push(&mut self, server_time_ms: u64, snapshot: WorldSnapshot) {
+        if self.entries.len() > 0 {
+            let newest = self.entries[self.entries.len() - 1].time_ms
+            if server_time_ms <= newest {
+                return
+            }
+        }
+        if self.entries.len() >= self.max_snapshots {
+            let _ = self.entries.remove(0)
+        }
+        self.entries.push(TimedSnapshot { time_ms: server_time_ms, snapshot })
+    }
+
+    /// Sample an interpolated world state at `render_time_ms`.
+    fn sample(&self, render_time_ms: u64): Option<WorldSnapshot> {
+        if self.entries.is_empty() {
+            return Option.None
+        }
+        if self.entries.len() == 1 {
+            return Option.Some(self.entries[0].snapshot.clone())
+        }
+        let first = &self.entries[0]
+        if render_time_ms <= first.time_ms {
+            return Option.Some(first.snapshot.clone())
+        }
+        let last = &self.entries[self.entries.len() - 1]
+        if render_time_ms >= last.time_ms {
+            return Option.Some(last.snapshot.clone())
+        }
+        let mut i: usize = 0
+        while i + 1 < self.entries.len() {
+            let prev = &self.entries[i]
+            let next = &self.entries[i + 1]
+            if render_time_ms >= prev.time_ms && render_time_ms <= next.time_ms {
+                let elapsed = render_time_ms - prev.time_ms
+                let span = next.time_ms - prev.time_ms
+                return Option.Some(interpolate_snapshots(&prev.snapshot, &next.snapshot, elapsed, span))
+            }
+            i += 1
+        }
+        Option.Some(last.snapshot.clone())
+    }
+
+    /// Convenience helper sampling at `now_ms - interp_delay_ms` (saturating at 0).
+    fn sample_delayed(&self, now_ms: u64, interp_delay_ms: u64): Option<WorldSnapshot> {
+        let render_time = if now_ms >= interp_delay_ms { now_ms - interp_delay_ms } else { 0 }
+        self.sample(render_time)
+    }
+}
+
+/// Server-side bounded history ring enabling anti-cheat-clamped lag compensation rewind.
+struct WorldHistory {
+    priv max_entries: usize,
+    priv entries: List<TimedSnapshot>,
+}
+
+WorldHistory {
+    fn new(max_entries: usize): WorldHistory {
+        let min_two: usize = 2
+        let cap = if max_entries < min_two { min_two } else { max_entries }
+        WorldHistory {
+            max_entries: cap,
+            entries: List<TimedSnapshot>.new(),
+        }
+    }
+
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    /// Record an authoritative server snapshot stamped with `server_time_ms`.
+    fn record(&mut self, server_time_ms: u64, snapshot: WorldSnapshot) {
+        if self.entries.len() > 0 && server_time_ms <= self.entries[self.entries.len() - 1].time_ms {
+            return
+        }
+        if self.entries.len() >= self.max_entries {
+            let _ = self.entries.remove(0)
+        }
+        self.entries.push(TimedSnapshot { time_ms: server_time_ms, snapshot })
+    }
+
+    /// Exact lookup by authoritative simulation tick.
+    fn rewind_to_tick(&self, tick: u32): Option<WorldSnapshot> {
+        for entry in self.entries.iter() {
+            if entry.snapshot.tick == tick {
+                return Option.Some(entry.snapshot.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// Rewind to `target_time_ms`, clamped so the client can never rewind more than
+    /// `max_rewind_ms` before `now_ms`.
+    fn rewind_to_time(&self, target_time_ms: u64, max_rewind_ms: u64, now_ms: u64): Option<WorldSnapshot> {
+        if self.entries.is_empty() {
+            return Option.None
+        }
+        let earliest_allowed = if now_ms >= max_rewind_ms { now_ms - max_rewind_ms } else { 0 }
+        let clamped_target = if target_time_ms < earliest_allowed {
+            earliest_allowed
+        } else if target_time_ms > now_ms {
+            now_ms
+        } else {
+            target_time_ms
+        }
+
+        let first = &self.entries[0]
+        if clamped_target <= first.time_ms {
+            return Option.Some(first.snapshot.clone())
+        }
+        let last = &self.entries[self.entries.len() - 1]
+        if clamped_target >= last.time_ms {
+            return Option.Some(last.snapshot.clone())
+        }
+        let mut i: usize = 0
+        while i + 1 < self.entries.len() {
+            let prev = &self.entries[i]
+            let next = &self.entries[i + 1]
+            if clamped_target >= prev.time_ms && clamped_target <= next.time_ms {
+                let elapsed = clamped_target - prev.time_ms
+                let span = next.time_ms - prev.time_ms
+                return Option.Some(interpolate_snapshots(&prev.snapshot, &next.snapshot, elapsed, span))
+            }
+            i += 1
+        }
+        Option.Some(last.snapshot.clone())
+    }
+}
+
+/// Overflow-safe circular hit validation against a (possibly rewound) world snapshot.
+fn hit_test_circle(snapshot: &WorldSnapshot, target_id: u32, query_x: i32, query_y: i32, hit_radius: i32): bool {
+    if hit_radius < 0 {
+        return false
+    }
+    let ent = match find_entity(snapshot.entities.as_slice(), target_id) {
+        Option.Some(e) => e,
+        Option.None => return false,
+    }
+    let r64 = hit_radius as i64
+    distance_sq_i64(ent.x, ent.y, query_x, query_y) <= r64 * r64
+}
+
+/// Applies local inputs immediately while retaining a bounded history of
+/// unacknowledged commands so server updates can be reconciled deterministically.
+struct ClientPredictor {
+    priv state: NetEntityState,
+    priv speed_per_tick: i32,
+    priv max_history: usize,
+    priv pending_inputs: List<InputCommand>,
+    priv last_reconciled_tick: u32,
+    priv has_reconciled: bool,
+    priv correction_count: u64,
+    priv last_correction_manhattan: u64,
+    priv max_correction_manhattan: u64,
+}
+
+ClientPredictor {
+    /// Construct a predictor starting from `initial_state`.
+    fn new(initial_state: NetEntityState, speed_per_tick: i32, max_history: usize): ClientPredictor {
+        let min_one: usize = 1
+        let bounded = if max_history == 0 { min_one } else { max_history }
+        ClientPredictor {
+            state: initial_state,
+            speed_per_tick,
+            max_history: bounded,
+            pending_inputs: List<InputCommand>.new(),
+            last_reconciled_tick: 0,
+            has_reconciled: false,
+            correction_count: 0,
+            last_correction_manhattan: 0,
+            max_correction_manhattan: 0,
+        }
+    }
+
+    /// Current predicted entity state.
+    fn state(&self): NetEntityState {
+        self.state
+    }
+
+    /// Number of unacknowledged local input commands retained for replay.
+    fn pending_input_count(&self): usize {
+        self.pending_inputs.len()
+    }
+
+    /// Last authoritative tick applied via `reconcile` (0 before first reconcile).
+    fn last_reconciled_tick(&self): u32 {
+        self.last_reconciled_tick
+    }
+
+    /// Number of times server reconciliation corrected a predicted position mismatch.
+    fn correction_count(&self): u64 {
+        self.correction_count
+    }
+
+    /// Manhattan distance of the most recent prediction correction (0 if none).
+    fn last_correction_manhattan(&self): u64 {
+        self.last_correction_manhattan
+    }
+
+    /// Largest Manhattan prediction correction observed since creation.
+    fn max_correction_manhattan(&self): u64 {
+        self.max_correction_manhattan
+    }
+
+    /// Apply a local input immediately and append it to the bounded pending history.
+    fn apply_input(&mut self, cmd: InputCommand): NetEntityState {
+        self.state = step_entity_state(self.state, cmd, self.speed_per_tick)
+        if self.pending_inputs.len() >= self.max_history {
+            let _ = self.pending_inputs.remove(0)
+        }
+        self.pending_inputs.push(cmd)
+        self.state
+    }
+
+    /// Reset to an authoritative server snapshot, discard inputs through
+    /// `authoritative_tick`, and replay remaining unacked inputs deterministically.
+    fn reconcile(&mut self, authoritative_tick: u32, authoritative_state: NetEntityState): NetEntityState {
+        if self.has_reconciled && !tick_greater_than(authoritative_tick, self.last_reconciled_tick) {
+            return self.state
+        }
+        self.has_reconciled = true
+        self.last_reconciled_tick = authoritative_tick
+
+        let previous_predicted = self.state
+        let mut remaining = List<InputCommand>.new()
+        for cmd in self.pending_inputs.iter() {
+            if tick_greater_than(cmd.tick, authoritative_tick) {
+                remaining.push(cmd)
+            }
+        }
+        self.pending_inputs = remaining
+
+        let mut replayed = authoritative_state
+        for cmd in self.pending_inputs.iter() {
+            replayed = step_entity_state(replayed, cmd, self.speed_per_tick)
+        }
+
+        let err_x = abs_i64(replayed.x as i64 - previous_predicted.x as i64)
+        let err_y = abs_i64(replayed.y as i64 - previous_predicted.y as i64)
+        let err = err_x.saturating_add(err_y)
+        self.last_correction_manhattan = err
+        if err > 0 {
+            self.correction_count += 1
+            if err > self.max_correction_manhattan {
+                self.max_correction_manhattan = err
+            }
+        }
+
+        self.state = replayed
+        self.state
+    }
+}

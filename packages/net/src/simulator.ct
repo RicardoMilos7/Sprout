@@ -1,0 +1,236 @@
+//! Deterministic network simulator modeling latency, jitter, packet loss,
+//! and out-of-order delivery using a seeded SplitMix64 PRNG.
+
+/// Parameters controlling simulated one-way network impairments.
+struct NetSimConfig : Copy, Clone, Eq, Debug {
+    latency_ms: u32,
+    jitter_ms: u32,
+    loss_percent: u8,
+    reorder_percent: u8,
+    seed: u64,
+}
+
+NetSimConfig {
+    /// Clean LAN preset (5 ms latency, no loss or reorder).
+    fn lan(seed: u64): NetSimConfig {
+        NetSimConfig {
+            latency_ms: 5,
+            jitter_ms: 1,
+            loss_percent: 0,
+            reorder_percent: 0,
+            seed,
+        }
+    }
+
+    /// Typical WAN preset matching M9 acceptance criteria (150 ms latency, 5% loss, 10% reorder).
+    fn typical_wan(seed: u64): NetSimConfig {
+        NetSimConfig {
+            latency_ms: 150,
+            jitter_ms: 15,
+            loss_percent: 5,
+            reorder_percent: 10,
+            seed,
+        }
+    }
+
+    /// Harsh mobile preset (200 ms latency, 40 ms jitter, 25% loss, 30% reorder).
+    fn harsh_mobile(seed: u64): NetSimConfig {
+        NetSimConfig {
+            latency_ms: 200,
+            jitter_ms: 40,
+            loss_percent: 25,
+            reorder_percent: 30,
+            seed,
+        }
+    }
+}
+
+priv struct InFlightPacket {
+    deliver_at_ms: u64,
+    seq: u64,
+    payload: List<u8>,
+}
+
+priv fn splitmix64_next(state: &mut u64): u64 {
+    *state = (*state).wrapping_add(0x9E3779B97F4A7C15)
+    let mut z = *state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+priv fn clone_bytes(bytes: [u8]): List<u8> {
+    let mut out = List<u8>.with_capacity(bytes.len())
+    for b in bytes {
+        out.push(b)
+    }
+    out
+}
+
+/// Seeded, deterministic impairment queue between two network endpoints.
+struct NetworkSimulator {
+    priv config: NetSimConfig,
+    priv rng_state: u64,
+    priv next_seq: u64,
+    priv in_flight: List<InFlightPacket>,
+    priv sent_count: u64,
+    priv dropped_count: u64,
+    priv reordered_count: u64,
+    priv delivered_count: u64,
+}
+
+NetworkSimulator {
+    /// Construct a new simulator seeded from `config.seed`.
+    fn new(config: NetSimConfig): NetworkSimulator {
+        NetworkSimulator {
+            config,
+            rng_state: config.seed,
+            next_seq: 0,
+            in_flight: List<InFlightPacket>.new(),
+            sent_count: 0,
+            dropped_count: 0,
+            reordered_count: 0,
+            delivered_count: 0,
+        }
+    }
+
+    /// Number of packets currently queued in flight.
+    fn in_flight_count(&self): usize {
+        self.in_flight.len()
+    }
+
+    /// Total packets submitted via `send`.
+    fn sent_count(&self): u64 {
+        self.sent_count
+    }
+
+    /// Total packets dropped by simulated loss.
+    fn dropped_count(&self): u64 {
+        self.dropped_count
+    }
+
+    /// Total packets artificially delayed for out-of-order delivery.
+    fn reordered_count(&self): u64 {
+        self.reordered_count
+    }
+
+    /// Total packets returned by `poll_ready`.
+    fn delivered_count(&self): u64 {
+        self.delivered_count
+    }
+
+    /// Earliest scheduled arrival time among in-flight packets, if any.
+    fn peek_next_delivery_ms(&self): Option<u64> {
+        let mut best: Option<u64> = Option.None
+        for pkt in self.in_flight.iter() {
+            best = match best {
+                Option.None => Option.Some(pkt.deliver_at_ms),
+                Option.Some(cur) => Option.Some(if pkt.deliver_at_ms < cur { pkt.deliver_at_ms } else { cur }),
+            }
+        }
+        best
+    }
+
+    /// Enqueue a packet for simulated delivery starting at `now_ms`.
+    fn send(&mut self, now_ms: u64, bytes: [u8]) {
+        self.sent_count += 1
+        let loss_roll = splitmix64_next(&mut self.rng_state) % 100
+        if self.config.loss_percent >= 100
+            || (self.config.loss_percent > 0 && loss_roll < self.config.loss_percent as u64) {
+            self.dropped_count += 1
+            return
+        }
+
+        let base_delay = self.config.latency_ms as u64
+        let mut delay = base_delay
+        if self.config.jitter_ms > 0 {
+            let jitter = self.config.jitter_ms as u64
+            let span = jitter * 2 + 1
+            let offset = splitmix64_next(&mut self.rng_state) % span
+            let sum = base_delay.wrapping_add(offset)
+            delay = if sum > jitter { sum - jitter } else { 0 }
+        }
+
+        let reorder_roll = splitmix64_next(&mut self.rng_state) % 100
+        if self.config.reorder_percent >= 100
+            || (self.config.reorder_percent > 0 && reorder_roll < self.config.reorder_percent as u64) {
+            let extra = 15 + (splitmix64_next(&mut self.rng_state) % 60)
+            delay = delay.wrapping_add(extra)
+            self.reordered_count += 1
+        }
+
+        let seq = self.next_seq
+        self.next_seq = seq.wrapping_add(1)
+        self.in_flight.push(InFlightPacket {
+            deliver_at_ms: now_ms.wrapping_add(delay),
+            seq,
+            payload: clone_bytes(bytes),
+        })
+    }
+
+    /// Drain and return all packets whose simulated arrival time is `<= now_ms`,
+    /// ordered deterministically by `(deliver_at_ms, send_seq)`.
+    fn poll_ready(&mut self, now_ms: u64): List<List<u8>> {
+        let mut ready = List<InFlightPacket>.new()
+        let mut waiting = List<InFlightPacket>.new()
+        for pkt in self.in_flight.iter() {
+            if pkt.deliver_at_ms <= now_ms {
+                ready.push(InFlightPacket {
+                    deliver_at_ms: pkt.deliver_at_ms,
+                    seq: pkt.seq,
+                    payload: pkt.payload.clone(),
+                })
+            } else {
+                waiting.push(InFlightPacket {
+                    deliver_at_ms: pkt.deliver_at_ms,
+                    seq: pkt.seq,
+                    payload: pkt.payload.clone(),
+                })
+            }
+        }
+        self.in_flight = waiting
+        ready.sort_by(|a: &InFlightPacket, b: &InFlightPacket|: Ordering {
+            a.deliver_at_ms.cmp(&b.deliver_at_ms).then(a.seq.cmp(&b.seq))
+        })
+
+        let mut out = List<List<u8>>.with_capacity(ready.len())
+        for pkt in ready.into_iter() {
+            self.delivered_count += 1
+            out.push(pkt.payload)
+        }
+        out
+    }
+}
+
+/// Pair of uncorrelated one-way `NetworkSimulator` queues modeling a full-duplex link.
+struct BidirectionalLink {
+    a_to_b: NetworkSimulator,
+    b_to_a: NetworkSimulator,
+}
+
+BidirectionalLink {
+    fn new(config: NetSimConfig): BidirectionalLink {
+        let mut reverse = config
+        reverse.seed = splitmix64_next(&mut reverse.seed)
+        BidirectionalLink {
+            a_to_b: NetworkSimulator.new(config),
+            b_to_a: NetworkSimulator.new(reverse),
+        }
+    }
+
+    fn send_a_to_b(&mut self, now_ms: u64, bytes: [u8]) {
+        self.a_to_b.send(now_ms, bytes)
+    }
+
+    fn send_b_to_a(&mut self, now_ms: u64, bytes: [u8]) {
+        self.b_to_a.send(now_ms, bytes)
+    }
+
+    fn poll_b(&mut self, now_ms: u64): List<List<u8>> {
+        self.a_to_b.poll_ready(now_ms)
+    }
+
+    fn poll_a(&mut self, now_ms: u64): List<List<u8>> {
+        self.b_to_a.poll_ready(now_ms)
+    }
+}

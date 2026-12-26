@@ -1,0 +1,666 @@
+//! Wrap-around-safe sequence tracking, ack bitfields, unreliable sequenced
+//! delivery, and a reliable-ordered channel with adaptive RTO backoff,
+//! Karn-safe RTT sampling, duplicate-ack recovery, and bounded buffering.
+priv use packet.{
+    ChannelKind,
+    MAX_PAYLOAD_BYTES,
+    PROTOCOL_VERSION,
+    PacketError,
+    PacketHeader,
+    decode_packet,
+    encode_packet,
+    push_u16_le,
+    read_u16_le,
+    read_u8_checked,
+}
+
+/// Reliable frame flag: header `ack` and `ack_bits` carry a valid acknowledgement.
+const FRAME_FLAG_HAS_ACK: u8 = 0x01
+/// Reliable frame flag: payload carries an ordered user message for `header.sequence`.
+const FRAME_FLAG_HAS_DATA: u8 = 0x02
+/// Reliable frame flag: frame carries an explicit duplicate-ack sequence (`u16` LE).
+const FRAME_FLAG_HAS_DUP_ACK: u8 = 0x04
+
+priv const RELIABLE_FRAME_PREFIX_MAX: usize = 3
+/// Maximum user message bytes carried inside one `ReliableOrdered` packet.
+const MAX_RELIABLE_PAYLOAD_BYTES: usize = MAX_PAYLOAD_BYTES - RELIABLE_FRAME_PREFIX_MAX
+priv const VALID_FRAME_FLAGS: u8 = FRAME_FLAG_HAS_ACK | FRAME_FLAG_HAS_DATA | FRAME_FLAG_HAS_DUP_ACK
+priv const MAX_BACKOFF_SHIFT: u32 = 4
+
+/// Wrap-around-safe 16-bit sequence number comparison (RFC 1982 half-space rule).
+fn seq_greater_than(a: u16, b: u16): bool {
+    ((a > b) && (a - b <= 32768)) || ((a < b) && (b - a > 32768))
+}
+
+/// Return true if `seq` is acknowledged by `(ack, ack_bits)`.
+/// Bit `i` in `ack_bits` represents `ack.wrapping_sub(i + 1)`.
+fn is_acked_by(seq: u16, ack: u16, ack_bits: u32): bool {
+    if seq == ack {
+        return true
+    }
+    if seq_greater_than(seq, ack) {
+        return false
+    }
+    let delta = ack.wrapping_sub(seq) as u32
+    if delta >= 1 && delta <= 32 {
+        return (ack_bits & (1 << (delta - 1))) != 0
+    }
+    false
+}
+
+/// Tracks outgoing sequence numbers, incoming sequence numbers, and a 32-bit
+/// sliding acknowledgement window across 16-bit wrap-around.
+struct SequenceTracker : Copy, Clone, Eq, Debug {
+    priv next_local_seq: u16,
+    priv has_received: bool,
+    priv latest_remote: u16,
+    priv remote_bits: u32,
+    priv has_ack: bool,
+    priv last_ack: u16,
+    priv last_ack_bits: u32,
+}
+
+SequenceTracker {
+    /// Create a fresh tracker starting at sequence 0 with no packets observed.
+    fn new(): SequenceTracker {
+        SequenceTracker {
+            next_local_seq: 0,
+            has_received: false,
+            latest_remote: 0,
+            remote_bits: 0,
+            has_ack: false,
+            last_ack: 0,
+            last_ack_bits: 0,
+        }
+    }
+
+    /// Create a tracker starting outgoing sequences at `initial_seq` (useful in tests).
+    fn starting_at(initial_seq: u16): SequenceTracker {
+        SequenceTracker {
+            next_local_seq: initial_seq,
+            has_received: false,
+            latest_remote: 0,
+            remote_bits: 0,
+            has_ack: false,
+            last_ack: 0,
+            last_ack_bits: 0,
+        }
+    }
+
+    /// Allocate and advance the next outgoing 16-bit sequence number.
+    fn next_sequence(&mut self): u16 {
+        let seq = self.next_local_seq
+        self.next_local_seq = seq.wrapping_add(1)
+        seq
+    }
+
+    /// Whether at least one remote sequence has been recorded.
+    fn has_received_any(&self): bool {
+        self.has_received
+    }
+
+    /// Latest remote sequence received (0 if none received yet).
+    fn ack(&self): u16 {
+        self.latest_remote
+    }
+
+    /// 32-bit acknowledgement bitfield covering `ack - 1` through `ack - 32`.
+    fn ack_bits(&self): u32 {
+        self.remote_bits
+    }
+
+    /// Record receipt of a remote sequence number, updating `ack` and `ack_bits`.
+    /// Returns true if this sequence had not been observed inside the current window.
+    fn on_receive(&mut self, seq: u16): bool {
+        if !self.has_received {
+            self.has_received = true
+            self.latest_remote = seq
+            self.remote_bits = 0
+            return true
+        }
+        if seq == self.latest_remote {
+            return false
+        }
+        if seq_greater_than(seq, self.latest_remote) {
+            let shift = seq.wrapping_sub(self.latest_remote) as u32
+            if shift >= 33 {
+                self.remote_bits = 0
+            } else if shift == 32 {
+                self.remote_bits = (1 as u32) << 31
+            } else {
+                self.remote_bits = (self.remote_bits << shift) | ((1 as u32) << (shift - 1))
+            }
+            self.latest_remote = seq
+            return true
+        }
+        let delta = self.latest_remote.wrapping_sub(seq) as u32
+        if delta >= 1 && delta <= 32 {
+            let mask: u32 = (1 as u32) << (delta - 1)
+            let fresh = (self.remote_bits & mask) == 0
+            self.remote_bits = self.remote_bits | mask
+            return fresh
+        }
+        false
+    }
+
+    /// Merge an incoming `(ack, ack_bits)` snapshot from the remote peer.
+    fn record_ack(&mut self, ack: u16, ack_bits: u32) {
+        if !self.has_ack {
+            self.has_ack = true
+            self.last_ack = ack
+            self.last_ack_bits = ack_bits
+            return
+        }
+        if ack == self.last_ack {
+            self.last_ack_bits = self.last_ack_bits | ack_bits
+        } else if seq_greater_than(ack, self.last_ack) {
+            let shift = ack.wrapping_sub(self.last_ack) as u32
+            let shifted: u32 = if shift >= 33 {
+                0 as u32
+            } else if shift == 32 {
+                (1 as u32) << 31
+            } else {
+                (self.last_ack_bits << shift) | ((1 as u32) << (shift - 1))
+            }
+            self.last_ack = ack
+            self.last_ack_bits = ack_bits | shifted
+        } else {
+            let delta = self.last_ack.wrapping_sub(ack) as u32
+            if delta >= 1 && delta <= 32 {
+                self.last_ack_bits = self.last_ack_bits | ((1 as u32) << (delta - 1))
+                if delta < 32 {
+                    self.last_ack_bits = self.last_ack_bits | (ack_bits << delta)
+                }
+            }
+        }
+    }
+
+    /// Return true if local sequence `seq` has been acknowledged by any recorded ack.
+    fn is_acked(&self, seq: u16): bool {
+        if !self.has_ack {
+            return false
+        }
+        is_acked_by(seq, self.last_ack, self.last_ack_bits)
+    }
+}
+
+/// Unreliable sequenced channel that drops stale/out-of-order packets while
+/// counting sequence gaps for fast input and snapshot streams.
+struct UnreliableChannel {
+    priv tracker: SequenceTracker,
+    priv dropped_stale: u64,
+    priv gap_count: u64,
+}
+
+UnreliableChannel {
+    fn new(): UnreliableChannel {
+        UnreliableChannel {
+            tracker: SequenceTracker.new(),
+            dropped_stale: 0,
+            gap_count: 0,
+        }
+    }
+
+    fn dropped_stale_count(&self): u64 {
+        self.dropped_stale
+    }
+
+    fn gap_count(&self): u64 {
+        self.gap_count
+    }
+
+    fn ack(&self): u16 {
+        self.tracker.ack()
+    }
+
+    fn ack_bits(&self): u32 {
+        self.tracker.ack_bits()
+    }
+
+    /// Frame an unreliable packet carrying the latest receive ack state.
+    fn encode(&mut self, payload: [u8]): Result<List<u8>, PacketError> {
+        let header = PacketHeader {
+            protocol_version: PROTOCOL_VERSION,
+            channel: ChannelKind.Unreliable,
+            sequence: self.tracker.next_sequence(),
+            ack: self.tracker.ack(),
+            ack_bits: self.tracker.ack_bits(),
+            payload_len: payload.len() as u16,
+        }
+        encode_packet(header, payload)
+    }
+
+    /// Decode and accept only strictly newer unreliable packets (stale ones return `Ok(None)`).
+    fn receive(&mut self, bytes: [u8]): Result<Option<(u16, List<u8>)>, PacketError> {
+        let (header, payload) = decode_packet(bytes)?
+        if header.channel != ChannelKind.Unreliable {
+            return Result.Err(PacketError.InvalidChannel)
+        }
+        if !self.tracker.has_received_any() {
+            let _ = self.tracker.on_receive(header.sequence)
+            return Result.Ok(Option.Some((header.sequence, payload)))
+        }
+        let prev = self.tracker.ack()
+        if !seq_greater_than(header.sequence, prev) {
+            self.dropped_stale += 1
+            return Result.Ok(Option.None)
+        }
+        let diff = header.sequence.wrapping_sub(prev)
+        if diff > 1 {
+            self.gap_count += (diff - 1) as u64
+        }
+        let _ = self.tracker.on_receive(header.sequence)
+        Result.Ok(Option.Some((header.sequence, payload)))
+    }
+}
+
+priv struct OutgoingMessage {
+    seq: u16,
+    payload: List<u8>,
+    attempts: u32,
+    first_sent_ms: u64,
+    last_sent_ms: u64,
+}
+
+priv struct BufferedMessage {
+    seq: u16,
+    payload: List<u8>,
+}
+
+/// Reliable, strictly in-order message channel layered over `packet`.
+///
+/// Outgoing messages stay in a bounded retransmit buffer until acknowledged
+/// and are re-sent with bounded exponential backoff from `rto_ms`. Incoming
+/// out-of-order messages are buffered up to `max_window` slots and released in
+/// exact sequence order. Only first-attempt acknowledgements emit RTT samples
+/// (Karn's algorithm).
+struct ReliableChannel {
+    priv tracker: SequenceTracker,
+    priv rto_ms: u32,
+    priv max_rto_ms: u32,
+    priv max_window: usize,
+    priv next_recv_seq: u16,
+    priv outgoing: List<OutgoingMessage>,
+    priv recv_buffer: List<BufferedMessage>,
+    priv dup_acks: List<u16>,
+    priv rtt_samples: List<u64>,
+    priv ack_dirty: bool,
+    priv retransmit_count: u64,
+    priv duplicate_recv_count: u64,
+    priv out_of_order_recv_count: u64,
+    priv dropped_out_of_window_count: u64,
+}
+
+ReliableChannel {
+    /// Create a reliable ordered channel with base timeout `rto_ms` and bounded
+    /// send/receive window `max_window` (minimum 1).
+    fn new(rto_ms: u32, max_window: usize): ReliableChannel {
+        ReliableChannel.starting_at(0, rto_ms, max_window)
+    }
+
+    /// Create a reliable channel whose send and receive sequences both begin at `initial_seq`.
+    fn starting_at(initial_seq: u16, rto_ms: u32, max_window: usize): ReliableChannel {
+        let min_one: usize = 1
+        let bounded = if max_window == 0 { min_one } else { max_window }
+        let base_rto = if rto_ms == 0 { 50 as u32 } else { rto_ms }
+        let max_rto = base_rto.saturating_mul(16).max(2000 as u32)
+        ReliableChannel {
+            tracker: SequenceTracker.starting_at(initial_seq),
+            rto_ms: base_rto,
+            max_rto_ms: max_rto,
+            max_window: bounded,
+            next_recv_seq: initial_seq,
+            outgoing: List<OutgoingMessage>.new(),
+            recv_buffer: List<BufferedMessage>.new(),
+            dup_acks: List<u16>.new(),
+            rtt_samples: List<u64>.new(),
+            ack_dirty: false,
+            retransmit_count: 0,
+            duplicate_recv_count: 0,
+            out_of_order_recv_count: 0,
+            dropped_out_of_window_count: 0,
+        }
+    }
+
+    /// Update the base RTO dynamically (e.g. from `RttEstimator.rto_ms()`).
+    fn set_rto_ms(&mut self, rto_ms: u32) {
+        self.rto_ms = if rto_ms == 0 { 1 as u32 } else { rto_ms }
+    }
+
+    /// Current base RTO in milliseconds.
+    fn rto_ms(&self): u32 {
+        self.rto_ms
+    }
+
+    /// Number of outgoing messages still awaiting acknowledgement.
+    fn pending_send_count(&self): usize {
+        self.outgoing.len()
+    }
+
+    /// Number of out-of-order incoming messages currently buffered.
+    fn buffered_recv_count(&self): usize {
+        self.recv_buffer.len()
+    }
+
+    /// Whether the outgoing window is currently full.
+    fn is_window_full(&self): bool {
+        self.outgoing.len() >= self.max_window
+    }
+
+    /// Total number of retransmissions emitted since creation.
+    fn retransmit_count(&self): u64 {
+        self.retransmit_count
+    }
+
+    /// Total number of duplicate incoming data frames ignored (and re-acked).
+    fn duplicate_recv_count(&self): u64 {
+        self.duplicate_recv_count
+    }
+
+    /// Total number of incoming data frames that arrived ahead of `next_recv_seq`.
+    fn out_of_order_recv_count(&self): u64 {
+        self.out_of_order_recv_count
+    }
+
+    /// Total number of incoming data frames dropped because they exceeded the window.
+    fn dropped_out_of_window_count(&self): u64 {
+        self.dropped_out_of_window_count
+    }
+
+    /// Drain Karn-safe RTT samples (only from messages acknowledged on attempt 1).
+    fn take_rtt_samples(&mut self): List<u64> {
+        let out = self.rtt_samples.clone()
+        self.rtt_samples = List<u64>.new()
+        out
+    }
+
+    /// Queue a user payload for reliable ordered delivery.
+    fn send(&mut self, payload: List<u8>): Result<u16, PacketError> {
+        if payload.len() > MAX_RELIABLE_PAYLOAD_BYTES {
+            return Result.Err(PacketError.TooLarge)
+        }
+        if self.outgoing.len() >= self.max_window {
+            return Result.Err(PacketError.TooLarge)
+        }
+        let seq = self.tracker.next_sequence()
+        self.outgoing.push(OutgoingMessage {
+            seq,
+            payload,
+            attempts: 0,
+            first_sent_ms: 0,
+            last_sent_ms: 0,
+        })
+        Result.Ok(seq)
+    }
+
+    priv fn effective_rto_ms(&self, attempts: u32): u64 {
+        let shift = if attempts <= 1 {
+            0 as u32
+        } else if attempts - 1 > MAX_BACKOFF_SHIFT {
+            MAX_BACKOFF_SHIFT
+        } else {
+            attempts - 1
+        }
+        let backed = (self.rto_ms as u64) << shift
+        if backed > self.max_rto_ms as u64 {
+            self.max_rto_ms as u64
+        } else {
+            backed
+        }
+    }
+
+    priv fn encode_frame(&self, seq: u16, has_data: bool, data: [u8], dup_ack: Option<u16>): Result<
+        List<u8>,
+        PacketError,
+    > {
+        let mut flags: u8 = 0
+        if self.tracker.has_received_any() {
+            flags = flags | FRAME_FLAG_HAS_ACK
+        }
+        if has_data {
+            flags = flags | FRAME_FLAG_HAS_DATA
+        }
+        if dup_ack.is_some() {
+            flags = flags | FRAME_FLAG_HAS_DUP_ACK
+        }
+
+        let extra: usize = if dup_ack.is_some() { 2 } else { 0 }
+        let mut frame = List<u8>.with_capacity(1 + extra + data.len())
+        frame.push(flags)
+        if let Option.Some(dup_seq) = dup_ack {
+            push_u16_le(&mut frame, dup_seq)
+        }
+        for b in data {
+            frame.push(b)
+        }
+
+        let header = PacketHeader {
+            protocol_version: PROTOCOL_VERSION,
+            channel: ChannelKind.ReliableOrdered,
+            sequence: seq,
+            ack: self.tracker.ack(),
+            ack_bits: self.tracker.ack_bits(),
+            payload_len: frame.len() as u16,
+        }
+        encode_packet(header, frame.as_slice())
+    }
+
+    /// Collect all packets due for initial transmission or retransmission at `now_ms`.
+    fn collect_transmissions(&mut self, now_ms: u64): List<List<u8>> {
+        let mut packets = List<List<u8>>.new()
+        let empty: List<u8> = .new()
+        let mut sent_any_ack = false
+        let mut i: usize = 0
+        while i < self.outgoing.len() {
+            let attempts = self.outgoing[i].attempts
+            let should_send = if attempts == 0 {
+                true
+            } else {
+                let rto = self.effective_rto_ms(attempts)
+                now_ms >= self.outgoing[i].last_sent_ms && (now_ms - self.outgoing[i].last_sent_ms) >= rto
+            }
+            if should_send {
+                let seq = self.outgoing[i].seq
+                let dup_opt = if self.dup_acks.len() > 0 { Option.Some(self.dup_acks.remove(0)) } else { Option.None }
+                let encoded = self.encode_frame(seq, true, self.outgoing[i].payload.as_slice(), dup_opt)
+                if let Result.Ok(pkt) = encoded {
+                    if attempts == 0 {
+                        self.outgoing[i].first_sent_ms = now_ms
+                    } else {
+                        self.retransmit_count += 1
+                    }
+                    self.outgoing[i].attempts = attempts.saturating_add(1)
+                    self.outgoing[i].last_sent_ms = now_ms
+                    if self.tracker.has_received_any() {
+                        sent_any_ack = true
+                    }
+                    packets.push(pkt)
+                }
+            }
+            i += 1
+        }
+
+        while self.dup_acks.len() > 0 {
+            let dup_seq = self.dup_acks.remove(0)
+            let encoded = self.encode_frame(0, false, empty.as_slice(), Option.Some(dup_seq))
+            if let Result.Ok(pkt) = encoded {
+                sent_any_ack = true
+                packets.push(pkt)
+            }
+        }
+
+        if self.ack_dirty && !sent_any_ack && self.tracker.has_received_any() {
+            let encoded = self.encode_frame(0, false, empty.as_slice(), Option.None)
+            if let Result.Ok(pkt) = encoded {
+                packets.push(pkt)
+            }
+        }
+        if self.ack_dirty {
+            self.ack_dirty = false
+        }
+        packets
+    }
+
+    priv fn record_karn_rtt(&mut self, msg: &OutgoingMessage, now_ms: u64) {
+        if msg.attempts == 1 && now_ms >= msg.first_sent_ms {
+            self.rtt_samples.push(now_ms - msg.first_sent_ms)
+        }
+    }
+
+    priv fn acknowledge_single(&mut self, seq: u16, now_ms: u64) {
+        let mut i: usize = 0
+        while i < self.outgoing.len() {
+            if self.outgoing[i].seq == seq {
+                let msg = self.outgoing.remove(i)
+                self.record_karn_rtt(&msg, now_ms)
+                return
+            }
+            i += 1
+        }
+    }
+
+    priv fn acknowledge_window(&mut self, ack: u16, ack_bits: u32, now_ms: u64) {
+        self.tracker.record_ack(ack, ack_bits)
+        let mut kept = List<OutgoingMessage>.new()
+        let mut i: usize = 0
+        while i < self.outgoing.len() {
+            let msg_seq = self.outgoing[i].seq
+            if is_acked_by(msg_seq, ack, ack_bits) {
+                let first_sent = self.outgoing[i].first_sent_ms
+                if self.outgoing[i].attempts == 1 && now_ms >= first_sent {
+                    self.rtt_samples.push(now_ms - first_sent)
+                }
+            } else {
+                kept.push(OutgoingMessage {
+                    seq: msg_seq,
+                    payload: self.outgoing[i].payload.clone(),
+                    attempts: self.outgoing[i].attempts,
+                    first_sent_ms: self.outgoing[i].first_sent_ms,
+                    last_sent_ms: self.outgoing[i].last_sent_ms,
+                })
+            }
+            i += 1
+        }
+        self.outgoing = kept
+    }
+
+    priv fn already_buffered(&self, seq: u16): bool {
+        for item in self.recv_buffer.iter() {
+            if item.seq == seq {
+                return true
+            }
+        }
+        false
+    }
+
+    priv fn queue_dup_ack(&mut self, seq: u16) {
+        if self.dup_acks.len() >= self.max_window {
+            return
+        }
+        for existing in self.dup_acks.iter() {
+            if existing == seq {
+                return
+            }
+        }
+        self.dup_acks.push(seq)
+    }
+
+    priv fn drain_in_order(&mut self, delivered: &mut List<List<u8>>) {
+        loop {
+            let mut found_idx: Option<usize> = Option.None
+            let mut i: usize = 0
+            while i < self.recv_buffer.len() {
+                if self.recv_buffer[i].seq == self.next_recv_seq {
+                    found_idx = Option.Some(i)
+                    break
+                }
+                i += 1
+            }
+            match found_idx {
+                Option.Some(idx) => {
+                    let msg = self.recv_buffer.remove(idx)
+                    delivered.push(msg.payload)
+                    self.next_recv_seq = self.next_recv_seq.wrapping_add(1)
+                }
+                Option.None => break,
+            }
+        }
+    }
+
+    /// Validate and process one untrusted incoming packet, returning any newly
+    /// contiguous in-order user messages released by this arrival.
+    fn receive_packet(&mut self, now_ms: u64, bytes: [u8]): Result<List<List<u8>>, PacketError> {
+        let (header, frame) = decode_packet(bytes)?
+        if header.channel != ChannelKind.ReliableOrdered {
+            return Result.Err(PacketError.InvalidChannel)
+        }
+        let flags = read_u8_checked(frame.as_slice(), 0).ok_or(PacketError.TooShort)?
+        if (flags & (!VALID_FRAME_FLAGS)) != 0 {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+
+        let mut offset: usize = 1
+        let mut dup_ack_opt: Option<u16> = Option.None
+        if (flags & FRAME_FLAG_HAS_DUP_ACK) != 0 {
+            let dup_seq = read_u16_le(frame.as_slice(), offset).ok_or(PacketError.MalformedPayload)?
+            dup_ack_opt = Option.Some(dup_seq)
+            offset += 2
+        }
+
+        if (flags & FRAME_FLAG_HAS_ACK) != 0 {
+            self.acknowledge_window(header.ack, header.ack_bits, now_ms)
+        }
+        if let Option.Some(dup_seq) = dup_ack_opt {
+            self.acknowledge_single(dup_seq, now_ms)
+        }
+
+        let mut delivered = List<List<u8>>.new()
+        if (flags & FRAME_FLAG_HAS_DATA) == 0 {
+            if offset != frame.len() {
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            return Result.Ok(delivered)
+        }
+
+        let seq = header.sequence
+        let mut user_payload = List<u8>.with_capacity(frame.len() - offset)
+        let mut i: usize = offset
+        while i < frame.len() {
+            user_payload.push(frame[i])
+            i += 1
+        }
+
+        // Already delivered duplicate: re-ack so the sender clears it even if >32 behind `ack`.
+        if seq != self.next_recv_seq && !seq_greater_than(seq, self.next_recv_seq) {
+            self.duplicate_recv_count += 1
+            let delta = if self.tracker.has_received_any() { self.tracker.ack().wrapping_sub(seq) as u32 } else { 0 }
+            if delta > 32 {
+                self.queue_dup_ack(seq)
+            } else {
+                self.ack_dirty = true
+            }
+            return Result.Ok(delivered)
+        }
+
+        let ahead = seq.wrapping_sub(self.next_recv_seq) as usize
+        if ahead >= self.max_window {
+            self.dropped_out_of_window_count += 1
+            return Result.Ok(delivered)
+        }
+
+        let _ = self.tracker.on_receive(seq)
+        self.ack_dirty = true
+
+        if seq == self.next_recv_seq {
+            delivered.push(user_payload)
+            self.next_recv_seq = self.next_recv_seq.wrapping_add(1)
+            self.drain_in_order(&mut delivered)
+        } else if self.already_buffered(seq) {
+            self.duplicate_recv_count += 1
+        } else if self.recv_buffer.len() < self.max_window {
+            self.out_of_order_recv_count += 1
+            self.recv_buffer.push(BufferedMessage { seq, payload: user_payload })
+        }
+        Result.Ok(delivered)
+    }
+}

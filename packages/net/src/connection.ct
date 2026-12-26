@@ -1,0 +1,775 @@
+//! Connection lifecycle, anti-spoofing 3-way cookie handshake, keepalive,
+//! timeout handling, RFC 6298 RTT/RTO estimation, and adaptive congestion control.
+priv use packet.{
+    ChannelKind,
+    PROTOCOL_VERSION,
+    PacketError,
+    PacketHeader,
+    decode_packet,
+    encode_packet,
+    push_u64_le,
+    read_u64_le,
+    read_u8_checked,
+}
+
+priv const CTRL_CONNECT_REQUEST: u8 = 1
+priv const CTRL_CHALLENGE: u8 = 2
+priv const CTRL_CHALLENGE_RESPONSE: u8 = 3
+priv const CTRL_CONNECT_ACCEPTED: u8 = 4
+priv const CTRL_KEEPALIVE_PING: u8 = 5
+priv const CTRL_KEEPALIVE_PONG: u8 = 6
+priv const CTRL_DISCONNECT: u8 = 7
+
+priv const CONNECT_REQUEST_BYTES: usize = 9
+priv const CHALLENGE_BYTES: usize = 25
+priv const CHALLENGE_RESPONSE_BYTES: usize = 25
+priv const CONNECT_ACCEPTED_BYTES: usize = 9
+priv const KEEPALIVE_BYTES: usize = 9
+priv const DISCONNECT_BYTES: usize = 2
+
+/// Endpoint lifecycle state.
+enum ConnectionState : Copy, Clone, Eq, Debug {
+    Disconnected,
+    Connecting,
+    Challenged,
+    Connected,
+    TimedOut,
+    Closed,
+}
+
+/// Role assumed by a `Connection` during handshake.
+enum ConnectionRole : Copy, Clone, Eq, Debug {
+    Client,
+    Server,
+}
+
+/// Reason attached to a graceful or abnormal disconnection.
+enum DisconnectReason : Copy, Clone, Eq, Debug {
+    LocalClose,
+    RemoteClose,
+    Timeout,
+    HandshakeFailed,
+    ProtocolMismatch,
+    InvalidChallenge,
+}
+
+/// Event surfaced by `Connection.receive_control` when state transitions occur.
+enum ControlEvent : Copy, Clone, Eq, Debug {
+    HandshakeChallenged,
+    Connected(u64),
+    KeepalivePong(u64),
+    Disconnected(DisconnectReason),
+}
+
+/// Tunable timeouts, RTT bounds, congestion limits, and stateless cookie key.
+struct ConnectionConfig : Copy, Clone, Eq, Debug {
+    connect_timeout_ms: u32,
+    idle_timeout_ms: u32,
+    keepalive_interval_ms: u32,
+    handshake_retry_ms: u32,
+    initial_rto_ms: u32,
+    min_rto_ms: u32,
+    max_rto_ms: u32,
+    min_send_rate_bps: u32,
+    max_send_rate_bps: u32,
+    server_secret: u64,
+}
+
+ConnectionConfig {
+    /// Production-sane defaults for interactive real-time games.
+    fn default(server_secret: u64): ConnectionConfig {
+        ConnectionConfig {
+            connect_timeout_ms: 5000,
+            idle_timeout_ms: 10000,
+            keepalive_interval_ms: 1000,
+            handshake_retry_ms: 250,
+            initial_rto_ms: 200,
+            min_rto_ms: 50,
+            max_rto_ms: 2000,
+            min_send_rate_bps: 16384,
+            max_send_rate_bps: 262144,
+            server_secret,
+        }
+    }
+}
+
+/// Cumulative connection counters useful for profiling and telemetry.
+struct NetStats : Copy, Clone, Eq, Debug {
+    packets_sent: u64,
+    packets_received: u64,
+    packets_lost: u64,
+    packets_invalid: u64,
+    bytes_sent: u64,
+    bytes_received: u64,
+    retransmits: u64,
+    keepalives_sent: u64,
+}
+
+NetStats {
+    fn zero(): NetStats {
+        NetStats {
+            packets_sent: 0,
+            packets_received: 0,
+            packets_lost: 0,
+            packets_invalid: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            retransmits: 0,
+            keepalives_sent: 0,
+        }
+    }
+}
+
+/// Deterministic keyed mixing for stateless server challenge cookies.
+priv fn mix64(x: u64): u64 {
+    let mut z = x.wrapping_add(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+/// Compute a stateless anti-spoofing cookie bound to server secret, endpoint, and salts.
+fn compute_handshake_cookie(secret: u64, endpoint_id: u64, client_salt: u64, server_salt: u64): u64 {
+    let h1 = mix64(secret ^ endpoint_id)
+    let h2 = mix64(h1 ^ client_salt)
+    mix64(h2 ^ server_salt)
+}
+
+priv fn constant_time_eq_u64(a: u64, b: u64): bool {
+    let mut diff = a ^ b
+    diff = diff | (diff >> 32)
+    diff = diff | (diff >> 16)
+    diff = diff | (diff >> 8)
+    (diff & 0xFF) == 0
+}
+
+priv fn reason_to_u8(reason: DisconnectReason): u8 {
+    match reason {
+        DisconnectReason.LocalClose => 0,
+        DisconnectReason.RemoteClose => 1,
+        DisconnectReason.Timeout => 2,
+        DisconnectReason.HandshakeFailed => 3,
+        DisconnectReason.ProtocolMismatch => 4,
+        DisconnectReason.InvalidChallenge => 5,
+    }
+}
+
+priv fn u8_to_reason(code: u8): Result<DisconnectReason, PacketError> {
+    match code {
+        0 => Result.Ok(DisconnectReason.LocalClose),
+        1 => Result.Ok(DisconnectReason.RemoteClose),
+        2 => Result.Ok(DisconnectReason.Timeout),
+        3 => Result.Ok(DisconnectReason.HandshakeFailed),
+        4 => Result.Ok(DisconnectReason.ProtocolMismatch),
+        5 => Result.Ok(DisconnectReason.InvalidChallenge),
+        _ => Result.Err(PacketError.MalformedPayload),
+    }
+}
+
+/// Fixed-point RFC 6298 RTT and RTO estimator (1/8 ms resolution, zero float drift).
+struct RttEstimator : Copy, Clone, Eq, Debug {
+    priv srtt_scaled: u64,
+    priv rttvar_scaled: u64,
+    priv rto_ms: u32,
+    priv min_rto_ms: u32,
+    priv max_rto_ms: u32,
+    priv min_rtt_ms: u64,
+    priv max_rtt_ms: u64,
+    priv sample_count: u64,
+}
+
+RttEstimator {
+    /// Construct an estimator with initial and clamped RTO bounds in milliseconds.
+    fn new(initial_rto_ms: u32, min_rto_ms: u32, max_rto_ms: u32): RttEstimator {
+        let min_b = if min_rto_ms == 0 { 1 as u32 } else { min_rto_ms }
+        let max_b = if max_rto_ms < min_b { min_b } else { max_rto_ms }
+        let init = if initial_rto_ms < min_b { min_b } else if initial_rto_ms > max_b { max_b } else { initial_rto_ms }
+        RttEstimator {
+            srtt_scaled: 0,
+            rttvar_scaled: 0,
+            rto_ms: init,
+            min_rto_ms: min_b,
+            max_rto_ms: max_b,
+            min_rtt_ms: 0,
+            max_rtt_ms: 0,
+            sample_count: 0,
+        }
+    }
+
+    /// Current smoothed RTT estimate in whole milliseconds.
+    fn srtt_ms(&self): u64 {
+        self.srtt_scaled / 8
+    }
+
+    /// Current RTT variance estimate in whole milliseconds.
+    fn rttvar_ms(&self): u64 {
+        self.rttvar_scaled / 8
+    }
+
+    /// Current retransmission timeout clamped to `[min_rto_ms, max_rto_ms]`.
+    fn rto_ms(&self): u32 {
+        self.rto_ms
+    }
+
+    /// Minimum observed RTT sample (0 before first sample).
+    fn min_rtt_ms(&self): u64 {
+        self.min_rtt_ms
+    }
+
+    /// Maximum observed RTT sample (0 before first sample).
+    fn max_rtt_ms(&self): u64 {
+        self.max_rtt_ms
+    }
+
+    /// Number of valid RTT samples recorded.
+    fn sample_count(&self): u64 {
+        self.sample_count
+    }
+
+    /// Record one fresh RTT measurement in milliseconds (do not feed retransmits).
+    fn on_sample(&mut self, rtt_ms: u64) {
+        let sample_scaled = rtt_ms * 8
+        if self.sample_count == 0 {
+            self.srtt_scaled = sample_scaled
+            self.rttvar_scaled = sample_scaled / 2
+            self.min_rtt_ms = rtt_ms
+            self.max_rtt_ms = rtt_ms
+        } else {
+            let diff = if self.srtt_scaled >= sample_scaled {
+                self.srtt_scaled - sample_scaled
+            } else {
+                sample_scaled - self.srtt_scaled
+            }
+            // rttvar = (3/4)*rttvar + (1/4)*|srtt - r|
+            self.rttvar_scaled = (self.rttvar_scaled * 3 + diff) / 4
+            // srtt = (7/8)*srtt + (1/8)*r
+            self.srtt_scaled = (self.srtt_scaled * 7 + sample_scaled) / 8
+            if rtt_ms < self.min_rtt_ms {
+                self.min_rtt_ms = rtt_ms
+            }
+            if rtt_ms > self.max_rtt_ms {
+                self.max_rtt_ms = rtt_ms
+            }
+        }
+        self.sample_count += 1
+
+        let var_term = (self.rttvar_scaled * 4) / 8
+        let gran = if var_term < 1 { 1 as u64 } else { var_term }
+        let raw_rto = (self.srtt_scaled / 8).wrapping_add(gran)
+        self.rto_ms = if raw_rto < self.min_rto_ms as u64 {
+            self.min_rto_ms
+        } else if raw_rto > self.max_rto_ms as u64 {
+            self.max_rto_ms
+        } else {
+            raw_rto as u32
+        }
+    }
+
+    /// Double the RTO on timeout (RFC 6298), capped at `max_rto_ms`.
+    fn on_timeout_backoff(&mut self) {
+        let doubled = (self.rto_ms as u64) * 2
+        self.rto_ms = if doubled > self.max_rto_ms as u64 { self.max_rto_ms } else { doubled as u32 }
+    }
+}
+
+/// Adaptive good/bad mode congestion and byte-pacing controller.
+struct CongestionController : Copy, Clone, Eq, Debug {
+    priv min_rate_bps: u32,
+    priv max_rate_bps: u32,
+    priv current_rate_bps: u32,
+    priv acked_in_epoch: u64,
+    priv lost_in_epoch: u64,
+    priv good_epochs: u32,
+    priv in_congestion: bool,
+    priv budget_bytes: i64,
+    priv last_refill_ms: u64,
+    priv initialized: bool,
+}
+
+CongestionController {
+    /// Construct a congestion controller bounded between `min_rate_bps` and `max_rate_bps`.
+    fn new(min_rate_bps: u32, max_rate_bps: u32): CongestionController {
+        let lo = if min_rate_bps == 0 { 1024 as u32 } else { min_rate_bps }
+        let hi = if max_rate_bps < lo { lo } else { max_rate_bps }
+        CongestionController {
+            min_rate_bps: lo,
+            max_rate_bps: hi,
+            current_rate_bps: hi / 2,
+            acked_in_epoch: 0,
+            lost_in_epoch: 0,
+            good_epochs: 0,
+            in_congestion: false,
+            budget_bytes: 2400,
+            last_refill_ms: 0,
+            initialized: false,
+        }
+    }
+
+    /// Current target send rate in bytes per second.
+    fn send_rate_bps(&self): u32 {
+        self.current_rate_bps
+    }
+
+    /// Whether the controller is currently throttled due to elevated loss or latency.
+    fn is_congested(&self): bool {
+        self.in_congestion
+    }
+
+    /// Observed packet loss rate in the current epoch, scaled to permille (0..=1000).
+    fn loss_permille(&self): u32 {
+        let total = self.acked_in_epoch + self.lost_in_epoch
+        if total == 0 {
+            return 0
+        }
+        ((self.lost_in_epoch * 1000) / total) as u32
+    }
+
+    priv fn refill(&mut self, now_ms: u64) {
+        if !self.initialized {
+            self.initialized = true
+            self.last_refill_ms = now_ms
+            return
+        }
+        if now_ms <= self.last_refill_ms {
+            return
+        }
+        let elapsed_ms = now_ms - self.last_refill_ms
+        self.last_refill_ms = now_ms
+        let add = (self.current_rate_bps as u64 * elapsed_ms) / 1000
+        let max_burst = (self.current_rate_bps as i64 / 4).max(2400)
+        self.budget_bytes = (self.budget_bytes + add as i64).min(max_burst)
+    }
+
+    /// Return true if sending `packet_bytes` fits within the current pacing budget.
+    fn can_send(&mut self, now_ms: u64, packet_bytes: usize): bool {
+        self.refill(now_ms)
+        self.budget_bytes >= packet_bytes as i64
+    }
+
+    /// Charge `packet_bytes` against the pacing budget when a packet is transmitted.
+    fn on_packet_sent(&mut self, now_ms: u64, packet_bytes: usize) {
+        self.refill(now_ms)
+        self.budget_bytes -= packet_bytes as i64
+    }
+
+    /// Record an acknowledged packet.
+    fn on_packet_acked(&mut self) {
+        self.acked_in_epoch += 1
+    }
+
+    /// Record a lost packet.
+    fn on_packet_lost(&mut self) {
+        self.lost_in_epoch += 1
+    }
+
+    /// Evaluate the current loss/RTT epoch and adjust `send_rate_bps` (call ~1x/sec).
+    fn update_epoch(&mut self, rtt_ms: u64) {
+        let total = self.acked_in_epoch + self.lost_in_epoch
+        if total < 4 {
+            return
+        }
+        let loss = self.loss_permille()
+        let bad = loss >= 50 || rtt_ms > 250
+        if bad {
+            self.in_congestion = true
+            self.good_epochs = 0
+            let reduced = self.current_rate_bps / 2
+            self.current_rate_bps = if reduced < self.min_rate_bps { self.min_rate_bps } else { reduced }
+        } else {
+            self.good_epochs += 1
+            if !self.in_congestion || self.good_epochs >= 3 {
+                self.in_congestion = false
+                let step = (self.max_rate_bps - self.min_rate_bps) / 8
+                let inc = if step == 0 { 1024 as u32 } else { step }
+                let grown = self.current_rate_bps.saturating_add(inc)
+                self.current_rate_bps = if grown > self.max_rate_bps { self.max_rate_bps } else { grown }
+            }
+        }
+        self.acked_in_epoch = 0
+        self.lost_in_epoch = 0
+    }
+}
+
+priv fn encode_control(payload: [u8]): Result<List<u8>, PacketError> {
+    let header = PacketHeader {
+        protocol_version: PROTOCOL_VERSION,
+        channel: ChannelKind.Unreliable,
+        sequence: 0,
+        ack: 0,
+        ack_bits: 0,
+        payload_len: payload.len() as u16,
+    }
+    encode_packet(header, payload)
+}
+
+/// Stateful client or server connection managing handshake, keepalives, timeouts,
+/// RTT estimation, congestion pacing, and aggregate packet statistics.
+struct Connection {
+    priv role: ConnectionRole,
+    priv state: ConnectionState,
+    priv config: ConnectionConfig,
+    priv client_salt: u64,
+    priv server_salt: u64,
+    priv session_id: u64,
+    priv last_recv_ms: u64,
+    priv last_send_ms: u64,
+    priv connect_started_ms: u64,
+    priv last_handshake_send_ms: u64,
+    priv rtt: RttEstimator,
+    priv congestion: CongestionController,
+    priv stats: NetStats,
+}
+
+Connection {
+    /// Construct a new endpoint in `Disconnected` state.
+    fn new(role: ConnectionRole, config: ConnectionConfig): Connection {
+        Connection {
+            role,
+            state: ConnectionState.Disconnected,
+            config,
+            client_salt: 0,
+            server_salt: 0,
+            session_id: 0,
+            last_recv_ms: 0,
+            last_send_ms: 0,
+            connect_started_ms: 0,
+            last_handshake_send_ms: 0,
+            rtt: RttEstimator.new(config.initial_rto_ms, config.min_rto_ms, config.max_rto_ms),
+            congestion: CongestionController.new(config.min_send_rate_bps, config.max_send_rate_bps),
+            stats: NetStats.zero(),
+        }
+    }
+
+    fn state(&self): ConnectionState {
+        self.state
+    }
+
+    fn is_connected(&self): bool {
+        self.state == ConnectionState.Connected
+    }
+
+    fn session_id(&self): u64 {
+        self.session_id
+    }
+
+    fn rtt(&self): &RttEstimator {
+        &self.rtt
+    }
+
+    fn congestion(&self): &CongestionController {
+        &self.congestion
+    }
+
+    fn congestion_mut(&mut self): &mut CongestionController {
+        &mut self.congestion
+    }
+
+    fn stats(&self): NetStats {
+        self.stats
+    }
+
+    priv fn record_sent(&mut self, now_ms: u64, len: usize) {
+        self.last_send_ms = now_ms
+        self.stats.packets_sent += 1
+        self.stats.bytes_sent += len as u64
+    }
+
+    priv fn build_connect_request(&self): Result<List<u8>, PacketError> {
+        let mut payload = List<u8>.with_capacity(CONNECT_REQUEST_BYTES)
+        payload.push(CTRL_CONNECT_REQUEST)
+        push_u64_le(&mut payload, self.client_salt)
+        encode_control(payload.as_slice())
+    }
+
+    priv fn build_challenge(&self, client_salt: u64, server_salt: u64, cookie: u64): Result<List<u8>, PacketError> {
+        let mut payload = List<u8>.with_capacity(CHALLENGE_BYTES)
+        payload.push(CTRL_CHALLENGE)
+        push_u64_le(&mut payload, client_salt)
+        push_u64_le(&mut payload, server_salt)
+        push_u64_le(&mut payload, cookie)
+        encode_control(payload.as_slice())
+    }
+
+    priv fn build_challenge_response(&self, cookie: u64): Result<List<u8>, PacketError> {
+        let mut payload = List<u8>.with_capacity(CHALLENGE_RESPONSE_BYTES)
+        payload.push(CTRL_CHALLENGE_RESPONSE)
+        push_u64_le(&mut payload, self.client_salt)
+        push_u64_le(&mut payload, self.server_salt)
+        push_u64_le(&mut payload, cookie)
+        encode_control(payload.as_slice())
+    }
+
+    priv fn build_accept(&self, session_id: u64): Result<List<u8>, PacketError> {
+        let mut payload = List<u8>.with_capacity(CONNECT_ACCEPTED_BYTES)
+        payload.push(CTRL_CONNECT_ACCEPTED)
+        push_u64_le(&mut payload, session_id)
+        encode_control(payload.as_slice())
+    }
+
+    priv fn build_keepalive(&self, kind: u8, timestamp_ms: u64): Result<List<u8>, PacketError> {
+        let mut payload = List<u8>.with_capacity(KEEPALIVE_BYTES)
+        payload.push(kind)
+        push_u64_le(&mut payload, timestamp_ms)
+        encode_control(payload.as_slice())
+    }
+
+    /// Initiate a client handshake with a unique nonzero `client_salt`.
+    fn initiate_connect(&mut self, now_ms: u64, client_salt: u64): Result<List<u8>, PacketError> {
+        if self.role != ConnectionRole.Client {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        self.client_salt = if client_salt == 0 { 1 as u64 } else { client_salt }
+        self.server_salt = 0
+        self.session_id = 0
+        self.state = ConnectionState.Connecting
+        self.connect_started_ms = now_ms
+        self.last_recv_ms = now_ms
+        self.last_handshake_send_ms = now_ms
+        let pkt = self.build_connect_request()?
+        self.record_sent(now_ms, pkt.len())
+        Result.Ok(pkt)
+    }
+
+    /// Gracefully disconnect and return a disconnect control packet to transmit.
+    fn disconnect(&mut self, now_ms: u64, reason: DisconnectReason): List<u8> {
+        self.state = ConnectionState.Closed
+        let mut payload = List<u8>.with_capacity(DISCONNECT_BYTES)
+        payload.push(CTRL_DISCONNECT)
+        payload.push(reason_to_u8(reason))
+        let pkt = encode_control(payload.as_slice()).unwrap_or(List<u8>.new())
+        self.record_sent(now_ms, pkt.len())
+        pkt
+    }
+
+    /// Advance timers, emitting handshake retries or keepalives, and enforcing timeouts.
+    fn poll(&mut self, now_ms: u64): List<List<u8>> {
+        let mut out = List<List<u8>>.new()
+        match self.state {
+            ConnectionState.Connecting => {
+                if now_ms >= self.connect_started_ms
+                    && now_ms - self.connect_started_ms >= self.config.connect_timeout_ms as u64 {
+                    self.state = ConnectionState.TimedOut
+                    return out
+                }
+                if now_ms >= self.last_handshake_send_ms
+                    && now_ms - self.last_handshake_send_ms >= self.config.handshake_retry_ms as u64 {
+                    if let Result.Ok(pkt) = self.build_connect_request() {
+                        self.last_handshake_send_ms = now_ms
+                        self.record_sent(now_ms, pkt.len())
+                        out.push(pkt)
+                    }
+                }
+            }
+            ConnectionState.Challenged => {
+                if now_ms >= self.connect_started_ms
+                    && now_ms - self.connect_started_ms >= self.config.connect_timeout_ms as u64 {
+                    self.state = ConnectionState.TimedOut
+                    return out
+                }
+                if self.role == ConnectionRole.Client
+                    && now_ms >= self.last_handshake_send_ms
+                    && now_ms - self.last_handshake_send_ms >= self.config.handshake_retry_ms as u64 {
+                    let cookie = self.session_id
+                    if let Result.Ok(pkt) = self.build_challenge_response(cookie) {
+                        self.last_handshake_send_ms = now_ms
+                        self.record_sent(now_ms, pkt.len())
+                        out.push(pkt)
+                    }
+                }
+            }
+            ConnectionState.Connected => {
+                if now_ms >= self.last_recv_ms && now_ms - self.last_recv_ms >= self.config.idle_timeout_ms as u64 {
+                    self.state = ConnectionState.TimedOut
+                    return out
+                }
+                if now_ms >= self.last_send_ms
+                    && now_ms - self.last_send_ms >= self.config.keepalive_interval_ms as u64 {
+                    if let Result.Ok(pkt) = self.build_keepalive(CTRL_KEEPALIVE_PING, now_ms) {
+                        self.stats.keepalives_sent += 1
+                        self.record_sent(now_ms, pkt.len())
+                        out.push(pkt)
+                    }
+                }
+            }
+            ConnectionState.Disconnected | ConnectionState.TimedOut | ConnectionState.Closed => {}
+        }
+        out
+    }
+
+    /// Process an incoming untrusted control packet, returning an optional state event
+    /// and any immediate reply packets to transmit (such as challenge/accept/pong).
+    fn receive_control(&mut self, now_ms: u64, endpoint_id: u64, bytes: [u8]): Result<
+        (Option<ControlEvent>, List<List<u8>>),
+        PacketError,
+    > {
+        let mut replies = List<List<u8>>.new()
+        let decoded = decode_packet(bytes)
+        let (header, payload) = match decoded {
+            Result.Ok(pair) => pair,
+            Result.Err(err) => {
+                self.stats.packets_invalid += 1
+                return Result.Err(err)
+            }
+        }
+        if header.channel != ChannelKind.Unreliable {
+            self.stats.packets_invalid += 1
+            return Result.Err(PacketError.InvalidChannel)
+        }
+        let kind = match read_u8_checked(payload.as_slice(), 0) {
+            Option.Some(k) => k,
+            Option.None => {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.TooShort)
+            }
+        }
+
+        self.stats.packets_received += 1
+        self.stats.bytes_received += bytes.len() as u64
+
+        if kind == CTRL_CONNECT_REQUEST {
+            if payload.len() != CONNECT_REQUEST_BYTES || self.role != ConnectionRole.Server {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            let client_salt = read_u64_le(payload.as_slice(), 1).ok_or(PacketError.MalformedPayload)?
+            if client_salt == 0 {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            // Do not let a stale/spoofed request hijack an already established session.
+            if self.state == ConnectionState.Connected {
+                return Result.Ok((Option.None, replies))
+            }
+            let server_salt = mix64(self.config.server_secret ^ endpoint_id ^ client_salt)
+            let cookie = compute_handshake_cookie(self.config.server_secret, endpoint_id, client_salt, server_salt)
+            let challenge = self.build_challenge(client_salt, server_salt, cookie)?
+            self.client_salt = client_salt
+            self.server_salt = server_salt
+            self.connect_started_ms = now_ms
+            self.last_recv_ms = now_ms
+            self.state = ConnectionState.Challenged
+            self.record_sent(now_ms, challenge.len())
+            replies.push(challenge)
+            return Result.Ok((Option.Some(ControlEvent.HandshakeChallenged), replies))
+        }
+
+        if kind == CTRL_CHALLENGE {
+            if payload.len() != CHALLENGE_BYTES || self.role != ConnectionRole.Client {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            if self.state != ConnectionState.Connecting && self.state != ConnectionState.Challenged {
+                return Result.Ok((Option.None, replies))
+            }
+            let client_salt = read_u64_le(payload.as_slice(), 1).ok_or(PacketError.MalformedPayload)?
+            let server_salt = read_u64_le(payload.as_slice(), 9).ok_or(PacketError.MalformedPayload)?
+            let cookie = read_u64_le(payload.as_slice(), 17).ok_or(PacketError.MalformedPayload)?
+            if client_salt != self.client_salt {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            self.server_salt = server_salt
+            // Temporarily cache cookie for handshake retries while awaiting accept.
+            self.session_id = cookie
+            self.state = ConnectionState.Challenged
+            self.last_recv_ms = now_ms
+            self.last_handshake_send_ms = now_ms
+            let resp = self.build_challenge_response(cookie)?
+            self.record_sent(now_ms, resp.len())
+            replies.push(resp)
+            return Result.Ok((Option.Some(ControlEvent.HandshakeChallenged), replies))
+        }
+
+        if kind == CTRL_CHALLENGE_RESPONSE {
+            if payload.len() != CHALLENGE_RESPONSE_BYTES || self.role != ConnectionRole.Server {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            let client_salt = read_u64_le(payload.as_slice(), 1).ok_or(PacketError.MalformedPayload)?
+            let server_salt = read_u64_le(payload.as_slice(), 9).ok_or(PacketError.MalformedPayload)?
+            let cookie = read_u64_le(payload.as_slice(), 17).ok_or(PacketError.MalformedPayload)?
+            let expected = compute_handshake_cookie(self.config.server_secret, endpoint_id, client_salt, server_salt)
+            if !constant_time_eq_u64(cookie, expected) {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            if self.state == ConnectionState.Connected {
+                // Re-send accept idempotently if client retried because previous accept was dropped.
+                if client_salt == self.client_salt && server_salt == self.server_salt {
+                    let accept = self.build_accept(self.session_id)?
+                    self.record_sent(now_ms, accept.len())
+                    replies.push(accept)
+                }
+                return Result.Ok((Option.None, replies))
+            }
+            let session_id = mix64(client_salt ^ server_salt ^ cookie)
+            self.client_salt = client_salt
+            self.server_salt = server_salt
+            self.session_id = session_id
+            self.state = ConnectionState.Connected
+            self.last_recv_ms = now_ms
+            let accept = self.build_accept(session_id)?
+            self.record_sent(now_ms, accept.len())
+            replies.push(accept)
+            return Result.Ok((Option.Some(ControlEvent.Connected(session_id)), replies))
+        }
+
+        if kind == CTRL_CONNECT_ACCEPTED {
+            if payload.len() != CONNECT_ACCEPTED_BYTES || self.role != ConnectionRole.Client {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            if self.state != ConnectionState.Challenged && self.state != ConnectionState.Connected {
+                return Result.Ok((Option.None, replies))
+            }
+            let session_id = read_u64_le(payload.as_slice(), 1).ok_or(PacketError.MalformedPayload)?
+            let was_connected = self.state == ConnectionState.Connected
+            self.session_id = session_id
+            self.state = ConnectionState.Connected
+            self.last_recv_ms = now_ms
+            if !was_connected && now_ms >= self.connect_started_ms {
+                self.rtt.on_sample(now_ms - self.connect_started_ms)
+            }
+            return Result.Ok((Option.Some(ControlEvent.Connected(session_id)), replies))
+        }
+
+        if kind == CTRL_KEEPALIVE_PING {
+            if payload.len() != KEEPALIVE_BYTES || self.state != ConnectionState.Connected {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            let echoed = read_u64_le(payload.as_slice(), 1).ok_or(PacketError.MalformedPayload)?
+            self.last_recv_ms = now_ms
+            let pong = self.build_keepalive(CTRL_KEEPALIVE_PONG, echoed)?
+            self.record_sent(now_ms, pong.len())
+            replies.push(pong)
+            return Result.Ok((Option.None, replies))
+        }
+
+        if kind == CTRL_KEEPALIVE_PONG {
+            if payload.len() != KEEPALIVE_BYTES || self.state != ConnectionState.Connected {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            let sent_ms = read_u64_le(payload.as_slice(), 1).ok_or(PacketError.MalformedPayload)?
+            self.last_recv_ms = now_ms
+            let sample = if now_ms >= sent_ms { now_ms - sent_ms } else { 0 }
+            self.rtt.on_sample(sample)
+            return Result.Ok((Option.Some(ControlEvent.KeepalivePong(sample)), replies))
+        }
+
+        if kind == CTRL_DISCONNECT {
+            if payload.len() != DISCONNECT_BYTES {
+                self.stats.packets_invalid += 1
+                return Result.Err(PacketError.MalformedPayload)
+            }
+            let reason = u8_to_reason(read_u8_checked(payload.as_slice(), 1).ok_or(PacketError.MalformedPayload)?)?
+            self.state = ConnectionState.Closed
+            self.last_recv_ms = now_ms
+            return Result.Ok((Option.Some(ControlEvent.Disconnected(reason)), replies))
+        }
+
+        self.stats.packets_invalid += 1
+        Result.Err(PacketError.MalformedPayload)
+    }
+}

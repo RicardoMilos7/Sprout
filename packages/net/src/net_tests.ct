@@ -1,0 +1,942 @@
+priv use channel.{ReliableChannel, SequenceTracker, UnreliableChannel, is_acked_by, seq_greater_than}
+
+priv use connection.{
+    CongestionController,
+    Connection,
+    ConnectionConfig,
+    ConnectionRole,
+    ConnectionState,
+    ControlEvent,
+    DisconnectReason,
+    RttEstimator,
+    compute_handshake_cookie,
+}
+priv use packet.{
+    BitReader,
+    BitWriter,
+    ChannelKind,
+    HEADER_BYTES,
+    MAX_PACKET_BYTES,
+    MAX_PAYLOAD_BYTES,
+    PROTOCOL_MAGIC,
+    PROTOCOL_VERSION,
+    PacketError,
+    PacketHeader,
+    decode_packet,
+    encode_packet,
+    push_u32_le,
+    zigzag_decode_i32,
+    zigzag_encode_i32,
+}
+priv use replication.{
+    ClientPredictor,
+    InputCommand,
+    MAX_SNAPSHOT_ENTITIES,
+    NetEntityState,
+    SnapshotInterpolator,
+    WorldHistory,
+    WorldSnapshot,
+    apply_delta,
+    decode_input,
+    encode_delta,
+    encode_input,
+    encode_snapshot,
+    filter_by_interest,
+    hit_test_circle,
+    prioritize_by_interest,
+    step_entity_state,
+}
+priv use simulator.{BidirectionalLink, NetSimConfig}
+
+priv fn test_rng(state: &mut u64): u64 {
+    *state = (*state).wrapping_add(0x9E3779B97F4A7C15)
+    let mut z = *state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+priv fn make_msg(index: u32): List<u8> {
+    let mut out = List<u8>.with_capacity(8)
+    push_u32_le(&mut out, index)
+    push_u32_le(&mut out, index.wrapping_mul(0x45D9F3B))
+    out
+}
+
+priv fn read_msg_id(bytes: [u8]): u32 {
+    let b0 = bytes[0] as u32
+    let b1 = bytes[1] as u32
+    let b2 = bytes[2] as u32
+    let b3 = bytes[3] as u32
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn make_world(tick: u32, count: usize): WorldSnapshot {
+    let mut entities = List<NetEntityState>.with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let id = (i + 1) as u32
+        entities.push(NetEntityState {
+            entity_id: id,
+            x: (i as i32) * 100 - 500,
+            y: (i as i32) * 50,
+            vx: 0,
+            vy: 0,
+            flags: (i % 4) as u16,
+        })
+        i += 1
+    }
+    WorldSnapshot { tick, entities }
+}
+
+test "packet header framing round-trips both channels and boundary sizes" {
+    assert_eq(HEADER_BYTES, 16 as usize)?
+    assert_eq(MAX_PACKET_BYTES, 1200 as usize)?
+    assert_eq(MAX_PAYLOAD_BYTES, 1184 as usize)?
+
+    for ch in [ChannelKind.Unreliable, ChannelKind.ReliableOrdered] {
+        for size in [0 as usize, 1 as usize, 17 as usize, MAX_PAYLOAD_BYTES] {
+            let mut payload = List<u8>.with_capacity(size)
+            let mut i: usize = 0
+            while i < size {
+                payload.push((i % 251) as u8)
+                i += 1
+            }
+            let hdr = PacketHeader {
+                protocol_version: PROTOCOL_VERSION,
+                channel: ch,
+                sequence: 0xBEEF,
+                ack: 0x1234,
+                ack_bits: 0xA5A55A5A,
+                payload_len: size as u16,
+            }
+            let framed = encode_packet(hdr, payload.as_slice())?
+            assert_eq(framed.len(), HEADER_BYTES + size)?
+            let (decoded_hdr, decoded_payload) = decode_packet(framed.as_slice())?
+            assert_eq(decoded_hdr, hdr)?
+            assert_eq(decoded_payload, payload)?
+        }
+    }
+}
+
+test "packet decoder strictly rejects truncated, oversized, bad magic, version, channel, and length errors" {
+    let empty: List<u8> = .new()
+    assert_eq(decode_packet(empty.as_slice()).unwrap_err(), PacketError.TooShort)?
+
+    let mut short_buf = List<u8>.new()
+    for i in 0..15 {
+        short_buf.push(i as u8)
+        assert_eq(decode_packet(short_buf.as_slice()).unwrap_err(), PacketError.TooShort)?
+    }
+
+    let mut too_big = List<u8>.with_capacity(MAX_PACKET_BYTES + 1)
+    let mut b: usize = 0
+    while b < MAX_PACKET_BYTES + 1 {
+        too_big.push(0)
+        b += 1
+    }
+    assert_eq(decode_packet(too_big.as_slice()).unwrap_err(), PacketError.TooLarge)?
+
+    let hdr = PacketHeader {
+        protocol_version: PROTOCOL_VERSION,
+        channel: ChannelKind.Unreliable,
+        sequence: 1,
+        ack: 0,
+        ack_bits: 0,
+        payload_len: 4,
+    }
+    let valid_payload = List<u8>.from([10, 20, 30, 40])
+    let valid = encode_packet(hdr, valid_payload.as_slice())?
+
+    // Bad magic
+    let mut bad_magic = valid.clone()
+    bad_magic[0] = bad_magic[0] ^ 0xFF
+    assert_eq(decode_packet(bad_magic.as_slice()).unwrap_err(), PacketError.BadMagic)?
+
+    // Unsupported version
+    let mut bad_ver = valid.clone()
+    bad_ver[4] = 99
+    assert_eq(decode_packet(bad_ver.as_slice()).unwrap_err(), PacketError.UnsupportedVersion)?
+
+    // Invalid channel tags 2..=15
+    for tag in 2..16 {
+        let mut bad_ch = valid.clone()
+        bad_ch[15] = ((tag as u8) << 4) | (bad_ch[15] & 0x0F)
+        assert_eq(decode_packet(bad_ch.as_slice()).unwrap_err(), PacketError.InvalidChannel)?
+    }
+
+    // Length mismatch (short & long declared lengths)
+    let mut len_short = valid.clone()
+    len_short[14] = 3
+    assert_eq(decode_packet(len_short.as_slice()).unwrap_err(), PacketError.LengthMismatch)?
+
+    let mut len_long = valid.clone()
+    len_long[14] = 5
+    assert_eq(decode_packet(len_long.as_slice()).unwrap_err(), PacketError.LengthMismatch)?
+
+    // Declared length exceeds MAX_PAYLOAD_BYTES
+    let mut len_huge = valid
+    len_huge[14] = 0xFF
+    len_huge[15] = 0x0F
+    assert_eq(decode_packet(len_huge.as_slice()).unwrap_err(), PacketError.TooLarge)?
+
+    // Encode rejects wrong version, mismatched payload_len, oversized payload
+    let mut wrong_ver_hdr = hdr
+    wrong_ver_hdr.protocol_version = 2
+    assert_eq(encode_packet(wrong_ver_hdr, valid_payload.as_slice()).unwrap_err(), PacketError.UnsupportedVersion)?
+
+    let mut mismatch_hdr = hdr
+    mismatch_hdr.payload_len = 3
+    assert_eq(encode_packet(mismatch_hdr, valid_payload.as_slice()).unwrap_err(), PacketError.LengthMismatch)?
+
+    let mut huge_payload = List<u8>.with_capacity(MAX_PAYLOAD_BYTES + 1)
+    let mut k: usize = 0
+    while k < MAX_PAYLOAD_BYTES + 1 {
+        huge_payload.push(0)
+        k += 1
+    }
+    let huge_hdr = PacketHeader {
+        protocol_version: PROTOCOL_VERSION,
+        channel: ChannelKind.Unreliable,
+        sequence: 0,
+        ack: 0,
+        ack_bits: 0,
+        payload_len: (MAX_PAYLOAD_BYTES + 1) as u16,
+    }
+    assert_eq(encode_packet(huge_hdr, huge_payload.as_slice()).unwrap_err(), PacketError.TooLarge)?
+}
+
+test "bit writer and reader round-trip edge values and reject truncation or dirty padding" {
+    assert_eq(zigzag_decode_i32(zigzag_encode_i32(0)), 0)?
+    assert_eq(zigzag_decode_i32(zigzag_encode_i32(-1)), -1)?
+    assert_eq(zigzag_decode_i32(zigzag_encode_i32(1)), 1)?
+    assert_eq(zigzag_decode_i32(zigzag_encode_i32(i32.MIN)), i32.MIN)?
+    assert_eq(zigzag_decode_i32(zigzag_encode_i32(i32.MAX)), i32.MAX)?
+
+    let mut w = BitWriter.new()
+    w.write_bool(true)
+    w.write_bits(0x15, 5)
+    w.write_bool(false)
+    let expected_word: u32 = 0xABCDEF12
+    w.write_bits(expected_word, 32)
+    w.write_varuint(0)
+    w.write_varuint(127)
+    w.write_varuint(128)
+    w.write_varuint(16383)
+    w.write_varuint(16384)
+    w.write_varuint(u32.MAX)
+    w.write_zigzag_i32(-42)
+    w.write_zigzag_i32(i32.MIN)
+    w.write_zigzag_i32(i32.MAX)
+    let encoded = w.finish()
+
+    let mut r = BitReader.new(encoded.as_slice())
+    assert(r.read_bool()?)?
+    assert_eq(r.read_bits(5)?, 0x15 as u32)?
+    assert(!r.read_bool()?)?
+    assert_eq(r.read_bits(32)?, expected_word)?
+    assert_eq(r.read_varuint()?, 0 as u32)?
+    assert_eq(r.read_varuint()?, 127 as u32)?
+    assert_eq(r.read_varuint()?, 128 as u32)?
+    assert_eq(r.read_varuint()?, 16383 as u32)?
+    assert_eq(r.read_varuint()?, 16384 as u32)?
+    assert_eq(r.read_varuint()?, u32.MAX)?
+    assert_eq(r.read_zigzag_i32()?, -42)?
+    assert_eq(r.read_zigzag_i32()?, i32.MIN)?
+    assert_eq(r.read_zigzag_i32()?, i32.MAX)?
+    assert(r.verify_eof().is_ok())?
+
+    // Truncated stream fails safely without consuming partial bits.
+    let trunc = encoded[0..3]
+    let mut tr = BitReader.new(trunc)
+    assert(tr.read_bits(32).is_err())?
+    let _ = tr.read_bits(24)?
+    assert(tr.read_bits(1).is_err())?
+
+    // Nonzero alignment padding fails verify_eof
+    let mut dirty = BitWriter.new()
+    dirty.write_bits(0b101, 3)
+    let mut db = dirty.finish()
+    db[0] = db[0] | 0b10000000
+    let mut dr = BitReader.new(db.as_slice())
+    assert_eq(dr.read_bits(3)?, 0b101 as u32)?
+    assert_eq(dr.verify_eof().unwrap_err(), PacketError.MalformedPayload)?
+}
+
+test "fuzz decoder, input parser, and delta applier with 2000 random byte slices" {
+    let mut rng: u64 = 0xDEADBEEFCAFEBABE
+    let baseline = make_world(10, 8)
+    let mut i: usize = 0
+    while i < 2000 {
+        let len = (test_rng(&mut rng) % 1300) as usize
+        let mut buf = List<u8>.with_capacity(len)
+        let mut j: usize = 0
+        while j < len {
+            buf.push((test_rng(&mut rng) & 0xFF) as u8)
+            j += 1
+        }
+        // Stamp valid magic/version occasionally so deeper parser branches execute.
+        if (i % 4 == 0) && buf.len() >= HEADER_BYTES {
+            buf[0] = (PROTOCOL_MAGIC & 0xFF) as u8
+            buf[1] = ((PROTOCOL_MAGIC >> 8) & 0xFF) as u8
+            buf[2] = ((PROTOCOL_MAGIC >> 16) & 0xFF) as u8
+            buf[3] = ((PROTOCOL_MAGIC >> 24) & 0xFF) as u8
+            buf[4] = 1
+            buf[5] = 0
+            let plen = (buf.len() - HEADER_BYTES).min(MAX_PAYLOAD_BYTES) as u16
+            let ch_tag: u16 = if i % 8 == 0 { 1 } else { 0 }
+            let packed = (ch_tag << 12) | plen
+            buf[14] = (packed & 0xFF) as u8
+            buf[15] = ((packed >> 8) & 0xFF) as u8
+        }
+        let _ = decode_packet(buf.as_slice())
+        let _ = decode_input(buf.as_slice())
+        let _ = apply_delta(Option.None, buf.as_slice())
+        let _ = apply_delta(Option.Some(&baseline), buf.as_slice())
+        i += 1
+    }
+}
+
+test "sequence wrap-around comparison and 32-bit ack bitfield tracking" {
+    assert(seq_greater_than(1, 0))?
+    assert(!seq_greater_than(0, 1))?
+    assert(!seq_greater_than(42, 42))?
+    assert(seq_greater_than(0, 65535))?
+    assert(!seq_greater_than(65535, 0))?
+    assert(seq_greater_than(10, 65520))?
+    assert(seq_greater_than(32768, 0))?
+    assert(!seq_greater_than(0, 32768))?
+    assert(seq_greater_than(0, 32769))?
+
+    let mut tracker = SequenceTracker.new()
+    assert(!tracker.has_received_any())?
+    assert(tracker.on_receive(65534))?
+    assert_eq(tracker.ack(), 65534 as u16)?
+    assert_eq(tracker.ack_bits(), 0 as u32)?
+
+    // Skip 65535 and 0, receive 1.
+    assert(tracker.on_receive(1))?
+    assert_eq(tracker.ack(), 1 as u16)?
+    assert(is_acked_by(1, tracker.ack(), tracker.ack_bits()))?
+    assert(!is_acked_by(0, tracker.ack(), tracker.ack_bits()))?
+    assert(!is_acked_by(65535, tracker.ack(), tracker.ack_bits()))?
+    assert(is_acked_by(65534, tracker.ack(), tracker.ack_bits()))?
+
+    // Late arrival fills in bit 1 (65535).
+    assert(tracker.on_receive(65535))?
+    assert(!tracker.on_receive(65535))?
+    assert(is_acked_by(65535, tracker.ack(), tracker.ack_bits()))?
+
+    // Jump exactly 32 forward: previous ack=1 shifts into bit 31.
+    assert(tracker.on_receive(33))?
+    assert_eq(tracker.ack(), 33 as u16)?
+    assert(is_acked_by(1, tracker.ack(), tracker.ack_bits()))?
+    assert(!is_acked_by(0, tracker.ack(), tracker.ack_bits()))?
+
+    // record_ack merges older window without losing newer acks.
+    tracker.record_ack(100, 0b0010)
+    assert(tracker.is_acked(100))?
+    assert(!tracker.is_acked(99))?
+    assert(tracker.is_acked(98))?
+    tracker.record_ack(99, 0b0001)
+    assert(tracker.is_acked(99))?
+    assert(tracker.is_acked(100))?
+    assert(tracker.is_acked(98))?
+
+    // Jump > 32 clears stale bits.
+    assert(tracker.on_receive(100))?
+    assert_eq(tracker.ack_bits(), 0 as u32)?
+}
+
+test "unreliable channel drops stale packets and counts sequence gaps" {
+    let mut sender = UnreliableChannel.new()
+    let mut receiver = UnreliableChannel.new()
+    let p0 = sender.encode(make_msg(0).as_slice())?
+    let p1 = sender.encode(make_msg(1).as_slice())?
+    let p2 = sender.encode(make_msg(2).as_slice())?
+    let p3 = sender.encode(make_msg(3).as_slice())?
+
+    assert_eq(receiver.receive(p0.as_slice())?.unwrap().0, 0 as u16)?
+    assert_eq(receiver.receive(p2.as_slice())?.unwrap().0, 2 as u16)?
+    assert_eq(receiver.gap_count(), 1 as u64)?
+    assert(receiver.receive(p1.as_slice())?.is_none())?
+    assert_eq(receiver.dropped_stale_count(), 1 as u64)?
+    assert_eq(receiver.receive(p3.as_slice())?.unwrap().0, 3 as u16)?
+}
+
+test "reliable channel delivers 120 messages strictly in order at 150ms latency, 5% loss, 10% reorder" {
+    // 150 ms one-way latency => ~300 ms RTT; RTO of 450 ms avoids spurious timeouts
+    // while still retransmitting every dropped/delayed packet cleanly.
+    let mut sender = ReliableChannel.new(450, 64)
+    let mut receiver = ReliableChannel.new(450, 64)
+    let mut link = BidirectionalLink.new(NetSimConfig {
+        latency_ms: 150,
+        jitter_ms: 15,
+        loss_percent: 5,
+        reorder_percent: 10,
+        seed: 0x123456789ABCDEF0,
+    })
+
+    let total: u32 = 120
+    let mut queued: u32 = 0
+    let mut received_ids = List<u32>.new()
+    let mut now_ms: u64 = 0
+
+    while now_ms < 25000 && (received_ids.len() < total as usize || sender.pending_send_count() > 0) {
+        while queued < total && !sender.is_window_full() {
+            let _ = sender.send(make_msg(queued))?
+            queued += 1
+        }
+        for pkt in sender.collect_transmissions(now_ms).into_iter() {
+            link.send_a_to_b(now_ms, pkt.as_slice())
+        }
+        for pkt in receiver.collect_transmissions(now_ms).into_iter() {
+            link.send_b_to_a(now_ms, pkt.as_slice())
+        }
+        for pkt in link.poll_b(now_ms).into_iter() {
+            let msgs = receiver.receive_packet(now_ms, pkt.as_slice())?
+            for m in msgs.into_iter() {
+                received_ids.push(read_msg_id(m.as_slice()))
+            }
+        }
+        for pkt in link.poll_a(now_ms).into_iter() {
+            let _ = sender.receive_packet(now_ms, pkt.as_slice())?
+        }
+        now_ms += 10
+    }
+
+    assert_eq(received_ids.len(), total as usize)?
+    let mut idx: usize = 0
+    while idx < received_ids.len() {
+        assert_eq(received_ids[idx], idx as u32)?
+        idx += 1
+    }
+    assert_eq(sender.pending_send_count(), 0 as usize)?
+    assert_eq(receiver.buffered_recv_count(), 0 as usize)?
+    assert(link.a_to_b.dropped_count() > 0)?
+    assert(sender.retransmit_count() > 0)?
+    assert(sender.take_rtt_samples().len() > 0)?
+}
+
+test "reliable channel survives harsh mobile impairments and sequence wrap-around" {
+    let mut sender = ReliableChannel.starting_at(65520, 200, 48)
+    let mut receiver = ReliableChannel.starting_at(65520, 200, 48)
+    let mut link = BidirectionalLink.new(NetSimConfig.harsh_mobile(0xFEDCBA9876543210))
+
+    let total: u32 = 60
+    let mut queued: u32 = 0
+    let mut received_ids = List<u32>.new()
+    let mut now_ms: u64 = 0
+
+    while now_ms < 40000 && (received_ids.len() < total as usize || sender.pending_send_count() > 0) {
+        while queued < total && !sender.is_window_full() {
+            let _ = sender.send(make_msg(queued))?
+            queued += 1
+        }
+        for pkt in sender.collect_transmissions(now_ms).into_iter() {
+            link.send_a_to_b(now_ms, pkt.as_slice())
+        }
+        for pkt in receiver.collect_transmissions(now_ms).into_iter() {
+            link.send_b_to_a(now_ms, pkt.as_slice())
+        }
+        for pkt in link.poll_b(now_ms).into_iter() {
+            let msgs = receiver.receive_packet(now_ms, pkt.as_slice())?
+            for m in msgs.into_iter() {
+                received_ids.push(read_msg_id(m.as_slice()))
+            }
+        }
+        for pkt in link.poll_a(now_ms).into_iter() {
+            let _ = sender.receive_packet(now_ms, pkt.as_slice())?
+        }
+        now_ms += 10
+    }
+
+    assert_eq(received_ids.len(), total as usize)?
+    let mut i: usize = 0
+    while i < received_ids.len() {
+        assert_eq(received_ids[i], i as u32)?
+        i += 1
+    }
+    assert_eq(sender.pending_send_count(), 0 as usize)?
+    assert(link.a_to_b.dropped_count() > 0)?
+    assert(link.a_to_b.reordered_count() > 0)?
+}
+
+test "reliable channel ignores malformed packets and respects Karn algorithm on retransmits" {
+    let mut sender = ReliableChannel.new(100, 8)
+    let mut receiver = ReliableChannel.new(100, 8)
+    let _ = sender.send(make_msg(1))?
+    let first_tx = sender.collect_transmissions(0)
+    assert_eq(first_tx.len(), 1 as usize)?
+
+    // First send lost; retransmit at t=100.
+    let retry_tx = sender.collect_transmissions(100)
+    assert_eq(retry_tx.len(), 1 as usize)?
+    assert_eq(sender.retransmit_count(), 1 as u64)?
+
+    // Malformed / wrong-channel packet rejected without corrupting state.
+    let junk = List<u8>.from([1, 2, 3])
+    assert(receiver.receive_packet(120, junk.as_slice()).is_err())?
+    let wrong_hdr = PacketHeader {
+        protocol_version: PROTOCOL_VERSION,
+        channel: ChannelKind.Unreliable,
+        sequence: 0,
+        ack: 0,
+        ack_bits: 0,
+        payload_len: 1,
+    }
+    let wrong_pkt = encode_packet(wrong_hdr, List<u8>.from([0]).as_slice())?
+    assert_eq(receiver.receive_packet(120, wrong_pkt.as_slice()).unwrap_err(), PacketError.InvalidChannel)?
+
+    // Deliver retry and send ACK back.
+    let msgs = receiver.receive_packet(150, retry_tx[0].as_slice())?
+    assert_eq(msgs.len(), 1 as usize)?
+    let acks = receiver.collect_transmissions(150)
+    assert_eq(acks.len(), 1 as usize)?
+    let _ = sender.receive_packet(200, acks[0].as_slice())?
+    assert_eq(sender.pending_send_count(), 0 as usize)?
+    // Because message 1 required retransmission, Karn's rule emits zero RTT samples.
+    assert_eq(sender.take_rtt_samples().len(), 0 as usize)?
+}
+
+test "connection cookie handshake, anti-spoofing, keepalive RTT, timeout, and disconnect" {
+    let cfg = ConnectionConfig.default(0xCAFEBABE12345678)
+    let mut client = Connection.new(ConnectionRole.Client, cfg)
+    let mut server = Connection.new(ConnectionRole.Server, cfg)
+    let mut link = BidirectionalLink.new(NetSimConfig.typical_wan(0x5555AAAA))
+    let endpoint_id: u64 = 0x0A000001
+
+    let req = client.initiate_connect(0, 0x1122334455667788)?
+    assert_eq(client.state(), ConnectionState.Connecting)?
+    link.send_a_to_b(0, req.as_slice())
+
+    // Forged challenge response with wrong cookie must be rejected by server.
+    let fake_cookie = compute_handshake_cookie(0xBAD0, endpoint_id, 123, 456)
+    let mut bad_payload = List<u8>.new()
+    bad_payload.push(3)
+    for _ in 0..3 {
+        push_u32_le(&mut bad_payload, (fake_cookie & 0xFFFFFFFF) as u32)
+        push_u32_le(&mut bad_payload, ((fake_cookie >> 32) & 0xFFFFFFFF) as u32)
+    }
+    let bad_hdr = PacketHeader {
+        protocol_version: PROTOCOL_VERSION,
+        channel: ChannelKind.Unreliable,
+        sequence: 0,
+        ack: 0,
+        ack_bits: 0,
+        payload_len: bad_payload.len() as u16,
+    }
+    let bad_pkt = encode_packet(bad_hdr, bad_payload.as_slice())?
+    assert(server.receive_control(5, endpoint_id, bad_pkt.as_slice()).is_err())?
+    assert(!server.is_connected())?
+
+    // Run simulation until handshake completes and at least one keepalive RTT sample arrives.
+    let mut now_ms: u64 = 0
+    let mut got_pong = false
+    while now_ms < 5000 && (!client.is_connected() || !server.is_connected() || !got_pong) {
+        for p in client.poll(now_ms).into_iter() {
+            link.send_a_to_b(now_ms, p.as_slice())
+        }
+        for p in server.poll(now_ms).into_iter() {
+            link.send_b_to_a(now_ms, p.as_slice())
+        }
+        for p in link.poll_b(now_ms).into_iter() {
+            let (_, replies) = server.receive_control(now_ms, endpoint_id, p.as_slice())?
+            for r in replies.into_iter() {
+                link.send_b_to_a(now_ms, r.as_slice())
+            }
+        }
+        for p in link.poll_a(now_ms).into_iter() {
+            let (ev, replies) = client.receive_control(now_ms, endpoint_id, p.as_slice())?
+            if let Option.Some(ControlEvent.KeepalivePong(_)) = ev {
+                got_pong = true
+            }
+            for r in replies.into_iter() {
+                link.send_a_to_b(now_ms, r.as_slice())
+            }
+        }
+        now_ms += 10
+    }
+
+    assert(client.is_connected())?
+    assert(server.is_connected())?
+    assert_eq(client.session_id(), server.session_id())?
+    assert(got_pong)?
+    assert(client.rtt().sample_count() > 0)?
+    assert(client.rtt().srtt_ms() >= 200)?
+
+    // Graceful disconnect.
+    let bye = client.disconnect(now_ms, DisconnectReason.LocalClose)
+    assert_eq(client.state(), ConnectionState.Closed)?
+    let (ev, _) = server.receive_control(now_ms + 150, endpoint_id, bye.as_slice())?
+    assert_eq(ev, Option.Some(ControlEvent.Disconnected(DisconnectReason.LocalClose)))?
+    assert_eq(server.state(), ConnectionState.Closed)?
+
+    // Idle timeout test.
+    let mut lonely = Connection.new(ConnectionRole.Client, cfg)
+    let _ = lonely.initiate_connect(0, 77)?
+    let _ = lonely.poll(cfg.connect_timeout_ms as u64 + 1)
+    assert_eq(lonely.state(), ConnectionState.TimedOut)?
+}
+
+test "RTT estimator and congestion controller adjust smoothly to loss and recovery" {
+    let mut rtt = RttEstimator.new(200, 50, 2000)
+    rtt.on_sample(100)
+    assert_eq(rtt.srtt_ms(), 100 as u64)?
+    assert(rtt.rto_ms() >= 100)?
+    rtt.on_sample(120)
+    rtt.on_sample(95)
+    assert_eq(rtt.min_rtt_ms(), 95 as u64)?
+    assert_eq(rtt.max_rtt_ms(), 120 as u64)?
+    let prev_rto = rtt.rto_ms()
+    rtt.on_timeout_backoff()
+    assert(rtt.rto_ms() >= prev_rto)?
+    for _ in 0..10 {
+        rtt.on_timeout_backoff()
+    }
+    assert_eq(rtt.rto_ms(), 2000 as u32)?
+
+    let mut cc = CongestionController.new(16384, 262144)
+    assert(cc.can_send(0, 1200))?
+    cc.on_packet_sent(0, 1200)
+    let initial_rate = cc.send_rate_bps()
+
+    // Heavy loss triggers throttling.
+    for _ in 0..6 {
+        cc.on_packet_acked()
+    }
+    for _ in 0..4 {
+        cc.on_packet_lost()
+    }
+    cc.update_epoch(120)
+    assert(cc.is_congested())?
+    assert(cc.send_rate_bps() < initial_rate)?
+
+    // Three clean epochs exit congestion and ramp rate back up.
+    let throttled = cc.send_rate_bps()
+    for _ in 0..3 {
+        for _ in 0..10 {
+            cc.on_packet_acked()
+        }
+        cc.update_epoch(80)
+    }
+    assert(!cc.is_congested())?
+    assert(cc.send_rate_bps() > throttled)?
+}
+
+test "bit-packed delta compression round-trips spawn/update/remove and shrinks payload drastically" {
+    let base = make_world(100, 50)
+    let full_bytes = encode_snapshot(&base)
+    let decoded_full = apply_delta(Option.None, full_bytes.as_slice())?
+    assert_eq(decoded_full, base)?
+
+    // Move one entity slightly, modify flags on another, remove id=5, spawn id=999.
+    let mut next_entities = List<NetEntityState>.new()
+    for e in base.entities.iter() {
+        if e.entity_id == 5 {
+            continue
+        } else if e.entity_id == 10 {
+            next_entities.push(NetEntityState {
+                entity_id: e.entity_id,
+                x: e.x + 4,
+                y: e.y - 2,
+                vx: 4,
+                vy: -2,
+                flags: e.flags,
+            })
+        } else if e.entity_id == 20 {
+            next_entities.push(NetEntityState {
+                entity_id: e.entity_id,
+                x: e.x,
+                y: e.y,
+                vx: e.vx,
+                vy: e.vy,
+                flags: 7,
+            })
+        } else {
+            next_entities.push(e)
+        }
+    }
+    next_entities.push(NetEntityState {
+        entity_id: 999,
+        x: -12345,
+        y: 67890,
+        vx: -10,
+        vy: 20,
+        flags: 0x1234,
+    })
+    let next = WorldSnapshot { tick: 101, entities: next_entities }
+
+    let delta_bytes = encode_delta(Option.Some(&base), &next)
+    assert(delta_bytes.len() * 8 < full_bytes.len())?
+    let applied = apply_delta(Option.Some(&base), delta_bytes.as_slice())?
+    assert_eq(applied, next)?
+
+    // Single small move out of 50 entities compresses >25x smaller than full snapshot.
+    let mut one_move = base.clone()
+    one_move.tick = 101
+    one_move.entities[0].x += 4
+    one_move.entities[0].y -= 2
+    let tiny_delta = encode_delta(Option.Some(&base), &one_move)
+    assert(tiny_delta.len() * 25 < full_bytes.len())?
+    assert_eq(apply_delta(Option.Some(&base), tiny_delta.as_slice())?, one_move)?
+
+    // Reject mismatched baseline tick, missing baseline, and reserved bits.
+    let wrong_base = WorldSnapshot { tick: 99, entities: base.entities.clone() }
+    assert_eq(apply_delta(Option.Some(&wrong_base), delta_bytes.as_slice()).unwrap_err(), PacketError.MalformedPayload)?
+    assert_eq(apply_delta(Option.None, delta_bytes.as_slice()).unwrap_err(), PacketError.MalformedPayload)?
+    let mut bad_reserved = delta_bytes
+    bad_reserved[0] = bad_reserved[0] | 0x04
+    assert_eq(apply_delta(Option.Some(&base), bad_reserved.as_slice()).unwrap_err(), PacketError.MalformedPayload)?
+
+    // Reject excess entity count before allocating.
+    let mut huge_w = BitWriter.new()
+    huge_w.write_bits(1, 2)
+    huge_w.write_bits(0, 6)
+    huge_w.write_varuint(1)
+    huge_w.write_varuint((MAX_SNAPSHOT_ENTITIES + 1) as u32)
+    let huge_buf = huge_w.finish()
+    assert_eq(apply_delta(Option.None, huge_buf.as_slice()).unwrap_err(), PacketError.TooLarge)?
+}
+
+test "interest filtering and prioritization handle extreme coordinates without overflow" {
+    let snap = WorldSnapshot {
+        tick: 5,
+        entities: List.from([
+            NetEntityState { entity_id: 1, x: 0, y: 0, vx: 0, vy: 0, flags: 0 },
+            NetEntityState { entity_id: 2, x: 30, y: 40, vx: 0, vy: 0, flags: 0 },
+            NetEntityState { entity_id: 3, x: 2000000000, y: -2000000000, vx: 0, vy: 0, flags: 0 },
+            NetEntityState { entity_id: 4, x: 51, y: 0, vx: 0, vy: 0, flags: 0 },
+        ]),
+    }
+
+    let in_range = filter_by_interest(&snap, 0, 0, 50)
+    assert_eq(in_range.entities.len(), 2 as usize)?
+    assert_eq(in_range.entities[0].entity_id, 1 as u32)?
+    assert_eq(in_range.entities[1].entity_id, 2 as u32)?
+    assert_eq(filter_by_interest(&snap, 0, 0, -1).entities.len(), 0 as usize)?
+
+    let top2 = prioritize_by_interest(&snap, 0, 0, 2)
+    assert_eq(top2.entities.len(), 2 as usize)?
+    assert_eq(top2.entities[0].entity_id, 1 as u32)?
+    assert_eq(top2.entities[1].entity_id, 2 as u32)?
+}
+
+test "snapshot interpolation buffer and anti-cheat-clamped lag compensation history" {
+    let mut interp = SnapshotInterpolator.new(4)
+    let s0 = WorldSnapshot {
+        tick: 1,
+        entities: List.from([NetEntityState { entity_id: 7, x: 0, y: 100, vx: 10, vy: 0, flags: 0 }]),
+    }
+    let s1 = WorldSnapshot {
+        tick: 2,
+        entities: List.from([NetEntityState { entity_id: 7, x: 100, y: 200, vx: 10, vy: 0, flags: 1 }]),
+    }
+    interp.push(1000, s0.clone())
+    interp.push(900, s1.clone())
+    assert_eq(interp.len(), 1 as usize)?
+    interp.push(1100, s1.clone())
+    assert_eq(interp.len(), 2 as usize)?
+
+    let mid = interp.sample(1050).unwrap()
+    assert_eq(mid.entities[0].x, 50)?
+    assert_eq(mid.entities[0].y, 150)?
+    assert_eq(interp.sample(500).unwrap().entities[0].x, 0)?
+    assert_eq(interp.sample(2000).unwrap().entities[0].x, 100)?
+
+    let mut hist = WorldHistory.new(10)
+    hist.record(1000, s0)
+    hist.record(1100, s1)
+    let rewound = hist.rewind_to_time(1025, 200, 1150).unwrap()
+    assert_eq(rewound.entities[0].x, 25)?
+    assert(hit_test_circle(&rewound, 7, 28, 125, 5))?
+    assert(!hit_test_circle(&rewound, 7, 100, 200, 5))?
+
+    // Attempting to rewind 1000ms when max_rewind_ms=50 clamps to now_ms - 50 = 1100.
+    let clamped = hist.rewind_to_time(150, 50, 1150).unwrap()
+    assert_eq(clamped.entities[0].x, 100)?
+    assert_eq(hist.rewind_to_tick(1).unwrap().entities[0].x, 0)?
+}
+
+test "two-peer client prediction and server reconciliation converge with zero desync at 150ms latency and 5% loss" {
+    let speed: i32 = 4
+    let start = NetEntityState { entity_id: 1, x: 0, y: 0, vx: 0, vy: 0, flags: 0 }
+    let mut server_state = start
+    let mut server_tick: u32 = 0
+    let mut last_client_input_tick: u32 = 0
+
+    let mut predictor = ClientPredictor.new(start, speed, 256)
+    let mut interp = SnapshotInterpolator.new(16)
+    let mut server_baseline = WorldSnapshot { tick: 0, entities: List.from([start]) }
+    let mut client_baseline = server_baseline.clone()
+
+    let mut link = BidirectionalLink.new(NetSimConfig {
+        latency_ms: 150,
+        jitter_ms: 10,
+        loss_percent: 5,
+        reorder_percent: 10,
+        seed: 0x0123456789ABCDEF,
+    })
+
+    let mut input_channel = UnreliableChannel.new()
+    let mut snap_channel = UnreliableChannel.new()
+    let mut server_rx = UnreliableChannel.new()
+    let mut client_rx = UnreliableChannel.new()
+
+    // Track commands sent so we can re-send recent window (standard redundant input packing)
+    // and ensure server receives authoritative inputs even across packet drops.
+    let mut input_history = List<InputCommand>.new()
+    let active_ticks: u32 = 40
+    let total_ticks: u32 = 100
+    let mut now_ms: u64 = 0
+
+    let mut tick: u32 = 1
+    while tick <= total_ticks {
+        let cmd = if tick <= active_ticks {
+            InputCommand {
+                tick,
+                move_x: if tick % 3 == 0 { -1 } else { 1 },
+                move_y: if tick % 2 == 0 { 1 } else { 0 },
+            }
+        } else {
+            InputCommand { tick, move_x: 0, move_y: 0 }
+        }
+        let _ = predictor.apply_input(cmd)
+        input_history.push(cmd)
+
+        // Send last unacked input command (with redundant copy of up to 4 recent commands).
+        let start_idx = if input_history.len() > 4 { input_history.len() - 4 } else { 0 as usize }
+        let mut batch = List<u8>.new()
+        let count = (input_history.len() - start_idx) as u8
+        batch.push(count)
+        let mut k = start_idx
+        while k < input_history.len() {
+            for b in encode_input(input_history[k]).into_iter() {
+                batch.push(b)
+            }
+            k += 1
+        }
+        let in_pkt = input_channel.encode(batch.as_slice())?
+        link.send_a_to_b(now_ms, in_pkt.as_slice())
+
+        // Server receives inputs and advances authoritatively.
+        for pkt in link.poll_b(now_ms).into_iter() {
+            if let Result.Ok(Option.Some((_, payload))) = server_rx.receive(pkt.as_slice()) {
+                if payload.len() >= 1 {
+                    let n = payload[0] as usize
+                    let mut off: usize = 1
+                    let mut j: usize = 0
+                    while j < n && off + 6 <= payload.len() {
+                        if let Result.Ok(c) = decode_input(payload[off..off + 6]) {
+                            if c.tick > last_client_input_tick {
+                                server_state = step_entity_state(server_state, c, speed)
+                                server_tick = c.tick
+                                last_client_input_tick = c.tick
+                            }
+                        }
+                        off += 6
+                        j += 1
+                    }
+                }
+            }
+        }
+
+        // Server sends full keyframe periodically or compact delta from baseline.
+        let curr_world = WorldSnapshot { tick: server_tick, entities: List.from([server_state]) }
+        let snap_bytes = if (tick % 8 == 0) || server_tick == server_baseline.tick {
+            encode_snapshot(&curr_world)
+        } else {
+            encode_delta(Option.Some(&server_baseline), &curr_world)
+        }
+        if tick % 8 == 0 {
+            server_baseline = curr_world
+        }
+        let snap_pkt = snap_channel.encode(snap_bytes.as_slice())?
+        link.send_b_to_a(now_ms, snap_pkt.as_slice())
+
+        // Client receives authoritative snapshots and reconciles.
+        for pkt in link.poll_a(now_ms).into_iter() {
+            if let Result.Ok(Option.Some((_, payload))) = client_rx.receive(pkt.as_slice()) {
+                let decoded: Result<WorldSnapshot, PacketError> = match apply_delta(Option.None, payload.as_slice()) {
+                    Result.Ok(ws) => Result.Ok(ws),
+                    Result.Err(_) => apply_delta(Option.Some(&client_baseline), payload.as_slice()),
+                }
+                if let Result.Ok(ws) = decoded {
+                    client_baseline = ws.clone()
+                    interp.push(now_ms, ws.clone())
+                    let _ = predictor.reconcile(ws.tick, ws.entities[0])
+                }
+            }
+        }
+
+        now_ms += 20
+        tick += 1
+    }
+
+    // Drain in-flight packets and send final authoritative keyframes until reconciled.
+    let drain_end = now_ms + 800
+    while now_ms < drain_end && predictor.last_reconciled_tick() < server_tick {
+        for pkt in link.poll_b(now_ms).into_iter() {
+            if let Result.Ok(Option.Some((_, payload))) = server_rx.receive(pkt.as_slice()) {
+                if payload.len() >= 1 {
+                    let n = payload[0] as usize
+                    let mut off: usize = 1
+                    let mut j: usize = 0
+                    while j < n && off + 6 <= payload.len() {
+                        if let Result.Ok(c) = decode_input(payload[off..off + 6]) {
+                            if c.tick > last_client_input_tick {
+                                server_state = step_entity_state(server_state, c, speed)
+                                server_tick = c.tick
+                                last_client_input_tick = c.tick
+                            }
+                        }
+                        off += 6
+                        j += 1
+                    }
+                }
+            }
+        }
+        let final_world = WorldSnapshot { tick: server_tick, entities: List.from([server_state]) }
+        let snap_bytes = encode_snapshot(&final_world)
+        let snap_pkt = snap_channel.encode(snap_bytes.as_slice())?
+        link.send_b_to_a(now_ms, snap_pkt.as_slice())
+
+        for pkt in link.poll_a(now_ms).into_iter() {
+            if let Result.Ok(Option.Some((_, payload))) = client_rx.receive(pkt.as_slice()) {
+                let decoded: Result<WorldSnapshot, PacketError> = match apply_delta(Option.None, payload.as_slice()) {
+                    Result.Ok(ws) => Result.Ok(ws),
+                    Result.Err(_) => apply_delta(Option.Some(&client_baseline), payload.as_slice()),
+                }
+                if let Result.Ok(ws) = decoded {
+                    client_baseline = ws.clone()
+                    interp.push(now_ms, ws.clone())
+                    let _ = predictor.reconcile(ws.tick, ws.entities[0])
+                }
+            }
+        }
+        now_ms += 20
+    }
+
+    assert(link.a_to_b.dropped_count() + link.b_to_a.dropped_count() > 0)?
+    assert_eq(predictor.state(), server_state)?
+    assert_eq(predictor.last_reconciled_tick(), server_tick)?
+    assert(interp.sample_delayed(now_ms, 100).is_some())?
+
+    // Inject a deliberate misprediction and verify deterministic server correction.
+    let mut wrong_predictor = ClientPredictor.new(
+        NetEntityState { entity_id: 1, x: 999, y: -500, vx: 0, vy: 0, flags: 0 },
+        speed,
+        32,
+    )
+    let _ = wrong_predictor.apply_input(InputCommand { tick: 101, move_x: 1, move_y: 0 })
+    let _ = wrong_predictor.apply_input(InputCommand { tick: 102, move_x: 0, move_y: -1 })
+    let reconciled = wrong_predictor.reconcile(100, server_state)
+    let expected = step_entity_state(
+        step_entity_state(server_state, InputCommand { tick: 101, move_x: 1, move_y: 0 }, speed),
+        InputCommand { tick: 102, move_x: 0, move_y: -1 },
+        speed,
+    )
+    assert_eq(reconciled, expected)?
+    assert_eq(wrong_predictor.correction_count(), 1 as u64)?
+    assert(wrong_predictor.last_correction_manhattan() > 0)?
+}
