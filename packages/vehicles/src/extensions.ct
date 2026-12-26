@@ -1,0 +1,558 @@
+//! Boat and fixed-wing aircraft extensions sharing `sprout_vehicles`
+//! coordinate conventions, validation errors, and deterministic fixed-step design.
+priv use drivetrain.{
+    AIR_DENSITY,
+    GRAVITY,
+    MAX_ANGULAR_RATE,
+    MAX_DT,
+    MAX_LINEAR_SPEED,
+    PI,
+    VehicleError,
+    basis_from_euler,
+    sanitize_unit_normal,
+    vec3_add,
+    vec3_finite,
+    vec3_len,
+    vec3_scale,
+    vec3_sub,
+    wrap_angle,
+}
+use sprout_math.Vec3f
+
+/// Sampled water surface state for buoyancy and hydrodynamic drag.
+struct WaterSample : Copy, Clone, Debug {
+    height: f32,
+    normal: Vec3f,
+    flow_velocity: Vec3f,
+    density: f32,
+}
+
+/// Abstract water surface interface (flat ocean, Gerstner waves, river flow).
+interface WaterSurface {
+    fn sample(&self, x: f32, z: f32): WaterSample
+}
+
+/// Calm flat water plane with constant fluid density (fresh ≈ 1000, sea ≈ 1025 kg/m³).
+struct FlatWater : Copy, Clone, Debug {
+    height: f32,
+    density: f32,
+    flow_velocity: Vec3f,
+}
+
+FlatWater {
+    fn sea_level(): FlatWater {
+        FlatWater { height: 0.0, density: 1025.0, flow_velocity: Vec3f.new(0.0, 0.0, 0.0) }
+    }
+}
+
+FlatWater : WaterSurface {
+    fn sample(&self, _x: f32, _z: f32): WaterSample {
+        WaterSample {
+            height: self.height,
+            normal: Vec3f.new(0.0, 1.0, 0.0),
+            flow_velocity: self.flow_velocity,
+            density: self.density,
+        }
+    }
+}
+
+/// Control inputs for a buoyancy boat (`throttle ∈ [-1, 1]`, `rudder ∈ [-1, 1]`).
+struct BoatInput : Copy, Clone, Debug {
+    throttle: f32,
+    rudder: f32,
+}
+
+BoatInput {
+    fn neutral(): BoatInput {
+        BoatInput { throttle: 0.0, rudder: 0.0 }
+    }
+
+    fn is_finite(&self): bool {
+        self.throttle.is_finite() && self.rudder.is_finite()
+    }
+}
+
+/// Hull buoyancy, thrust, and hydrodynamic drag parameters.
+struct BoatConfig : Copy, Clone, Debug {
+    mass: f32,
+    inertia_yaw: f32,
+    hull_volume: f32,
+    hull_height: f32,
+    max_thrust: f32,
+    rudder_torque: f32,
+    linear_drag: f32,
+    lateral_drag: f32,
+    angular_drag: f32,
+    buoyancy_damping: f32,
+}
+
+BoatConfig {
+    fn validate(&self): Result<(), VehicleError> {
+        if !self.mass.is_finite() || !self.inertia_yaw.is_finite() || self.mass <= 0.0 || self.inertia_yaw <= 0.0 {
+            return Result.Err(VehicleError.InvalidMass)
+        }
+        if !self.hull_volume.is_finite()
+            || !self.hull_height.is_finite()
+            || self.hull_volume <= 0.0
+            || self.hull_height <= 0.0 {
+            return Result.Err(VehicleError.InvalidDimension)
+        }
+        if !self.max_thrust.is_finite()
+            || !self.rudder_torque.is_finite()
+            || !self.linear_drag.is_finite()
+            || !self.lateral_drag.is_finite()
+            || !self.angular_drag.is_finite()
+            || !self.buoyancy_damping.is_finite()
+            || self.max_thrust < 0.0
+            || self.rudder_torque < 0.0
+            || self.linear_drag < 0.0
+            || self.lateral_drag < 0.0
+            || self.angular_drag < 0.0
+            || self.buoyancy_damping < 0.0 {
+            return Result.Err(VehicleError.InvalidDimension)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Displacement hull boat with Archimedes buoyancy, anisotropic keel drag,
+/// rudder yaw torque, and propeller thrust.
+struct BuoyancyBoat : Copy, Clone, Debug {
+    position: Vec3f,
+    velocity: Vec3f,
+    yaw: f32,
+    yaw_rate: f32,
+    submerged_fraction: f32,
+    config: BoatConfig,
+}
+
+BuoyancyBoat {
+    fn new(position: Vec3f, config: BoatConfig): Result<BuoyancyBoat, VehicleError> {
+        if !vec3_finite(position) {
+            return Result.Err(VehicleError.NonFiniteInput)
+        }
+        config.validate()?
+        Result.Ok(BuoyancyBoat {
+            position,
+            velocity: Vec3f.new(0.0, 0.0, 0.0),
+            yaw: 0.0,
+            yaw_rate: 0.0,
+            submerged_fraction: 0.0,
+            config,
+        })
+    }
+
+    fn default_preset(): BuoyancyBoat {
+        let cfg = BoatConfig {
+            mass: 1800.0,
+            inertia_yaw: 5400.0,
+            hull_volume: 4.5,
+            hull_height: 1.2,
+            max_thrust: 12000.0,
+            rudder_torque: 4800.0,
+            linear_drag: 260.0,
+            lateral_drag: 2200.0,
+            angular_drag: 4500.0,
+            buoyancy_damping: 6500.0,
+        }
+        BuoyancyBoat.new(Vec3f.new(0.0, 0.2, 0.0), cfg).unwrap()
+    }
+
+    fn speed_mps(&self): f32 {
+        vec3_len(self.velocity)
+    }
+
+    fn is_state_bounded(&self): bool {
+        vec3_finite(self.position)
+            && vec3_finite(self.velocity)
+            && self.yaw.is_finite()
+            && self.yaw_rate.is_finite()
+            && self.submerged_fraction.is_finite()
+            && self.submerged_fraction >= 0.0
+            && self.submerged_fraction <= 1.0
+            && self.speed_mps() <= MAX_LINEAR_SPEED
+            && self.yaw_rate.abs() <= MAX_ANGULAR_RATE
+    }
+
+    /// Advance the boat deterministically by `dt` seconds against `water`.
+    fn step<W: WaterSurface>(&mut self, water: &W, input: BoatInput, dt: f32): Result<(), VehicleError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Result.Err(VehicleError.InvalidStep)
+        }
+        if !input.is_finite() {
+            return Result.Err(VehicleError.NonFiniteInput)
+        }
+        let throttle = input.throttle.clamp(-1.0, 1.0)
+        let rudder = input.rudder.clamp(-1.0, 1.0)
+        let step_dt = dt.min(MAX_DT)
+
+        let basis = basis_from_euler(self.yaw, 0.0, 0.0)
+        let sample = water.sample(self.position.x, self.position.z)
+        let water_density = if sample.density.is_finite() && sample.density > 0.0 { sample.density } else { 1025.0 }
+        let water_flow = if vec3_finite(sample.flow_velocity) { sample.flow_velocity } else { Vec3f.new(0.0, 0.0, 0.0) }
+        let water_height = if sample.height.is_finite() { sample.height } else { 0.0 }
+        let _normal = sanitize_unit_normal(sample.normal)
+
+        let keel_y = self.position.y - 0.5 * self.config.hull_height
+        let submerged = ((water_height - keel_y) / self.config.hull_height).clamp(0.0, 1.0)
+        self.submerged_fraction = submerged
+
+        let mut net_force = Vec3f.new(0.0, -self.config.mass * GRAVITY, 0.0)
+        let mut yaw_torque: f32 = 0.0
+
+        if submerged > 0.0 {
+            // Archimedes upward buoyancy force.
+            let buoyancy = water_density * self.config.hull_volume * submerged * GRAVITY
+            net_force.y = net_force.y + buoyancy
+
+            let rel_v = vec3_sub(self.velocity, water_flow)
+            // Vertical heave damping.
+            net_force.y = net_force.y - rel_v.y * self.config.buoyancy_damping * submerged
+
+            // Anisotropic hydrodynamic drag (low forward resistance, strong keel resistance).
+            let v_fwd = rel_v.dot(&basis.forward)
+            let v_lat = rel_v.dot(&basis.right)
+            let f_drag_fwd = -v_fwd * (1.0 + 0.35 * v_fwd.abs()) * self.config.linear_drag * submerged
+            let f_drag_lat = -v_lat * (1.0 + 0.35 * v_lat.abs()) * self.config.lateral_drag * submerged
+            net_force = vec3_add(net_force, vec3_scale(basis.forward, f_drag_fwd))
+            net_force = vec3_add(net_force, vec3_scale(basis.right, f_drag_lat))
+
+            // Propeller thrust (active once prop clears air boundary).
+            let prop_eff = (submerged * 4.0).clamp(0.0, 1.0)
+            let thrust = throttle * self.config.max_thrust * prop_eff
+            net_force = vec3_add(net_force, vec3_scale(basis.forward, thrust))
+
+            // Rudder yaw torque scales with forward flow + propeller wash.
+            let rudder_flow = v_fwd.abs() + throttle.abs() * 1.5
+            let rudder_sign: f32 = if v_fwd < -0.5 { -1.0 } else { 1.0 }
+            yaw_torque = rudder * rudder_sign * self.config.rudder_torque * rudder_flow.min(6.0) * prop_eff
+        }
+
+        // Angular hydrodynamic damping.
+        yaw_torque = yaw_torque - self.yaw_rate * self.config.angular_drag * (0.1 + 0.9 * submerged)
+
+        self.velocity = vec3_add(self.velocity, vec3_scale(net_force, step_dt / self.config.mass))
+        let spd = vec3_len(self.velocity)
+        if spd > MAX_LINEAR_SPEED {
+            self.velocity = vec3_scale(self.velocity, MAX_LINEAR_SPEED / spd)
+        }
+        self.position = vec3_add(self.position, vec3_scale(self.velocity, step_dt))
+
+        self.yaw_rate = (self.yaw_rate + (yaw_torque / self.config.inertia_yaw) * step_dt).clamp(
+            -MAX_ANGULAR_RATE,
+            MAX_ANGULAR_RATE,
+        )
+        self.yaw = wrap_angle(self.yaw + self.yaw_rate * step_dt)
+        Result.Ok(())
+    }
+}
+
+/// Control surface inputs for a fixed-wing aircraft.
+struct AircraftInput : Copy, Clone, Debug {
+    throttle: f32,
+    pitch: f32,
+    roll: f32,
+    yaw: f32,
+}
+
+AircraftInput {
+    fn neutral(): AircraftInput {
+        AircraftInput { throttle: 0.0, pitch: 0.0, roll: 0.0, yaw: 0.0 }
+    }
+
+    fn is_finite(&self): bool {
+        self.throttle.is_finite() && self.pitch.is_finite() && self.roll.is_finite() && self.yaw.is_finite()
+    }
+}
+
+/// Wing aerodynamics, propulsion, and control authority parameters.
+struct AircraftConfig : Copy, Clone, Debug {
+    mass: f32,
+    wing_area: f32,
+    aspect_ratio: f32,
+    cl_zero: f32,
+    cl_slope: f32,
+    cl_max: f32,
+    stall_angle_rad: f32,
+    cd_zero: f32,
+    oswald_efficiency: f32,
+    max_thrust: f32,
+    pitch_authority: f32,
+    roll_authority: f32,
+    yaw_authority: f32,
+    inertia_pitch: f32,
+    inertia_roll: f32,
+    inertia_yaw: f32,
+    angular_damping: f32,
+}
+
+AircraftConfig {
+    fn validate(&self): Result<(), VehicleError> {
+        if !self.mass.is_finite()
+            || !self.inertia_pitch.is_finite()
+            || !self.inertia_roll.is_finite()
+            || !self.inertia_yaw.is_finite()
+            || self.mass <= 0.0
+            || self.inertia_pitch <= 0.0
+            || self.inertia_roll <= 0.0
+            || self.inertia_yaw <= 0.0 {
+            return Result.Err(VehicleError.InvalidMass)
+        }
+        if !self.wing_area.is_finite()
+            || !self.aspect_ratio.is_finite()
+            || !self.cl_zero.is_finite()
+            || !self.cl_slope.is_finite()
+            || !self.cl_max.is_finite()
+            || !self.stall_angle_rad.is_finite()
+            || !self.cd_zero.is_finite()
+            || !self.oswald_efficiency.is_finite()
+            || self.wing_area <= 0.0
+            || self.aspect_ratio <= 0.0
+            || self.cl_slope <= 0.0
+            || self.cl_max <= 0.0
+            || self.stall_angle_rad <= 0.0
+            || self.stall_angle_rad > 1.0
+            || self.cd_zero < 0.0
+            || self.oswald_efficiency <= 0.0
+            || self.oswald_efficiency > 1.0 {
+            return Result.Err(VehicleError.InvalidDimension)
+        }
+        if !self.max_thrust.is_finite()
+            || !self.pitch_authority.is_finite()
+            || !self.roll_authority.is_finite()
+            || !self.yaw_authority.is_finite()
+            || !self.angular_damping.is_finite()
+            || self.max_thrust < 0.0
+            || self.pitch_authority < 0.0
+            || self.roll_authority < 0.0
+            || self.yaw_authority < 0.0
+            || self.angular_damping < 0.0 {
+            return Result.Err(VehicleError.InvalidDimension)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Snapshot of the aerodynamic evaluation on the latest simulation step.
+struct AerodynamicSample : Copy, Clone, Debug {
+    angle_of_attack: f32,
+    lift_coeff: f32,
+    drag_coeff: f32,
+    lift_force: f32,
+    drag_force: f32,
+    stalled: bool,
+}
+
+AerodynamicSample {
+    fn zero(): AerodynamicSample {
+        AerodynamicSample {
+            angle_of_attack: 0.0,
+            lift_coeff: 0.0,
+            drag_coeff: 0.0,
+            lift_force: 0.0,
+            drag_force: 0.0,
+            stalled: false,
+        }
+    }
+}
+
+/// Fixed-wing aircraft simulation featuring linear + post-stall clamped lift,
+/// induced + parasitic drag, thrust, and airspeed-scaled control moments.
+struct FixedWingAircraft : Copy, Clone, Debug {
+    position: Vec3f,
+    velocity: Vec3f,
+    yaw: f32,
+    pitch: f32,
+    roll: f32,
+    yaw_rate: f32,
+    pitch_rate: f32,
+    roll_rate: f32,
+    last_aero: AerodynamicSample,
+    config: AircraftConfig,
+}
+
+FixedWingAircraft {
+    fn new(position: Vec3f, velocity: Vec3f, config: AircraftConfig): Result<FixedWingAircraft, VehicleError> {
+        if !vec3_finite(position) || !vec3_finite(velocity) {
+            return Result.Err(VehicleError.NonFiniteInput)
+        }
+        config.validate()?
+        Result.Ok(FixedWingAircraft {
+            position,
+            velocity,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            yaw_rate: 0.0,
+            pitch_rate: 0.0,
+            roll_rate: 0.0,
+            last_aero: AerodynamicSample.zero(),
+            config,
+        })
+    }
+
+    /// Light trainer aircraft preset (~1,100 kg, 16 m² wing area).
+    fn default_preset(): FixedWingAircraft {
+        let cfg = AircraftConfig {
+            mass: 1100.0,
+            wing_area: 16.0,
+            aspect_ratio: 7.4,
+            cl_zero: 0.28,
+            cl_slope: 4.8,
+            cl_max: 1.55,
+            stall_angle_rad: 0.28,
+            cd_zero: 0.028,
+            oswald_efficiency: 0.82,
+            max_thrust: 5200.0,
+            pitch_authority: 3400.0,
+            roll_authority: 4200.0,
+            yaw_authority: 2200.0,
+            inertia_pitch: 2400.0,
+            inertia_roll: 1600.0,
+            inertia_yaw: 3100.0,
+            angular_damping: 3.2,
+        }
+        FixedWingAircraft.new(Vec3f.new(0.0, 100.0, 0.0), Vec3f.new(0.0, 0.0, -35.0), cfg).unwrap()
+    }
+
+    fn airspeed(&self): f32 {
+        vec3_len(self.velocity)
+    }
+
+    fn is_state_bounded(&self): bool {
+        vec3_finite(self.position)
+            && vec3_finite(self.velocity)
+            && self.yaw.is_finite()
+            && self.pitch.is_finite()
+            && self.roll.is_finite()
+            && self.yaw_rate.is_finite()
+            && self.pitch_rate.is_finite()
+            && self.roll_rate.is_finite()
+            && self.airspeed() <= MAX_LINEAR_SPEED
+            && self.last_aero.lift_coeff.is_finite()
+            && self.last_aero.lift_coeff.abs() <= self.config.cl_max + 0.0001
+            && self.last_aero.drag_coeff.is_finite()
+            && self.last_aero.drag_coeff >= 0.0
+    }
+
+    /// Evaluate lift and drag coefficients and forces for an angle of attack (rad)
+    /// and airspeed (m/s). Post-stall lift smoothly decays and is strictly clamped
+    /// to `[-cl_max, cl_max]`.
+    fn evaluate_aero(&self, aoa: f32, airspeed: f32): AerodynamicSample {
+        if !aoa.is_finite() || !airspeed.is_finite() || airspeed <= 0.0 {
+            return AerodynamicSample.zero()
+        }
+        let stall = self.config.stall_angle_rad
+        let abs_aoa = aoa.abs()
+        let stalled = abs_aoa > stall
+        let raw_cl = if !stalled {
+            self.config.cl_zero + self.config.cl_slope * aoa
+        } else {
+            // Smooth post-stall dropoff blending down toward 35% of peak lift.
+            let sign: f32 = if aoa >= 0.0 { 1.0 } else { -1.0 }
+            let peak_cl = (self.config.cl_zero + self.config.cl_slope * sign * stall).clamp(
+                -self.config.cl_max,
+                self.config.cl_max,
+            )
+            let excess = ((abs_aoa - stall) / 0.6).clamp(0.0, 1.0)
+            let decay = 1.0 - 0.65 * excess
+            peak_cl * decay
+        }
+        let cl = raw_cl.clamp(-self.config.cl_max, self.config.cl_max)
+
+        let induced = (cl * cl) / (PI * self.config.aspect_ratio * self.config.oswald_efficiency)
+        let stall_drag = if stalled {
+            let ex = ((abs_aoa - stall) / 0.6).clamp(0.0, 1.0)
+            0.85 * ex * ex
+        } else {
+            0.0
+        }
+        let cd = (self.config.cd_zero + induced + stall_drag).max(0.0)
+        let q = 0.5 * AIR_DENSITY * airspeed * airspeed
+        AerodynamicSample {
+            angle_of_attack: aoa,
+            lift_coeff: cl,
+            drag_coeff: cd,
+            lift_force: q * self.config.wing_area * cl,
+            drag_force: q * self.config.wing_area * cd,
+            stalled,
+        }
+    }
+
+    /// Advance the aircraft deterministically by `dt` seconds.
+    fn step(&mut self, input: AircraftInput, dt: f32): Result<(), VehicleError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Result.Err(VehicleError.InvalidStep)
+        }
+        if !input.is_finite() {
+            return Result.Err(VehicleError.NonFiniteInput)
+        }
+        let throttle = input.throttle.clamp(0.0, 1.0)
+        let cmd_pitch = input.pitch.clamp(-1.0, 1.0)
+        let cmd_roll = input.roll.clamp(-1.0, 1.0)
+        let cmd_yaw = input.yaw.clamp(-1.0, 1.0)
+        let step_dt = dt.min(MAX_DT)
+
+        let basis = basis_from_euler(self.yaw, self.pitch, self.roll)
+        let speed = vec3_len(self.velocity)
+
+        let mut net_force = Vec3f.new(0.0, -self.config.mass * GRAVITY, 0.0)
+        net_force = vec3_add(net_force, vec3_scale(basis.forward, throttle * self.config.max_thrust))
+
+        if speed > 0.1 {
+            let v_dir = vec3_scale(self.velocity, 1.0 / speed)
+            let v_fwd = self.velocity.dot(&basis.forward)
+            let v_up = self.velocity.dot(&basis.up)
+            let aoa = (-v_up).atan2(v_fwd.abs().max(0.5))
+            let aero = self.evaluate_aero(aoa, speed)
+            self.last_aero = aero
+
+            // Lift acts perpendicular to airflow in the aircraft symmetry plane.
+            let lift_raw = vec3_sub(basis.up, vec3_scale(v_dir, basis.up.dot(&v_dir)))
+            let lift_dir = if vec3_len(lift_raw) > 0.0001 {
+                vec3_scale(lift_raw, 1.0 / vec3_len(lift_raw))
+            } else {
+                basis.up
+            }
+            net_force = vec3_add(net_force, vec3_scale(lift_dir, aero.lift_force))
+            net_force = vec3_sub(net_force, vec3_scale(v_dir, aero.drag_force))
+        } else {
+            self.last_aero = AerodynamicSample.zero()
+        }
+
+        // Dynamic-pressure-scaled aerodynamic control authority.
+        let ref_speed: f32 = 32.0
+        let authority = (speed / ref_speed).clamp(0.0, 2.0)
+        let auth_scale = authority * authority
+
+        let tau_pitch = cmd_pitch * self.config.pitch_authority * auth_scale
+        let tau_roll = cmd_roll * self.config.roll_authority * auth_scale
+        let tau_yaw = cmd_yaw * self.config.yaw_authority * auth_scale
+
+        let damp = (1.0 - self.config.angular_damping * step_dt).clamp(0.0, 1.0)
+        self.pitch_rate = ((self.pitch_rate + (tau_pitch / self.config.inertia_pitch) * step_dt) * damp).clamp(
+            -MAX_ANGULAR_RATE,
+            MAX_ANGULAR_RATE,
+        )
+        self.roll_rate = ((self.roll_rate + (tau_roll / self.config.inertia_roll) * step_dt) * damp).clamp(
+            -MAX_ANGULAR_RATE,
+            MAX_ANGULAR_RATE,
+        )
+        self.yaw_rate = ((self.yaw_rate + (tau_yaw / self.config.inertia_yaw) * step_dt) * damp).clamp(
+            -MAX_ANGULAR_RATE,
+            MAX_ANGULAR_RATE,
+        )
+
+        self.pitch = (self.pitch + self.pitch_rate * step_dt).clamp(-1.45, 1.45)
+        self.roll = wrap_angle(self.roll + self.roll_rate * step_dt)
+        self.yaw = wrap_angle(self.yaw + self.yaw_rate * step_dt)
+
+        self.velocity = vec3_add(self.velocity, vec3_scale(net_force, step_dt / self.config.mass))
+        let new_spd = vec3_len(self.velocity)
+        if new_spd > MAX_LINEAR_SPEED {
+            self.velocity = vec3_scale(self.velocity, MAX_LINEAR_SPEED / new_spd)
+        }
+        self.position = vec3_add(self.position, vec3_scale(self.velocity, step_dt))
+        Result.Ok(())
+    }
+}

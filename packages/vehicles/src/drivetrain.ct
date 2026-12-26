@@ -1,0 +1,457 @@
+//! Suspension, tire slip (Pacejka-inspired with friction-circle clamping),
+//! and drivetrain/auto-shift models for Sprout wheeled vehicles.
+priv use sprout_math.Vec3f
+
+const PI: f32 = 3.14159265
+const GRAVITY: f32 = 9.80665
+const AIR_DENSITY: f32 = 1.225
+const MAX_DT: f32 = 0.1
+const MIN_SUBSTEP_RATE: f32 = 120.0
+const MAX_WHEEL_COUNT: usize = 16
+const MAX_LINEAR_SPEED: f32 = 150.0
+const MAX_ANGULAR_RATE: f32 = 10.0
+const DRIVETRAIN_EFFICIENCY: f32 = 0.88
+
+/// Validation and simulation errors returned by `sprout_vehicles`.
+error enum VehicleError : Copy, Clone, Eq, Debug {
+    InvalidMass "mass or moment of inertia must be finite and positive",
+    InvalidSuspension "suspension parameters must be finite with positive lengths and stiffness",
+    InvalidTire "tire parameters must be finite with positive radius, slip, and friction bounds",
+    InvalidDrivetrain "drivetrain parameters must be finite with valid RPMs, torques, and non-empty gears",
+    InvalidWheelCount "vehicle must have between 2 and 16 valid wheels with at least one driven wheel",
+    InvalidDimension "vehicle dimensions, drag coefficients, or hull/wing geometry are invalid",
+    NonFiniteInput "control input contains NaN or infinite values",
+    InvalidStep "simulation timestep dt must be finite and positive",
+}
+
+/// Which wheels receive drivetrain torque.
+enum DriveType : Copy, Clone, Eq, Debug {
+    Fwd,
+    Rwd,
+    Awd,
+}
+
+/// Per-wheel spring/damper and axle anti-roll configuration.
+struct SuspensionConfig : Copy, Clone, Debug {
+    rest_length: f32,
+    max_travel: f32,
+    spring_stiffness: f32,
+    damper_compression: f32,
+    damper_rebound: f32,
+    anti_roll_stiffness: f32,
+}
+
+SuspensionConfig {
+    fn validate(&self): Result<(), VehicleError> {
+        if !all_finite_6(
+            self.rest_length,
+            self.max_travel,
+            self.spring_stiffness,
+            self.damper_compression,
+            self.damper_rebound,
+            self.anti_roll_stiffness,
+        ) {
+            return Result.Err(VehicleError.InvalidSuspension)
+        }
+        if self.rest_length <= 0.0 || self.max_travel <= 0.0 || self.spring_stiffness <= 0.0 {
+            return Result.Err(VehicleError.InvalidSuspension)
+        }
+        if self.damper_compression < 0.0 || self.damper_rebound < 0.0 || self.anti_roll_stiffness < 0.0 {
+            return Result.Err(VehicleError.InvalidSuspension)
+        }
+        Result.Ok(())
+    }
+
+    /// Evaluate upward normal force for the current compression (m) and
+    /// compression velocity (m/s, positive while compressing). Springs only
+    /// push; negative total forces are clamped to zero.
+    fn evaluate_force(&self, compression: f32, compression_vel: f32): f32 {
+        if !compression.is_finite() || !compression_vel.is_finite() || compression <= 0.0 {
+            return 0.0
+        }
+        let clamped_comp = compression.min(self.max_travel)
+        let damper = if compression_vel >= 0.0 { self.damper_compression } else { self.damper_rebound }
+        let spring_force = clamped_comp * self.spring_stiffness
+        let damper_force = compression_vel * damper
+        // Progressive bump stop when raw compression exceeds max travel.
+        let overflow = (compression - self.max_travel).max(0.0)
+        let bump_stop = overflow * self.spring_stiffness * 3.0
+        (spring_force + damper_force + bump_stop).max(0.0)
+    }
+}
+
+/// Tire geometry and Pacejka-inspired friction parameters.
+struct TireConfig : Copy, Clone, Debug {
+    radius: f32,
+    peak_slip: f32,
+    peak_friction: f32,
+    sliding_friction: f32,
+    cornering_stiffness: f32,
+    rolling_resistance: f32,
+}
+
+TireConfig {
+    fn validate(&self): Result<(), VehicleError> {
+        if !all_finite_6(
+            self.radius,
+            self.peak_slip,
+            self.peak_friction,
+            self.sliding_friction,
+            self.cornering_stiffness,
+            self.rolling_resistance,
+        ) {
+            return Result.Err(VehicleError.InvalidTire)
+        }
+        if self.radius <= 0.0 || self.peak_slip <= 0.0 || self.peak_friction <= 0.0 {
+            return Result.Err(VehicleError.InvalidTire)
+        }
+        if self.sliding_friction <= 0.0 || self.sliding_friction > self.peak_friction {
+            return Result.Err(VehicleError.InvalidTire)
+        }
+        if self.cornering_stiffness <= 0.0 || self.rolling_resistance < 0.0 {
+            return Result.Err(VehicleError.InvalidTire)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Resulting tire forces in the wheel contact tangent frame (newtons).
+struct TireForceOutput : Copy, Clone, Debug {
+    longitudinal: f32,
+    lateral: f32,
+    rolling_drag: f32,
+    combined_magnitude: f32,
+    saturated: bool,
+}
+
+/// Smooth Magic-Formula-like friction factor for normalized slip `u`.
+/// Guaranteed strictly bounded: `|result| <= peak_mu` for every finite `u`,
+/// peaking at `|u| ≈ 1` and asymptotically approaching `slide_mu`.
+fn pacejka_friction(u: f32, peak_mu: f32, slide_mu: f32): f32 {
+    if !u.is_finite() || peak_mu <= 0.0 {
+        return 0.0
+    }
+    let ratio = (slide_mu / peak_mu).clamp(0.05, 1.0)
+    let shape_c: f32 = if ratio >= 0.999 { 1.0 } else { 2.0 - (2.0 / PI) * ratio.asin() }
+    // Scale input so |u| = 1 hits the peak of sin(C * atan(B * u)).
+    let peak_atan = (PI * 0.5 / shape_c).tan().min(10.0)
+    let scaled = u * peak_atan
+    let curvature_e: f32 = -0.25
+    let inner = scaled - curvature_e * (scaled - scaled.atan())
+    let raw = peak_mu * (shape_c * inner.atan()).sin()
+    raw.clamp(-peak_mu, peak_mu)
+}
+
+/// Evaluate combined longitudinal and lateral tire forces using a smooth
+/// Pacejka-inspired curve with friction-circle clamping.
+///
+/// The returned planar grip force `(longitudinal, lateral)` strictly satisfies
+/// `combined_magnitude <= normal_force * config.peak_friction * grip_multiplier`.
+fn evaluate_tire_forces(
+    config: &TireConfig,
+    normal_force: f32,
+    slip_ratio: f32,
+    slip_angle: f32,
+    grip_multiplier: f32,
+): TireForceOutput {
+    if !normal_force.is_finite()
+        || !slip_ratio.is_finite()
+        || !slip_angle.is_finite()
+        || !grip_multiplier.is_finite()
+        || normal_force <= 0.0
+        || grip_multiplier <= 0.0 {
+        return TireForceOutput {
+            longitudinal: 0.0,
+            lateral: 0.0,
+            rolling_drag: 0.0,
+            combined_magnitude: 0.0,
+            saturated: false,
+        }
+    }
+
+    let grip = grip_multiplier.clamp(0.0, 3.0)
+    let peak_mu = config.peak_friction * grip
+    let slide_mu = config.sliding_friction * grip
+    let limit = normal_force * peak_mu
+
+    let sx = slip_ratio / config.peak_slip
+    // Derive lateral peak slip angle so small-angle slope aligns with cornering stiffness.
+    let peak_angle = (peak_mu / config.cornering_stiffness).clamp(0.05, 0.45)
+    let sy = slip_angle / peak_angle
+
+    let fx_raw = normal_force * pacejka_friction(sx, peak_mu, slide_mu)
+    let fy_raw = normal_force * pacejka_friction(sy, peak_mu, slide_mu)
+
+    let raw_mag = (fx_raw * fx_raw + fy_raw * fy_raw).sqrt()
+    let combined_slip = (sx * sx + sy * sy).sqrt()
+    let mut fx = fx_raw
+    let mut fy = fy_raw
+    let mut saturated = false
+
+    if raw_mag > limit && raw_mag > 0.000001 {
+        let scale = limit / raw_mag
+        fx = fx_raw * scale
+        fy = fy_raw * scale
+        saturated = true
+    } else if combined_slip > 1.0 && raw_mag > 0.000001 {
+        // Under high combined slip, cap total grip smoothly along the combined curve.
+        let env_mu = pacejka_friction(combined_slip, peak_mu, slide_mu).abs()
+        let env_limit = normal_force * env_mu
+        if raw_mag > env_limit {
+            let scale = env_limit / raw_mag
+            fx = fx_raw * scale
+            fy = fy_raw * scale
+            saturated = true
+        }
+    }
+
+    // Extra floating-point safety guard so magnitude never exceeds limit by 1 ULP.
+    let mut mag = (fx * fx + fy * fy).sqrt()
+    if mag > limit && mag > 0.0 {
+        let guard = limit / mag
+        fx = fx * guard
+        fy = fy * guard
+        mag = limit
+        saturated = true
+    }
+
+    let rolling_drag = normal_force * config.rolling_resistance
+    TireForceOutput {
+        longitudinal: fx,
+        lateral: fy,
+        rolling_drag,
+        combined_magnitude: mag,
+        saturated,
+    }
+}
+
+/// Engine, gearbox, and brake configuration.
+struct DrivetrainConfig : Clone, Debug {
+    idle_rpm: f32,
+    redline_rpm: f32,
+    max_torque_nm: f32,
+    gear_ratios: List<f32>,
+    reverse_ratio: f32,
+    final_drive: f32,
+    drive_type: DriveType,
+    shift_up_rpm: f32,
+    shift_down_rpm: f32,
+    max_brake_torque_nm: f32,
+    handbrake_torque_nm: f32,
+}
+
+DrivetrainConfig {
+    fn validate(&self): Result<(), VehicleError> {
+        if !all_finite_6(
+            self.idle_rpm,
+            self.redline_rpm,
+            self.max_torque_nm,
+            self.reverse_ratio,
+            self.final_drive,
+            self.shift_up_rpm,
+        ) {
+            return Result.Err(VehicleError.InvalidDrivetrain)
+        }
+        if !self.shift_down_rpm.is_finite()
+            || !self.max_brake_torque_nm.is_finite()
+            || !self.handbrake_torque_nm.is_finite() {
+            return Result.Err(VehicleError.InvalidDrivetrain)
+        }
+        if self.idle_rpm <= 0.0 || self.redline_rpm <= self.idle_rpm || self.max_torque_nm <= 0.0 {
+            return Result.Err(VehicleError.InvalidDrivetrain)
+        }
+        if self.reverse_ratio <= 0.0 || self.final_drive <= 0.0 {
+            return Result.Err(VehicleError.InvalidDrivetrain)
+        }
+        if self.shift_down_rpm < self.idle_rpm
+            || self.shift_up_rpm > self.redline_rpm
+            || self.shift_down_rpm >= self.shift_up_rpm {
+            return Result.Err(VehicleError.InvalidDrivetrain)
+        }
+        if self.max_brake_torque_nm <= 0.0 || self.handbrake_torque_nm < 0.0 {
+            return Result.Err(VehicleError.InvalidDrivetrain)
+        }
+        if self.gear_ratios.is_empty() {
+            return Result.Err(VehicleError.InvalidDrivetrain)
+        }
+        for r in self.gear_ratios.iter() {
+            if !r.is_finite() || r <= 0.0 {
+                return Result.Err(VehicleError.InvalidDrivetrain)
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Number of forward gears.
+    fn forward_gear_count(&self): i32 {
+        self.gear_ratios.len() as i32
+    }
+
+    /// Signed gear ratio: `-1` reverse, `0` neutral, `1..=N` forward.
+    fn gear_ratio(&self, gear: i32): f32 {
+        if gear == -1 {
+            return -self.reverse_ratio
+        }
+        if gear <= 0 {
+            return 0.0
+        }
+        let idx = (gear - 1) as usize
+        if idx >= self.gear_ratios.len() {
+            return self.gear_ratios[self.gear_ratios.len() - 1]
+        }
+        self.gear_ratios[idx]
+    }
+
+    /// Smooth torque curve peaking at ~58% of the RPM band and rolling off
+    /// cleanly toward idle and redline.
+    fn torque_at_rpm(&self, rpm: f32): f32 {
+        if !rpm.is_finite() || rpm >= self.redline_rpm {
+            return 0.0
+        }
+        let clamped = rpm.clamp(self.idle_rpm, self.redline_rpm)
+        let span = (self.redline_rpm - self.idle_rpm).max(1.0)
+        let norm = (clamped - self.idle_rpm) / span
+        let peak_pos: f32 = 0.58
+        let dist = (norm - peak_pos) / peak_pos
+        let factor: f32 = if norm <= peak_pos {
+            0.55 + 0.45 * (1.0 - dist * dist)
+        } else {
+            let hi = (norm - peak_pos) / (1.0 - peak_pos)
+            1.0 - 0.35 * hi * hi
+        }
+        self.max_torque_nm * factor.clamp(0.0, 1.0)
+    }
+
+    /// Convert driven wheel angular speed (rad/s) into engine RPM for `gear`.
+    fn engine_rpm_from_wheel_speed(&self, wheel_omega: f32, gear: i32): f32 {
+        let ratio = self.gear_ratio(gear)
+        if ratio == 0.0 || !wheel_omega.is_finite() {
+            return self.idle_rpm
+        }
+        let engine_omega = (wheel_omega * ratio * self.final_drive).abs()
+        let rpm = engine_omega * (60.0 / (2.0 * PI))
+        rpm.clamp(self.idle_rpm, self.redline_rpm)
+    }
+
+    /// Deterministic automatic gearbox selection.
+    fn next_auto_gear(
+        &self,
+        current_gear: i32,
+        rpm: f32,
+        forward_speed: f32,
+        reverse_requested: bool,
+        throttle: f32,
+    ): i32 {
+        let max_gear = self.forward_gear_count()
+        if reverse_requested && forward_speed < 2.0 {
+            return -1
+        }
+        if current_gear == -1 && !reverse_requested && forward_speed > -2.0 {
+            return 1
+        }
+        if current_gear == 0 {
+            return if reverse_requested { -1 } else { 1 }
+        }
+        if current_gear < 1 {
+            return current_gear
+        }
+        if rpm >= self.shift_up_rpm && throttle > 0.05 && current_gear < max_gear {
+            return current_gear + 1
+        }
+        if rpm <= self.shift_down_rpm && current_gear > 1 {
+            return current_gear - 1
+        }
+        if current_gear > max_gear {
+            max_gear
+        } else {
+            current_gear
+        }
+    }
+}
+
+fn vec3_add(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn vec3_sub(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn vec3_scale(v: Vec3f, s: f32): Vec3f {
+    Vec3f.new(v.x * s, v.y * s, v.z * s)
+}
+
+fn vec3_len_sq(v: Vec3f): f32 {
+    v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+fn vec3_len(v: Vec3f): f32 {
+    vec3_len_sq(v).sqrt()
+}
+
+fn vec3_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn wrap_angle(angle: f32): f32 {
+    if !angle.is_finite() {
+        return 0.0
+    }
+    let two_pi = 2.0 * PI
+    let mut a = angle
+    while a > PI {
+        a = a - two_pi
+    }
+    while a < -PI {
+        a = a + two_pi
+    }
+    a
+}
+
+fn sanitize_unit_normal(n: Vec3f): Vec3f {
+    if !vec3_finite(n) {
+        return Vec3f.new(0.0, 1.0, 0.0)
+    }
+    let len = vec3_len(n)
+    if len <= 0.0001 {
+        return Vec3f.new(0.0, 1.0, 0.0)
+    }
+    vec3_scale(n, 1.0 / len)
+}
+
+fn all_finite_6(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32): bool {
+    a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() && e.is_finite() && f.is_finite()
+}
+
+/// Orthonormal basis `(right, up, forward)` in Sprout's right-handed frame
+/// (`+X` right, `+Y` up, `-Z` forward).
+/// - `yaw`: positive turns left (CCW looking down `+Y`).
+/// - `pitch`: positive lifts nose (`-Z`) toward `+Y`.
+/// - `roll`: positive drops right side (`+X`) toward `-Y`.
+struct Basis3 : Copy, Clone, Debug {
+    right: Vec3f,
+    up: Vec3f,
+    forward: Vec3f,
+}
+
+fn basis_from_euler(yaw: f32, pitch: f32, roll: f32): Basis3 {
+    let sy = yaw.sin()
+    let cy = yaw.cos()
+    let sp = pitch.sin()
+    let cp = pitch.cos()
+    let sr = roll.sin()
+    let cr = roll.cos()
+
+    // Forward after yaw then pitch: (-sin(y)*cos(p), sin(p), -cos(y)*cos(p))
+    let forward = Vec3f.new(-sy * cp, sp, -cy * cp)
+    // Level right after yaw: (cos(y), 0, -sin(y))
+    let right_0 = Vec3f.new(cy, 0.0, -sy)
+    // Up after yaw then pitch: (sin(y)*sin(p), cos(p), cos(y)*sin(p))
+    let up_0 = Vec3f.new(sy * sp, cp, cy * sp)
+    // Roll around forward (positive drops right toward -up):
+    // right = right_0 * cos(r) - up_0 * sin(r)
+    // up    = up_0 * cos(r) + right_0 * sin(r)
+    let right = vec3_sub(vec3_scale(right_0, cr), vec3_scale(up_0, sr))
+    let up = vec3_add(vec3_scale(up_0, cr), vec3_scale(right_0, sr))
+    Basis3 { right, up, forward }
+}

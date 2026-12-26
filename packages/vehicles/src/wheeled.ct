@@ -1,0 +1,885 @@
+//! Wheeled vehicle dynamics with terrain query abstraction, suspension,
+//! anti-roll bars, Ackermann steering, Pacejka-inspired tires, drivetrain
+//! torque curve, automatic gearbox, and aerodynamic drag/downforce.
+priv use drivetrain.{
+    AIR_DENSITY,
+    DRIVETRAIN_EFFICIENCY,
+    DriveType,
+    DrivetrainConfig,
+    GRAVITY,
+    MAX_ANGULAR_RATE,
+    MAX_DT,
+    MAX_LINEAR_SPEED,
+    MAX_WHEEL_COUNT,
+    MIN_SUBSTEP_RATE,
+    SuspensionConfig,
+    TireConfig,
+    VehicleError,
+    basis_from_euler,
+    evaluate_tire_forces,
+    sanitize_unit_normal,
+    vec3_add,
+    vec3_finite,
+    vec3_len,
+    vec3_scale,
+    vec3_sub,
+    wrap_angle,
+}
+use sprout_math.Vec3f
+
+/// Sampled ground properties under a wheel contact ray.
+struct TerrainSample : Copy, Clone, Debug {
+    height: f32,
+    normal: Vec3f,
+    grip_multiplier: f32,
+}
+
+/// Abstract terrain query interface so vehicles plug directly into physics
+/// raycasts, heightfields, or procedural surfaces without editor-only state.
+interface TerrainSurface {
+    fn sample(&self, x: f32, z: f32): TerrainSample
+}
+
+/// Uniform flat ground plane at `height` with constant `grip_multiplier`.
+struct FlatTerrain : Copy, Clone, Debug {
+    height: f32,
+    grip_multiplier: f32,
+}
+
+FlatTerrain {
+    fn default(): FlatTerrain {
+        FlatTerrain { height: 0.0, grip_multiplier: 1.0 }
+    }
+}
+
+FlatTerrain : TerrainSurface {
+    fn sample(&self, _x: f32, _z: f32): TerrainSample {
+        TerrainSample {
+            height: self.height,
+            normal: Vec3f.new(0.0, 1.0, 0.0),
+            grip_multiplier: self.grip_multiplier,
+        }
+    }
+}
+
+/// Smooth sinusoidal bump strip along the Z axis with analytic surface normal.
+struct BumpedTerrain : Copy, Clone, Debug {
+    base_height: f32,
+    bump_amplitude: f32,
+    bump_frequency: f32,
+    start_z: f32,
+    end_z: f32,
+    grip_multiplier: f32,
+}
+
+BumpedTerrain : TerrainSurface {
+    fn sample(&self, _x: f32, z: f32): TerrainSample {
+        let min_z = self.start_z.min(self.end_z)
+        let max_z = self.start_z.max(self.end_z)
+        if z < min_z || z > max_z {
+            return TerrainSample {
+                height: self.base_height,
+                normal: Vec3f.new(0.0, 1.0, 0.0),
+                grip_multiplier: self.grip_multiplier,
+            }
+        }
+        let span = (max_z - min_z).max(0.001)
+        let t = (z - min_z) / span
+        // Smooth window fades bumps in and out at strip boundaries.
+        let win = (t * 3.14159265).sin()
+        let phase = (z - min_z) * self.bump_frequency
+        let h = self.base_height + self.bump_amplitude * win * (0.5 - 0.5 * phase.cos())
+        // Approximate slope with analytic derivative of the cosine wave.
+        let dh_dz = self.bump_amplitude * win * 0.5 * self.bump_frequency * phase.sin()
+        let normal = sanitize_unit_normal(Vec3f.new(0.0, 1.0, -dh_dz))
+        TerrainSample { height: h, normal, grip_multiplier: self.grip_multiplier }
+    }
+}
+
+/// Driver control inputs (clamped automatically inside `step`).
+struct VehicleInput : Copy, Clone, Debug {
+    throttle: f32,
+    brake: f32,
+    steer: f32,
+    handbrake: bool,
+    reverse: bool,
+}
+
+VehicleInput {
+    fn neutral(): VehicleInput {
+        VehicleInput { throttle: 0.0, brake: 0.0, steer: 0.0, handbrake: false, reverse: false }
+    }
+
+    fn is_finite(&self): bool {
+        self.throttle.is_finite() && self.brake.is_finite() && self.steer.is_finite()
+    }
+
+    fn clamped(&self): VehicleInput {
+        VehicleInput {
+            throttle: self.throttle.clamp(0.0, 1.0),
+            brake: self.brake.clamp(0.0, 1.0),
+            steer: self.steer.clamp(-1.0, 1.0),
+            handbrake: self.handbrake,
+            reverse: self.reverse,
+        }
+    }
+}
+
+/// Static wheel mounting geometry in chassis local space (`+X` right, `+Y` up, `-Z` forward).
+struct WheelMount : Copy, Clone, Debug {
+    local_pos: Vec3f,
+    steerable: bool,
+    driven: bool,
+    handbrake_affected: bool,
+}
+
+/// Per-wheel dynamic simulation state exposed for animation, audio, and telemetry.
+struct WheelRuntime : Copy, Clone, Debug {
+    compression: f32,
+    grounded: bool,
+    angular_vel: f32,
+    slip_ratio: f32,
+    slip_angle: f32,
+    normal_force: f32,
+    steer_angle: f32,
+}
+
+WheelRuntime {
+    fn initial(): WheelRuntime {
+        WheelRuntime {
+            compression: 0.0,
+            grounded: false,
+            angular_vel: 0.0,
+            slip_ratio: 0.0,
+            slip_angle: 0.0,
+            normal_force: 0.0,
+            steer_angle: 0.0,
+        }
+    }
+
+    fn is_finite(&self): bool {
+        self.compression.is_finite()
+            && self.angular_vel.is_finite()
+            && self.slip_ratio.is_finite()
+            && self.slip_angle.is_finite()
+            && self.normal_force.is_finite()
+            && self.steer_angle.is_finite()
+    }
+}
+
+/// Fixed-step wheeled vehicle simulation.
+struct WheeledVehicle : Clone, Debug {
+    position: Vec3f,
+    velocity: Vec3f,
+    yaw: f32,
+    yaw_rate: f32,
+    pitch: f32,
+    roll: f32,
+    pitch_rate: f32,
+    roll_rate: f32,
+    rpm: f32,
+    gear: i32,
+    wheels: List<WheelRuntime>,
+    mass: f32,
+    inertia_yaw: f32,
+    inertia_pitch: f32,
+    inertia_roll: f32,
+    max_steer_angle: f32,
+    wheelbase: f32,
+    track_width: f32,
+    drag_coeff: f32,
+    frontal_area: f32,
+    downforce_coeff: f32,
+    wheel_inertia: f32,
+    suspension: SuspensionConfig,
+    tire: TireConfig,
+    drivetrain: DrivetrainConfig,
+    wheel_mounts: List<WheelMount>,
+    priv shift_cooldown: f32,
+}
+
+WheeledVehicle {
+    /// Validate all parameters and construct a wheeled vehicle starting at `position`.
+    fn new(
+        position: Vec3f,
+        mass: f32,
+        inertia_yaw: f32,
+        inertia_pitch: f32,
+        inertia_roll: f32,
+        max_steer_angle: f32,
+        drag_coeff: f32,
+        frontal_area: f32,
+        downforce_coeff: f32,
+        suspension: SuspensionConfig,
+        tire: TireConfig,
+        drivetrain: DrivetrainConfig,
+        wheel_mounts: List<WheelMount>,
+    ): Result<WheeledVehicle, VehicleError> {
+        if !vec3_finite(position) {
+            return Result.Err(VehicleError.NonFiniteInput)
+        }
+        if !mass.is_finite()
+            || !inertia_yaw.is_finite()
+            || !inertia_pitch.is_finite()
+            || !inertia_roll.is_finite()
+            || mass <= 0.0
+            || inertia_yaw <= 0.0
+            || inertia_pitch <= 0.0
+            || inertia_roll <= 0.0 {
+            return Result.Err(VehicleError.InvalidMass)
+        }
+        if !max_steer_angle.is_finite()
+            || max_steer_angle <= 0.0
+            || max_steer_angle > 1.2
+            || !drag_coeff.is_finite()
+            || drag_coeff < 0.0
+            || !frontal_area.is_finite()
+            || frontal_area < 0.0
+            || !downforce_coeff.is_finite()
+            || downforce_coeff < 0.0 {
+            return Result.Err(VehicleError.InvalidDimension)
+        }
+        suspension.validate()?
+        tire.validate()?
+        drivetrain.validate()?
+
+        let count = wheel_mounts.len()
+        if count < 2 || count > MAX_WHEEL_COUNT {
+            return Result.Err(VehicleError.InvalidWheelCount)
+        }
+
+        let mut driven_count: usize = 0
+        let mut min_z = wheel_mounts[0].local_pos.z
+        let mut max_z = wheel_mounts[0].local_pos.z
+        let mut min_x = wheel_mounts[0].local_pos.x
+        let mut max_x = wheel_mounts[0].local_pos.x
+        for m in wheel_mounts.iter() {
+            if !vec3_finite(m.local_pos) {
+                return Result.Err(VehicleError.InvalidWheelCount)
+            }
+            if m.driven {
+                driven_count = driven_count + 1
+            }
+            min_z = min_z.min(m.local_pos.z)
+            max_z = max_z.max(m.local_pos.z)
+            min_x = min_x.min(m.local_pos.x)
+            max_x = max_x.max(m.local_pos.x)
+        }
+        if driven_count == 0 {
+            return Result.Err(VehicleError.InvalidWheelCount)
+        }
+
+        let mut wheels: List<WheelRuntime> = .new()
+        for _ in 0..count {
+            wheels.push(WheelRuntime.initial())
+        }
+
+        let wheelbase = (max_z - min_z).max(0.1)
+        let track_width = (max_x - min_x).max(0.1)
+        let wheel_inertia = (mass * 0.015 * tire.radius * tire.radius).max(0.6)
+
+        Result.Ok(WheeledVehicle {
+            position,
+            velocity: Vec3f.new(0.0, 0.0, 0.0),
+            yaw: 0.0,
+            yaw_rate: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            pitch_rate: 0.0,
+            roll_rate: 0.0,
+            rpm: drivetrain.idle_rpm,
+            gear: 1,
+            wheels,
+            mass,
+            inertia_yaw,
+            inertia_pitch,
+            inertia_roll,
+            max_steer_angle,
+            wheelbase,
+            track_width,
+            drag_coeff,
+            frontal_area,
+            downforce_coeff,
+            wheel_inertia,
+            suspension,
+            tire,
+            drivetrain,
+            wheel_mounts,
+            shift_cooldown: 0.0,
+        })
+    }
+
+    /// Tuned rear-wheel-drive sport sedan preset (1,450 kg, 5-speed automatic).
+    fn sedan_preset(): WheeledVehicle {
+        let mut gears: List<f32> = .new()
+        gears.push(3.55)
+        gears.push(2.15)
+        gears.push(1.42)
+        gears.push(1.04)
+        gears.push(0.82)
+
+        let suspension = SuspensionConfig {
+            rest_length: 0.36,
+            max_travel: 0.24,
+            spring_stiffness: 38000.0,
+            damper_compression: 4200.0,
+            damper_rebound: 5600.0,
+            anti_roll_stiffness: 14000.0,
+        }
+        let tire = TireConfig {
+            radius: 0.33,
+            peak_slip: 0.14,
+            peak_friction: 1.08,
+            sliding_friction: 0.84,
+            cornering_stiffness: 11.5,
+            rolling_resistance: 0.015,
+        }
+        let drivetrain = DrivetrainConfig {
+            idle_rpm: 850.0,
+            redline_rpm: 6800.0,
+            max_torque_nm: 340.0,
+            gear_ratios: gears,
+            reverse_ratio: 3.20,
+            final_drive: 3.73,
+            drive_type: DriveType.Rwd,
+            shift_up_rpm: 5900.0,
+            shift_down_rpm: 2300.0,
+            max_brake_torque_nm: 7600.0,
+            handbrake_torque_nm: 5200.0,
+        }
+
+        let mut mounts: List<WheelMount> = .new()
+        // Front left & right (-Z is forward, +X is right)
+        mounts.push(WheelMount {
+            local_pos: Vec3f.new(-0.82, -0.22, -1.36),
+            steerable: true,
+            driven: false,
+            handbrake_affected: false,
+        })
+        mounts.push(WheelMount {
+            local_pos: Vec3f.new(0.82, -0.22, -1.36),
+            steerable: true,
+            driven: false,
+            handbrake_affected: false,
+        })
+        // Rear left & right
+        mounts.push(WheelMount {
+            local_pos: Vec3f.new(-0.82, -0.22, 1.36),
+            steerable: false,
+            driven: true,
+            handbrake_affected: true,
+        })
+        mounts.push(WheelMount {
+            local_pos: Vec3f.new(0.82, -0.22, 1.36),
+            steerable: false,
+            driven: true,
+            handbrake_affected: true,
+        })
+
+        // Ride height starts near static suspension sag (~0.094 m).
+        WheeledVehicle
+            .new(
+                Vec3f.new(0.0, 0.816, 0.0),
+                1450.0,
+                2600.0,
+                2400.0,
+                780.0,
+                0.52,
+                0.30,
+                2.25,
+                0.18,
+                suspension,
+                tire,
+                drivetrain,
+                mounts,
+            )
+            .unwrap()
+    }
+
+    /// Tuned all-wheel-drive offroad SUV preset (2,100 kg, long-travel suspension).
+    fn offroad_preset(): WheeledVehicle {
+        let mut gears: List<f32> = .new()
+        gears.push(4.10)
+        gears.push(2.45)
+        gears.push(1.60)
+        gears.push(1.12)
+        gears.push(0.88)
+
+        let suspension = SuspensionConfig {
+            rest_length: 0.48,
+            max_travel: 0.38,
+            spring_stiffness: 34000.0,
+            damper_compression: 4800.0,
+            damper_rebound: 6400.0,
+            anti_roll_stiffness: 8500.0,
+        }
+        let tire = TireConfig {
+            radius: 0.42,
+            peak_slip: 0.18,
+            peak_friction: 0.96,
+            sliding_friction: 0.78,
+            cornering_stiffness: 8.8,
+            rolling_resistance: 0.025,
+        }
+        let drivetrain = DrivetrainConfig {
+            idle_rpm: 750.0,
+            redline_rpm: 5600.0,
+            max_torque_nm: 460.0,
+            gear_ratios: gears,
+            reverse_ratio: 3.80,
+            final_drive: 4.10,
+            drive_type: DriveType.Awd,
+            shift_up_rpm: 4800.0,
+            shift_down_rpm: 1900.0,
+            max_brake_torque_nm: 9200.0,
+            handbrake_torque_nm: 6200.0,
+        }
+
+        let mut mounts: List<WheelMount> = .new()
+        mounts.push(WheelMount {
+            local_pos: Vec3f.new(-0.92, -0.26, -1.48),
+            steerable: true,
+            driven: true,
+            handbrake_affected: false,
+        })
+        mounts.push(WheelMount {
+            local_pos: Vec3f.new(0.92, -0.26, -1.48),
+            steerable: true,
+            driven: true,
+            handbrake_affected: false,
+        })
+        mounts.push(WheelMount {
+            local_pos: Vec3f.new(-0.92, -0.26, 1.48),
+            steerable: false,
+            driven: true,
+            handbrake_affected: true,
+        })
+        mounts.push(WheelMount {
+            local_pos: Vec3f.new(0.92, -0.26, 1.48),
+            steerable: false,
+            driven: true,
+            handbrake_affected: true,
+        })
+
+        WheeledVehicle
+            .new(
+                Vec3f.new(0.0, 1.008, 0.0),
+                2100.0,
+                4200.0,
+                3900.0,
+                1250.0,
+                0.55,
+                0.42,
+                3.10,
+                0.05,
+                suspension,
+                tire,
+                drivetrain,
+                mounts,
+            )
+            .unwrap()
+    }
+
+    /// World-space forward unit vector (`-Z` at yaw=0).
+    fn forward_dir(&self): Vec3f {
+        basis_from_euler(self.yaw, self.pitch, self.roll).forward
+    }
+
+    /// World-space right unit vector (`+X` at yaw=0).
+    fn right_dir(&self): Vec3f {
+        basis_from_euler(self.yaw, self.pitch, self.roll).right
+    }
+
+    /// World-space up unit vector (`+Y` at yaw=0).
+    fn up_dir(&self): Vec3f {
+        basis_from_euler(self.yaw, self.pitch, self.roll).up
+    }
+
+    /// Magnitude of vehicle velocity in metres per second.
+    fn speed_mps(&self): f32 {
+        vec3_len(self.velocity)
+    }
+
+    /// Magnitude of vehicle velocity in kilometres per hour.
+    fn speed_kph(&self): f32 {
+        self.speed_mps() * 3.6
+    }
+
+    /// World-space position of wheel hub `index`.
+    fn wheel_world_pos(&self, index: usize): Vec3f {
+        let mount = self.wheel_mounts[index]
+        let basis = basis_from_euler(self.yaw, self.pitch, self.roll)
+        let back = vec3_scale(basis.forward, -1.0)
+        let drop = self.suspension.rest_length - self.wheels[index].compression
+        let offset = vec3_add(
+            vec3_add(vec3_scale(basis.right, mount.local_pos.x), vec3_scale(basis.up, mount.local_pos.y - drop)),
+            vec3_scale(back, mount.local_pos.z),
+        )
+        vec3_add(self.position, offset)
+    }
+
+    /// Verify every state variable is finite and within physical stability bounds.
+    fn is_state_bounded(&self): bool {
+        if !vec3_finite(self.position) || !vec3_finite(self.velocity) {
+            return false
+        }
+        if !self.yaw.is_finite()
+            || !self.yaw_rate.is_finite()
+            || !self.pitch.is_finite()
+            || !self.roll.is_finite()
+            || !self.pitch_rate.is_finite()
+            || !self.roll_rate.is_finite()
+            || !self.rpm.is_finite() {
+            return false
+        }
+        if self.speed_mps() > MAX_LINEAR_SPEED + 0.001 {
+            return false
+        }
+        if self.yaw_rate.abs() > MAX_ANGULAR_RATE + 0.001
+            || self.pitch_rate.abs() > MAX_ANGULAR_RATE + 0.001
+            || self.roll_rate.abs() > MAX_ANGULAR_RATE + 0.001 {
+            return false
+        }
+        if self.pitch.abs() > 0.7 || self.roll.abs() > 0.7 {
+            return false
+        }
+        if self.rpm < self.drivetrain.idle_rpm - 1.0 || self.rpm > self.drivetrain.redline_rpm + 1.0 {
+            return false
+        }
+        for w in self.wheels.iter() {
+            if !w.is_finite() {
+                return false
+            }
+            if w.compression < -0.001 || w.compression > self.suspension.max_travel + 0.001 {
+                return false
+            }
+            if w.normal_force < -0.001 {
+                return false
+            }
+        }
+        true
+    }
+
+    /// Advance the vehicle deterministically by `dt` seconds against `terrain`.
+    /// Large timesteps are automatically subdivided to keep stiff suspension
+    /// springs stable.
+    fn step<T: TerrainSurface>(&mut self, terrain: &T, input: VehicleInput, dt: f32): Result<(), VehicleError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Result.Err(VehicleError.InvalidStep)
+        }
+        if !input.is_finite() {
+            return Result.Err(VehicleError.NonFiniteInput)
+        }
+        let cmd = input.clamped()
+        let total_dt = dt.min(MAX_DT)
+        let steps = ((total_dt * MIN_SUBSTEP_RATE).ceil() as usize).max(1).min(16)
+        let sub_dt = total_dt / (steps as f32)
+
+        for _ in 0..steps {
+            self.step_substep(terrain, cmd, sub_dt)
+        }
+        Result.Ok(())
+    }
+
+    priv fn ackermann_angle(&self, base_steer: f32, local_x: f32): f32 {
+        if base_steer.abs() <= 0.0001 {
+            return 0.0
+        }
+        let half_track = (self.track_width * 0.5).max(0.05)
+        let turn_radius = self.wheelbase / base_steer.abs().tan()
+        // Positive steer turns left: left wheel (x < 0) is inner wheel.
+        let is_inner = (base_steer > 0.0 && local_x < 0.0) || (base_steer < 0.0 && local_x > 0.0)
+        let wheel_radius = if is_inner { (turn_radius - half_track).max(0.25) } else { turn_radius + half_track }
+        let mag = (self.wheelbase / wheel_radius).atan()
+        if base_steer > 0.0 {
+            mag
+        } else {
+            -mag
+        }
+    }
+
+    priv fn step_substep<T: TerrainSurface>(&mut self, terrain: &T, cmd: VehicleInput, sub_dt: f32) {
+        let basis = basis_from_euler(self.yaw, self.pitch, self.roll)
+        let back = vec3_scale(basis.forward, -1.0)
+        let wheel_count = self.wheel_mounts.len()
+        let base_steer = cmd.steer * self.max_steer_angle
+
+        let mut normals: List<Vec3f> = .new()
+        let mut grips: List<f32> = .new()
+        let mut r_offsets: List<Vec3f> = .new()
+        let mut susp_forces: List<f32> = .new()
+
+        let omega_body = vec3_add(
+            vec3_add(vec3_scale(basis.up, self.yaw_rate), vec3_scale(basis.right, self.pitch_rate)),
+            vec3_scale(basis.forward, self.roll_rate),
+        )
+
+        // 1. Sample terrain and compute raw suspension forces for each wheel.
+        let mut grounded_count: usize = 0
+        let mut driven_count: usize = 0
+        let mut handbrake_count: usize = 0
+        for i in 0..wheel_count {
+            let mount = self.wheel_mounts[i]
+            if mount.driven {
+                driven_count = driven_count + 1
+            }
+            if mount.handbrake_affected {
+                handbrake_count = handbrake_count + 1
+            }
+            let steer_angle = if mount.steerable { self.ackermann_angle(base_steer, mount.local_pos.x) } else { 0.0 }
+            self.wheels[i].steer_angle = steer_angle
+
+            let r_mount = vec3_add(
+                vec3_add(vec3_scale(basis.right, mount.local_pos.x), vec3_scale(basis.up, mount.local_pos.y)),
+                vec3_scale(back, mount.local_pos.z),
+            )
+            let mount_world = vec3_add(self.position, r_mount)
+            let sample = terrain.sample(mount_world.x, mount_world.z)
+            let normal = sanitize_unit_normal(sample.normal)
+            let grip = if sample.grip_multiplier.is_finite() { sample.grip_multiplier.clamp(0.0, 3.0) } else { 1.0 }
+            normals.push(normal)
+            grips.push(grip)
+
+            let ground_pt = Vec3f.new(mount_world.x, sample.height, mount_world.z)
+            let dist_along_n = vec3_sub(mount_world, ground_pt).dot(&normal)
+            let full_len = self.suspension.rest_length + self.tire.radius
+            let raw_comp = full_len - dist_along_n
+
+            if raw_comp > 0.0 {
+                grounded_count = grounded_count + 1
+                let comp = raw_comp.clamp(0.0, self.suspension.max_travel)
+                let v_mount = vec3_add(self.velocity, omega_body.cross(&r_mount))
+                let comp_vel = -v_mount.dot(&normal)
+                let force = self.suspension.evaluate_force(comp, comp_vel)
+                self.wheels[i].grounded = true
+                self.wheels[i].compression = comp
+                susp_forces.push(force)
+                // Contact point offset from CG.
+                let drop = self.suspension.rest_length - comp + self.tire.radius
+                r_offsets.push(vec3_sub(r_mount, vec3_scale(basis.up, drop)))
+            } else {
+                self.wheels[i].grounded = false
+                self.wheels[i].compression = 0.0
+                self.wheels[i].normal_force = 0.0
+                self.wheels[i].slip_ratio = 0.0
+                self.wheels[i].slip_angle = 0.0
+                susp_forces.push(0.0)
+                r_offsets.push(r_mount)
+            }
+        }
+
+        // 2. Anti-roll bars pairing left/right wheels on matching axles.
+        if self.suspension.anti_roll_stiffness > 0.0 && wheel_count >= 2 {
+            let mut left_idx: usize = 0
+            while left_idx + 1 < wheel_count {
+                let right_idx = left_idx + 1
+                let ml = self.wheel_mounts[left_idx]
+                let mr = self.wheel_mounts[right_idx]
+                if (ml.local_pos.z - mr.local_pos.z).abs() < 0.25 && ml.local_pos.x < 0.0 && mr.local_pos.x > 0.0 {
+                    if self.wheels[left_idx].grounded || self.wheels[right_idx].grounded {
+                        let diff = self.wheels[left_idx].compression - self.wheels[right_idx].compression
+                        let arb = diff * self.suspension.anti_roll_stiffness
+                        // Higher compression side gets extra upward force to resist body roll.
+                        susp_forces[left_idx] = (susp_forces[left_idx] + arb).max(0.0)
+                        susp_forces[right_idx] = (susp_forces[right_idx] - arb).max(0.0)
+                    }
+                }
+                left_idx = left_idx + 2
+            }
+        }
+
+        // 3. Drivetrain torque, RPM tracking, and deterministic auto-shifting.
+        let forward_speed = self.velocity.dot(&basis.forward)
+        let mut driven_omega_sum: f32 = 0.0
+        for i in 0..wheel_count {
+            if self.wheel_mounts[i].driven {
+                driven_omega_sum = driven_omega_sum + self.wheels[i].angular_vel
+            }
+        }
+        let avg_driven_omega = if driven_count > 0 { driven_omega_sum / (driven_count as f32) } else { 0.0 }
+
+        let target_rpm = self.drivetrain.engine_rpm_from_wheel_speed(avg_driven_omega, self.gear)
+        let clutch_rpm = target_rpm.max(self.drivetrain.idle_rpm + cmd.throttle * 1400.0)
+        self.rpm = (self.rpm + (clutch_rpm - self.rpm) * (sub_dt * 12.0).clamp(0.0, 1.0)).clamp(
+            self.drivetrain.idle_rpm,
+            self.drivetrain.redline_rpm,
+        )
+
+        self.shift_cooldown = (self.shift_cooldown - sub_dt).max(0.0)
+        if self.shift_cooldown <= 0.0 {
+            let next_gear = self.drivetrain.next_auto_gear(
+                self.gear,
+                self.rpm,
+                forward_speed,
+                cmd.reverse,
+                cmd.throttle,
+            )
+            if next_gear != self.gear {
+                self.gear = next_gear
+                self.shift_cooldown = 0.22
+                // Recompute RPM immediately against new gear ratio to avoid artificial spike.
+                self.rpm = self.drivetrain.engine_rpm_from_wheel_speed(avg_driven_omega, self.gear)
+            }
+        }
+
+        let engine_torque = self.drivetrain.torque_at_rpm(self.rpm) * cmd.throttle
+        let gear_ratio = self.drivetrain.gear_ratio(self.gear)
+        let total_drive_torque = engine_torque * gear_ratio * self.drivetrain.final_drive * DRIVETRAIN_EFFICIENCY
+        let drive_per_wheel = if driven_count > 0 { total_drive_torque / (driven_count as f32) } else { 0.0 }
+        let service_brake_per_wheel = cmd.brake * self.drivetrain.max_brake_torque_nm / (wheel_count as f32)
+        let handbrake_per_wheel = if cmd.handbrake && handbrake_count > 0 {
+            self.drivetrain.handbrake_torque_nm / (handbrake_count as f32)
+        } else {
+            0.0
+        }
+
+        // 4. Tire forces & wheel rotational dynamics.
+        let mut net_force = Vec3f.new(0.0, -self.mass * GRAVITY, 0.0)
+        let mut net_torque = Vec3f.new(0.0, 0.0, 0.0)
+        let radius = self.tire.radius
+
+        for i in 0..wheel_count {
+            let mount = self.wheel_mounts[i]
+            let w_drive = if mount.driven { drive_per_wheel } else { 0.0 }
+            let w_brake = service_brake_per_wheel + if mount.handbrake_affected { handbrake_per_wheel } else { 0.0 }
+
+            if !self.wheels[i].grounded {
+                // Free-spinning airborne wheel.
+                let mut omega_w = self.wheels[i].angular_vel + (w_drive / self.wheel_inertia) * sub_dt
+                if w_brake > 0.0 {
+                    let decel = (w_brake / self.wheel_inertia) * sub_dt
+                    omega_w = apply_braking_to_zero(omega_w, decel)
+                }
+                self.wheels[i].angular_vel = omega_w.clamp(-400.0, 400.0)
+                continue
+            }
+
+            let normal = normals[i]
+            let grip = grips[i]
+            let nf = susp_forces[i]
+            self.wheels[i].normal_force = nf
+
+            // Wheel heading rotated by steering angle in chassis tangent plane.
+            let cs = self.wheels[i].steer_angle.cos()
+            let sn = self.wheels[i].steer_angle.sin()
+            let raw_fwd = vec3_sub(vec3_scale(basis.forward, cs), vec3_scale(basis.right, sn))
+            let proj_fwd = vec3_sub(raw_fwd, vec3_scale(normal, raw_fwd.dot(&normal)))
+            let w_fwd = if vec3_len(proj_fwd) > 0.0001 {
+                vec3_scale(proj_fwd, 1.0 / vec3_len(proj_fwd))
+            } else {
+                basis.forward
+            }
+            let w_right = sanitize_unit_normal(w_fwd.cross(&normal))
+
+            let r_contact = r_offsets[i]
+            let v_contact = vec3_add(self.velocity, omega_body.cross(&r_contact))
+            let v_long = v_contact.dot(&w_fwd)
+            let v_lat = v_contact.dot(&w_right)
+
+            // Update wheel angular velocity with drive and tire feedback reaction.
+            let wheel_v = self.wheels[i].angular_vel * radius
+            let denom = v_long.abs().max(wheel_v.abs()).max(1.5)
+            let slip_ratio = ((wheel_v - v_long) / denom).clamp(-2.0, 2.0)
+            // Positive lateral velocity (+right) creates negative slip angle so restoring force pushes left (-right).
+            let slip_angle = (-v_lat).atan2(v_long.abs().max(0.8))
+
+            self.wheels[i].slip_ratio = slip_ratio
+            self.wheels[i].slip_angle = slip_angle
+
+            let tire_out = evaluate_tire_forces(&self.tire, nf, slip_ratio, slip_angle, grip)
+            let roll_sign = (v_long / 0.5).clamp(-1.0, 1.0)
+            let f_long_total = tire_out.longitudinal - tire_out.rolling_drag * roll_sign
+            let f_lat_total = tire_out.lateral
+
+            // Wheel rotational integration with reaction torque from road grip.
+            let road_torque = tire_out.longitudinal * radius
+            let mut omega_w = self.wheels[i].angular_vel + ((w_drive - road_torque) / self.wheel_inertia) * sub_dt
+            if w_brake > 0.0 {
+                let decel = (w_brake / self.wheel_inertia) * sub_dt
+                omega_w = apply_braking_to_zero(omega_w, decel)
+            }
+            // Gently keep free rolling wheels near road speed when coasting.
+            if w_drive == 0.0 && w_brake == 0.0 {
+                let road_omega = v_long / radius
+                omega_w = omega_w + (road_omega - omega_w) * (sub_dt * 4.0).clamp(0.0, 1.0)
+            }
+            self.wheels[i].angular_vel = omega_w.clamp(-400.0, 400.0)
+
+            let f_wheel = vec3_add(
+                vec3_add(vec3_scale(normal, nf), vec3_scale(w_fwd, f_long_total)),
+                vec3_scale(w_right, f_lat_total),
+            )
+            net_force = vec3_add(net_force, f_wheel)
+            net_torque = vec3_add(net_torque, r_contact.cross(&f_wheel))
+        }
+
+        // 5. Aerodynamic drag & downforce.
+        let speed = vec3_len(self.velocity)
+        if speed > 0.001 {
+            let q = 0.5 * AIR_DENSITY * speed * speed
+            let drag_mag = q * self.drag_coeff * self.frontal_area
+            let downforce_mag = q * self.downforce_coeff * self.frontal_area
+            let v_dir = vec3_scale(self.velocity, 1.0 / speed)
+            net_force = vec3_sub(net_force, vec3_scale(v_dir, drag_mag))
+            net_force = vec3_sub(net_force, vec3_scale(basis.up, downforce_mag))
+        }
+
+        // 6. Linear and angular integration with damping and safety bounds.
+        let accel = vec3_scale(net_force, 1.0 / self.mass)
+        self.velocity = vec3_add(self.velocity, vec3_scale(accel, sub_dt))
+        let new_speed = vec3_len(self.velocity)
+        if new_speed > MAX_LINEAR_SPEED {
+            self.velocity = vec3_scale(self.velocity, MAX_LINEAR_SPEED / new_speed)
+        }
+
+        // Clean full-stop settling under active braking at very low speed.
+        if grounded_count >= 2 && cmd.throttle <= 0.01 && (cmd.brake > 0.2 || cmd.handbrake) {
+            if vec3_len(self.velocity) < 0.25 {
+                let damp = (1.0 - sub_dt * 24.0).clamp(0.0, 1.0)
+                self.velocity = Vec3f.new(self.velocity.x * damp, self.velocity.y, self.velocity.z * damp)
+                self.yaw_rate = self.yaw_rate * damp
+                if vec3_len(Vec3f.new(self.velocity.x, 0.0, self.velocity.z)) < 0.02 {
+                    self.velocity.x = 0.0
+                    self.velocity.z = 0.0
+                    self.yaw_rate = 0.0
+                }
+            }
+        }
+
+        self.position = vec3_add(self.position, vec3_scale(self.velocity, sub_dt))
+
+        let tau_yaw = net_torque.dot(&basis.up)
+        let tau_pitch = net_torque.dot(&basis.right)
+        let tau_roll = net_torque.dot(&basis.forward)
+
+        // Subtle stabilizing rotational damping prevents numerical ringing on bumps.
+        let damp_lin = (1.0 - sub_dt * 0.6).clamp(0.0, 1.0)
+        let damp_tilt = (1.0 - sub_dt * 3.5).clamp(0.0, 1.0)
+        self.yaw_rate = ((self.yaw_rate + (tau_yaw / self.inertia_yaw) * sub_dt) * damp_lin).clamp(
+            -MAX_ANGULAR_RATE,
+            MAX_ANGULAR_RATE,
+        )
+        self.pitch_rate = ((self.pitch_rate + (tau_pitch / self.inertia_pitch) * sub_dt) * damp_tilt).clamp(
+            -MAX_ANGULAR_RATE,
+            MAX_ANGULAR_RATE,
+        )
+        self.roll_rate = ((self.roll_rate + (tau_roll / self.inertia_roll) * sub_dt) * damp_tilt).clamp(
+            -MAX_ANGULAR_RATE,
+            MAX_ANGULAR_RATE,
+        )
+
+        self.yaw = wrap_angle(self.yaw + self.yaw_rate * sub_dt)
+        self.pitch = (self.pitch + self.pitch_rate * sub_dt).clamp(-0.65, 0.65)
+        self.roll = (self.roll + self.roll_rate * sub_dt).clamp(-0.65, 0.65)
+    }
+}
+
+fn apply_braking_to_zero(omega: f32, decel: f32): f32 {
+    if omega.abs() <= decel {
+        0.0
+    } else if omega > 0.0 {
+        omega - decel
+    } else {
+        omega + decel
+    }
+}
