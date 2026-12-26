@@ -13,10 +13,12 @@ The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each se
 - 3D and 2D views draw the authored shapes with shadows, contact shading and
   smooth edges. Objects can be dragged directly or by move arrows, with
   snapping and one undo step per drag.
-- The window title names the open project. The top bar holds the logo, File and
-  View on the left, the play controls at the exact centre of the window, and
-  Save, search and Settings on the right. Add and the pointer tools sit above
-  the scene, and the tile map is a tab below it.
+- On Windows the top bar is also the title bar: it has the window buttons and its
+  empty parts drag the window. Other systems keep their own bar. It holds the
+  logo, File and View on the left, the play controls at the exact centre of the
+  window, and Save, search and Settings on the right. Add and the pointer tools
+  sit above the scene, and the tile map is a tab below it. The window title names
+  the open project.
 - Every panel closes from its tab. A right-click menu on the tabs turns panels
   on and off. New projects start with only Assets and Console below the scene.
 - Fixed a rare hang where Pause stayed disabled during a preview: each play
@@ -24,7 +26,7 @@ The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each se
   passed afterwards; 7 of 870 failed before.
 - Physics packages on Windows link the static MSVC runtime that Carrot uses;
   their tests failed to link before.
-- Checked on Windows 11 with a Radeon RX 7800 XT: 71 desktop tests in release
+- Checked on Windows 11 with a Radeon RX 7800 XT: 72 desktop tests in release
   mode, the GPU, window and play smoke tests, and 76 of 77 workspace packages
   in debug mode. The remaining one, `sprout_editor_desktop`, overflows the 1 MB
   Windows stack in 5 debug tests (23 before this change). Linux and macOS were

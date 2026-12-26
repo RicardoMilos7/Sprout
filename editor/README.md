@@ -64,6 +64,9 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
   the shortcuts. Changes apply at once. They are stored for your user account,
   not in the project. If that file cannot be read, Studio says so and starts
   with the defaults.
+- On Windows the top bar replaces the system title bar. Drag its empty parts to
+  move the window and double-click them to maximize. Save is lit while there are
+  unsaved changes.
 - Assets and Console are open below the scene at first. Close any tab with its
   **×** or a middle click. Right-click a tab, or the space beside the tabs, to
   turn panels on and off; a reopened panel returns to its place.
