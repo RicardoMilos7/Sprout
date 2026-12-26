@@ -34,6 +34,26 @@ stderr remains visible. The runtime doesn't require CLI code.
 The scaffold's `scene.json` is separate from the headless runnable core
 example; it is not a rendered game yet.
 
+## Write and run game scripts
+
+```sh
+sprout script new my_scripts --engine path/to/Sprout
+sprout script list my_scripts
+sprout script run my_scripts --stick 1,0 --frames 120
+sprout script run my_scripts --watch
+```
+
+`new` creates a [script package](../packages/script/README.md) with a scene.
+`list` builds it and prints each script with its default settings. `run` plays
+`scene.json`, or `--scene FILE`, without a window: `--stick X,Y` and repeatable
+`--hold ACTION` set the controls and `--seed` the random sequence. `--watch`
+plays in real time and swaps in the scripts when their sources change. The exit
+status is 1 if an error stopped a script. With `--json` every log line, reload
+and the final state is one JSON object per line.
+
+Attach scripts to entities with the `set_script` scene command. `run` executes
+the package's native code, so only run packages you trust.
+
 ## Import a shipping asset pack
 
 ```sh

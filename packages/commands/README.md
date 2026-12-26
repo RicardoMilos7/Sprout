@@ -51,6 +51,8 @@ Errors have `code`, `location`, `message` and `suggestion` fields.
 | set_position | id, position {x,y,z} |
 | add_component | address {id,component,type_id}, value (registered Actor) |
 | remove_component | address fields: id, component, type_id |
+| set_visual | id, visual (null removes it) |
+| set_script | id, script {name, settings [{name, value as JSON text}]} (null detaches it) |
 | set_property | address, path (RFC 6901), value_json (JSON text) |
 | undo / redo | empty object |
 

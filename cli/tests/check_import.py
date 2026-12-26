@@ -82,7 +82,8 @@ with tempfile.TemporaryDirectory() as work:
     assert receipt["assets"]==6
     items={fields["id"]:(fields,data) for fields,data in pack(root/"first.spk")}
     assert items["5232b69a-dd05-47ab-9f60-b652c3a6edea"][1]==sources[0].read_bytes()
-    assert items["a31860f7-cbe8-4caf-a12d-92ea0edd2eb1"][1]==sources[1].read_bytes()
+    # Text is cooked with LF; a Windows checkout may hold CRLF.
+    assert items["a31860f7-cbe8-4caf-a12d-92ea0edd2eb1"][1]==sources[1].read_bytes().replace(b"\r\n",b"\n")
     png=items[generated[0][2]][1]
     assert png==b"SRG1"+struct.pack("<II",2,1)+bytes([255,0,0,255,0,255,32,128])
     pcm=items[generated[1][2]][1]

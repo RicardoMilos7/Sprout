@@ -154,6 +154,24 @@ Authoring documents accept up to **16,384 entities** and **8 MiB** of JSON.
 These are shared scene limits, not limits on a smaller transport page or the
 runtime ECS. Each individual command JSON is bounded to 4 KiB.
 
+## Game scripts
+
+`sprout script new NAME --engine ROOT --json` creates a script package with
+`src/scripts.ct` and a `scene.json` that uses it. Edit `scripts.ct`, then:
+
+```sh
+sprout script list NAME --json   # scripts with their settings
+sprout script run NAME --frames 120 --stick 1,0 --json
+carrot test NAME
+```
+
+`run --json` prints one object per line: `log`, `reload`, and a final `end` with
+every body and shared value. Exit 1 means a build failed or a script stopped with
+an error. Attach a script to an entity with
+`sprout edit set_script '{"id":"0000000000000001","script":{"name":"mover","settings":[{"name":"speed","value":"5"}]}}'`;
+each setting's `value` is JSON text, and `"script":null` detaches it. The API is in
+[sprout_script](../../packages/script/README.md).
+
 ## Remote JSON-RPC 2.0 & MCP (`sprout remote`)
 
 Headless remote automation is implemented in `sprout_remote` and exposed via

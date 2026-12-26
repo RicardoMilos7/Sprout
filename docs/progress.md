@@ -2,6 +2,25 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## December 27 — Game scripts that reload while playing
+
+Measured on Windows 11 x64 with Carrot `ac1c0f333a45`. Linux and macOS have not
+run this yet.
+
+- **Scripts:** `sprout_script` attaches Carrot structs to scene entities, with
+  movement, spawning, messages, timers, controls, shared values and repeatable
+  randomness. An error stops one script, not the game.
+- **Live edit:** `sprout script run --watch` rebuilds and swaps the code while the
+  game plays. An edit was running after about 1.1 s with other builds going at the
+  same time; the target is 1 s and the limit 3 s. State survives, no frame is
+  lost, and a broken edit leaves the old code running.
+- **Soak:** 1,000 swaps left private memory about 70 KiB above the first reading,
+  flat over the last 400.
+- **Scenes:** the new `set_script` command stores a script and its settings per
+  entity, with undo. Older scenes load unchanged.
+- The M4 gate is still open: it asks for the platformer to be edited while it
+  runs, and this was shown on `games/script-demo`.
+
 ## December 26 — HDR, textured models and allocation-free jobs
 
 Measured on Windows 11 x64 with an AMD Radeon RX 7800 XT (DirectX 12), Carrot

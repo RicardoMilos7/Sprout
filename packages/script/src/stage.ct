@@ -1,0 +1,475 @@
+//! Runs every script of a scene in a fixed, repeatable order, and moves their
+//! state between two builds of the same game.
+priv use json
+priv use json.Value
+
+priv use game.Game
+priv use script.{Actor, ScriptInfo, Scripts, encode_object, lookup, object}
+priv use vector.Input
+priv use world.{Body, Hire, Letter, LogLevel, LogLine, Moved, Param, Placement, StageError, Tally, World, refuse}
+
+const SAVE_VERSION: u32 = 1
+/// A longer step hides collisions and makes speeds unusable.
+const MAX_STEP: f32 = 1.0
+
+/// What changed during one frame, for whoever draws or records the game.
+struct Frame : Clone, Debug, Serialize, Deserialize {
+    frame: u64,
+    /// New entities, complete.
+    spawned: List<Body>,
+    /// Existing entities a script changed.
+    moved: List<Moved>,
+    removed: List<u64>,
+    logs: List<LogLine>,
+    /// Lines dropped because one frame wrote too many.
+    lost_logs: u32,
+    /// Entities whose script is stopped by an error.
+    stopped: u32,
+}
+
+/// The whole stage between two frames.
+struct View : Clone, Debug, Serialize, Deserialize {
+    frame: u64,
+    /// In id order.
+    bodies: List<Body>,
+    values: List<Tally>,
+}
+
+priv struct Part {
+    id: u64,
+    script: String,
+    params: List<Param>,
+    // State right after creation: defaults with the scene's settings applied.
+    // Comparing with it tells a setting nobody touched from real progress.
+    initial: String,
+    // Kept as text when there is no code for it, so adding the script back
+    // restores it.
+    state: String,
+    actor: Option<any Actor>,
+    started: bool,
+    stopped: bool,
+}
+
+priv struct SavedPart : Clone, Serialize, Deserialize {
+    id: u64,
+    script: String,
+    params: List<Param>,
+    initial: String,
+    state: String,
+    started: bool,
+}
+
+priv struct Saved : Clone, Serialize, Deserialize {
+    version: u32,
+    world: World,
+    parts: List<SavedPart>,
+}
+
+/// A running scene.
+struct Stage {
+    priv game: Game,
+    priv scripts: Scripts,
+    // In id order: new parts always have a higher id than existing ones.
+    priv parts: List<Part>,
+}
+
+priv enum Call {
+    Start,
+    Update,
+    Hear(Letter),
+}
+
+Stage {
+    /// Set up a scene. Scripts start on the first tick.
+    fn new(scripts: Scripts, scene: List<Placement>, seed: u64 = 1): Result<Stage> {
+        scripts.check()?
+        let mut world = World.new(seed)
+        for item in scene.into_iter() {
+            let _ = world.place(item)?
+        }
+        Result.Ok(Stage { game: Game.new(world), scripts, parts: .new() })
+    }
+    /// Entities in id order.
+    fn bodies(&self): [Body] {
+        self.game.world().bodies.as_slice()
+    }
+    fn body(&self, id: u64): Option<&Body> {
+        self.game.world().body(id)
+    }
+    /// A named number shared by the scripts, such as a score.
+    fn value(&self, name: str): f64 {
+        self.game.world().value(name)
+    }
+    fn view(&self): View {
+        let world = self.game.world()
+        View { frame: world.frame, bodies: world.bodies.clone(), values: world.values.clone() }
+    }
+    fn frame(&self): u64 {
+        self.game.world().frame
+    }
+    fn describe(&self): Result<List<ScriptInfo>> {
+        self.scripts.describe()
+    }
+
+    /// Simulate one frame of `seconds`. Order: new scripts start, messages and
+    /// timers arrive, everything updates, then removed entities leave.
+    fn tick(&mut self, seconds: f32, input: Input): Result<Frame> {
+        if !(seconds > 0.0 && seconds <= MAX_STEP) {
+            return refuse(StageError.Step(seconds))
+        }
+        self.game.world().begin_frame(seconds, input)
+        self.hire()
+        // Anything sent from here on arrives on the next frame.
+        let mut mail = self.game.world().take_letters()
+        mail.append(self.game.world().ring_timers())
+        for i in 0..self.parts.len() {
+            if !self.parts[i].started {
+                call_at(&self.game, &mut self.parts, i, &Call.Start)
+                self.parts[i].started = true
+            }
+        }
+        for letter in mail.into_iter() {
+            let to = letter.to
+            let heard = Call.Hear(letter)
+            match to {
+                Option.Some(id) => {
+                    if let Option.Some(i) = self.part(id) {
+                        call_at(&self.game, &mut self.parts, i, &heard)
+                    }
+                }
+                Option.None => { call_all(&self.game, &mut self.parts, &heard) }
+            }
+        }
+        call_all(&self.game, &mut self.parts, &Call.Update)
+        self.leave()
+        Result.Ok(self.report())
+    }
+
+    /// Everything needed to continue later, or in another build of the game.
+    fn save(&self): Result<String> {
+        let mut parts = List<SavedPart>.with_capacity(self.parts.len())
+        for p in self.parts.iter() {
+            let state = match p.actor {
+                Option.Some(actor) => actor.state()?,
+                Option.None => p.state.clone(),
+            }
+            parts.push(
+                SavedPart {
+                    id: p.id,
+                    script: p.script.clone(),
+                    params: p.params.clone(),
+                    initial: p.initial.clone(),
+                    state,
+                    started: p.started,
+                },
+            )
+        }
+        let world = (*self.game.world()).clone()
+        Result.Ok(json.to_string(&Saved { version: SAVE_VERSION, world, parts })?)
+    }
+
+    /// Continue a saved game with these scripts. A field keeps its value if it
+    /// changed while playing; otherwise it takes the new default, so editing a
+    /// setting in code shows at once. Fields and scripts that no longer match
+    /// are reported in the next frame's log. A script stopped by an error runs
+    /// again.
+    fn restore(scripts: Scripts, text: str): Result<Stage> {
+        scripts.check()?
+        let saved = json.from_str<Saved>(text).map_err(|e| StageError.Save(format("{}", e)))?
+        if saved.version != SAVE_VERSION {
+            return refuse(StageError.Save(format("unsupported version {}", saved.version)))
+        }
+        let mut stage = Stage { game: Game.new(saved.world), scripts, parts: .new() }
+        for old in saved.parts.into_iter() {
+            stage.revive(old)?
+        }
+        Result.Ok(stage)
+    }
+}
+
+/// One field of a saved script against the new code.
+priv fn carry(old: &SavedPart, fresh: str): Result<(String, List<(String, Value)>)> {
+    let before = object(old.initial.as_str())?
+    let mut merged = object(fresh)?
+    let mut lost = List<(String, Value)>.new()
+    for (name, value) in object(old.state.as_str())?.iter() {
+        if lookup(&before, name.as_str()) == Option.Some(value.clone()) {
+            continue
+        }
+        let mut found = false
+        for i in 0..merged.len() {
+            if merged[i].0 == name {
+                merged[i].1 = value.clone()
+                found = true
+            }
+        }
+        if !found {
+            lost.push((name.clone(), value.clone()))
+        }
+    }
+    Result.Ok((encode_object(&merged), lost))
+}
+
+Stage {
+    priv fn part(&self, id: u64): Option<usize> {
+        let mut low: usize = 0
+        let mut high = self.parts.len()
+        while low < high {
+            let middle = low + (high - low) / 2
+            if self.parts[middle].id < id {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        if low < self.parts.len() && self.parts[low].id == id {
+            Option.Some(low)
+        } else {
+            Option.None
+        }
+    }
+
+    priv fn complain(&self, id: u64, script: str, level: LogLevel, text: str) {
+        let world = self.game.world()
+        world.begin_call(id, script)
+        world.write(level, text)
+    }
+
+    priv fn unknown(&self, id: u64, script: str) {
+        let known = self.scripts.names().join(", ")
+        let text = format("there is no script called {:?}; this game has: {}", script, known)
+        self.complain(id, script, LogLevel.Error, text.as_str())
+    }
+
+    // Create the scripts of entities placed since the last frame.
+    priv fn hire(&mut self) {
+        for hire in self.game.world().take_hires().into_iter() {
+            let Hire { id, script, params } = hire
+            let mut part = Part {
+                id,
+                script,
+                params,
+                initial: "{{}}".to_string(),
+                state: "{{}}".to_string(),
+                actor: Option.None,
+                started: false,
+                stopped: false,
+            }
+            match self.scripts.make(part.script.as_str()) {
+                Option.None => {
+                    self.unknown(id, part.script.as_str())
+                    part.stopped = true
+                }
+                Option.Some(made) => {
+                    let mut actor = made
+                    match self.configure(&part, &mut actor) {
+                        Result.Ok(initial) => {
+                            part.state = initial.clone()
+                            part.initial = initial
+                            part.actor = Option.Some(actor)
+                        }
+                        Result.Err(e) => {
+                            self.complain(id, part.script.as_str(), LogLevel.Error, format("{}", e).as_str())
+                            part.stopped = true
+                        }
+                    }
+                }
+            }
+            self.parts.push(part)
+        }
+    }
+
+    // Apply the scene's settings one by one, so a bad one costs only itself.
+    priv fn configure(&self, part: &Part, actor: &mut any Actor): Result<String> {
+        let mut state = actor.state()?
+        for p in part.params.iter() {
+            let mut fields = object(state.as_str())?
+            let mut names = List<String>.new()
+            let mut at: Option<usize> = Option.None
+            for i in 0..fields.len() {
+                names.push(fields[i].0.clone())
+                if fields[i].0 == p.name {
+                    at = Option.Some(i)
+                }
+            }
+            let i =
+                at
+                orelse {
+                    let text = format("has no setting {:?}; it has: {}", p.name, names.join(", "))
+                    self.complain(part.id, part.script.as_str(), LogLevel.Warning, text.as_str())
+                    continue
+                }
+            fields[i].1 = if fields[i].1.as_str().is_some() {
+                Value.String(p.value.clone())
+            } else {
+                match json.Document.parse(p.value.as_str()) {
+                    Result.Ok(d) => (*d.root()).clone(),
+                    Result.Err(_) => Value.String(p.value.clone()),
+                }
+            }
+            let next = encode_object(&fields)
+            if actor.set_state(next.as_str()).is_ok() {
+                state = next
+            } else {
+                let text = format("setting {:?} cannot be {:?}", p.name, p.value)
+                self.complain(part.id, part.script.as_str(), LogLevel.Warning, text.as_str())
+            }
+        }
+        Result.Ok(state)
+    }
+
+    priv fn revive(&mut self, old: SavedPart): Result<()> {
+        let made =
+            self.scripts.make(old.script.as_str())
+            orelse {
+                self.unknown(old.id, old.script.as_str())
+                self.parts.push(
+                    Part {
+                        id: old.id,
+                        script: old.script,
+                        params: old.params,
+                        initial: old.initial,
+                        state: old.state,
+                        actor: Option.None,
+                        started: old.started,
+                        stopped: true,
+                    },
+                )
+                return Result.Ok(())
+            }
+        let mut actor = made
+        let mut part = Part {
+            id: old.id,
+            script: old.script.clone(),
+            params: old.params.clone(),
+            initial: String.new(),
+            state: String.new(),
+            actor: Option.None,
+            started: old.started,
+            stopped: false,
+        }
+        part.initial = self.configure(&part, &mut actor)?
+        let (whole, lost) = carry(&old, part.initial.as_str())?
+        for (name, _) in lost.iter() {
+            let text = format("reload dropped {:?}: the script no longer has it", name)
+            self.complain(old.id, old.script.as_str(), LogLevel.Warning, text.as_str())
+        }
+        if actor.set_state(whole.as_str()).is_err() {
+            // Some field changed type. Bring over the others one at a time.
+            let mut good = part.initial.clone()
+            let wanted = object(whole.as_str())?
+            for (name, value) in wanted.iter() {
+                let mut fields = object(good.as_str())?
+                for i in 0..fields.len() {
+                    if fields[i].0 == name {
+                        fields[i].1 = value.clone()
+                    }
+                }
+                let next = encode_object(&fields)
+                if actor.set_state(next.as_str()).is_ok() {
+                    good = next
+                } else {
+                    let text = format("reload reset {:?}: its type changed", name)
+                    self.complain(old.id, old.script.as_str(), LogLevel.Warning, text.as_str())
+                }
+            }
+            actor.set_state(good.as_str())?
+        }
+        part.actor = Option.Some(actor)
+        self.parts.push(part)
+        Result.Ok(())
+    }
+
+    // `stop` may remove more entities, so work through the list as it grows.
+    priv fn leave(&mut self) {
+        let mut done: usize = 0
+        while done < self.game.world().doomed.len() {
+            let id = self.game.world().doomed[done]
+            done += 1
+            let i = self.part(id) orelse continue
+            let mut part = self.parts.remove(i)
+            if part.started && !part.stopped {
+                if let Option.Some(found) = part.actor.take() {
+                    let mut actor = found
+                    self.game.world().begin_call(id, part.script.as_str())
+                    actor.stop(&self.game)
+                }
+            }
+        }
+        self.game.world().sweep()
+    }
+
+    priv fn report(&self): Frame {
+        let world = self.game.world()
+        let (logs, lost_logs) = world.take_logs()
+        let mut frame = Frame {
+            frame: world.frame,
+            spawned: .new(),
+            moved: .new(),
+            removed: .new(),
+            logs,
+            lost_logs,
+            stopped: 0,
+        }
+        for id in world.born.iter() {
+            if let Option.Some(b) = world.body(id) {
+                frame.spawned.push((*b).clone())
+            }
+        }
+        // Ids at or above the first one born this frame are already in `spawned`.
+        let new_from = if world.born.is_empty() { u64.MAX } else { world.born[0] }
+        for id in world.dirty.iter() {
+            if id < new_from {
+                if let Option.Some(now) = world.now(id) {
+                    frame.moved.push(now)
+                }
+            }
+        }
+        for id in world.doomed.iter() {
+            if id < new_from {
+                frame.removed.push(id)
+            }
+        }
+        for p in self.parts.iter() {
+            if p.stopped {
+                frame.stopped += 1
+            }
+        }
+        frame
+    }
+}
+
+// Run one callback. An error stops that script and nothing else.
+priv fn call(game: &Game, part: &mut Part, what: &Call) {
+    if part.stopped || !game.world().alive(part.id) {
+        return
+    }
+    let mut actor = part.actor.take() orelse return
+    game.world().begin_call(part.id, part.script.as_str())
+    let outcome = match *what {
+        Call.Start => actor.start(game),
+        Call.Update => actor.update(game),
+        Call.Hear(letter) => actor.message(game, &letter.message),
+    }
+    part.actor = Option.Some(actor)
+    let mistake = game.world().mistake.take()
+    let why = match outcome {
+        Result.Err(e) => format("{}", e),
+        Result.Ok(_) => match mistake {
+            Option.Some(m) => m,
+            Option.None => return,
+        }
+    }
+    game.world().write(LogLevel.Error, format("stopped: {}", why).as_str())
+    part.stopped = true
+}
+
+priv fn call_all(game: &Game, parts: &mut List<Part>, what: &Call) {
+    for part in parts.iter_mut() {
+        call(game, part, what)
+    }
+}
+
+priv fn call_at(game: &Game, parts: &mut List<Part>, i: usize, what: &Call) {
+    call(game, &mut parts[i], what)
+}

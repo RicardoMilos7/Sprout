@@ -27,11 +27,12 @@ class Gate(unittest.TestCase):
     def test_production_gate_rejects_obsolete_compiler_receipt(self):
         # If the pin advances, old historical evidence must not pass today's
         # gate merely because it was used as a unit-test fixture.
-        current = {**PIN, "commit": "f" * 40}
+        current = {**FIXTURE_PIN, "commit": "f" * 40}
         with self.assertRaisesRegex(ValueError, "wrong compiler source or LLVM"):
             validate(self.report, "linux-x64", "debug", pin=current)
         if PIN["commit"] != FIXTURE_PIN["commit"]:
-            with self.assertRaisesRegex(ValueError, "wrong compiler source or LLVM"):
+            # A release bump is caught by the version, a commit bump by the source.
+            with self.assertRaisesRegex(ValueError, "wrong compiler (version|source or LLVM)"):
                 validate(self.report, "linux-x64", "debug")
 
     def test_cross_build_is_not_native(self):

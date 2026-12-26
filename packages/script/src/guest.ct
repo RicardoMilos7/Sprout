@@ -1,0 +1,155 @@
+//! The C boundary of a script library. Requests and replies are JSON text and
+//! only their bytes cross: each side allocates and frees its own memory.
+priv use std.mem
+
+priv use json
+
+priv use script.Scripts
+priv use stage.Stage
+priv use vector.Input
+priv use world.{Placement, StageError, refuse}
+
+/// Checked before anything else crosses. Raise it for any change to the three
+/// exports or to the meaning of a request.
+const STAGE_ABI: u32 = 1
+
+enum StageRequest : Clone, Serialize, Deserialize {
+    /// Reply: `List<ScriptInfo>`.
+    Describe,
+    /// Begin a scene. Reply: `true`.
+    Start(StartScene),
+    /// Simulate one frame. Reply: `Frame`.
+    Tick(TickFrame),
+    /// Reply: `View`.
+    Look,
+    /// Reply: a string that `Restore` accepts in this or another build.
+    Save,
+    /// Continue a saved stage. Reply: `true`.
+    Restore(String),
+}
+
+struct StartScene : Clone, Serialize, Deserialize {
+    scene: List<Placement>,
+    seed: u64,
+}
+
+struct TickFrame : Clone, Serialize, Deserialize {
+    seconds: f32,
+    input: Input,
+}
+
+/// Where a reply is. The bytes belong to the guest and stay valid until the
+/// next call or close; the host copies them out.
+struct GuestReply : C, Copy {
+    text: CPtr<u8>,
+    len: usize,
+}
+
+/// One loaded library's stage and its last reply.
+struct Guest {
+    priv offer: Fn(): Scripts,
+    priv stage: Option<Stage>,
+    priv reply: String,
+}
+
+Guest {
+    fn new(offer: Fn(): Scripts): Guest {
+        Guest { offer, stage: Option.None, reply: String.new() }
+    }
+    /// Answer one request in JSON.
+    fn answer(&mut self, request: str): Result<String> {
+        let offer = &self.offer
+        match json.from_str<StageRequest>(request)? {
+            StageRequest.Describe => {
+                let scripts = offer()
+                scripts.check()?
+                Result.Ok(json.to_string(&scripts.describe()?)?)
+            }
+            StageRequest.Start(r) => {
+                self.stage = Option.Some(Stage.new(offer(), r.scene, r.seed)?)
+                Result.Ok("true".to_string())
+            }
+            StageRequest.Restore(saved) => {
+                self.stage = Option.Some(Stage.restore(offer(), saved.as_str())?)
+                Result.Ok("true".to_string())
+            }
+            StageRequest.Tick(r) => {
+                let mut stage = self.stage.take() orelse return refuse(StageError.Idle)
+                let frame = stage.tick(r.seconds, r.input)
+                self.stage = Option.Some(stage)
+                Result.Ok(json.to_string(&frame?)?)
+            }
+            StageRequest.Look => match self.stage {
+                Option.Some(stage) => Result.Ok(json.to_string(&stage.view())?),
+                Option.None => refuse(StageError.Idle),
+            }
+            StageRequest.Save => match self.stage {
+                Option.Some(stage) => Result.Ok(json.to_string(&stage.save()?)?),
+                Option.None => refuse(StageError.Idle),
+            }
+        }
+    }
+}
+
+/// Create a library's guest, or return null for a host built against another ABI.
+unsafe fn guest_open(abi: u32, offer: Fn(): Scripts): CPtr<CVoid> {
+    if abi != STAGE_ABI {
+        return CPtr.null()
+    }
+    unsafe {
+        // SAFETY: fresh memory of Guest's layout, initialised before it is returned;
+        // only `guest_close` frees it.
+        let guest = __alloc(Guest.size(), Guest.align()) as CPtr<Guest>
+        __write(guest, Guest.new(offer))
+        guest as CPtr<CVoid>
+    }
+}
+
+/// Answer the `len` request bytes at `text`. Returns 0 for a reply, 1 for an
+/// error message in `out`, or -1 when the arguments are unusable.
+///
+/// The caller passes a pointer from `guest_open` that has not been closed, a
+/// readable request and a writable `out`, from one thread at a time.
+unsafe fn guest_call(guest: CPtr<CVoid>, text: CPtr<u8>, len: usize, out: CPtr<GuestReply>): i32 {
+    if guest.is_null() || out.is_null() || (text.is_null() && len > 0) {
+        return -1
+    }
+    unsafe {
+        // SAFETY: the caller upholds the contract above. The request is copied
+        // before any script runs, and `reply` outlives this call inside the guest.
+        let mut bytes = List<u8>.with_capacity(len)
+        for i in 0..len {
+            bytes.push(*(text + i))
+        }
+        let request = String.from_utf8(bytes)
+        let owned = guest as CPtr<Guest>
+        let live = &mut *owned
+        let answer = match request {
+            Result.Ok(r) => live.answer(r.as_str()),
+            Result.Err(_) => refuse(StageError.Text),
+        }
+        let code = if answer.is_ok() { 0 } else { 1 }
+        live.reply = match answer {
+            Result.Ok(reply) => reply,
+            Result.Err(e) => format("{}", e),
+        }
+        let view = live.reply.as_str().as_bytes()
+        (*out).len = view.len()
+        (*out).text = if view.is_empty() { CPtr.null() } else { (&view[0]) as CPtr<u8> }
+        code
+    }
+}
+
+/// Drop the stage with every script in it. Null is allowed.
+unsafe fn guest_close(guest: CPtr<CVoid>) {
+    if guest.is_null() {
+        return
+    }
+    unsafe {
+        // SAFETY: the pointer came from `guest_open` and is closed once, so it still
+        // owns one initialised Guest.
+        let live = guest as CPtr<Guest>
+        mem.drop(__read(live))
+        __dealloc(live as CPtr<u8>, Guest.size(), Guest.align())
+    }
+}

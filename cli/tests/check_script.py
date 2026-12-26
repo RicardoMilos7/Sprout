@@ -1,0 +1,191 @@
+"""Edit a script package while the real CLI is running its scene.
+
+Usage: check_script.py PATH_TO_SPROUT [--cycles N]. Needs the pinned carrot on PATH.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "spikes/reload"))
+from measure import usage  # noqa: E402
+
+DEMO = ROOT / "games/script-demo"
+EXT = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
+# Memory that 1,000 swaps may add after the first tenth has warmed the caches.
+GROWTH_KIB = 1024
+
+
+def run(binary, *args, cwd, code=0, data=None):
+    done = subprocess.run([str(binary), *args], cwd=cwd, input=data, capture_output=True,
+                          text=True, encoding="utf-8", timeout=120)
+    if done.returncode != code:
+        raise AssertionError((args, done.returncode, done.stdout, done.stderr))
+    return done.stdout
+
+
+class Watcher:
+    """The CLI playing a scene in real time, read line by line."""
+
+    def __init__(self, binary, cwd, *args):
+        self.p = subprocess.Popen([str(binary), "script", "run", *args, "--watch", "--json"], cwd=cwd,
+                                  stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        self.lines = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.p.stdout:
+            self.lines.put(json.loads(line))
+        self.lines.put(None)
+
+    def until(self, wanted, seconds=60):
+        """Return the first event that satisfies `wanted`, with all before it."""
+        seen = []
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            try:
+                event = self.lines.get(timeout=max(0.01, end - time.monotonic()))
+            except queue.Empty:
+                break
+            seen.append(event)
+            if event is None:
+                break
+            if wanted(event):
+                return event, seen
+        raise AssertionError(f"expected event did not arrive; saw {seen[-10:]}")
+
+    def close(self):
+        self.p.kill()
+        self.p.wait(timeout=10)
+
+
+def logged(text):
+    return lambda e: e is not None and text in e.get("log", {}).get("text", "")
+
+
+def reload(state):
+    return lambda e: e is not None and e.get("reload") == state
+
+
+def check_new_and_live(binary, cwd):
+    created = json.loads(run(binary, "script", "new", "my_scripts", "--engine", str(ROOT), "--json", cwd=cwd))
+    assert created["ready"], created
+    game = cwd / "my_scripts"
+    assert (game / "src/lib.ct").read_text() == (DEMO / "src/lib.ct").read_text(), \
+        "the generated library glue and the demo's have drifted apart"
+    run(binary, "script", "new", "my_scripts", "--engine", str(ROOT), cwd=cwd, code=1)
+    run(binary, "script", "new", "../outside", "--engine", str(ROOT), cwd=cwd, code=1)
+    subprocess.run(["carrot", "test", str(game)], check=True, capture_output=True, timeout=120)
+    subprocess.run(["carrot", "fmt", "--check", str(game)], check=True, capture_output=True, timeout=60)
+
+    source = game / "src/scripts.ct"
+    original = source.read_text()
+    counting = original.replace("    speed: f32,\n}", "    speed: f32,\n    count: u32,\n}").replace(
+        "Mover { speed: 3.0 }", "Mover { speed: 3.0, count: 0 }").replace(
+        "        game.shift(", "        self.count += 1\n        if self.count % 30 == 0 {\n"
+        "            game.log(format(\"one {} at {}\", self.count, self.speed).as_str())\n        }\n        game.shift(")
+    assert counting != original
+    source.write_text(counting)
+    live = Watcher(binary, cwd, "my_scripts")
+    try:
+        live.until(logged("one 60 at 3"))
+        # A broken edit is reported and the running game does not notice.
+        source.write_text(counting.replace("self.count += 1", "self.count += nonsense"))
+        refused, _ = live.until(reload("refused"))
+        assert "nonsense" in refused["detail"], refused
+        before, _ = live.until(logged("one "))
+        # A good edit keeps the count, takes the new default speed and new text.
+        source.write_text(counting.replace("speed: 3.0", "speed: 7.0").replace('"one {}', '"two {}'))
+        swapped, _ = live.until(reload("swapped"))
+        after, _ = live.until(logged("two "))
+        count = lambda e: int(re.search(r" (\d+) at", e["log"]["text"])[1])
+        assert count(after) > count(before) and after["log"]["text"].endswith("at 7"), (before, after)
+        assert after["log"]["frame"] == count(after), "a frame was lost or repeated across the swap"
+        builds = list((game / "target/sprout-live").iterdir())
+        assert len(builds) == 1, f"replaced builds were not removed: {builds}"
+        print(f"script edit reached the running game in {swapped['detail']}")
+    finally:
+        live.close()
+
+
+def check_demo(binary):
+    lines = [json.loads(x) for x in run(binary, "script", "run", str(DEMO), "--stick", "1,0", "--frames", "120",
+                                        "--json", cwd=ROOT).splitlines()]
+    end = lines[-1]
+    values = {v["name"]: v["value"] for v in end["end"]["values"]}
+    assert values == {"seeds": 2, "won": 1} and end["stopped_scripts"] == 0, end
+    known = json.loads(run(binary, "script", "list", str(DEMO), "--json", cwd=ROOT))
+    assert [k["name"] for k in known] == ["player", "seed", "beetle", "gate", "sprinkler", "drop"], known
+
+
+def check_failures(binary, cwd):
+    scene = json.loads((DEMO / "scene.json").read_text())
+    scene["scripts"][3]["script"] = {"name": "beetle", "settings": [{"name": "range", "value": "0"}]}
+    scene["scripts"][4]["script"]["name"] = "gaet"
+    bad = cwd / "bad.json"
+    bad.write_text(json.dumps(scene))
+    out = run(binary, "script", "run", str(DEMO), "--scene", str(bad), "--frames", "3", cwd=cwd, code=1)
+    assert "Beetle (beetle): error: stopped: a beetle needs a range above 0" in out, out
+    assert 'no script called "gaet"; this game has: player' in out, out
+    run(binary, "script", "run", str(DEMO), "--stick", "2,0", cwd=cwd, code=2)
+    run(binary, "script", "list", str(ROOT / "packages/core"), cwd=cwd, code=1)
+
+
+def check_soak(cwd, cycles):
+    soak, first, second = cwd / "soak.exe", cwd / f"a{EXT}", cwd / f"b{EXT}"
+    builds = [["packages/script_host", "--example", "reload_soak", "-o", str(soak)],
+              [str(DEMO), "-o", str(first)], [str(DEMO), "-o", str(second)]]
+    for args in builds:
+        subprocess.run(["carrot", "build", *args], cwd=ROOT, check=True, capture_output=True, timeout=300)
+    p = subprocess.Popen([str(soak), str(first), str(second), str(cycles)], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, text=True)
+    sizes = []
+    try:
+        for _ in range(10):
+            line = p.stdout.readline()
+            assert line, f"the host stopped after {len(sizes)} tenths, status {p.wait(10)}"
+            sizes.append(usage(p.pid))
+            p.stdin.write("\n")
+            p.stdin.flush()
+        assert p.wait(timeout=30) == 0
+    finally:
+        p.kill()
+    key = "private_kib" if "private_kib" in sizes[0] else "rss_kib"
+    series = [s[key] for s in sizes]
+    print(f"{cycles} swaps, {key} per tenth: {series}")
+    assert series[-1] - series[0] <= GROWTH_KIB * max(1, cycles / 1000), "memory grew with every swap"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--cycles", type=int, default=1000)
+    args = parser.parse_args()
+    binary = args.binary.resolve()
+    with tempfile.TemporaryDirectory(prefix="sprout-script-") as tmp:
+        folders = [Path(tmp, name) for name in ("live", "bad", "soak")]
+        for f in folders:
+            f.mkdir()
+        # Independent processes in directories of their own.
+        with ThreadPoolExecutor(3) as pool:
+            jobs = [pool.submit(check_new_and_live, binary, folders[0]),
+                    pool.submit(lambda: (check_demo(binary), check_failures(binary, folders[1]))),
+                    pool.submit(check_soak, folders[2], args.cycles)]
+            for job in jobs:
+                job.result()
+    print("Scripts: scaffold, live edit, refused build, kept state, failures and reload soak passed.")
+
+
+if __name__ == "__main__":
+    main()
