@@ -1,0 +1,383 @@
+priv use json
+
+priv use crash.{
+    CRASH_SCHEMA_VERSION,
+    CrashStore,
+    LogLevel,
+    LogRingBuffer,
+    MAX_LOG_ENTRIES,
+    MAX_LOG_MESSAGE_BYTES,
+    MAX_RETAINED_REPORTS,
+    MAX_STACK_FRAMES,
+    RawFrame,
+    SymbolTable,
+}
+priv use redact.{REDACTED_EMAIL, REDACTED_IP, REDACTED_PATH, contains_sensitive_pattern, redact_sensitive_text}
+priv use telemetry.{
+    ConsentState,
+    MAX_QUEUED_EVENTS,
+    TELEMETRY_SCHEMA_VERSION,
+    TelemetryClient,
+    TelemetryConfig,
+    TelemetryEvent,
+    TelemetryField,
+    TelemetryTransport,
+}
+
+priv struct RecordedRequest : Clone, Debug {
+    endpoint: String,
+    payload: String,
+}
+
+priv struct MockTransport {
+    requests: List<RecordedRequest>,
+    fail_with: Option<String>,
+}
+
+MockTransport {
+    fn new(): MockTransport {
+        MockTransport { requests: .new(), fail_with: Option.None }
+    }
+
+    fn offline(message: str): MockTransport {
+        MockTransport { requests: .new(), fail_with: Option.Some(message.to_string()) }
+    }
+}
+
+MockTransport : TelemetryTransport {
+    fn send(&mut self, endpoint: str, payload_json: str): Result<(), String> {
+        self.requests.push(RecordedRequest { endpoint: endpoint.to_string(), payload: payload_json.to_string() })
+        match self.fail_with {
+            Option.Some(msg) => Result.Err(msg.clone()),
+            Option.None => Result.Ok(()),
+        }
+    }
+}
+
+priv fn test_config(max_queue: usize): TelemetryConfig {
+    TelemetryConfig.new("https://telemetry.example-game.dev/v1/ingest", "sprout_demo", "0.1.0", max_queue)
+}
+
+priv fn sample_event(name: str, frames: i64, frame_ms: f64, tag: str): TelemetryEvent {
+    let mut fields: List<TelemetryField> = .new()
+    fields.push(TelemetryField.Count("frames".to_string(), frames))
+    fields.push(TelemetryField.DurationMs("frame_ms".to_string(), frame_ms))
+    fields.push(TelemetryField.Flag("vsync".to_string(), true))
+    fields.push(TelemetryField.EnumTag("quality".to_string(), tag.to_string()))
+    TelemetryEvent.new(name, 1700000001000, fields)
+}
+
+// ---------------------------------------------------------------------------
+// Redaction & audit validator tests
+// ---------------------------------------------------------------------------
+test "redaction scrubs windows paths, unc paths, unix paths, emails, and ipv4" {
+    let samples = [
+        r#"opened C:\Users\Alice\Sprout\game.ct"#,
+        r#"mounted D:/projects/secret_game/scene.ron"#,
+        r#"loaded \\fileserver\builds\alpha\bin.exe"#,
+        "uri file:///Users/alice/dev/game/main.ct failed",
+        "read /Users/alice/Documents/save.dat",
+        "read /home/bob/project/assets/hero.png",
+        "cache /var/log/sprout/error.log",
+        "temp /tmp/build_123/shader.spv",
+        "config /etc/sprout/settings.toml",
+        "contact alice.smith+dev@example-studio.co.uk",
+        "peer 192.168.1.42 disconnected",
+        "loopback 127.0.0.1 refused",
+    ]
+    for sample in samples {
+        assert(contains_sensitive_pattern(sample))?
+        let cleaned = redact_sensitive_text(sample)
+        assert(!contains_sensitive_pattern(cleaned.as_str()))?
+        assert_eq(redact_sensitive_text(cleaned.as_str()), cleaned)?
+    }
+
+    let mixed = r#"user alice@studio.dev at 10.20.30.40 loaded C:\Users\Alice\MyGame\level1.ct and /home/alice/cfg.toml."#
+    let cleaned = redact_sensitive_text(mixed)
+    assert(cleaned.contains(REDACTED_EMAIL))?
+    assert(cleaned.contains(REDACTED_IP))?
+    assert(cleaned.contains(REDACTED_PATH))?
+    assert(!cleaned.contains("alice@studio.dev"))?
+    assert(!cleaned.contains("10.20.30.40"))?
+    assert(!cleaned.contains("Alice"))?
+    assert(!contains_sensitive_pattern(cleaned.as_str()))?
+}
+
+test "redaction preserves clean technical text, semver, and utf8" {
+    let clean = "engine 0.1.0 frame=42 delta=16.6ms status=ok — café 🚀"
+    assert(!contains_sensitive_pattern(clean))?
+    assert_eq(redact_sensitive_text(clean).as_str(), clean)?
+}
+
+// ---------------------------------------------------------------------------
+// Crash reporting tests (issue #70)
+// ---------------------------------------------------------------------------
+test "crash store captures symbolized frames, truncates ring buffer, and exports clean json" {
+    let mut symbols = SymbolTable.new()
+    symbols.register("sprout_core", 0x1040, r#"render_pass(C:\Users\Alice\Sprout\render.ct)"#)
+    symbols.register("sprout_core", 0x2080, "frame_tick")
+
+    let mut logs = LogRingBuffer.with_capacity(3, 40)
+    logs.push(1, LogLevel.Debug, "init", "booting engine")
+    logs.push(2, LogLevel.Info, "net", "connecting alice@example.com at 192.168.0.9")
+    logs.push(3, LogLevel.Warn, "fs", r#"missing C:\Users\Alice\game\tex.png"#)
+    logs.push(4, LogLevel.Error, "render", "shader failed /home/alice/s.wgsl café🚀")
+    assert_eq(logs.len(), 3)?
+
+    let snap = logs.snapshot()
+    assert_eq(snap[0].timestamp_ms, 2)?
+    assert_eq(snap[2].timestamp_ms, 4)?
+    assert(snap[1].message.len() <= 40)?
+
+    let mut frames: List<RawFrame> = .new()
+    frames.push(RawFrame { address: 0x1040, module: "sprout_core".to_string() })
+    frames.push(RawFrame { address: 0x2080, module: "sprout_core".to_string() })
+    frames.push(RawFrame { address: 0xDEAD, module: r#"D:\builds\game.dll"#.to_string() })
+
+    let mut store = CrashStore.new("0.1.0", "windows", "x86_64")
+    let id = store.capture_failure(
+        1700000000000,
+        r#"panic in C:\Users\Alice\Sprout\main.ct contact dev@studio.io ip 10.0.0.7"#,
+        frames.as_slice(),
+        &symbols,
+        &logs,
+    )
+    assert_eq(store.len(), 1)?
+
+    let inspected = store.inspect_report(id.as_str()).unwrap()
+    let insp_doc = json.Document.parse(inspected.as_str()).unwrap()
+    assert_eq(
+        insp_doc.root().get("schema_version").unwrap().as_number().unwrap().as_u64().unwrap(),
+        CRASH_SCHEMA_VERSION as u64,
+    )?
+    assert_eq(insp_doc.root().get("redacted").unwrap().as_bool().unwrap(), false)?
+    assert(contains_sensitive_pattern(inspected.as_str()))?
+
+    let exported = store.export_redacted(id.as_str()).unwrap()
+    assert(!contains_sensitive_pattern(exported.as_str()))?
+    assert(!exported.contains("Alice"))?
+    assert(!exported.contains("dev@studio.io"))?
+    assert(!exported.contains("10.0.0.7"))?
+    assert(!exported.contains(r#"D:\builds"#))?
+    assert(exported.contains(REDACTED_PATH))?
+    assert(exported.contains(REDACTED_EMAIL))?
+    assert(exported.contains(REDACTED_IP))?
+
+    let doc = json.Document.parse(exported.as_str()).unwrap()
+    let root = doc.root()
+    assert_eq(root.get("schema_version").unwrap().as_number().unwrap().as_u64().unwrap(), CRASH_SCHEMA_VERSION as u64)?
+    assert_eq(root.get("engine_version").unwrap().as_str().unwrap(), "0.1.0")?
+    assert_eq(root.get("redacted").unwrap().as_bool().unwrap(), true)?
+    let out_frames = root.get("frames").unwrap().as_array().unwrap()
+    assert_eq(out_frames.len(), 3)?
+    assert_eq(out_frames[0].get("resolved").unwrap().as_bool().unwrap(), true)?
+    assert_eq(out_frames[1].get("symbol").unwrap().as_str().unwrap(), "frame_tick")?
+    assert_eq(out_frames[2].get("resolved").unwrap().as_bool().unwrap(), false)?
+    assert(out_frames[2].get("symbol").unwrap().as_str().unwrap().contains("0xdead"))?
+}
+
+test "crash store enforces retention, stack/log bounds, delete, and purge" {
+    let symbols = SymbolTable.new()
+    let mut big_logs = LogRingBuffer.new()
+    let mut i: usize = 0
+    while i < MAX_LOG_ENTRIES + 50 {
+        big_logs.push(i as u64, LogLevel.Info, "tick", "x".repeat(MAX_LOG_MESSAGE_BYTES + 100).as_str())
+        i += 1
+    }
+    assert_eq(big_logs.len(), MAX_LOG_ENTRIES)?
+    assert_eq(big_logs.snapshot()[0].message.len(), MAX_LOG_MESSAGE_BYTES)?
+
+    let mut many_frames: List<RawFrame> = .new()
+    let mut f: usize = 0
+    while f < MAX_STACK_FRAMES + 20 {
+        many_frames.push(RawFrame { address: f as u64, module: "app".to_string() })
+        f += 1
+    }
+
+    let mut store = CrashStore.with_max_reports("0.1.0", "linux", "x86_64", 2)
+    let id1 = store.capture_failure(10, "first", many_frames.as_slice(), &symbols, &big_logs)
+    let id2 = store.capture_failure(20, "second", many_frames.as_slice(), &symbols, &big_logs)
+    let id3 = store.capture_failure(30, "third", many_frames.as_slice(), &symbols, &big_logs)
+
+    assert_eq(store.len(), 2)?
+    assert(store.inspect_report(id1.as_str()).is_err())?
+    assert(store.inspect_report(id2.as_str()).is_ok())?
+    assert_eq(store.get_report(id3.as_str()).unwrap().frames.len(), MAX_STACK_FRAMES)?
+
+    assert(store.delete_report(id2.as_str()))?
+    assert(!store.delete_report(id2.as_str()))?
+    assert_eq(store.len(), 1)?
+
+    store.purge_all()
+    assert(store.is_empty())?
+    assert_eq(store.report_ids().len(), 0)?
+
+    let capped = CrashStore.with_max_reports("0.1.0", "macos", "aarch64", MAX_RETAINED_REPORTS + 5)
+    assert(capped.is_empty())?
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in inspectable telemetry tests (issue #71)
+// ---------------------------------------------------------------------------
+test "telemetry defaults to undecided with zero requests and exact preview before opt-in" {
+    let mut transport = MockTransport.new()
+    let mut client = TelemetryClient.new(test_config(16))
+
+    assert_eq(client.consent_state(), ConsentState.Undecided)?
+    client.record(sample_event("frame_metrics", 60, 16.5, "high")).unwrap()
+    assert_eq(client.preview_count(), 1)?
+    assert_eq(client.queued_count(), 0)?
+
+    // Flushing while Undecided must fail and make ZERO requests.
+    let err = client.flush(&mut transport).unwrap_err()
+    assert_eq(err.code.as_str(), "consent_required")?
+    assert_eq(transport.requests.len(), 0)?
+
+    // Preview exposes the exact disclosed canonical JSON before consent.
+    let preview = client.preview_payload().unwrap()
+    assert(!contains_sensitive_pattern(preview.as_str()))?
+    let doc = json.Document.parse(preview.as_str()).unwrap()
+    assert_eq(
+        doc.root().get("schema_version").unwrap().as_number().unwrap().as_u64().unwrap(),
+        TELEMETRY_SCHEMA_VERSION as u64,
+    )?
+    assert_eq(doc.root().get("app_id").unwrap().as_str().unwrap(), "sprout_demo")?
+    let events = doc.root().get("events").unwrap().as_array().unwrap()
+    assert_eq(events.len(), 1)?
+    assert_eq(events[0].get("event_name").unwrap().as_str().unwrap(), "frame_metrics")?
+
+    // Opting in clears pre-consent preview data (no retroactive send).
+    client.opt_in()
+    assert_eq(client.consent_state(), ConsentState.OptedIn)?
+    assert_eq(client.preview_count(), 0)?
+    assert_eq(client.flush(&mut transport).unwrap(), 0)?
+    assert_eq(transport.requests.len(), 0)?
+
+    // Post-consent event matches the preview format and sends ONLY to the configured endpoint.
+    client.record(sample_event("frame_metrics", 120, 8.25, "ultra")).unwrap()
+    let expected_payload = client.preview_payload().unwrap()
+    assert_eq(client.flush(&mut transport).unwrap(), 1)?
+    assert_eq(transport.requests.len(), 1)?
+    assert_eq(transport.requests[0].endpoint.as_str(), "https://telemetry.example-game.dev/v1/ingest")?
+    assert_eq(transport.requests[0].payload, expected_payload)?
+    assert(!contains_sensitive_pattern(transport.requests[0].payload.as_str()))?
+    assert_eq(client.queued_count(), 0)?
+}
+
+test "telemetry withdrawal purges queue and permanently blocks transmission until re-consent" {
+    let mut transport = MockTransport.new()
+    let mut client = TelemetryClient.new(test_config(16))
+    client.opt_in()
+    client.record(sample_event("session_start", 1, 0.0, "desktop")).unwrap()
+    assert_eq(client.queued_count(), 1)?
+
+    client.withdraw()
+    assert_eq(client.consent_state(), ConsentState.Withdrawn)?
+    assert_eq(client.queued_count(), 0)?
+    assert_eq(client.preview_count(), 0)?
+
+    // Recording after withdrawal does not queue anything.
+    client.record(sample_event("session_end", 1, 1.0, "desktop")).unwrap()
+    assert_eq(client.queued_count(), 0)?
+
+    // Flush refuses and makes ZERO requests.
+    assert_eq(client.flush(&mut transport).unwrap_err().code.as_str(), "consent_required")?
+    assert_eq(transport.requests.len(), 0)?
+
+    // Preview while withdrawn shows empty events array.
+    let preview = client.preview_payload().unwrap()
+    let doc = json.Document.parse(preview.as_str()).unwrap()
+    assert_eq(doc.root().get("events").unwrap().as_array().unwrap().len(), 0)?
+}
+
+test "telemetry validates developer endpoints and rejects non-https remote urls" {
+    assert(TelemetryConfig.disabled().validate().is_err())?
+    assert(test_config(8).validate().is_ok())?
+    assert(TelemetryConfig.new("http://127.0.0.1:8080/ingest", "demo", "0.1.0", 8).validate().is_ok())?
+    assert(TelemetryConfig.new("http://localhost:9000/t", "demo", "0.1.0", 8).validate().is_ok())?
+    assert(TelemetryConfig.new("http://[::1]:9000/t", "demo", "0.1.0", 8).validate().is_ok())?
+
+    for bad_url in [
+        "",
+        "http://telemetry.example.com/ingest",
+        "ftp://telemetry.example.com/ingest",
+        "https://",
+        "https://bad host/ingest",
+    ] {
+        let cfg = TelemetryConfig.new(bad_url, "demo", "0.1.0", 8)
+        assert_eq(cfg.validate().unwrap_err().code.as_str(), "invalid_endpoint")?
+    }
+
+    let mut client = TelemetryClient.new(TelemetryConfig.disabled())
+    client.opt_in()
+    client.record(sample_event("tick", 1, 1.0, "ok")).unwrap()
+    let mut transport = MockTransport.new()
+    assert_eq(client.flush(&mut transport).unwrap_err().code.as_str(), "invalid_endpoint")?
+    assert_eq(transport.requests.len(), 0)?
+}
+
+test "telemetry strictly rejects paths, emails, ips, freeform text, and invalid numbers" {
+    let mut client = TelemetryClient.new(test_config(8))
+    client.opt_in()
+
+    let bad_tags = [
+        r#"C:\Users\Alice\game"#,
+        "/home/alice/project",
+        "alice@example.com",
+        "192.168.1.5",
+        "freeform text with spaces",
+        "bad:colon",
+        "",
+    ]
+    for bad in bad_tags {
+        let mut fields: List<TelemetryField> = .new()
+        fields.push(TelemetryField.EnumTag("mode".to_string(), bad.to_string()))
+        let err = client.record(TelemetryEvent.new("ev", 1, fields)).unwrap_err()
+        assert_eq(err.code.as_str(), "pii_rejected")?
+    }
+
+    let mut neg_fields: List<TelemetryField> = .new()
+    neg_fields.push(TelemetryField.DurationMs("dt".to_string(), -1.5))
+    assert_eq(client.record(TelemetryEvent.new("ev", 1, neg_fields)).unwrap_err().code.as_str(), "invalid_duration")?
+
+    let mut nan_fields: List<TelemetryField> = .new()
+    nan_fields.push(TelemetryField.DurationMs("dt".to_string(), f64.NAN))
+    assert_eq(client.record(TelemetryEvent.new("ev", 1, nan_fields)).unwrap_err().code.as_str(), "invalid_duration")?
+
+    let mut dup_fields: List<TelemetryField> = .new()
+    dup_fields.push(TelemetryField.Count("hits".to_string(), 1))
+    dup_fields.push(TelemetryField.Count("hits".to_string(), 2))
+    assert_eq(
+        client.record(TelemetryEvent.new("ev", 1, dup_fields)).unwrap_err().code.as_str(),
+        "duplicate_field_key",
+    )?
+
+    assert_eq(client.queued_count(), 0)?
+}
+
+test "telemetry handles offline transport errors with bounded queue retention" {
+    let mut offline = MockTransport.offline("network unreachable")
+    let mut client = TelemetryClient.new(test_config(2))
+    client.opt_in()
+
+    client.record(sample_event("ev1", 1, 1.0, "a")).unwrap()
+    client.record(sample_event("ev2", 2, 2.0, "b")).unwrap()
+    let err = client.flush(&mut offline).unwrap_err()
+    assert_eq(err.code.as_str(), "transport_error")?
+    assert_eq(client.queued_count(), 2)?
+
+    // Overflow while offline drops oldest instead of growing unbounded.
+    client.record(sample_event("ev3", 3, 3.0, "c")).unwrap()
+    assert_eq(client.queued_count(), 2)?
+    assert_eq(client.dropped_count(), 1)?
+
+    let preview = client.preview_payload().unwrap()
+    assert(!preview.contains("ev1"))?
+    assert(preview.contains("ev2"))?
+    assert(preview.contains("ev3"))?
+
+    let mut online = MockTransport.new()
+    assert_eq(client.flush(&mut online).unwrap(), 2)?
+    assert_eq(client.queued_count(), 0)?
+    assert(MAX_QUEUED_EVENTS >= 2)?
+}

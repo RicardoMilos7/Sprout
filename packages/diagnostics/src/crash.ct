@@ -1,0 +1,471 @@
+//! Local-first symbolized crash reporting with bounded ring-buffer logs,
+//! explicit retention policy, and verified redaction before user-approved
+//! export (ENGINE.md §13.8, issue #70). Zero network code; zero `unsafe`.
+priv use json
+
+priv use redact.{DiagnosticError, contains_sensitive_pattern, make_error, redact_sensitive_text, truncate_utf8}
+
+const CRASH_SCHEMA_VERSION: u32 = 1
+const MAX_LOG_ENTRIES: usize = 256
+const MAX_LOG_MESSAGE_BYTES: usize = 512
+const MAX_STACK_FRAMES: usize = 64
+const MAX_RETAINED_REPORTS: usize = 16
+const MAX_REASON_BYTES: usize = 2048
+
+priv fn quote(text: str): String {
+    json.to_string(&text.to_string()).unwrap_or(String.from("\"\""))
+}
+
+/// Severity level for buffered engine log entries.
+enum LogLevel : Copy, Clone, Debug, Eq, Serialize, Deserialize {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+LogLevel {
+    fn as_str(&self): str {
+        match *self {
+            LogLevel.Error => "error",
+            LogLevel.Warn => "warn",
+            LogLevel.Info => "info",
+            LogLevel.Debug => "debug",
+        }
+    }
+}
+
+/// A single bounded log record captured alongside crash reports.
+struct LogEntry : Clone, Debug, Eq, Serialize, Deserialize {
+    timestamp_ms: u64,
+    level: LogLevel,
+    subsystem: String,
+    message: String,
+}
+
+/// Bounded FIFO ring buffer retaining only the most recent log entries.
+struct LogRingBuffer : Clone, Debug {
+    priv max_entries: usize,
+    priv max_message_bytes: usize,
+    priv entries: List<LogEntry>,
+}
+
+LogRingBuffer {
+    /// Construct a ring buffer using `MAX_LOG_ENTRIES` and `MAX_LOG_MESSAGE_BYTES`.
+    fn new(): LogRingBuffer {
+        LogRingBuffer { max_entries: MAX_LOG_ENTRIES, max_message_bytes: MAX_LOG_MESSAGE_BYTES, entries: .new() }
+    }
+
+    /// Construct a ring buffer with limits clamped to engine maximums.
+    fn with_capacity(max_entries: usize, max_message_bytes: usize): LogRingBuffer {
+        let clamped_entries = if max_entries > MAX_LOG_ENTRIES { MAX_LOG_ENTRIES } else { max_entries }
+        let clamped_msg = if max_message_bytes > MAX_LOG_MESSAGE_BYTES {
+            MAX_LOG_MESSAGE_BYTES
+        } else {
+            max_message_bytes
+        }
+        LogRingBuffer { max_entries: clamped_entries, max_message_bytes: clamped_msg, entries: .new() }
+    }
+
+    /// Append a log entry, truncating oversized text on a UTF-8 boundary and
+    /// evicting the oldest entry when full.
+    fn push(&mut self, timestamp_ms: u64, level: LogLevel, subsystem: str, message: str) {
+        if self.max_entries == 0 {
+            return
+        }
+        if self.entries.len() >= self.max_entries {
+            let _ = self.entries.remove(0)
+        }
+        let entry = LogEntry {
+            timestamp_ms,
+            level,
+            subsystem: truncate_utf8(subsystem, self.max_message_bytes),
+            message: truncate_utf8(message, self.max_message_bytes),
+        }
+        self.entries.push(entry)
+    }
+
+    /// Return a chronological snapshot (oldest to newest) of retained entries.
+    fn snapshot(&self): List<LogEntry> {
+        self.entries.clone()
+    }
+
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear()
+    }
+}
+
+/// Unsymbolized instruction address captured from a failure stack.
+struct RawFrame : Clone, Debug, Eq {
+    address: u64,
+    module: String,
+}
+
+/// Symbolized stack frame recorded inside a `CrashReport`.
+struct StackFrame : Clone, Debug, Eq, Serialize, Deserialize {
+    symbol: String,
+    module: String,
+    offset: u64,
+    resolved: bool,
+}
+
+/// Deterministic `(module, offset) -> symbol` resolver for local symbolization.
+struct SymbolTable : Clone, Debug {
+    priv entries: Map<String, String>,
+}
+
+priv fn symbol_key(module: str, offset: u64): String {
+    format("{}:0x{:x}", module, offset)
+}
+
+SymbolTable {
+    fn new(): SymbolTable {
+        SymbolTable { entries: .new() }
+    }
+
+    /// Register a symbol name for `(module, offset)`.
+    fn register(&mut self, module: str, offset: u64, symbol: str) {
+        let key = symbol_key(module, offset)
+        let _ = self.entries.insert(key, symbol.to_string())
+    }
+
+    /// Resolve `(module, offset)` into a `StackFrame`.
+    fn resolve(&self, module: str, offset: u64): StackFrame {
+        let key = symbol_key(module, offset)
+        match self.entries.get(&key) {
+            Option.Some(sym) => StackFrame {
+                symbol: (*sym).clone(),
+                module: module.to_string(),
+                offset,
+                resolved: true,
+            },
+            Option.None => StackFrame {
+                symbol: format("<unresolved+0x{:x}>", offset),
+                module: module.to_string(),
+                offset,
+                resolved: false,
+            },
+        }
+    }
+
+    /// Resolve a `RawFrame` into a `StackFrame`.
+    fn resolve_frame(&self, frame: &RawFrame): StackFrame {
+        self.resolve(frame.module.as_str(), frame.address)
+    }
+
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Versioned local crash report containing symbolized frames and recent logs.
+struct CrashReport : Clone, Debug, Eq, Serialize, Deserialize {
+    report_id: String,
+    schema_version: u32,
+    engine_version: String,
+    target_os: String,
+    target_arch: String,
+    timestamp_ms: u64,
+    reason: String,
+    frames: List<StackFrame>,
+    recent_logs: List<LogEntry>,
+    redacted: bool,
+}
+
+priv fn render_report_json(report: &CrashReport): String {
+    let mut frames_json = String.new()
+    for (i, frame) in report.frames.iter().enumerate() {
+        if i > 0 {
+            frames_json.push(',')
+        }
+        frames_json.push_str(
+            format(
+                "{{\"symbol\":{},\"module\":{},\"offset\":{},\"resolved\":{}}}",
+                quote(frame.symbol.as_str()),
+                quote(frame.module.as_str()),
+                frame.offset,
+                if frame.resolved { "true" } else { "false" },
+            ).as_str(),
+        )
+    }
+
+    let mut logs_json = String.new()
+    for (i, entry) in report.recent_logs.iter().enumerate() {
+        if i > 0 {
+            logs_json.push(',')
+        }
+        logs_json.push_str(
+            format(
+                "{{\"timestamp_ms\":{},\"level\":{},\"subsystem\":{},\"message\":{}}}",
+                entry.timestamp_ms,
+                quote(entry.level.as_str()),
+                quote(entry.subsystem.as_str()),
+                quote(entry.message.as_str()),
+            ).as_str(),
+        )
+    }
+
+    format(
+        "{{\"schema_version\":{},\"report_id\":{},\"engine_version\":{},\"target_os\":{},\"target_arch\":{},\"timestamp_ms\":{},\"redacted\":{},\"reason\":{},\"frames\":[{}],\"recent_logs\":[{}]}}",
+        report.schema_version,
+        quote(report.report_id.as_str()),
+        quote(report.engine_version.as_str()),
+        quote(report.target_os.as_str()),
+        quote(report.target_arch.as_str()),
+        report.timestamp_ms,
+        if report.redacted { "true" } else { "false" },
+        quote(report.reason.as_str()),
+        frames_json,
+        logs_json,
+    )
+}
+
+priv fn redact_report(report: &CrashReport): CrashReport {
+    let mut frames: List<StackFrame> = .new()
+    for f in report.frames.iter() {
+        frames.push(
+            StackFrame {
+                symbol: redact_sensitive_text(f.symbol.as_str()),
+                module: redact_sensitive_text(f.module.as_str()),
+                offset: f.offset,
+                resolved: f.resolved,
+            },
+        )
+    }
+
+    let mut logs: List<LogEntry> = .new()
+    for e in report.recent_logs.iter() {
+        logs.push(
+            LogEntry {
+                timestamp_ms: e.timestamp_ms,
+                level: e.level,
+                subsystem: redact_sensitive_text(e.subsystem.as_str()),
+                message: redact_sensitive_text(e.message.as_str()),
+            },
+        )
+    }
+
+    CrashReport {
+        report_id: redact_sensitive_text(report.report_id.as_str()),
+        schema_version: report.schema_version,
+        engine_version: redact_sensitive_text(report.engine_version.as_str()),
+        target_os: redact_sensitive_text(report.target_os.as_str()),
+        target_arch: redact_sensitive_text(report.target_arch.as_str()),
+        timestamp_ms: report.timestamp_ms,
+        reason: redact_sensitive_text(report.reason.as_str()),
+        frames,
+        recent_logs: logs,
+        redacted: true,
+    }
+}
+
+/// Local-only crash report store with bounded retention and explicit
+/// review/redaction before export. Performs zero silent uploads.
+struct CrashStore : Clone, Debug {
+    priv engine_version: String,
+    priv target_os: String,
+    priv target_arch: String,
+    priv max_reports: usize,
+    priv next_seq: u64,
+    priv reports: List<CrashReport>,
+}
+
+CrashStore {
+    /// Create a local crash store retaining up to `MAX_RETAINED_REPORTS` reports.
+    fn new(engine_version: str, target_os: str, target_arch: str): CrashStore {
+        CrashStore {
+            engine_version: engine_version.to_string(),
+            target_os: target_os.to_string(),
+            target_arch: target_arch.to_string(),
+            max_reports: MAX_RETAINED_REPORTS,
+            next_seq: 1,
+            reports: .new(),
+        }
+    }
+
+    /// Create a local crash store with retention clamped to `MAX_RETAINED_REPORTS`.
+    fn with_max_reports(engine_version: str, target_os: str, target_arch: str, max_reports: usize): CrashStore {
+        let clamped = if max_reports > MAX_RETAINED_REPORTS { MAX_RETAINED_REPORTS } else { max_reports }
+        CrashStore {
+            engine_version: engine_version.to_string(),
+            target_os: target_os.to_string(),
+            target_arch: target_arch.to_string(),
+            max_reports: clamped,
+            next_seq: 1,
+            reports: .new(),
+        }
+    }
+
+    /// Capture a failure locally with symbolized stack frames and bounded recent logs.
+    /// Returns the deterministic local `report_id`. Never transmits anything.
+    fn capture_failure(
+        &mut self,
+        timestamp_ms: u64,
+        reason: str,
+        raw_frames: [RawFrame],
+        symbols: &SymbolTable,
+        logs: &LogRingBuffer,
+    ): String {
+        let report_id = format("crash-{:06}", self.next_seq)
+        self.next_seq += 1
+
+        let frame_count = if raw_frames.len() > MAX_STACK_FRAMES { MAX_STACK_FRAMES } else { raw_frames.len() }
+        let mut frames: List<StackFrame> = .new()
+        let mut i: usize = 0
+        while i < frame_count {
+            frames.push(symbols.resolve_frame(&raw_frames[i]))
+            i += 1
+        }
+
+        let snap = logs.snapshot()
+        let mut recent_logs: List<LogEntry> = .new()
+        let start = if snap.len() > MAX_LOG_ENTRIES { snap.len() - MAX_LOG_ENTRIES } else { 0 }
+        let mut j = start
+        while j < snap.len() {
+            let entry = &snap[j]
+            recent_logs.push(
+                LogEntry {
+                    timestamp_ms: entry.timestamp_ms,
+                    level: entry.level,
+                    subsystem: truncate_utf8(entry.subsystem.as_str(), MAX_LOG_MESSAGE_BYTES),
+                    message: truncate_utf8(entry.message.as_str(), MAX_LOG_MESSAGE_BYTES),
+                },
+            )
+            j += 1
+        }
+
+        let report = CrashReport {
+            report_id: report_id.clone(),
+            schema_version: CRASH_SCHEMA_VERSION,
+            engine_version: self.engine_version.clone(),
+            target_os: self.target_os.clone(),
+            target_arch: self.target_arch.clone(),
+            timestamp_ms,
+            reason: truncate_utf8(reason, MAX_REASON_BYTES),
+            frames,
+            recent_logs,
+            redacted: false,
+        }
+
+        if self.max_reports > 0 {
+            while self.reports.len() >= self.max_reports {
+                let _ = self.reports.remove(0)
+            }
+            self.reports.push(report)
+        }
+        report_id
+    }
+
+    /// Return the human-reviewable JSON summary of a locally stored report.
+    fn inspect_report(&self, report_id: str): Result<String, DiagnosticError> {
+        match self.find_report(report_id) {
+            Option.Some(r) => Result.Ok(render_report_json(r)),
+            Option.None => Result.Err(
+                make_error(
+                    "report_not_found",
+                    "/report_id",
+                    format("crash report '{}' was not found", report_id).as_str(),
+                    "inspect report_ids() for currently retained reports",
+                ),
+            ),
+        }
+    }
+
+    /// Redact reason, symbols, modules, metadata, and all log entries; verify
+    /// zero sensitive patterns remain; and return canonical versioned JSON
+    /// ready for explicit user-approved export.
+    fn export_redacted(&self, report_id: str): Result<String, DiagnosticError> {
+        let report = match self.find_report(report_id) {
+            Option.Some(r) => r,
+            Option.None => {
+                return Result.Err(
+                    make_error(
+                        "report_not_found",
+                        "/report_id",
+                        format("crash report '{}' was not found", report_id).as_str(),
+                        "inspect report_ids() for currently retained reports",
+                    ),
+                )
+            }
+        }
+        let cleaned = redact_report(report)
+        let payload = render_report_json(&cleaned)
+        if contains_sensitive_pattern(payload.as_str()) {
+            return Result.Err(
+                make_error(
+                    "sensitive_data_leak",
+                    "/export_redacted",
+                    "redacted crash report still matched a sensitive pattern",
+                    "audit redaction rules before exporting this report",
+                ),
+            )
+        }
+        Result.Ok(payload)
+    }
+
+    /// Delete a single retained report by ID. Returns true if removed.
+    fn delete_report(&mut self, report_id: str): bool {
+        let mut idx: Option<usize> = Option.None
+        for (i, r) in self.reports.iter().enumerate() {
+            if r.report_id == report_id {
+                idx = Option.Some(i)
+                break
+            }
+        }
+        match idx {
+            Option.Some(i) => {
+                let _ = self.reports.remove(i)
+                true
+            }
+            Option.None => false,
+        }
+    }
+
+    /// Delete all locally retained crash reports.
+    fn purge_all(&mut self) {
+        self.reports.clear()
+    }
+
+    fn report_ids(&self): List<String> {
+        let mut ids: List<String> = .new()
+        for r in self.reports.iter() {
+            ids.push(r.report_id.clone())
+        }
+        ids
+    }
+
+    fn get_report(&self, report_id: str): Option<&CrashReport> {
+        self.find_report(report_id)
+    }
+
+    fn len(&self): usize {
+        self.reports.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.reports.is_empty()
+    }
+
+    priv fn find_report(&self, report_id: str): Option<&CrashReport> {
+        let mut i: usize = 0
+        while i < self.reports.len() {
+            if self.reports[i].report_id == report_id {
+                return Option.Some(&self.reports[i])
+            }
+            i += 1
+        }
+        Option.None
+    }
+}

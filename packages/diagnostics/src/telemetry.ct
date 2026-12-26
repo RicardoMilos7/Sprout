@@ -1,0 +1,549 @@
+//! Opt-in, inspectable telemetry with developer-supplied endpoints, strict
+//! typed non-PII schemas, and immediate consent withdrawal (ENGINE.md §13.8,
+//! issue #71). Zero transmission by default; zero `unsafe`.
+priv use json
+
+priv use redact.{DiagnosticError, contains_sensitive_pattern, make_error}
+
+const TELEMETRY_SCHEMA_VERSION: u32 = 1
+const MAX_QUEUED_EVENTS: usize = 128
+const MAX_EVENT_NAME_BYTES: usize = 64
+const MAX_TAG_BYTES: usize = 64
+const MAX_FIELDS_PER_EVENT: usize = 32
+
+priv const B_PLUS: u8 = 43
+priv const B_DASH: u8 = 45
+priv const B_DOT: u8 = 46
+priv const B_0: u8 = 48
+priv const B_9: u8 = 57
+priv const B_A_UPPER: u8 = 65
+priv const B_Z_UPPER: u8 = 90
+priv const B_UNDERSCORE: u8 = 95
+priv const B_A_LOWER: u8 = 97
+priv const B_Z_LOWER: u8 = 122
+
+priv fn quote(text: str): String {
+    json.to_string(&text.to_string()).unwrap_or(String.from("\"\""))
+}
+
+priv fn is_ascii_alpha(b: u8): bool {
+    (b >= B_A_UPPER && b <= B_Z_UPPER) || (b >= B_A_LOWER && b <= B_Z_LOWER)
+}
+
+priv fn is_ascii_digit(b: u8): bool {
+    b >= B_0 && b <= B_9
+}
+
+priv fn is_ascii_alnum(b: u8): bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ident_tag(text: str, max_bytes: usize, require_alpha_start: bool): bool {
+    let bytes = text.as_bytes()
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return false
+    }
+    let first_ok = if require_alpha_start { is_ascii_alpha(bytes[0]) } else { is_ascii_alnum(bytes[0]) }
+    if !first_ok {
+        return false
+    }
+    for b in bytes.iter() {
+        if !is_ascii_alnum(b) && b != B_UNDERSCORE && b != B_DASH && b != B_DOT {
+            return false
+        }
+    }
+    !contains_sensitive_pattern(text)
+}
+
+priv fn is_version_string(text: str): bool {
+    let bytes = text.as_bytes()
+    if bytes.is_empty() || bytes.len() > MAX_TAG_BYTES {
+        return false
+    }
+    if !is_ascii_alnum(bytes[0]) {
+        return false
+    }
+    for b in bytes.iter() {
+        if !is_ascii_alnum(b) && b != B_DOT && b != B_DASH && b != B_UNDERSCORE && b != B_PLUS {
+            return false
+        }
+    }
+    !contains_sensitive_pattern(text)
+}
+
+priv fn has_control_or_space(text: str): bool {
+    for b in text.as_bytes().iter() {
+        if b <= 0x20 || b == 0x7F {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_loopback_http_url(url: str): bool {
+    let rest = match url.strip_prefix("http://") {
+        Option.Some(r) => r,
+        Option.None => return false,
+    }
+    let prefixes = ["127.0.0.1", "localhost", "[::1]"]
+    for host in prefixes {
+        if let Option.Some(after) = rest.strip_prefix(host) {
+            if after.is_empty() || after.starts_with("/") || after.starts_with(":") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_valid_endpoint_url(url: str): bool {
+    if url.is_empty() || has_control_or_space(url) {
+        return false
+    }
+    if let Option.Some(rest) = url.strip_prefix("https://") {
+        if rest.is_empty() || rest.starts_with("/") || rest.starts_with(":") {
+            return false
+        }
+        return true
+    }
+    is_loopback_http_url(url)
+}
+
+/// Explicit user consent state for telemetry transmission.
+enum ConsentState : Copy, Clone, Debug, Eq, Serialize, Deserialize {
+    Undecided,
+    OptedIn,
+    Withdrawn,
+}
+
+ConsentState {
+    fn as_str(&self): str {
+        match *self {
+            ConsentState.Undecided => "undecided",
+            ConsentState.OptedIn => "opted_in",
+            ConsentState.Withdrawn => "withdrawn",
+        }
+    }
+}
+
+/// Developer-supplied telemetry endpoint and queue limits.
+/// Contains NO hidden default engine URL.
+struct TelemetryConfig : Clone, Debug, Eq, Serialize, Deserialize {
+    endpoint_url: String,
+    app_id: String,
+    engine_version: String,
+    max_queued_events: usize,
+}
+
+TelemetryConfig {
+    /// Disabled configuration with no endpoint URL.
+    fn disabled(): TelemetryConfig {
+        TelemetryConfig {
+            endpoint_url: String.new(),
+            app_id: String.new(),
+            engine_version: String.new(),
+            max_queued_events: MAX_QUEUED_EVENTS,
+        }
+    }
+
+    /// Construct a developer-configured telemetry configuration.
+    fn new(endpoint_url: str, app_id: str, engine_version: str, max_queued_events: usize): TelemetryConfig {
+        TelemetryConfig {
+            endpoint_url: endpoint_url.to_string(),
+            app_id: app_id.to_string(),
+            engine_version: engine_version.to_string(),
+            max_queued_events,
+        }
+    }
+
+    /// Validate that `endpoint_url` is HTTPS (or loopback HTTP for testing),
+    /// identifiers are safe tags, and queue bounds are within engine limits.
+    fn validate(&self): Result<(), DiagnosticError> {
+        if !is_valid_endpoint_url(self.endpoint_url.as_str()) {
+            return Result.Err(
+                make_error(
+                    "invalid_endpoint",
+                    "/endpoint_url",
+                    "telemetry endpoint must be a non-empty https:// URL or loopback http:// URL",
+                    "configure an explicit developer-owned HTTPS endpoint (or http://127.0.0.1 for local tests)",
+                ),
+            )
+        }
+        if !is_ident_tag(self.app_id.as_str(), MAX_TAG_BYTES, false) {
+            return Result.Err(
+                make_error(
+                    "invalid_app_id",
+                    "/app_id",
+                    "app_id must be a non-empty ASCII identifier tag without sensitive data",
+                    "use letters, digits, '_', '-', or '.' up to 64 bytes",
+                ),
+            )
+        }
+        if !is_version_string(self.engine_version.as_str()) {
+            return Result.Err(
+                make_error(
+                    "invalid_engine_version",
+                    "/engine_version",
+                    "engine_version must be a non-empty ASCII version tag without sensitive data",
+                    "use a semantic version such as '0.1.0'",
+                ),
+            )
+        }
+        if self.max_queued_events == 0 || self.max_queued_events > MAX_QUEUED_EVENTS {
+            return Result.Err(
+                make_error(
+                    "invalid_queue_limit",
+                    "/max_queued_events",
+                    format("max_queued_events must be between 1 and {}", MAX_QUEUED_EVENTS).as_str(),
+                    "set a bounded positive queue limit",
+                ),
+            )
+        }
+        Result.Ok(())
+    }
+}
+
+/// Strictly typed telemetry field. Freeform strings, paths, emails, and IP
+/// addresses are rejected by validation; only ASCII identifier tags are allowed.
+enum TelemetryField : Clone, Debug {
+    Count(String, i64),
+    DurationMs(String, f64),
+    Flag(String, bool),
+    EnumTag(String, String),
+}
+
+TelemetryField {
+    fn key(&self): str {
+        match *self {
+            TelemetryField.Count(k, _) => k.as_str(),
+            TelemetryField.DurationMs(k, _) => k.as_str(),
+            TelemetryField.Flag(k, _) => k.as_str(),
+            TelemetryField.EnumTag(k, _) => k.as_str(),
+        }
+    }
+
+    fn validate(&self): Result<(), DiagnosticError> {
+        let k = self.key()
+        if !is_ident_tag(k, MAX_TAG_BYTES, true) {
+            return Result.Err(
+                make_error(
+                    "invalid_field_key",
+                    format("/fields/{}", k).as_str(),
+                    format("telemetry field key '{}' is not a valid ASCII identifier tag", k).as_str(),
+                    "start with an ASCII letter and use only [A-Za-z0-9._-] without PII",
+                ),
+            )
+        }
+        match *self {
+            TelemetryField.Count(_, _) => Result.Ok(()),
+            TelemetryField.Flag(_, _) => Result.Ok(()),
+            TelemetryField.DurationMs(_, ms) => {
+                if !ms.is_finite() || ms < 0.0 {
+                    return Result.Err(
+                        make_error(
+                            "invalid_duration",
+                            format("/fields/{}", k).as_str(),
+                            "duration_ms field must be a finite non-negative number",
+                            "pass a finite millisecond duration >= 0.0",
+                        ),
+                    )
+                }
+                Result.Ok(())
+            }
+            TelemetryField.EnumTag(_, tag) => {
+                if !is_ident_tag(tag.as_str(), MAX_TAG_BYTES, false) {
+                    return Result.Err(
+                        make_error(
+                            "pii_rejected",
+                            format("/fields/{}", k).as_str(),
+                            format("enum_tag value for '{}' must be a safe ASCII identifier tag", k).as_str(),
+                            "use a bounded enum tag without spaces, paths, emails, or IP addresses",
+                        ),
+                    )
+                }
+                Result.Ok(())
+            }
+        }
+    }
+}
+
+/// A single strictly typed telemetry event containing only disclosed fields.
+struct TelemetryEvent : Clone, Debug {
+    event_name: String,
+    timestamp_ms: u64,
+    fields: List<TelemetryField>,
+}
+
+TelemetryEvent {
+    fn new(event_name: str, timestamp_ms: u64, fields: List<TelemetryField>): TelemetryEvent {
+        TelemetryEvent { event_name: event_name.to_string(), timestamp_ms, fields }
+    }
+
+    /// Validate event name, field count, duplicate keys, and every field value.
+    fn validate(&self): Result<(), DiagnosticError> {
+        if !is_ident_tag(self.event_name.as_str(), MAX_EVENT_NAME_BYTES, true) {
+            return Result.Err(
+                make_error(
+                    "invalid_event_name",
+                    "/event_name",
+                    format("telemetry event name '{}' is not a valid ASCII identifier tag", self.event_name).as_str(),
+                    "start with an ASCII letter and use only [A-Za-z0-9._-] without PII",
+                ),
+            )
+        }
+        if self.fields.len() > MAX_FIELDS_PER_EVENT {
+            return Result.Err(
+                make_error(
+                    "too_many_fields",
+                    "/fields",
+                    format("event has {} fields; maximum is {}", self.fields.len(), MAX_FIELDS_PER_EVENT).as_str(),
+                    "reduce event fields to the minimal disclosed metrics",
+                ),
+            )
+        }
+        let mut seen: Set<String> = .new()
+        for f in self.fields.iter() {
+            f.validate()?
+            let key = f.key().to_string()
+            if seen.contains(&key) {
+                return Result.Err(
+                    make_error(
+                        "duplicate_field_key",
+                        format("/fields/{}", key).as_str(),
+                        format("duplicate telemetry field key '{}'", key).as_str(),
+                        "each field key within an event must be unique",
+                    ),
+                )
+            }
+            let _ = seen.insert(key)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Injectable transport interface so callers and tests can inspect requests
+/// and simulate offline failures without silent network I/O.
+interface TelemetryTransport {
+    fn send(&mut self, endpoint: str, payload_json: str): Result<(), String>
+}
+
+priv fn render_field_json(field: &TelemetryField): String {
+    match *field {
+        TelemetryField.Count(k, v) => format("{{\"key\":{},\"type\":\"count\",\"value\":{}}}", quote(k.as_str()), v),
+        TelemetryField.DurationMs(k, v) => {
+            let norm = if v == 0.0 { 0.0 } else { v }
+            format("{{\"key\":{},\"type\":\"duration_ms\",\"value\":{}}}", quote(k.as_str()), norm)
+        }
+        TelemetryField.Flag(k, v) => format(
+            "{{\"key\":{},\"type\":\"flag\",\"value\":{}}}",
+            quote(k.as_str()),
+            if v { "true" } else { "false" },
+        ),
+        TelemetryField.EnumTag(k, v) => format(
+            "{{\"key\":{},\"type\":\"enum_tag\",\"value\":{}}}",
+            quote(k.as_str()),
+            quote(v.as_str()),
+        ),
+    }
+}
+
+priv fn render_envelope_json(config: &TelemetryConfig, events: [TelemetryEvent]): String {
+    let mut events_json = String.new()
+    for (i, ev) in events.iter().enumerate() {
+        if i > 0 {
+            events_json.push(',')
+        }
+        let mut fields_json = String.new()
+        for (j, f) in ev.fields.iter().enumerate() {
+            if j > 0 {
+                fields_json.push(',')
+            }
+            fields_json.push_str(render_field_json(f).as_str())
+        }
+        events_json.push_str(
+            format(
+                "{{\"event_name\":{},\"timestamp_ms\":{},\"fields\":[{}]}}",
+                quote(ev.event_name.as_str()),
+                ev.timestamp_ms,
+                fields_json,
+            ).as_str(),
+        )
+    }
+
+    format(
+        "{{\"schema_version\":{},\"app_id\":{},\"engine_version\":{},\"events\":[{}]}}",
+        TELEMETRY_SCHEMA_VERSION,
+        quote(config.app_id.as_str()),
+        quote(config.engine_version.as_str()),
+        events_json,
+    )
+}
+
+/// Opt-in, inspectable telemetry client. Defaults to `ConsentState.Undecided`
+/// with zero transmission until the user explicitly calls `opt_in()`.
+struct TelemetryClient : Clone, Debug {
+    priv config: TelemetryConfig,
+    priv consent: ConsentState,
+    priv queue: List<TelemetryEvent>,
+    priv preview_buffer: List<TelemetryEvent>,
+    priv dropped_events: u64,
+}
+
+TelemetryClient {
+    /// Construct a new telemetry client defaulting to `ConsentState.Undecided`.
+    fn new(config: TelemetryConfig): TelemetryClient {
+        TelemetryClient {
+            config,
+            consent: ConsentState.Undecided,
+            queue: .new(),
+            preview_buffer: .new(),
+            dropped_events: 0,
+        }
+    }
+
+    fn consent_state(&self): ConsentState {
+        self.consent
+    }
+
+    fn config(&self): &TelemetryConfig {
+        &self.config
+    }
+
+    fn queued_count(&self): usize {
+        self.queue.len()
+    }
+
+    fn preview_count(&self): usize {
+        self.preview_buffer.len()
+    }
+
+    fn dropped_count(&self): u64 {
+        self.dropped_events
+    }
+
+    /// Record a validated telemetry event.
+    /// - `Undecided`: stored only in the local preview buffer (never sent).
+    /// - `OptedIn`: queued up to `max_queued_events` (oldest dropped on overflow).
+    /// - `Withdrawn`: validated and immediately discarded.
+    fn record(&mut self, event: TelemetryEvent): Result<(), DiagnosticError> {
+        event.validate()?
+        let cap = self.effective_queue_cap()
+        match self.consent {
+            ConsentState.Undecided => {
+                if cap == 0 {
+                    return Result.Ok(())
+                }
+                while self.preview_buffer.len() >= cap {
+                    let _ = self.preview_buffer.remove(0)
+                }
+                self.preview_buffer.push(event)
+            }
+            ConsentState.OptedIn => {
+                if cap == 0 {
+                    self.dropped_events += 1
+                    return Result.Ok(())
+                }
+                while self.queue.len() >= cap {
+                    let _ = self.queue.remove(0)
+                    self.dropped_events += 1
+                }
+                self.queue.push(event)
+            }
+            ConsentState.Withdrawn => {}
+        }
+        Result.Ok(())
+    }
+
+    /// Return the exact canonical JSON payload that would be sent, allowing
+    /// users to inspect every disclosed field before opting in.
+    fn preview_payload(&self): Result<String, DiagnosticError> {
+        let payload = match self.consent {
+            ConsentState.OptedIn => render_envelope_json(&self.config, self.queue.as_slice()),
+            ConsentState.Undecided => render_envelope_json(&self.config, self.preview_buffer.as_slice()),
+            ConsentState.Withdrawn => {
+                let empty: List<TelemetryEvent> = .new()
+                render_envelope_json(&self.config, empty.as_slice())
+            }
+        }
+        if contains_sensitive_pattern(payload.as_str()) {
+            return Result.Err(
+                make_error(
+                    "sensitive_data_leak",
+                    "/preview_payload",
+                    "telemetry preview payload unexpectedly matched a sensitive pattern",
+                    "remove sensitive values from configuration and event fields",
+                ),
+            )
+        }
+        Result.Ok(payload)
+    }
+
+    /// Grant explicit opt-in consent. Clears any pre-consent preview buffer so
+    /// only events recorded after consent are queued for transmission.
+    fn opt_in(&mut self) {
+        self.preview_buffer.clear()
+        self.consent = ConsentState.OptedIn
+    }
+
+    /// Withdraw consent immediately, purging all queued and preview events and
+    /// blocking transmission until explicitly re-consented.
+    fn withdraw(&mut self) {
+        self.queue.clear()
+        self.preview_buffer.clear()
+        self.consent = ConsentState.Withdrawn
+    }
+
+    /// Transmit queued events to the developer-configured endpoint.
+    /// Refuses to invoke `transport.send` unless `ConsentState.OptedIn` and
+    /// `config` is valid. Retains bounded queue on transport error.
+    fn flush<T: TelemetryTransport>(&mut self, transport: &mut T): Result<usize, DiagnosticError> {
+        if self.consent != ConsentState.OptedIn {
+            return Result.Err(
+                make_error(
+                    "consent_required",
+                    "/consent",
+                    format("telemetry flush blocked while consent state is '{}'", self.consent.as_str()).as_str(),
+                    "obtain explicit user opt-in before transmitting telemetry",
+                ),
+            )
+        }
+        self.config.validate()?
+        if self.queue.is_empty() {
+            return Result.Ok(0)
+        }
+        let payload = render_envelope_json(&self.config, self.queue.as_slice())
+        if contains_sensitive_pattern(payload.as_str()) {
+            return Result.Err(
+                make_error(
+                    "sensitive_data_leak",
+                    "/flush",
+                    "telemetry payload matched a sensitive pattern and was blocked",
+                    "audit config and event tags before sending",
+                ),
+            )
+        }
+        let count = self.queue.len()
+        match transport.send(self.config.endpoint_url.as_str(), payload.as_str()) {
+            Result.Ok(()) => {
+                self.queue.clear()
+                Result.Ok(count)
+            }
+            Result.Err(err) => Result.Err(
+                make_error(
+                    "transport_error",
+                    "/transport",
+                    format("telemetry transport failed: {}", err).as_str(),
+                    "retry when online; queued events remain bounded locally",
+                ),
+            ),
+        }
+    }
+
+    priv fn effective_queue_cap(&self): usize {
+        if self.config.max_queued_events > MAX_QUEUED_EVENTS {
+            MAX_QUEUED_EVENTS
+        } else {
+            self.config.max_queued_events
+        }
+    }
+}
