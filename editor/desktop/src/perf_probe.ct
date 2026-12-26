@@ -1,0 +1,336 @@
+//! Reproducible, bounded profiling of the actual Studio/Radish UI. All
+//! authored records, recovery files and screenshots belong to a TempDir.
+//! No user project is opened and no game code is executed.
+priv use gpu.{Device, Queue}
+priv use radish.{Driver, DriverOptions, Input}
+priv use sprout_commands.{ACTOR_COMPONENT, Actor, AddComponent, Command, ComponentAddress, builtin_schema}
+priv use sprout_editor.{EditorModel, starter_scene}
+priv use tempfile.TempDir
+
+priv use editor_gpu.EditorGpu
+priv use project.Project
+priv use studio.{Msg, Studio, studio_theme}
+
+priv const WIDTH: u32 = 1180
+priv const HEIGHT: u32 = 760
+priv const ENTITIES: usize = 10000
+priv const SAMPLES: usize = 100
+priv const WARMUP: usize = 4
+priv const FIRST: str = "0000000000000001"
+priv const SECOND: str = "0000000000000002"
+
+priv fn require(condition: bool, detail: str) {
+    if !condition {
+        panic("studio performance oracle: {detail}")
+    }
+}
+
+/// Deterministically create a canonical v2 snapshot through the public loader
+/// and reflected-component schema. Every child has a real transform and root
+/// relationship; two visible rows carry real Actor records for the inspector.
+/// Fixture construction and saving are deliberately outside all samples.
+priv fn fixture(project: &Project, count: usize) {
+    require(count >= 2 && count <= ENTITIES, "fixture size")
+    let mut source = String.from(r#"{"version":1,"world":"7370726f75740001","entities":["#)
+    for i in 1..count + 1 {
+        if i > 1 {
+            source.push(',')
+        }
+        let parent = if i == 1 { "null" } else { "\"0000000000000001\"" }
+        let x = if i <= 2 { i as i32 - 1 } else { (i % 100) as i32 - 50 }
+        let y = if i <= 2 { 0 } else { (i / 100) as i32 - 50 }
+        source.push_str(
+            format(
+                "{{\"id\":\"{:016x}\",\"name\":\"Object {}\",\"parent\":{},\"position\":{{\"x\":{},\"y\":{},\"z\":0}}}}",
+                i as u64,
+                i,
+                parent,
+                x,
+                y,
+            ).as_str(),
+        )
+    }
+    source.push_str(r#"]}"#)
+    let mut model = EditorModel.open_snapshot(source.as_str()).unwrap()
+    let schema = builtin_schema(ACTOR_COMPONENT).unwrap()
+    for id in [FIRST, SECOND] {
+        model.apply(Command.AddComponent(AddComponent {
+                    address: ComponentAddress {
+                        id: id.to_string(),
+                        component: schema.name.clone(),
+                        type_id: schema.id.clone(),
+                    },
+                    value: Actor.new("Probe actor"),
+                })).unwrap()
+    }
+    require(model.scene().count() == count, "fixture must contain exact requested entity count")
+    project.save_scene(model.snapshot().unwrap().as_str()).unwrap()
+}
+
+priv struct GpuProbe {
+    device: Device,
+    queue: Queue,
+    renderer: EditorGpu,
+}
+GpuProbe {
+    fn open(): Result<GpuProbe> {
+        let device = Device.open()?
+        let info = device.info()
+        println("GPU adapter: {} backend={:?} software={}", info.name, info.backend, info.software)
+        let queue = device.queue()?
+        let renderer = EditorGpu.new(&device, WIDTH, HEIGHT)?
+        Result.Ok(GpuProbe { device, queue, renderer })
+    }
+    fn present(&mut self, ui: &Driver<Studio, Msg>): Result<()> {
+        self.renderer.paint(&mut self.device, &ui.program, 1.0)?
+        self.queue.on_submitted_work_done()?
+        Result.Ok(())
+    }
+}
+
+priv struct Startup : Copy, Clone {
+    project_open_ns: u64,
+    model_ns: u64,
+    first_commit_ns: u64,
+    workers_ns: u64,
+    ready_ns: u64,
+    nodes: usize,
+}
+
+priv fn mount(root: str, expected: usize): (Driver<Studio, Msg>, Startup) {
+    let begin = time.Instant.now()
+    let p = Project.open(root).unwrap()
+    let opened = begin.elapsed().as_nanos()
+    let model_start = time.Instant.now()
+    let mut model = Studio.new(p).unwrap()
+    // Native windows reserve a viewport slot; the actual engine GPU renderer
+    // fills it. The chrome-only baseline therefore does not rebuild a CPU
+    // imitation of all 10k marker glyphs.
+    model.engine_view = true
+    let model_ns = model_start.elapsed().as_nanos()
+    require(model.editor.scene().count() == expected, "scene load did not contain the exact entity count")
+    require(model.recovery.scene_error.is_empty(), "scene load failed; refusing empty fallback measurement")
+    let first_start = time.Instant.now()
+    let mut ui = Driver<Studio, Msg>.with_options(
+        model,
+        WIDTH as f64,
+        HEIGHT as f64,
+        DriverOptions.native(1.0, studio_theme()),
+    )
+    let first_commit_ns = first_start.elapsed().as_nanos()
+    let workers_start = time.Instant.now()
+    while ui.program.model.scanning || ui.program.model.recovery.checking || !ui.program.subscriptions.is_empty() {
+        ui.advance(1)
+        require(workers_start.elapsed().as_millis() < 5000, "startup workers timed out")
+        time.sleep(time.Duration.from_millis(1))
+    }
+    let workers_ns = workers_start.elapsed().as_nanos()
+    let ready_ns = begin.elapsed().as_nanos()
+    require(!ui.program.model.recovery.pending_decision(), "startup recovery decision pending")
+    require(ui.program.model.recovery.load_error.is_empty(), "startup recovery scan failed")
+    require(ui.program.frames > 0, "initial UI did not commit")
+    let nodes = ui.program.tree.nodes.len()
+    require(nodes < 1024, "hierarchy is not mounting a bounded window")
+    (ui, Startup { project_open_ns: opened, model_ns, first_commit_ns, workers_ns, ready_ns, nodes })
+}
+
+priv fn startup_line(label: str, s: Startup) {
+    println(
+        "STARTUP {} open_ns={} model_ns={} first_commit_ns={} workers_ns={} ready_ns={} nodes={}",
+        label,
+        s.project_open_ns,
+        s.model_ns,
+        s.first_commit_ns,
+        s.workers_ns,
+        s.ready_ns,
+        s.nodes,
+    )
+}
+
+/// Exact nearest-rank percentiles. Keep the samples separately sorted only
+/// after all timing runs; formatting/output is outside the measured interval.
+priv fn distribution(label: str, values: List<u64>) {
+    let mut values = values
+    require(!values.is_empty(), "empty timing distribution")
+    values.sort()
+    let n = values.len()
+    let p50 = values[(n * 50 + 99) / 100 - 1]
+    let p99 = values[(n * 99 + 99) / 100 - 1]
+    println("LATENCY {} samples={} p50_ns={} p99_ns={} max_ns={}", label, n, p50, p99, values[n - 1])
+    let mut raw = List<String>.with_capacity(n)
+    for v in values {
+        raw.push(format("{}", v))
+    }
+    println("RAW {} {}", label, raw.join(","))
+}
+
+/// Time the same real Radish Down/Up, hit-test, update and committed frames
+/// used for a keyed clickable widget. GPU mode additionally composes the
+/// actual viewport and waits for submitted GPU work (no readback in timing).
+priv fn click(ui: &mut Driver<Studio, Msg>, gpu: &mut List<GpuProbe>, key: str): Result<u64> {
+    let before = ui.program.frames
+    let start = time.Instant.now()
+    require(ui.click(key), format("missing or clipped live action {}", key).as_str())
+    if !gpu.is_empty() {
+        gpu[0].present(&*ui)?
+    }
+    let elapsed = start.elapsed().as_nanos()
+    require(ui.program.frames > before, "click did not commit a new frame")
+    Result.Ok(elapsed)
+}
+
+/// No synthetic busy-loop: use the same max-250ms timeout calculation as the
+/// native host and real wall-time sleeps. Physical event delivery is absent.
+/// Active timers and workers must not present unrelated frames at rest.
+priv fn idle(ui: &mut Driver<Studio, Msg>, duration_ms: u64) {
+    let _ = ui.input(Input.Blur)
+    let _ = ui.program.frame()
+    let initial_frames = ui.program.frames
+    // The opt-in collector stops this fresh child at the measurement boundary
+    // to read OS process counters. Ordinary native diagnostics never block on stdin.
+    let handshake = env.get("SPROUT_PROFILE_IDLE_HANDSHAKE") == Option.Some("1".to_string())
+    println("IDLE_BEGIN")
+    io.stdout().flush().unwrap()
+    if handshake {
+        let mut input = io.stdin()
+        require(input.read_line().unwrap().unwrap().trim() == "go", "missing idle start acknowledgement")
+    }
+    let start = time.Instant.now()
+    let mut previous: u64 = 0
+    let mut loops: usize = 0
+    let mut redraws: usize = 0
+    let mut min_wait = 250 as u64
+    while previous < duration_ms {
+        let delay = ui.program.next_delay_ms(250).min(duration_ms - previous)
+        min_wait = min_wait.min(delay)
+        if delay > 0 {
+            time.sleep(time.Duration.from_millis(delay))
+        }
+        let now = start.elapsed().as_millis()
+        ui.program.advance(now.saturating_sub(previous))
+        previous = now
+        if ui.program.frame() {
+            redraws += 1
+        }
+        loops += 1
+    }
+    let wall_ns = start.elapsed().as_nanos()
+    require(redraws == 0 && ui.program.frames == initial_frames, "quiescent editor presented changed frames")
+    println("IDLE wall_ns={} pumps={} redraws={} min_wait_ms={}", wall_ns, loops, redraws, min_wait)
+    io.stdout().flush().unwrap()
+    if handshake {
+        let mut input = io.stdin()
+        require(input.read_line().unwrap().unwrap().trim() == "done", "missing idle finish acknowledgement")
+    }
+}
+
+priv fn run_interactions(ui: &mut Driver<Studio, Msg>, gpu: &mut List<GpuProbe>, samples: usize): Result<()> {
+    let mut select = List<u64>.with_capacity(samples)
+    let mut page = List<u64>.with_capacity(samples)
+    let mut nudge = List<u64>.with_capacity(samples)
+    let mut undo = List<u64>.with_capacity(samples)
+    let before = ui.program.model.editor.snapshot().unwrap()
+    let bound = ui.program.tree.nodes.len()
+    for i in 0..samples + WARMUP {
+        let key = if i % 2 == 0 { FIRST } else { SECOND }
+        let chosen = click(ui, gpu, key)?
+        require(
+            ui.program.model.editor.selection().len() == 1 && ui.program.model.editor.selection()[0].as_str() == key,
+            "selection did not reach actual editor model",
+        )
+        require(ui.find_key("field:/health").is_some(), "real reflected inspector field is missing")
+        let next = click(ui, gpu, "next")?
+        require(ui.program.model.first > 0 && ui.find_key(FIRST).is_none(), "page did not replace mounted rows")
+        let _ = click(ui, gpu, "previous")?
+        require(
+            ui.program.model.first == 0 && ui.find_key(FIRST).is_some(),
+            "previous page did not restore original rows",
+        )
+        let x = ui.program.model.editor.scene().entity(key).unwrap().position.x
+        let edited = click(ui, gpu, "move-right")?
+        require(
+            ui.program.model.editor.dirty()
+                && ui.program.model.editor.scene().entity(key).unwrap().position.x == x + 0.25,
+            "nudge did not affect the selected authored transform",
+        )
+        let undone = click(ui, gpu, "edit.undo")?
+        require(
+            !ui.program.model.editor.dirty() && ui.program.model.editor.scene().entity(key).unwrap().position.x == x,
+            "undo did not restore the clean authored transform",
+        )
+        require(
+            ui.program.tree.nodes.len() <= bound + 256 && ui.program.tree.nodes.len() < 1024,
+            "unbounded UI tree growth",
+        )
+        if i >= WARMUP {
+            select.push(chosen)
+            page.push(next)
+            nudge.push(edited)
+            undo.push(undone)
+        }
+    }
+    require(ui.program.model.editor.snapshot().unwrap() == before, "profile interaction changed the canonical scene")
+    require(
+        ui.program.model.editor.scene().undo_count() == 0 && ui.program.model.editor.scene().redo_count() == 1,
+        "profile did not exercise the real inverse journal",
+    )
+    distribution("select", select)
+    distribution("page-next", page)
+    distribution("nudge", nudge)
+    distribution("undo", undo)
+    Result.Ok(())
+}
+
+/// `--profile-editor` reports CPU chrome/input plus worker startup and idle.
+/// `--profile-editor-gpu` uses exactly the same interactions plus the real
+/// Studio offscreen GPU compositor and a per-sample queue-completion fence.
+fn profile_editor(gpu_enabled: bool = false): Result<()> {
+    let small = TempDir.new()?
+    let project = Project.open(small.path()).unwrap()
+    project.save_scene(starter_scene().unwrap().snapshot().unwrap().as_str()).unwrap()
+    let mut startups = List<u64>.with_capacity(5)
+    for _ in 0..5 {
+        let (_, s) = mount(small.path(), 3)
+        startup_line("small", s)
+        startups.push(s.ready_ns)
+    }
+    distribution("small-ready", startups)
+    let big = TempDir.new()?
+    fixture(&Project.open(big.path()).unwrap(), ENTITIES)
+    let (ui, large) = mount(big.path(), ENTITIES)
+    let mut ui = ui
+    startup_line("large", large)
+    println(
+        "PROFILE entities={} dimensions={}x{} samples_per_action={} warmup={} gpu={}",
+        ENTITIES,
+        WIDTH,
+        HEIGHT,
+        SAMPLES,
+        WARMUP,
+        gpu_enabled,
+    )
+    let mut gpu = List<GpuProbe>.with_capacity(1)
+    if gpu_enabled {
+        let start = time.Instant.now()
+        gpu.push(GpuProbe.open()?)
+        let device_ns = start.elapsed().as_nanos()
+        let paint = time.Instant.now()
+        gpu[0].present(&ui)?
+        println("GPU_STARTUP device_renderer_ns={} first_fenced_frame_ns={}", device_ns, paint.elapsed().as_nanos())
+        require(gpu[0].renderer.scene_passes > 0, "real viewport was not rendered")
+    }
+    idle(&mut ui, 3000)
+    run_interactions(&mut ui, &mut gpu, SAMPLES)?
+    println("PASS actual Studio interaction oracle; no user project, game code, or physical display involved")
+    Result.Ok(())
+}
+
+test "performance fixture mounts bounded real UI and replays checked interactions" {
+    let dir = TempDir.new().unwrap()
+    fixture(&Project.open(dir.path()).unwrap(), ENTITIES)
+    let (ui, startup) = mount(dir.path(), ENTITIES)
+    let mut ui = ui
+    require(startup.nodes < 1024, "10k hierarchy exceeded bounded viewport")
+    let mut gpu = List<GpuProbe>.new()
+    run_interactions(&mut ui, &mut gpu, 2).unwrap()
+}
