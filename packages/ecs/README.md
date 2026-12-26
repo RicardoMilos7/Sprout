@@ -66,3 +66,29 @@ Carrot's safe `any` downcast currently consumes the box. Until
 borrowed downcasts, Sprout's private registry validates the *exact*
 monomorphized Store type before using its stable address. No user component
 is cast by its name, size, layout, or a hash.
+
+For the game loop, bind a system **once** and use the registered instance:
+
+```carrot
+let mut motion = WriteRead<Position, Velocity>.bind(integrate)
+let accesses = motion.accesses()                // register before frame loop
+let updated = motion.run(&mut world).unwrap()   // zero allocations per frame
+let selected = motion.run_filtered<Selected>(&mut world, Filter.With).unwrap()
+```
+
+Carrot boxes a named function when it becomes an owned callable. Rebuilding
+it on each call costs a heap allocation even for a noncapturing function;
+`bind` retains that callable. `Filter.With` and `Filter.Without` test genuine
+membership for sparse and dense types; an unregistered component never
+matches a positive filter. A filtered query does not weaken the scheduler's
+write conflict. Unknown reflected parameter types fail closed rather than
+invoking a user function that merely has the right name.
+
+`CARROT_BIN=carrot python3 packages/ecs/qa/check_diagnostics.py` compiles
+two intentionally invalid client programs: mutating a declared shared input
+must produce E0141 and changing a world during an active query must produce
+E0110. The independent random reference model covers 7,200 deterministic
+operations including entity reuse, component toggles, migration and movement.
+Separate tests count destructors of owned and zero-sized values.
+
+[Benchmark method, raw results and reproduction](bench/README.md).

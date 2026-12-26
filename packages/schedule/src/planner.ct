@@ -1,0 +1,348 @@
+//! Registration-time dependency planning. No reflected type names or hashes are
+//! trusted for aliasing: component, resource, event and command access uses ECS witnesses.
+priv use sprout_ecs.AccessSet
+
+error enum ScheduleError : Clone, Eq, Debug {
+    EmptyName "a system or ordering set needs a nonempty name",
+    Duplicate(String) "already registered: {0}",
+    UnknownSystem(String) "unknown system: {0}",
+    UnknownSet(String) "unknown ordering set: {0}",
+    InvalidAccess(String) "contradictory access declaration in system: {0}",
+    TooLarge "schedule exceeds 4096 nodes, including two boundaries per ordering set",
+    Cycle(String) "dependency cycle: {0}",
+}
+
+priv const MAX_NODES: usize = 4096
+
+priv struct SystemDecl {
+    name: String,
+    access: AccessSet,
+    sets: List<usize>,
+}
+priv struct Edge : Copy, Clone {
+    from: usize,
+    to: usize,
+}
+
+/// One data hazard that had to be ordered. Both indices refer to plan.name().
+struct Conflict : Copy, Clone, Eq, Debug {
+    before: usize,
+    after: usize,
+}
+
+/// Immutable compact execution order, reusable for every frame. Registration
+/// indices are stable; an index from a different schedule is not an identifier.
+struct Plan {
+    priv names: List<String>,
+    priv stages: List<usize>,
+    priv flat: List<usize>,
+    priv offsets: List<usize>,
+    priv hazards: List<Conflict>,
+    priv width: usize,
+}
+
+Plan {
+    fn len(&self): usize {
+        self.names.len()
+    }
+    fn phase_count(&self): usize {
+        self.offsets.len() - 1
+    }
+    fn max_width(&self): usize {
+        self.width
+    }
+    fn name(&self, system: usize): str {
+        self.names[system].as_str()
+    }
+    fn phase_of(&self, system: usize): usize {
+        self.stages[system]
+    }
+    fn systems_in(&self, phase: usize): [usize] {
+        self.flat[self.offsets[phase]..self.offsets[phase + 1]]
+    }
+    fn conflicts(&self): [Conflict] {
+        self.hazards.as_slice()
+    }
+
+    /// Safe path for arbitrary exclusive-world functions. No aliasing assumptions
+    /// and no worker threads; use phases() / systems_in() for fallible early exit.
+    fn run_exclusive<C, F: FnMut(&mut C, usize)>(&self, context: &mut C, operation: F) {
+        let mut op = operation
+        for id in self.flat.iter() {
+            op(&mut *context, id)
+        }
+    }
+}
+
+/// A builder owns metadata only. App state and jobs are not captured by the
+/// plan. The 4096-node limit bounds the transient registration adjacency map.
+struct Schedule {
+    priv systems: List<SystemDecl>,
+    priv sets: List<String>,
+    priv deps: List<Edge>,
+    priv set_deps: List<Edge>,
+}
+
+Schedule {
+    fn new(): Schedule {
+        Schedule {
+            systems: List<SystemDecl>.new(),
+            sets: List<String>.new(),
+            deps: List<Edge>.new(),
+            set_deps: List<Edge>.new(),
+        }
+    }
+
+    priv fn system_named(&self, name: str): Result<usize, ScheduleError> {
+        for i in 0..self.systems.len() {
+            if self.systems[i].name.as_str() == name {
+                return Result.Ok(i)
+            }
+        }
+        Result.Err(ScheduleError.UnknownSystem(name.to_string()))
+    }
+
+    priv fn set_named(&self, name: str): Result<usize, ScheduleError> {
+        for i in 0..self.sets.len() {
+            if self.sets[i].as_str() == name {
+                return Result.Ok(i)
+            }
+        }
+        Result.Err(ScheduleError.UnknownSet(name.to_string()))
+    }
+
+    /// Pass access_for<Params>() for a reflected system parameter declaration.
+    fn add(&mut self, name: str, access: AccessSet): Result<usize, ScheduleError> {
+        if name.is_empty() {
+            return Result.Err(ScheduleError.EmptyName)
+        }
+        if !access.valid() {
+            return Result.Err(ScheduleError.InvalidAccess(name.to_string()))
+        }
+        if self.system_named(name).is_ok() {
+            return Result.Err(ScheduleError.Duplicate(name.to_string()))
+        }
+        if self.systems.len() + 2 * self.sets.len() >= MAX_NODES {
+            return Result.Err(ScheduleError.TooLarge)
+        }
+        let id = self.systems.len()
+        self.systems.push(SystemDecl { name: name.to_string(), access, sets: List<usize>.new() })
+        Result.Ok(id)
+    }
+
+    fn set(&mut self, name: str): Result<usize, ScheduleError> {
+        if name.is_empty() {
+            return Result.Err(ScheduleError.EmptyName)
+        }
+        if self.set_named(name).is_ok() {
+            return Result.Err(ScheduleError.Duplicate(name.to_string()))
+        }
+        if self.systems.len() + 2 * self.sets.len() + 2 > MAX_NODES {
+            return Result.Err(ScheduleError.TooLarge)
+        }
+        let id = self.sets.len()
+        self.sets.push(name.to_string())
+        Result.Ok(id)
+    }
+
+    fn in_set(&mut self, system: str, set: str): Result<(), ScheduleError> {
+        let i = self.system_named(system)?
+        let s = self.set_named(set)?
+        if !self.systems[i].sets.contains(&s) {
+            self.systems[i].sets.push(s)
+        }
+        Result.Ok(())
+    }
+
+    fn before(&mut self, first: str, next: str): Result<(), ScheduleError> {
+        let a = self.system_named(first)?
+        let b = self.system_named(next)?
+        add_unique(&mut self.deps, a, b)
+        Result.Ok(())
+    }
+
+    fn before_sets(&mut self, first: str, next: str): Result<(), ScheduleError> {
+        let a = self.set_named(first)?
+        let b = self.set_named(next)?
+        add_unique(&mut self.set_deps, a, b)
+        Result.Ok(())
+    }
+
+    priv fn label(&self, v: usize): String {
+        if v < self.systems.len() {
+            return self.systems[v].name.as_str().to_string()
+        }
+        let slot = (v - self.systems.len()) / 2
+        let label = self.sets[slot].as_str()
+        if (v - self.systems.len()) % 2 == 0 {
+            "enter({label})"
+        } else {
+            "leave({label})"
+        }
+    }
+
+    /// Prefer explicit graph order, then orient write hazards in that stable
+    /// topological order (never invent a cycle by forcing registration order).
+    fn compile(&self): Result<Plan, ScheduleError> {
+        let n = self.systems.len()
+        let nodes = n + self.sets.len() * 2
+        let mut graph = Graph.new(nodes)
+        for e in self.deps.iter() {
+            graph.add(e.from, e.to)
+        }
+        for i in 0..self.sets.len() {
+            graph.add(n + i * 2, n + i * 2 + 1)
+        }
+        for i in 0..n {
+            for s in self.systems[i].sets.iter() {
+                graph.add(n + s * 2, i)
+                graph.add(i, n + s * 2 + 1)
+            }
+        }
+        for e in self.set_deps.iter() {
+            graph.add(n + e.from * 2 + 1, n + e.to * 2)
+        }
+
+        let mut explicit = List<usize>.with_capacity(nodes)
+        let mut used = List<bool>.new()
+        used.resize(nodes, false)
+        for _ in 0..nodes {
+            let mut first = nodes
+            for i in 0..nodes {
+                if !used[i] && graph.incoming[i] == 0 {
+                    first = i
+                    break
+                }
+            }
+            if first == nodes {
+                return Result.Err(ScheduleError.Cycle(self.cycle(&graph, &used)))
+            }
+            used[first] = true
+            explicit.push(first)
+            for i in 0..nodes {
+                if graph.edge(first, i) {
+                    graph.incoming[i] -= 1
+                }
+            }
+        }
+        let mut stages = List<usize>.new()
+        stages.resize(nodes, 0)
+        let mut hazards = List<Conflict>.new()
+        let mut scheduled = List<usize>.with_capacity(n)
+        let mut phase_count: usize = 0
+        for current in explicit.iter() {
+            if current < n {
+                for prior in scheduled.iter() {
+                    if self.systems[prior].access.conflicts(&self.systems[current].access) {
+                        hazards.push(Conflict { before: prior, after: current })
+                        let need = stages[prior] + 1
+                        if need > stages[current] {
+                            stages[current] = need
+                        }
+                    }
+                }
+                scheduled.push(current)
+                phase_count = phase_count.max(stages[current] + 1)
+            }
+            // Set entry and exit are zero-duration boundaries, not empty phases.
+            let ready = stages[current] + if current < n { 1 } else { 0 }
+            for other in 0..nodes {
+                if graph.edge(current, other) && stages[other] < ready {
+                    stages[other] = ready
+                }
+            }
+        }
+
+        let mut flat = List<usize>.with_capacity(n)
+        let mut offsets = List<usize>.with_capacity(phase_count + 1)
+        let mut width: usize = 0
+        for p in 0..phase_count {
+            let start = flat.len()
+            offsets.push(start)
+            for i in scheduled.iter() {
+                if stages[i] == p {
+                    flat.push(i)
+                }
+            }
+            width = width.max(flat.len() - start)
+        }
+        offsets.push(flat.len())
+        let mut names = List<String>.with_capacity(n)
+        for s in self.systems.iter() {
+            names.push(s.name.as_str().to_string())
+        }
+        Result.Ok(Plan { names, stages, flat, offsets, hazards, width })
+    }
+
+    // Follow still-live incoming edges until a vertex repeats, then reverse
+    // just the repeated segment: a concrete directed cycle, not downstream noise.
+    priv fn cycle(&self, graph: &Graph, used: &List<bool>): String {
+        let mut trail = List<usize>.new()
+        let mut at: usize = 0
+        while used[at] {
+            at += 1
+        }
+        loop {
+            let mut repeat = trail.len()
+            for i in 0..trail.len() {
+                if trail[i] == at {
+                    repeat = i
+                    break
+                }
+            }
+            if repeat < trail.len() {
+                let mut label = self.label(at)
+                let mut i = trail.len()
+                while i > repeat + 1 {
+                    i -= 1
+                    label.push_str(" -> ")
+                    label.push_str(self.label(trail[i]).as_str())
+                }
+                label.push_str(" -> ")
+                label.push_str(self.label(at).as_str())
+                return label
+            }
+            trail.push(at)
+            for i in 0..used.len() {
+                if !used[i] && graph.edge(i, at) {
+                    at = i
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn add_unique(edges: &mut List<Edge>, a: usize, b: usize) {
+    for e in edges.iter() {
+        if e.from == a && e.to == b {
+            return
+        }
+    }
+    edges.push(Edge { from: a, to: b })
+}
+
+priv struct Graph {
+    n: usize,
+    bits: List<u8>,
+    incoming: List<usize>,
+}
+
+Graph {
+    priv fn new(n: usize): Graph {
+        let mut bits = List<u8>.new()
+        bits.resize(n * n, 0)
+        let mut incoming = List<usize>.new()
+        incoming.resize(n, 0)
+        Graph { n, bits, incoming }
+    }
+    priv fn edge(&self, a: usize, b: usize): bool {
+        self.bits[a * self.n + b] != 0
+    }
+    priv fn add(&mut self, a: usize, b: usize) {
+        if !self.edge(a, b) {
+            self.bits[a * self.n + b] = 1
+            self.incoming[b] += 1
+        }
+    }
+}
