@@ -1,0 +1,217 @@
+use budget.{PlatformPreset, PressureEvent, ResidencyBudget, ResidencyEntry, ResidencyManager, ResourceCategory}
+
+priv fn make_entry(
+    id: u64,
+    category: ResourceCategory,
+    bytes: u64,
+    priority: u8,
+    quality_tier: u8,
+    pinned: bool,
+    in_flight: bool,
+    last_used_frame: u64,
+): ResidencyEntry {
+    ResidencyEntry {
+        id,
+        category,
+        bytes,
+        priority,
+        quality_tier,
+        pinned,
+        in_flight,
+        last_used_frame,
+    }
+}
+
+test "platform presets scale monotonically across all five categories" {
+    let hi = ResidencyBudget.for_platform(PlatformPreset.DesktopHigh)
+    let lo = ResidencyBudget.for_platform(PlatformPreset.DesktopLow)
+    let mob = ResidencyBudget.for_platform(PlatformPreset.Mobile)
+    let web = ResidencyBudget.for_platform(PlatformPreset.Web)
+
+    for cat in ResourceCategory.all() {
+        assert(hi.cap_for(cat) > lo.cap_for(cat))?
+        assert(lo.cap_for(cat) > mob.cap_for(cat))?
+        assert(mob.cap_for(cat) > web.cap_for(cat))?
+        assert(web.cap_for(cat) > 0)?
+    }
+}
+
+test "downgrades quality tiers before evicting lowest-priority LRU entries" {
+    let budget = ResidencyBudget {
+        textures_bytes: 1000,
+        meshes_bytes: 1000,
+        animation_bytes: 1000,
+        audio_bytes: 1000,
+        scripts_bytes: 1000,
+    }
+    let mut mgr = ResidencyManager.new(budget)
+
+    // Register two textures filling 1000 bytes exactly.
+    let _ = mgr.register(make_entry(1, ResourceCategory.Textures, 600, 1, 0, false, false, 10))
+    let _ = mgr.register(make_entry(2, ResourceCategory.Textures, 400, 5, 0, false, false, 5))
+    assert(mgr.verify_accounting())?
+    assert(!mgr.accounting(ResourceCategory.Textures).over_budget)?
+
+    // Adding a 300-byte high-priority texture pushes total to 1300 (> 1000).
+    // Entry 1 (priority 1, tier 0, 600 bytes) must downgrade to tier 1 (300 bytes),
+    // freeing 300 bytes so total returns to exactly 1000 with ZERO evictions!
+    let events = mgr.register(make_entry(3, ResourceCategory.Textures, 300, 10, 0, false, false, 20))
+    assert_eq(events.len(), 1)?
+    assert_eq(
+        events[0],
+        PressureEvent.Downgraded {
+            id: 1,
+            category: ResourceCategory.Textures,
+            from_tier: 0,
+            to_tier: 1,
+            freed_bytes: 300,
+        },
+    )?
+    let acc = mgr.accounting(ResourceCategory.Textures)
+    assert_eq(acc.used_bytes, 1000)?
+    assert_eq(acc.resident_count, 3)?
+    assert_eq(acc.downgraded_count, 1)?
+    assert_eq(acc.evicted_count, 0)?
+    assert(!acc.over_budget)?
+    assert(mgr.verify_accounting())?
+
+    // Adding a 500-byte high-priority texture is absorbed entirely by further
+    // quality downgrades (1->t2, 2->t1->t2, 3->t1) down to 900 bytes with zero evictions.
+    let ev2 = mgr.register(make_entry(4, ResourceCategory.Textures, 500, 20, 0, false, false, 25))
+    assert_eq(ev2.len(), 4)?
+    let acc2 = mgr.accounting(ResourceCategory.Textures)
+    assert_eq(acc2.used_bytes, 900)?
+    assert_eq(acc2.downgraded_count, 5)?
+    assert_eq(acc2.evicted_count, 0)?
+    assert(mgr.contains(1))?
+    assert(mgr.contains(4))?
+    assert(mgr.verify_accounting())?
+
+    // Adding an 800-byte pinned texture exceeds even the tier-2 floor of all unpinned
+    // textures (150 + 100 + 75 + 125 + 800 = 1250 > 1000), forcing eviction of the
+    // lowest-priority entry (1) only after all unpinned entries reach tier 2.
+    let ev3 = mgr.register(make_entry(5, ResourceCategory.Textures, 800, 30, 0, true, false, 30))
+    assert(ev3.len() >= 4)?
+    let acc3 = mgr.accounting(ResourceCategory.Textures)
+    assert(acc3.used_bytes <= 1000)?
+    assert(acc3.evicted_count >= 1)?
+    assert(!mgr.contains(1))?
+    assert(mgr.contains(5))?
+    assert(mgr.verify_accounting())?
+}
+
+test "never evicts or downgrades pinned or in-flight resources" {
+    let budget = ResidencyBudget {
+        textures_bytes: 500,
+        meshes_bytes: 500,
+        animation_bytes: 500,
+        audio_bytes: 500,
+        scripts_bytes: 500,
+    }
+    let mut mgr = ResidencyManager.new(budget)
+
+    let _ = mgr.register(make_entry(1, ResourceCategory.Meshes, 300, 0, 0, true, false, 1))
+    let _ = mgr.register(make_entry(2, ResourceCategory.Meshes, 300, 0, 0, false, true, 1))
+    let _ = mgr.register(make_entry(3, ResourceCategory.Meshes, 200, 255, 0, false, false, 100))
+
+    // Entry 3 (unpinned, non-in-flight) must bear all pressure (downgrades then eviction),
+    // while pinned (1) and in-flight (2) remain untouched at tier 0 even though over_budget.
+    let acc = mgr.accounting(ResourceCategory.Meshes)
+    assert(acc.over_budget)?
+    assert_eq(acc.used_bytes, 600)?
+    assert_eq(acc.resident_count, 2)?
+    assert_eq(acc.pinned_count, 1)?
+    assert_eq(acc.in_flight_count, 1)?
+    assert_eq(acc.evicted_count, 1)?
+    assert(mgr.contains(1))?
+    assert(mgr.contains(2))?
+    assert(!mgr.contains(3))?
+    assert_eq(mgr.entry(1).unwrap().quality_tier, 0)?
+    assert_eq(mgr.entry(2).unwrap().quality_tier, 0)?
+    assert(mgr.verify_accounting())?
+
+    // Once entry 2 finishes loading (in_flight -> false), enforcing budget sheds it cleanly.
+    assert(mgr.set_in_flight(2, false))?
+    let ev = mgr.enforce_category(ResourceCategory.Meshes)
+    assert(ev.len() >= 1)?
+    let acc_after = mgr.accounting(ResourceCategory.Meshes)
+    assert(!acc_after.over_budget)?
+    assert(acc_after.used_bytes <= 500)?
+    assert(mgr.contains(1))?
+    assert_eq(mgr.entry(1).unwrap().quality_tier, 0)?
+    assert(mgr.verify_accounting())?
+}
+
+test "all five categories enforce independent caps and support recovery" {
+    let budget = ResidencyBudget {
+        textures_bytes: 100,
+        meshes_bytes: 100,
+        animation_bytes: 100,
+        audio_bytes: 100,
+        scripts_bytes: 100,
+    }
+    let mut mgr = ResidencyManager.new(budget)
+
+    let mut next_id: u64 = 1
+    for cat in ResourceCategory.all() {
+        let _ = mgr.register(make_entry(next_id, cat, 80, 1, 0, false, false, 1))
+        next_id = next_id + 1
+        let _ = mgr.register(make_entry(next_id, cat, 80, 5, 0, false, false, 2))
+        next_id = next_id + 1
+    }
+
+    let snaps = mgr.all_accounting()
+    for i in 0..5 as usize {
+        assert(snaps[i].used_bytes <= 100)?
+        assert(!snaps[i].over_budget)?
+        assert(snaps[i].downgraded_count >= 1)?
+    }
+    assert(mgr.verify_accounting())?
+
+    // Touch and LRU tie-breaking across same-priority audio entries.
+    let mut audio_mgr = ResidencyManager.new(budget)
+    let _ = audio_mgr.advance_frame()
+    let _ = audio_mgr.register(make_entry(10, ResourceCategory.Audio, 50, 5, 2, false, false, 1))
+    let _ = audio_mgr.advance_frame()
+    let _ = audio_mgr.register(make_entry(11, ResourceCategory.Audio, 50, 5, 2, false, false, 2))
+    let _ = audio_mgr.advance_frame()
+    assert(audio_mgr.touch(10))?
+    // Now entry 11 is older (frame 2 < frame 3), so registering 12 must evict 11, not 10.
+    let _ = audio_mgr.register(make_entry(12, ResourceCategory.Audio, 50, 5, 2, false, false, 3))
+    assert(audio_mgr.contains(10))?
+    assert(!audio_mgr.contains(11))?
+    assert(audio_mgr.contains(12))?
+    assert(audio_mgr.verify_accounting())?
+
+    // Recovery: raise budget and upgrade entry 10 back to tier 0.
+    let mut grown = budget
+    grown.set_cap(ResourceCategory.Audio, 500)
+    let _ = audio_mgr.set_budget(grown)
+    let upgrade_events = audio_mgr.update_quality(10, 0, 200)
+    assert_eq(upgrade_events.len(), 0)?
+    assert_eq(audio_mgr.entry(10).unwrap().quality_tier, 0)?
+    assert_eq(audio_mgr.accounting(ResourceCategory.Audio).used_bytes, 250)?
+    assert(audio_mgr.verify_accounting())?
+}
+
+test "replacing and removing entries keeps exact byte accounting" {
+    let mut mgr = ResidencyManager.for_platform(PlatformPreset.Web)
+    let _ = mgr.register(make_entry(42, ResourceCategory.Scripts, 1024, 3, 0, true, true, 1))
+    assert_eq(mgr.total_used_bytes(), 1024)?
+    assert_eq(mgr.accounting(ResourceCategory.Scripts).pinned_count, 1)?
+    assert_eq(mgr.accounting(ResourceCategory.Scripts).in_flight_count, 1)?
+
+    // Replace same ID with smaller unpinned entry.
+    let _ = mgr.register(make_entry(42, ResourceCategory.Scripts, 256, 3, 0, false, false, 2))
+    assert_eq(mgr.total_used_bytes(), 256)?
+    assert_eq(mgr.total_resident_count(), 1)?
+    assert_eq(mgr.accounting(ResourceCategory.Scripts).pinned_count, 0)?
+    assert_eq(mgr.accounting(ResourceCategory.Scripts).in_flight_count, 0)?
+    assert(mgr.verify_accounting())?
+
+    assert(mgr.remove(42).is_some())?
+    assert(mgr.remove(42).is_none())?
+    assert_eq(mgr.total_used_bytes(), 0)?
+    assert_eq(mgr.total_resident_count(), 0)?
+    assert(mgr.verify_accounting())?
+}

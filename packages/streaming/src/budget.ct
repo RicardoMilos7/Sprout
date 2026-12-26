@@ -1,0 +1,515 @@
+//! Per-platform residency budgets with quality-tier degradation and LRU eviction.
+
+/// Resource categories tracked independently for residency budgets.
+enum ResourceCategory : Copy, Clone, Eq, Hash, Ord, Debug {
+    Textures,
+    Meshes,
+    Animation,
+    Audio,
+    Scripts,
+}
+
+ResourceCategory {
+    fn all(): [ResourceCategory; 5] {
+        [
+            ResourceCategory.Textures,
+            ResourceCategory.Meshes,
+            ResourceCategory.Animation,
+            ResourceCategory.Audio,
+            ResourceCategory.Scripts,
+        ]
+    }
+
+    fn index(&self): usize {
+        match *self {
+            ResourceCategory.Textures => 0,
+            ResourceCategory.Meshes => 1,
+            ResourceCategory.Animation => 2,
+            ResourceCategory.Audio => 3,
+            ResourceCategory.Scripts => 4,
+        }
+    }
+
+    fn label(&self): str {
+        match *self {
+            ResourceCategory.Textures => "textures",
+            ResourceCategory.Meshes => "meshes",
+            ResourceCategory.Animation => "animation",
+            ResourceCategory.Audio => "audio",
+            ResourceCategory.Scripts => "scripts",
+        }
+    }
+}
+
+/// Platform profiles providing default per-category residency caps.
+enum PlatformPreset : Copy, Clone, Eq, Debug {
+    DesktopHigh,
+    DesktopLow,
+    Mobile,
+    Web,
+}
+
+/// Independent byte caps per resource category.
+struct ResidencyBudget : Copy, Clone, Eq, Debug {
+    textures_bytes: u64,
+    meshes_bytes: u64,
+    animation_bytes: u64,
+    audio_bytes: u64,
+    scripts_bytes: u64,
+}
+
+ResidencyBudget {
+    fn for_platform(preset: PlatformPreset): ResidencyBudget {
+        let mib: u64 = 1024 * 1024
+        match preset {
+            PlatformPreset.DesktopHigh => ResidencyBudget {
+                textures_bytes: 2048 * mib,
+                meshes_bytes: 1024 * mib,
+                animation_bytes: 256 * mib,
+                audio_bytes: 512 * mib,
+                scripts_bytes: 128 * mib,
+            },
+            PlatformPreset.DesktopLow => ResidencyBudget {
+                textures_bytes: 512 * mib,
+                meshes_bytes: 256 * mib,
+                animation_bytes: 128 * mib,
+                audio_bytes: 128 * mib,
+                scripts_bytes: 64 * mib,
+            },
+            PlatformPreset.Mobile => ResidencyBudget {
+                textures_bytes: 256 * mib,
+                meshes_bytes: 128 * mib,
+                animation_bytes: 64 * mib,
+                audio_bytes: 64 * mib,
+                scripts_bytes: 32 * mib,
+            },
+            PlatformPreset.Web => ResidencyBudget {
+                textures_bytes: 128 * mib,
+                meshes_bytes: 64 * mib,
+                animation_bytes: 32 * mib,
+                audio_bytes: 32 * mib,
+                scripts_bytes: 16 * mib,
+            },
+        }
+    }
+
+    fn cap_for(&self, category: ResourceCategory): u64 {
+        match category {
+            ResourceCategory.Textures => self.textures_bytes,
+            ResourceCategory.Meshes => self.meshes_bytes,
+            ResourceCategory.Animation => self.animation_bytes,
+            ResourceCategory.Audio => self.audio_bytes,
+            ResourceCategory.Scripts => self.scripts_bytes,
+        }
+    }
+
+    fn set_cap(&mut self, category: ResourceCategory, bytes: u64) {
+        match category {
+            ResourceCategory.Textures => { self.textures_bytes = bytes }
+            ResourceCategory.Meshes => { self.meshes_bytes = bytes }
+            ResourceCategory.Animation => { self.animation_bytes = bytes }
+            ResourceCategory.Audio => { self.audio_bytes = bytes }
+            ResourceCategory.Scripts => { self.scripts_bytes = bytes }
+        }
+    }
+
+    fn total_bytes(&self): u64 {
+        self.textures_bytes
+            .saturating_add(self.meshes_bytes)
+            .saturating_add(self.animation_bytes)
+            .saturating_add(self.audio_bytes)
+            .saturating_add(self.scripts_bytes)
+    }
+}
+
+/// Resident or in-flight resource tracked by `ResidencyManager`.
+/// `quality_tier`: `0` = full, `1` = half, `2` = quarter/proxy.
+struct ResidencyEntry : Copy, Clone, Eq, Debug {
+    id: u64,
+    category: ResourceCategory,
+    bytes: u64,
+    priority: u8,
+    quality_tier: u8,
+    pinned: bool,
+    in_flight: bool,
+    last_used_frame: u64,
+}
+
+/// Structured per-category snapshot for editor and remote inspection.
+struct CategoryAccounting : Copy, Clone, Eq, Debug {
+    category: ResourceCategory,
+    used_bytes: u64,
+    budget_bytes: u64,
+    resident_count: usize,
+    pinned_count: usize,
+    in_flight_count: usize,
+    evicted_count: u64,
+    downgraded_count: u64,
+    over_budget: bool,
+}
+
+/// Action taken by `ResidencyManager` while relieving category pressure.
+enum PressureEvent : Copy, Clone, Eq, Debug {
+    Downgraded { id: u64, category: ResourceCategory, from_tier: u8, to_tier: u8, freed_bytes: u64 },
+    Evicted { id: u64, category: ResourceCategory, freed_bytes: u64 },
+}
+
+/// Enforces independent per-category residency caps without stalling or
+/// evicting pinned/in-flight resources.
+struct ResidencyManager {
+    priv budget: ResidencyBudget,
+    priv entries: Map<u64, ResidencyEntry>,
+    priv used_bytes: [u64; 5],
+    priv resident_counts: [usize; 5],
+    priv pinned_counts: [usize; 5],
+    priv in_flight_counts: [usize; 5],
+    priv evicted_counts: [u64; 5],
+    priv downgraded_counts: [u64; 5],
+    priv current_frame: u64,
+}
+
+ResidencyManager {
+    fn new(budget: ResidencyBudget): ResidencyManager {
+        ResidencyManager {
+            budget,
+            entries: Map<u64, ResidencyEntry>.new(),
+            used_bytes: [0; 5],
+            resident_counts: [0; 5],
+            pinned_counts: [0; 5],
+            in_flight_counts: [0; 5],
+            evicted_counts: [0; 5],
+            downgraded_counts: [0; 5],
+            current_frame: 0,
+        }
+    }
+
+    fn for_platform(preset: PlatformPreset): ResidencyManager {
+        ResidencyManager.new(ResidencyBudget.for_platform(preset))
+    }
+
+    fn budget(&self): ResidencyBudget {
+        self.budget
+    }
+
+    fn current_frame(&self): u64 {
+        self.current_frame
+    }
+
+    fn advance_frame(&mut self): u64 {
+        self.current_frame = self.current_frame.saturating_add(1)
+        self.current_frame
+    }
+
+    fn set_budget(&mut self, budget: ResidencyBudget): List<PressureEvent> {
+        self.budget = budget
+        self.enforce_all()
+    }
+
+    fn contains(&self, id: u64): bool {
+        self.entries.contains_key(&id)
+    }
+
+    fn entry(&self, id: u64): Option<ResidencyEntry> {
+        self.entries.get(&id).map(|e: &ResidencyEntry|: ResidencyEntry { *e })
+    }
+
+    fn total_used_bytes(&self): u64 {
+        let mut total: u64 = 0
+        for i in 0..5 as usize {
+            total = total.saturating_add(self.used_bytes[i])
+        }
+        total
+    }
+
+    fn total_resident_count(&self): usize {
+        self.entries.len()
+    }
+
+    priv fn add_counters(&mut self, entry: &ResidencyEntry) {
+        let idx = entry.category.index()
+        self.used_bytes[idx] = self.used_bytes[idx].saturating_add(entry.bytes)
+        self.resident_counts[idx] = self.resident_counts[idx] + 1
+        if entry.pinned {
+            self.pinned_counts[idx] = self.pinned_counts[idx] + 1
+        }
+        if entry.in_flight {
+            self.in_flight_counts[idx] = self.in_flight_counts[idx] + 1
+        }
+    }
+
+    priv fn sub_counters(&mut self, entry: &ResidencyEntry) {
+        let idx = entry.category.index()
+        self.used_bytes[idx] = self.used_bytes[idx].saturating_sub(entry.bytes)
+        self.resident_counts[idx] = self.resident_counts[idx] - 1
+        if entry.pinned {
+            self.pinned_counts[idx] = self.pinned_counts[idx] - 1
+        }
+        if entry.in_flight {
+            self.in_flight_counts[idx] = self.in_flight_counts[idx] - 1
+        }
+    }
+
+    /// Registers or replaces a resource entry, then enforces its category budget.
+    fn register(&mut self, entry: ResidencyEntry): List<PressureEvent> {
+        let mut normalized = entry
+        if normalized.quality_tier > 2 {
+            normalized.quality_tier = 2
+        }
+        if let Option.Some(prev) = self.entries.remove(&normalized.id) {
+            self.sub_counters(&prev)
+        }
+        self.add_counters(&normalized)
+        self.entries.insert(normalized.id, normalized)
+        self.enforce_category(normalized.category)
+    }
+
+    /// Removes a resource entry and updates accounting counters.
+    fn remove(&mut self, id: u64): Option<ResidencyEntry> {
+        let removed = self.entries.remove(&id) orelse return Option.None
+        self.sub_counters(&removed)
+        Option.Some(removed)
+    }
+
+    /// Marks an entry as used on the current frame for LRU ordering.
+    fn touch(&mut self, id: u64): bool {
+        let frame = self.current_frame
+        self.touch_at(id, frame)
+    }
+
+    /// Marks an entry as used at an explicit frame index.
+    fn touch_at(&mut self, id: u64, frame: u64): bool {
+        if let Option.Some(entry) = self.entries.get_mut(&id) {
+            entry.last_used_frame = frame
+            return true
+        }
+        false
+    }
+
+    fn set_pinned(&mut self, id: u64, pinned: bool): bool {
+        if let Option.Some(entry) = self.entries.get_mut(&id) {
+            if entry.pinned != pinned {
+                let idx = entry.category.index()
+                if pinned {
+                    self.pinned_counts[idx] = self.pinned_counts[idx] + 1
+                } else {
+                    self.pinned_counts[idx] = self.pinned_counts[idx] - 1
+                }
+                entry.pinned = pinned
+            }
+            return true
+        }
+        false
+    }
+
+    fn set_in_flight(&mut self, id: u64, in_flight: bool): bool {
+        if let Option.Some(entry) = self.entries.get_mut(&id) {
+            if entry.in_flight != in_flight {
+                let idx = entry.category.index()
+                if in_flight {
+                    self.in_flight_counts[idx] = self.in_flight_counts[idx] + 1
+                } else {
+                    self.in_flight_counts[idx] = self.in_flight_counts[idx] - 1
+                }
+                entry.in_flight = in_flight
+            }
+            return true
+        }
+        false
+    }
+
+    /// Updates an entry's quality tier and byte footprint (e.g. upgrading when
+    /// memory pressure subsides), then re-enforces its category budget.
+    fn update_quality(&mut self, id: u64, quality_tier: u8, bytes: u64): List<PressureEvent> {
+        let clamped_tier: u8 = if quality_tier > 2 { 2 } else { quality_tier }
+        let mut category = ResourceCategory.Textures
+        let mut found = false
+        if let Option.Some(entry) = self.entries.get_mut(&id) {
+            let idx = entry.category.index()
+            self.used_bytes[idx] = self.used_bytes[idx].saturating_sub(entry.bytes).saturating_add(bytes)
+            entry.quality_tier = clamped_tier
+            entry.bytes = bytes
+            category = entry.category
+            found = true
+        }
+        if !found {
+            return List<PressureEvent>.new()
+        }
+        self.enforce_category(category)
+    }
+
+    /// Enforces budget across all five resource categories.
+    fn enforce_all(&mut self): List<PressureEvent> {
+        let mut events: List<PressureEvent> = .new()
+        for category in ResourceCategory.all() {
+            let cat_events = self.enforce_category(category)
+            for ev in cat_events.into_iter() {
+                events.push(ev)
+            }
+        }
+        events
+    }
+
+    /// Enforces budget for a single category:
+    /// 1. Downgrade quality tier of lowest-priority LRU unpinned non-in-flight entries.
+    /// 2. If still over budget, evict lowest-priority LRU unpinned non-in-flight entries.
+    /// 3. Never evict pinned or in-flight entries; report `over_budget = true` if they
+    ///    alone exceed the cap.
+    fn enforce_category(&mut self, category: ResourceCategory): List<PressureEvent> {
+        let mut events: List<PressureEvent> = .new()
+        let idx = category.index()
+        let cap = self.budget.cap_for(category)
+
+        while self.used_bytes[idx] > cap {
+            // Phase 1: downgrade quality tier before evicting.
+            if let Option.Some(victim_id) = self.find_downgrade_candidate(category) {
+                let mut from_tier: u8 = 0
+                let mut to_tier: u8 = 0
+                let mut freed: u64 = 0
+                if let Option.Some(entry) = self.entries.get_mut(&victim_id) {
+                    from_tier = entry.quality_tier
+                    to_tier = from_tier + 1
+                    let new_bytes = entry.bytes / 2
+                    freed = entry.bytes - new_bytes
+                    entry.quality_tier = to_tier
+                    entry.bytes = new_bytes
+                    self.used_bytes[idx] = self.used_bytes[idx].saturating_sub(freed)
+                    self.downgraded_counts[idx] = self.downgraded_counts[idx].saturating_add(1)
+                }
+                events.push(PressureEvent.Downgraded {
+                    id: victim_id,
+                    category,
+                    from_tier,
+                    to_tier,
+                    freed_bytes: freed,
+                })
+                continue
+            }
+
+            // Phase 2: evict lowest-priority LRU unpinned non-in-flight entry.
+            if let Option.Some(victim_id) = self.find_eviction_candidate(category) {
+                if let Option.Some(removed) = self.entries.remove(&victim_id) {
+                    self.sub_counters(&removed)
+                    self.evicted_counts[idx] = self.evicted_counts[idx].saturating_add(1)
+                    events.push(PressureEvent.Evicted {
+                        id: victim_id,
+                        category,
+                        freed_bytes: removed.bytes,
+                    })
+                    continue
+                }
+            }
+
+            // Phase 3: only pinned/in-flight resources remain; stop gracefully.
+            break
+        }
+
+        events
+    }
+
+    priv fn find_downgrade_candidate(&self, category: ResourceCategory): Option<u64> {
+        let mut best: Option<ResidencyEntry> = Option.None
+        for (_, entry) in self.entries.iter() {
+            if entry.category != category || entry.pinned || entry.in_flight || entry.quality_tier >= 2 {
+                continue
+            }
+            if entry.bytes == 0 {
+                continue
+            }
+            let better = match best {
+                Option.None => true,
+                Option.Some(cur) => {
+                    let ord = entry.priority
+                        .cmp(&cur.priority)
+                        .then(entry.last_used_frame.cmp(&cur.last_used_frame))
+                        .then(entry.quality_tier.cmp(&cur.quality_tier))
+                        .then(entry.id.cmp(&cur.id))
+                    ord == Ordering.Less
+                }
+            }
+            if better {
+                best = Option.Some(*entry)
+            }
+        }
+        best.map(|e: ResidencyEntry|: u64 { e.id })
+    }
+
+    priv fn find_eviction_candidate(&self, category: ResourceCategory): Option<u64> {
+        let mut best: Option<ResidencyEntry> = Option.None
+        for (_, entry) in self.entries.iter() {
+            if entry.category != category || entry.pinned || entry.in_flight {
+                continue
+            }
+            let better = match best {
+                Option.None => true,
+                Option.Some(cur) => {
+                    let ord = entry.priority
+                        .cmp(&cur.priority)
+                        .then(entry.last_used_frame.cmp(&cur.last_used_frame))
+                        .then(entry.id.cmp(&cur.id))
+                    ord == Ordering.Less
+                }
+            }
+            if better {
+                best = Option.Some(*entry)
+            }
+        }
+        best.map(|e: ResidencyEntry|: u64 { e.id })
+    }
+
+    /// Returns structured accounting for a single resource category.
+    fn accounting(&self, category: ResourceCategory): CategoryAccounting {
+        let idx = category.index()
+        let used = self.used_bytes[idx]
+        let cap = self.budget.cap_for(category)
+        CategoryAccounting {
+            category,
+            used_bytes: used,
+            budget_bytes: cap,
+            resident_count: self.resident_counts[idx],
+            pinned_count: self.pinned_counts[idx],
+            in_flight_count: self.in_flight_counts[idx],
+            evicted_count: self.evicted_counts[idx],
+            downgraded_count: self.downgraded_counts[idx],
+            over_budget: used > cap,
+        }
+    }
+
+    /// Returns structured accounting for all five resource categories.
+    fn all_accounting(&self): [CategoryAccounting; 5] {
+        [
+            self.accounting(ResourceCategory.Textures),
+            self.accounting(ResourceCategory.Meshes),
+            self.accounting(ResourceCategory.Animation),
+            self.accounting(ResourceCategory.Audio),
+            self.accounting(ResourceCategory.Scripts),
+        ]
+    }
+
+    /// Verifies cached byte and flag counters match the entry map exactly.
+    fn verify_accounting(&self): bool {
+        let mut bytes: [u64; 5] = [0; 5]
+        let mut count: [usize; 5] = [0; 5]
+        let mut pinned: [usize; 5] = [0; 5]
+        let mut in_flight: [usize; 5] = [0; 5]
+        for (_, entry) in self.entries.iter() {
+            let idx = entry.category.index()
+            bytes[idx] = bytes[idx].saturating_add(entry.bytes)
+            count[idx] = count[idx] + 1
+            if entry.pinned {
+                pinned[idx] = pinned[idx] + 1
+            }
+            if entry.in_flight {
+                in_flight[idx] = in_flight[idx] + 1
+            }
+        }
+        for i in 0..5 as usize {
+            if bytes[i] != self.used_bytes[i]
+                || count[i] != self.resident_counts[i]
+                || pinned[i] != self.pinned_counts[i]
+                || in_flight[i] != self.in_flight_counts[i] {
+                return false
+            }
+        }
+        true
+    }
+}

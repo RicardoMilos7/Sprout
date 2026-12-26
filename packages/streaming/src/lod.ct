@@ -1,0 +1,262 @@
+//! World-scale screen-space-error (SSE) LOD selection with hysteresis and
+//! smooth crossfade transitions.
+
+use world.StreamingError
+
+const MAX_LOD_LEVELS: usize = 8
+
+/// Single mesh or impostor level within a `LodChain`.
+struct LodLevel : Copy, Clone, Debug {
+    mesh_id: u32,
+    geometric_error: f32,
+    triangle_count: u32,
+    is_impostor: bool,
+}
+
+/// Validated LOD chain with strictly increasing `geometric_error` per coarser level.
+struct LodChain : Clone, Debug {
+    priv levels: List<LodLevel>,
+}
+
+LodChain {
+    fn new(levels: List<LodLevel>): Result<LodChain, StreamingError> {
+        if levels.is_empty() || levels.len() > MAX_LOD_LEVELS {
+            return Result.Err(StreamingError.InvalidLodChain)
+        }
+        let first = levels[0]
+        if !first.geometric_error.is_finite() || first.geometric_error < 0.0 {
+            return Result.Err(StreamingError.InvalidLodChain)
+        }
+        for i in 1..levels.len() {
+            let prev = levels[i - 1].geometric_error
+            let cur = levels[i].geometric_error
+            if !cur.is_finite() || cur <= prev {
+                return Result.Err(StreamingError.InvalidLodChain)
+            }
+        }
+        Result.Ok(LodChain { levels })
+    }
+
+    fn len(&self): usize {
+        self.levels.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.levels.is_empty()
+    }
+
+    fn level(&self, index: usize): Option<LodLevel> {
+        if index < self.levels.len() {
+            Option.Some(self.levels[index])
+        } else {
+            Option.None
+        }
+    }
+
+    fn levels(&self): [LodLevel] {
+        self.levels.as_slice()
+    }
+
+    fn impostor_level(&self): Option<usize> {
+        for i in 0..self.levels.len() {
+            if self.levels[i].is_impostor {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+}
+
+/// Projection and hysteresis parameters for screen-space-error LOD selection.
+struct LodConfig : Copy, Clone, Debug {
+    viewport_height: f32,
+    fovy_rad: f32,
+    max_pixel_error: f32,
+    hysteresis: f32,
+    crossfade_width: f32,
+    quality_bias: f32,
+}
+
+LodConfig {
+    fn new(
+        viewport_height: f32,
+        fovy_rad: f32,
+        max_pixel_error: f32,
+        hysteresis: f32,
+        crossfade_width: f32,
+        quality_bias: f32,
+    ): Result<LodConfig, StreamingError> {
+        let pi: f32 = 3.14159265
+        if !viewport_height.is_finite() || viewport_height <= 0.0 {
+            return Result.Err(StreamingError.InvalidLodConfig)
+        }
+        if !fovy_rad.is_finite() || fovy_rad <= 0.0 || fovy_rad >= pi {
+            return Result.Err(StreamingError.InvalidLodConfig)
+        }
+        if !max_pixel_error.is_finite() || max_pixel_error <= 0.0 {
+            return Result.Err(StreamingError.InvalidLodConfig)
+        }
+        if !hysteresis.is_finite() || hysteresis < 0.0 || hysteresis >= 1.0 {
+            return Result.Err(StreamingError.InvalidLodConfig)
+        }
+        if !crossfade_width.is_finite() || crossfade_width < 0.0 || crossfade_width >= 1.0 {
+            return Result.Err(StreamingError.InvalidLodConfig)
+        }
+        if !quality_bias.is_finite() || quality_bias <= 0.0 {
+            return Result.Err(StreamingError.InvalidLodConfig)
+        }
+        Result.Ok(LodConfig {
+            viewport_height,
+            fovy_rad,
+            max_pixel_error,
+            hysteresis,
+            crossfade_width,
+            quality_bias,
+        })
+    }
+
+    fn default_1080p(): LodConfig {
+        LodConfig {
+            viewport_height: 1080.0,
+            fovy_rad: 1.0471976,
+            max_pixel_error: 2.0,
+            hysteresis: 0.1,
+            crossfade_width: 0.2,
+            quality_bias: 1.0,
+        }
+    }
+}
+
+/// Output of `select_lod`, supporting dithered or alpha crossfading between
+/// `active_level` and `next_level`.
+struct LodSelection : Copy, Clone, Debug {
+    active_level: usize,
+    next_level: Option<usize>,
+    crossfade: f32,
+    projected_error_px: f32,
+}
+
+priv fn projected_error_px(geometric_error: f32, distance: f32, config: &LodConfig): f32 {
+    if geometric_error <= 0.0 {
+        return 0.0
+    }
+    let half_fov = (config.fovy_rad * 0.5) as f64
+    let denom = 2.0 * half_fov.tan()
+    if denom <= 0.0 || !denom.is_finite() {
+        return 0.0
+    }
+    let scale = (config.viewport_height as f64) / denom
+    // Higher quality_bias increases perceived screen error so finer LODs stay active longer.
+    let err = (geometric_error as f64) * scale * (config.quality_bias as f64) / (distance as f64)
+    if !err.is_finite() {
+        return 3.4028234663852886e38
+    }
+    err as f32
+}
+
+priv fn coarsest_within_threshold(chain: &LodChain, distance: f32, threshold: f32, config: &LodConfig): usize {
+    let levels = chain.levels()
+    let mut chosen: usize = 0
+    for i in 1..levels.len() {
+        let err = projected_error_px(levels[i].geometric_error, distance, config)
+        if err <= threshold {
+            chosen = i
+        } else {
+            break
+        }
+    }
+    chosen
+}
+
+/// Selects the active LOD level and optional smooth crossfade toward the next
+/// coarser level using projected screen-space error and hysteresis.
+fn select_lod(chain: &LodChain, distance: f32, prev_level: Option<usize>, config: &LodConfig): LodSelection {
+    let levels = chain.levels()
+    let n = levels.len()
+    if n == 0 {
+        return LodSelection {
+            active_level: 0,
+            next_level: Option.None,
+            crossfade: 0.0,
+            projected_error_px: 0.0,
+        }
+    }
+    if distance.is_nan() || distance <= 0.0 {
+        return LodSelection {
+            active_level: 0,
+            next_level: Option.None,
+            crossfade: 0.0,
+            projected_error_px: 0.0,
+        }
+    }
+    if !distance.is_finite() {
+        return LodSelection {
+            active_level: n - 1,
+            next_level: Option.None,
+            crossfade: 0.0,
+            projected_error_px: 0.0,
+        }
+    }
+
+    let h = config.hysteresis
+    let coarser_threshold = config.max_pixel_error * (1.0 - h)
+    let finer_threshold = config.max_pixel_error * (1.0 + h)
+
+    let active = match prev_level {
+        Option.None => coarsest_within_threshold(chain, distance, config.max_pixel_error, config),
+        Option.Some(raw_prev) => {
+            let prev = if raw_prev >= n { n - 1 } else { raw_prev }
+            let prev_err = projected_error_px(levels[prev].geometric_error, distance, config)
+            if prev > 0 && prev_err > finer_threshold {
+                // Camera moved closer past hysteresis band: refine cleanly to target level.
+                let refined = coarsest_within_threshold(chain, distance, config.max_pixel_error, config)
+                if refined < prev {
+                    refined
+                } else {
+                    prev - 1
+                }
+            } else if prev + 1 < n {
+                let next_err = projected_error_px(levels[prev + 1].geometric_error, distance, config)
+                if next_err <= coarser_threshold {
+                    // Camera moved farther past hysteresis band: coarsen to target level.
+                    let coarsened = coarsest_within_threshold(chain, distance, coarser_threshold, config)
+                    if coarsened > prev {
+                        coarsened
+                    } else {
+                        prev + 1
+                    }
+                } else {
+                    prev
+                }
+            } else {
+                prev
+            }
+        }
+    }
+
+    let active_err = projected_error_px(levels[active].geometric_error, distance, config)
+    let mut next_level: Option<usize> = Option.None
+    let mut crossfade: f32 = 0.0
+
+    if active + 1 < n && config.crossfade_width > 0.0 {
+        let next_err = projected_error_px(levels[active + 1].geometric_error, distance, config)
+        let band = config.max_pixel_error * config.crossfade_width
+        let switch_at = coarser_threshold
+        let start_at = switch_at + band
+        if next_err < start_at && band > 0.0 {
+            let raw_t = (start_at - next_err) / band
+            let clamped = raw_t.max(0.0).min(1.0)
+            if clamped > 0.0 {
+                next_level = Option.Some(active + 1)
+                crossfade = clamped
+            }
+        }
+    }
+
+    LodSelection {
+        active_level: active,
+        next_level,
+        crossfade,
+        projected_error_px: active_err,
+    }
+}

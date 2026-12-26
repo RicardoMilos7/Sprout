@@ -1,0 +1,797 @@
+//! Large-world sector-relative coordinates and bounded cell streaming with
+//! hysteresis, predictive prefetch, and persistent entity handoff.
+
+use sprout_math.Vec3f
+
+/// Errors returned when validating streaming, budget, or LOD configuration.
+error enum StreamingError : Copy, Clone, Eq, Debug {
+    InvalidCellSize "cell size must be finite and strictly positive",
+    InvalidRadii "streaming radii must satisfy load_radius >= 0, unload_radius > load_radius, and proxy_radius >= 0",
+    NonFinite "coordinates or streaming parameters must be finite",
+    SectorOverflow "sector coordinate exceeded i32 range",
+    InvalidBudget "budget configuration is invalid",
+    InvalidLodChain "LOD chain must contain 1..=8 levels with finite, non-negative, strictly increasing geometric error",
+    InvalidLodConfig "LOD configuration parameters must be finite and within valid ranges",
+}
+
+/// Integer sector index for large-world partitioning.
+struct SectorCoord : Copy, Clone, Eq, Hash, Ord, Debug {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+SectorCoord {
+    fn new(x: i32, y: i32, z: i32): SectorCoord {
+        SectorCoord { x, y, z }
+    }
+
+    fn origin(): SectorCoord {
+        SectorCoord { x: 0, y: 0, z: 0 }
+    }
+
+    fn offset(&self, dx: i32, dy: i32, dz: i32): SectorCoord {
+        SectorCoord {
+            x: self.x.saturating_add(dx),
+            y: self.y.saturating_add(dy),
+            z: self.z.saturating_add(dz),
+        }
+    }
+
+    fn chebyshev_distance(&self, other: &SectorCoord): i64 {
+        let dx = (self.x as i64 - other.x as i64).abs()
+        let dy = (self.y as i64 - other.y as i64).abs()
+        let dz = (self.z as i64 - other.z as i64).abs()
+        dx.max(dy).max(dz)
+    }
+
+    fn manhattan_distance(&self, other: &SectorCoord): i64 {
+        (self.x as i64 - other.x as i64).abs() +
+            (self.y as i64 - other.y as i64).abs() +
+            (self.z as i64 - other.z as i64).abs()
+    }
+
+    fn squared_distance(&self, other: &SectorCoord): i64 {
+        let dx = self.x as i64 - other.x as i64
+        let dy = self.y as i64 - other.y as i64
+        let dz = self.z as i64 - other.z as i64
+        dx * dx + dy * dy + dz * dz
+    }
+}
+
+priv fn normalize_axis(sector: i32, local: f32, cell_size: f64): Result<(i32, f32), StreamingError> {
+    if !local.is_finite() {
+        return Result.Err(StreamingError.NonFinite)
+    }
+    let shift = (local as f64 / cell_size).floor()
+    if !shift.is_finite() {
+        return Result.Err(StreamingError.SectorOverflow)
+    }
+    let max_i32 = 2147483647.0
+    let min_i32 = -2147483648.0
+    let next_sector = sector as f64 + shift
+    if next_sector < min_i32 || next_sector > max_i32 {
+        return Result.Err(StreamingError.SectorOverflow)
+    }
+    let mut s = next_sector as i32
+    let mut l = ((local as f64) - shift * cell_size) as f32
+    let cs_f32 = cell_size as f32
+    // Guard against negative epsilon values rounding up to cell_size in f32.
+    if l >= cs_f32 {
+        if s == 2147483647 {
+            return Result.Err(StreamingError.SectorOverflow)
+        }
+        s = s + 1
+        l = 0.0
+    } else if l < 0.0 {
+        l = 0.0
+    }
+    Result.Ok((s, l))
+}
+
+priv fn normalize_axis_saturating(sector: i32, local: f32, cell_size: f64): (i32, f32) {
+    if !local.is_finite() || !cell_size.is_finite() || cell_size <= 0.0 {
+        return (sector, 0.0)
+    }
+    let shift = (local as f64 / cell_size).floor()
+    let max_i32 = 2147483647.0
+    let min_i32 = -2147483648.0
+    let next_sector = sector as f64 + shift
+    if next_sector > max_i32 {
+        return (2147483647, 0.0)
+    }
+    if next_sector < min_i32 {
+        return (-2147483648, 0.0)
+    }
+    let mut s = next_sector as i32
+    let mut l = ((local as f64) - shift * cell_size) as f32
+    let cs_f32 = cell_size as f32
+    if l >= cs_f32 {
+        if s < 2147483647 {
+            s = s + 1
+        }
+        l = 0.0
+    } else if l < 0.0 {
+        l = 0.0
+    }
+    (s, l)
+}
+
+/// Sector-relative world position keeping millimeter precision far from origin.
+/// Canonical form places each `local` component in `[0, cell_size)`.
+struct WorldPos : Copy, Clone, Debug {
+    sector: SectorCoord,
+    local: Vec3f,
+}
+
+WorldPos {
+    fn new(sector: SectorCoord, local: Vec3f): WorldPos {
+        WorldPos { sector, local }
+    }
+
+    fn zero(): WorldPos {
+        WorldPos {
+            sector: SectorCoord.origin(),
+            local: Vec3f.new(0.0, 0.0, 0.0),
+        }
+    }
+
+    fn from_local(local: Vec3f, cell_size: f32): Result<WorldPos, StreamingError> {
+        WorldPos.new(SectorCoord.origin(), local).try_normalize(cell_size)
+    }
+
+    /// Re-center `local` into `[0, cell_size)` and carry overflow into `sector`.
+    fn normalize(&self, cell_size: f32): WorldPos {
+        let cs = cell_size as f64
+        let (sx, lx) = normalize_axis_saturating(self.sector.x, self.local.x, cs)
+        let (sy, ly) = normalize_axis_saturating(self.sector.y, self.local.y, cs)
+        let (sz, lz) = normalize_axis_saturating(self.sector.z, self.local.z, cs)
+        WorldPos {
+            sector: SectorCoord.new(sx, sy, sz),
+            local: Vec3f.new(lx, ly, lz),
+        }
+    }
+
+    /// Checked canonical re-centering rejecting invalid cell sizes, non-finite
+    /// values, or `i32` sector overflow.
+    fn try_normalize(&self, cell_size: f32): Result<WorldPos, StreamingError> {
+        if !cell_size.is_finite() || cell_size <= 0.0 {
+            return Result.Err(StreamingError.InvalidCellSize)
+        }
+        let cs = cell_size as f64
+        let (sx, lx) = normalize_axis(self.sector.x, self.local.x, cs)?
+        let (sy, ly) = normalize_axis(self.sector.y, self.local.y, cs)?
+        let (sz, lz) = normalize_axis(self.sector.z, self.local.z, cs)?
+        Result.Ok(WorldPos {
+            sector: SectorCoord.new(sx, sy, sz),
+            local: Vec3f.new(lx, ly, lz),
+        })
+    }
+
+    /// Exact double-precision displacement vector from `self` to `target`.
+    /// Sectors are subtracted in `i64` before converting to `f64` to preserve
+    /// millimeter accuracy at hundreds of kilometers from origin.
+    fn delta_to_f64(&self, target: &WorldPos, cell_size: f32): [f64; 3] {
+        let cs = cell_size as f64
+        let dx =
+            (target.sector.x as i64 - self.sector.x as i64) as f64 * cs + (target.local.x as f64 - self.local.x as f64)
+        let dy =
+            (target.sector.y as i64 - self.sector.y as i64) as f64 * cs + (target.local.y as f64 - self.local.y as f64)
+        let dz =
+            (target.sector.z as i64 - self.sector.z as i64) as f64 * cs + (target.local.z as f64 - self.local.z as f64)
+        [dx, dy, dz]
+    }
+
+    fn distance_squared_f64(&self, target: &WorldPos, cell_size: f32): f64 {
+        let d = self.delta_to_f64(target, cell_size)
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    }
+
+    fn distance_f64(&self, target: &WorldPos, cell_size: f32): f64 {
+        self.distance_squared_f64(target, cell_size).sqrt()
+    }
+
+    /// Camera-relative single-precision offset for rendering near `origin`.
+    fn relative_to(&self, origin: &WorldPos, cell_size: f32): Vec3f {
+        let d = origin.delta_to_f64(self, cell_size)
+        Vec3f.new(d[0] as f32, d[1] as f32, d[2] as f32)
+    }
+
+    /// Translate by a meter-space offset in `f64` and re-normalize.
+    fn translated(&self, offset: Vec3f, cell_size: f32): WorldPos {
+        let cs = cell_size as f64
+        if !cs.is_finite() || cs <= 0.0 || !offset.x.is_finite() || !offset.y.is_finite() || !offset.z.is_finite() {
+            return self.normalize(cell_size)
+        }
+        let n = self.normalize(cell_size)
+        let mut sx = n.sector.x
+        let mut sy = n.sector.y
+        let mut sz = n.sector.z
+        let rx = n.local.x as f64 + offset.x as f64
+        let ry = n.local.y as f64 + offset.y as f64
+        let rz = n.local.z as f64 + offset.z as f64
+        let fx = (rx / cs).floor()
+        let fy = (ry / cs).floor()
+        let fz = (rz / cs).floor()
+        sx = clamp_add_i32(sx, fx)
+        sy = clamp_add_i32(sy, fy)
+        sz = clamp_add_i32(sz, fz)
+        let lx = clamp_local(rx - fx * cs, cs, &mut sx)
+        let ly = clamp_local(ry - fy * cs, cs, &mut sy)
+        let lz = clamp_local(rz - fz * cs, cs, &mut sz)
+        WorldPos {
+            sector: SectorCoord.new(sx, sy, sz),
+            local: Vec3f.new(lx, ly, lz),
+        }
+    }
+
+    fn try_translated(&self, offset: Vec3f, cell_size: f32): Result<WorldPos, StreamingError> {
+        if !offset.x.is_finite() || !offset.y.is_finite() || !offset.z.is_finite() {
+            return Result.Err(StreamingError.NonFinite)
+        }
+        let n = self.try_normalize(cell_size)?
+        let cs = cell_size as f64
+        let (sx, lx) = add_axis_checked(n.sector.x, n.local.x as f64 + offset.x as f64, cs)?
+        let (sy, ly) = add_axis_checked(n.sector.y, n.local.y as f64 + offset.y as f64, cs)?
+        let (sz, lz) = add_axis_checked(n.sector.z, n.local.z as f64 + offset.z as f64, cs)?
+        Result.Ok(WorldPos {
+            sector: SectorCoord.new(sx, sy, sz),
+            local: Vec3f.new(lx, ly, lz),
+        })
+    }
+}
+
+priv fn clamp_add_i32(base: i32, shift: f64): i32 {
+    let sum = base as f64 + shift
+    if sum > 2147483647.0 {
+        2147483647
+    } else if sum < -2147483648.0 {
+        -2147483648
+    } else {
+        sum as i32
+    }
+}
+
+priv fn clamp_local(raw: f64, cs: f64, sector: &mut i32): f32 {
+    let mut l = raw as f32
+    let cs_f32 = cs as f32
+    if l >= cs_f32 {
+        if *sector < 2147483647 {
+            *sector = *sector + 1
+        }
+        l = 0.0
+    } else if l < 0.0 {
+        l = 0.0
+    }
+    l
+}
+
+priv fn add_axis_checked(sector: i32, raw_local: f64, cs: f64): Result<(i32, f32), StreamingError> {
+    if !raw_local.is_finite() {
+        return Result.Err(StreamingError.NonFinite)
+    }
+    let shift = (raw_local / cs).floor()
+    let next_sector = sector as f64 + shift
+    if next_sector < -2147483648.0 || next_sector > 2147483647.0 {
+        return Result.Err(StreamingError.SectorOverflow)
+    }
+    let mut s = next_sector as i32
+    let mut l = (raw_local - shift * cs) as f32
+    let cs_f32 = cs as f32
+    if l >= cs_f32 {
+        if s == 2147483647 {
+            return Result.Err(StreamingError.SectorOverflow)
+        }
+        s = s + 1
+        l = 0.0
+    } else if l < 0.0 {
+        l = 0.0
+    }
+    Result.Ok((s, l))
+}
+
+/// Residency lifecycle state for a single world cell.
+enum CellState : Copy, Clone, Eq, Hash, Debug {
+    Unloaded,
+    Prefetching,
+    Loaded,
+    ProxyOnly,
+}
+
+/// Deterministic handoff events emitted by `WorldStreamer`.
+enum CellHandoffEvent : Copy, Clone, Eq, Debug {
+    LoadCell(SectorCoord),
+    UnloadCell(SectorCoord),
+    PromoteFromProxy(SectorCoord),
+    DemoteToProxy(SectorCoord),
+    ReattachEntity(u64, SectorCoord),
+    DetachEntity(u64, SectorCoord),
+}
+
+/// Configuration for `WorldStreamer`.
+/// Enforces strict hysteresis (`unload_radius > load_radius`).
+struct WorldStreamerConfig : Copy, Clone, Debug {
+    cell_size: f32,
+    load_radius: i32,
+    unload_radius: i32,
+    proxy_radius: i32,
+    prefetch_lead_time: f32,
+    max_loads_per_frame: usize,
+    max_unloads_per_frame: usize,
+}
+
+WorldStreamerConfig {
+    fn new(
+        cell_size: f32,
+        load_radius: i32,
+        unload_radius: i32,
+        proxy_radius: i32,
+        prefetch_lead_time: f32,
+        max_loads_per_frame: usize,
+        max_unloads_per_frame: usize,
+    ): Result<WorldStreamerConfig, StreamingError> {
+        if !cell_size.is_finite() || cell_size <= 0.0 {
+            return Result.Err(StreamingError.InvalidCellSize)
+        }
+        if load_radius < 0 || unload_radius <= load_radius || proxy_radius < 0 {
+            return Result.Err(StreamingError.InvalidRadii)
+        }
+        if !prefetch_lead_time.is_finite() || prefetch_lead_time < 0.0 {
+            return Result.Err(StreamingError.NonFinite)
+        }
+        if max_loads_per_frame == 0 || max_unloads_per_frame == 0 {
+            return Result.Err(StreamingError.InvalidRadii)
+        }
+        Result.Ok(WorldStreamerConfig {
+            cell_size,
+            load_radius,
+            unload_radius,
+            proxy_radius,
+            prefetch_lead_time,
+            max_loads_per_frame,
+            max_unloads_per_frame,
+        })
+    }
+}
+
+priv struct LoadCandidate : Copy, Clone {
+    coord: SectorCoord,
+    is_prefetch: bool,
+    dist_sq: i64,
+}
+
+priv struct UnloadCandidate : Copy, Clone {
+    coord: SectorCoord,
+    dist_sq: i64,
+}
+
+/// Manages sector-based cell residency, velocity-driven prefetch, strict
+/// hysteresis, bounded per-frame load/unload budgets, and persistent entity ID
+/// attach/detach handoff.
+struct WorldStreamer {
+    config: WorldStreamerConfig,
+    priv cells: Map<SectorCoord, CellState>,
+    priv entity_home: Map<u64, SectorCoord>,
+    priv cell_entities: Map<SectorCoord, Set<u64>>,
+    priv attached_entities: Set<u64>,
+    priv pending_loads: usize,
+}
+
+WorldStreamer {
+    fn new(config: WorldStreamerConfig): Result<WorldStreamer, StreamingError> {
+        let validated = WorldStreamerConfig.new(
+            config.cell_size,
+            config.load_radius,
+            config.unload_radius,
+            config.proxy_radius,
+            config.prefetch_lead_time,
+            config.max_loads_per_frame,
+            config.max_unloads_per_frame,
+        )?
+        Result.Ok(WorldStreamer {
+            config: validated,
+            cells: Map<SectorCoord, CellState>.new(),
+            entity_home: Map<u64, SectorCoord>.new(),
+            cell_entities: Map<SectorCoord, Set<u64>>.new(),
+            attached_entities: Set<u64>.new(),
+            pending_loads: 0,
+        })
+    }
+
+    fn cell_size(&self): f32 {
+        self.config.cell_size
+    }
+
+    fn cell_state(&self, coord: SectorCoord): CellState {
+        self.cells.get(&coord).map(|s: &CellState|: CellState { *s }) orelse CellState.Unloaded
+    }
+
+    fn loaded_cell_count(&self): usize {
+        self.count_state(CellState.Loaded)
+    }
+
+    fn prefetching_cell_count(&self): usize {
+        self.count_state(CellState.Prefetching)
+    }
+
+    fn proxy_cell_count(&self): usize {
+        self.count_state(CellState.ProxyOnly)
+    }
+
+    fn tracked_cell_count(&self): usize {
+        self.cells.len()
+    }
+
+    fn pending_load_count(&self): usize {
+        self.pending_loads
+    }
+
+    fn registered_entity_count(&self): usize {
+        self.entity_home.len()
+    }
+
+    fn attached_entity_count(&self): usize {
+        self.attached_entities.len()
+    }
+
+    fn is_entity_attached(&self, entity_id: u64): bool {
+        self.attached_entities.contains(&entity_id)
+    }
+
+    fn entity_cell(&self, entity_id: u64): Option<SectorCoord> {
+        self.entity_home.get(&entity_id).map(|c: &SectorCoord|: SectorCoord { *c })
+    }
+
+    priv fn count_state(&self, target: CellState): usize {
+        let mut count: usize = 0
+        for (_, state) in self.cells.iter() {
+            if *state == target {
+                count = count + 1
+            }
+        }
+        count
+    }
+
+    /// Registers a persistent entity at `pos`. If `entity_id` was already
+    /// registered in another cell, it is cleanly detached (if loaded) and
+    /// moved to the new cell.
+    fn register_entity(&mut self, entity_id: u64, pos: &WorldPos): List<CellHandoffEvent> {
+        let mut events: List<CellHandoffEvent> = .new()
+        let coord = pos.normalize(self.config.cell_size).sector
+        if let Option.Some(old_coord_ref) = self.entity_home.get(&entity_id) {
+            let old_coord = *old_coord_ref
+            if old_coord == coord {
+                if self.cell_state(coord) == CellState.Loaded && !self.attached_entities.contains(&entity_id) {
+                    self.attached_entities.insert(entity_id)
+                    events.push(CellHandoffEvent.ReattachEntity(entity_id, coord))
+                }
+                return events
+            }
+            if self.attached_entities.remove(&entity_id) {
+                events.push(CellHandoffEvent.DetachEntity(entity_id, old_coord))
+            }
+            self.remove_from_cell_index(old_coord, entity_id)
+        }
+        self.entity_home.insert(entity_id, coord)
+        let set = self.cell_entities.get_or_insert(coord, Set<u64>.new())
+        set.insert(entity_id)
+        if self.cell_state(coord) == CellState.Loaded {
+            self.attached_entities.insert(entity_id)
+            events.push(CellHandoffEvent.ReattachEntity(entity_id, coord))
+        }
+        events
+    }
+
+    /// Unregisters a persistent entity, emitting `DetachEntity` if currently attached.
+    fn unregister_entity(&mut self, entity_id: u64): Option<CellHandoffEvent> {
+        let old_coord = self.entity_home.remove(&entity_id) orelse return Option.None
+        self.remove_from_cell_index(old_coord, entity_id)
+        if self.attached_entities.remove(&entity_id) {
+            return Option.Some(CellHandoffEvent.DetachEntity(entity_id, old_coord))
+        }
+        Option.None
+    }
+
+    priv fn remove_from_cell_index(&mut self, coord: SectorCoord, entity_id: u64) {
+        let mut should_remove = false
+        if let Option.Some(set) = self.cell_entities.get_mut(&coord) {
+            set.remove(&entity_id)
+            if set.is_empty() {
+                should_remove = true
+            }
+        }
+        if should_remove {
+            let _ = self.cell_entities.remove(&coord)
+        }
+    }
+
+    priv fn sorted_entities_in_cell(&self, coord: SectorCoord): List<u64> {
+        let mut ids: List<u64> = .new()
+        if let Option.Some(set) = self.cell_entities.get(&coord) {
+            for id in set.iter() {
+                ids.push(*id)
+            }
+        }
+        ids.sort()
+        ids
+    }
+
+    priv fn attach_cell_entities(&mut self, coord: SectorCoord, events: &mut List<CellHandoffEvent>) {
+        let ids = self.sorted_entities_in_cell(coord)
+        for id in ids.iter() {
+            if !self.attached_entities.contains(&id) {
+                self.attached_entities.insert(id)
+                events.push(CellHandoffEvent.ReattachEntity(id, coord))
+            }
+        }
+    }
+
+    priv fn detach_cell_entities(&mut self, coord: SectorCoord, events: &mut List<CellHandoffEvent>) {
+        let ids = self.sorted_entities_in_cell(coord)
+        for id in ids.iter() {
+            if self.attached_entities.remove(&id) {
+                events.push(CellHandoffEvent.DetachEntity(id, coord))
+            }
+        }
+    }
+
+    priv fn collect_prefetch_centers(&self, viewer: &WorldPos, velocity: Vec3f): List<SectorCoord> {
+        let mut centers: List<SectorCoord> = .new()
+        if self.config.prefetch_lead_time <= 0.0 {
+            return centers
+        }
+        if !velocity.x.is_finite() || !velocity.y.is_finite() || !velocity.z.is_finite() {
+            return centers
+        }
+        let speed_sq =
+            (velocity.x as f64) * (velocity.x as f64) +
+            (velocity.y as f64) * (velocity.y as f64) +
+            (velocity.z as f64) * (velocity.z as f64)
+        if speed_sq <= 0.0001 {
+            return centers
+        }
+        let lead = self.config.prefetch_lead_time as f64
+        let raw_dx = velocity.x as f64 * lead
+        let raw_dy = velocity.y as f64 * lead
+        let raw_dz = velocity.z as f64 * lead
+        let raw_dist = (raw_dx * raw_dx + raw_dy * raw_dy + raw_dz * raw_dz).sqrt()
+        // Cap lookahead to 4 cells so extreme velocity or teleport spikes never
+        // allocate unbounded prefetch sets.
+        let max_lookahead = self.config.cell_size as f64 * 4.0
+        let scale = if raw_dist > max_lookahead { max_lookahead / raw_dist } else { 1.0 }
+        let predicted = viewer.translated(
+            Vec3f.new((raw_dx * scale) as f32, (raw_dy * scale) as f32, (raw_dz * scale) as f32),
+            self.config.cell_size,
+        )
+        let pred_sector = predicted.sector
+        if pred_sector != viewer.sector {
+            centers.push(pred_sector)
+        }
+        centers
+    }
+
+    priv fn is_in_prefetch_zone(
+        &self,
+        coord: SectorCoord,
+        viewer_sector: SectorCoord,
+        prefetch_centers: [SectorCoord],
+    ): bool {
+        let d_viewer = coord.chebyshev_distance(&viewer_sector)
+        if d_viewer <= self.config.load_radius as i64 {
+            return false
+        }
+        let r = self.config.load_radius as i64
+        for center in prefetch_centers {
+            if coord.chebyshev_distance(&center) <= r {
+                return true
+            }
+        }
+        false
+    }
+
+    /// Advances world streaming by one frame for the given viewer position and
+    /// velocity (meters/second). Respects strict hysteresis and per-frame
+    /// load/unload budgets.
+    fn update(&mut self, viewer_pos: &WorldPos, velocity: Vec3f): List<CellHandoffEvent> {
+        let mut events: List<CellHandoffEvent> = .new()
+        let viewer = viewer_pos.normalize(self.config.cell_size)
+        let center = viewer.sector
+        let load_r = self.config.load_radius
+        let unload_r = self.config.unload_radius as i64
+        let proxy_r = self.config.proxy_radius as i64
+        let prefetch_centers = self.collect_prefetch_centers(&viewer, velocity)
+
+        let mut desired_active: Set<SectorCoord> = .new()
+        for dz in -load_r..=load_r {
+            for dy in -load_r..=load_r {
+                for dx in -load_r..=load_r {
+                    let c = center.offset(dx, dy, dz)
+                    desired_active.insert(c)
+                }
+            }
+        }
+
+        let mut desired_prefetch: Set<SectorCoord> = .new()
+        for pcenter in prefetch_centers.iter() {
+            for dz in -load_r..=load_r {
+                for dy in -load_r..=load_r {
+                    for dx in -load_r..=load_r {
+                        let c = pcenter.offset(dx, dy, dz)
+                        if !desired_active.contains(&c) {
+                            desired_prefetch.insert(c)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Gather load/promote candidates from desired active and prefetch sets.
+        let mut load_candidates: List<LoadCandidate> = .new()
+        for c in desired_active.iter() {
+            let state = self.cell_state(*c)
+            match state {
+                CellState.Loaded => {}
+                CellState.Prefetching | CellState.ProxyOnly | CellState.Unloaded => {
+                    load_candidates.push(LoadCandidate {
+                        coord: *c,
+                        is_prefetch: false,
+                        dist_sq: c.squared_distance(&center),
+                    })
+                }
+            }
+        }
+        for c in desired_prefetch.iter() {
+            let state = self.cell_state(*c)
+            match state {
+                CellState.Unloaded => { load_candidates.push(LoadCandidate {
+                        coord: *c,
+                        is_prefetch: true,
+                        dist_sq: c.squared_distance(&center),
+                    }) }
+                CellState.Prefetching | CellState.Loaded | CellState.ProxyOnly => {}
+            }
+        }
+
+        // Closest active loads first; prefetch cells fill remaining frame budget.
+        load_candidates.sort_by(|a: &LoadCandidate, b: &LoadCandidate|: Ordering {
+            a.is_prefetch.cmp(&b.is_prefetch).then(a.dist_sq.cmp(&b.dist_sq)).then(a.coord.cmp(&b.coord))
+        })
+
+        // Gather unload/demote candidates from currently tracked cells.
+        let mut tracked: List<SectorCoord> = .new()
+        for (c, _) in self.cells.iter() {
+            tracked.push(*c)
+        }
+        let mut unload_candidates: List<UnloadCandidate> = .new()
+        let mut demote_candidates: List<SectorCoord> = .new()
+        for c in tracked.iter() {
+            let state = self.cell_state(c)
+            let d = c.chebyshev_distance(&center)
+            let in_prefetch = self.is_in_prefetch_zone(c, center, prefetch_centers.as_slice())
+            if d <= self.config.load_radius as i64 || in_prefetch {
+                continue
+            }
+            if d <= unload_r {
+                // Inside hysteresis band: keep current state unchanged.
+                continue
+            }
+            if proxy_r > 0 && d <= proxy_r {
+                match state {
+                    CellState.Loaded | CellState.Prefetching => { demote_candidates.push(c) }
+                    CellState.ProxyOnly | CellState.Unloaded => {}
+                }
+            } else {
+                unload_candidates.push(UnloadCandidate {
+                    coord: c,
+                    dist_sq: c.squared_distance(&center),
+                })
+            }
+        }
+
+        demote_candidates.sort()
+        for c in demote_candidates.iter() {
+            let state = self.cell_state(c)
+            if state == CellState.Loaded {
+                self.detach_cell_entities(c, &mut events)
+            }
+            self.cells.insert(c, CellState.ProxyOnly)
+            events.push(CellHandoffEvent.DemoteToProxy(c))
+        }
+
+        // Farthest cells unload first, bounded by max_unloads_per_frame.
+        unload_candidates.sort_by(|a: &UnloadCandidate, b: &UnloadCandidate|: Ordering {
+            b.dist_sq.cmp(&a.dist_sq).then(a.coord.cmp(&b.coord))
+        })
+        let mut unloads_done: usize = 0
+        for cand in unload_candidates.iter() {
+            if unloads_done >= self.config.max_unloads_per_frame {
+                break
+            }
+            let c = cand.coord
+            let state = self.cell_state(c)
+            if state == CellState.Loaded {
+                self.detach_cell_entities(c, &mut events)
+            }
+            let _ = self.cells.remove(&c)
+            events.push(CellHandoffEvent.UnloadCell(c))
+            unloads_done = unloads_done + 1
+        }
+
+        // Execute bounded loads/promotions for this frame.
+        let mut loads_done: usize = 0
+        let mut dispatched: usize = 0
+        for cand in load_candidates.iter() {
+            let c = cand.coord
+            let state = self.cell_state(c)
+            if cand.is_prefetch {
+                if loads_done >= self.config.max_loads_per_frame {
+                    break
+                }
+                self.cells.insert(c, CellState.Prefetching)
+                events.push(CellHandoffEvent.LoadCell(c))
+                loads_done = loads_done + 1
+                dispatched = dispatched + 1
+            } else {
+                match state {
+                    CellState.Prefetching => {
+                        // Already loaded by an earlier prefetch; promote without duplicate LoadCell.
+                        self.cells.insert(c, CellState.Loaded)
+                        self.attach_cell_entities(c, &mut events)
+                        dispatched = dispatched + 1
+                    }
+                    CellState.ProxyOnly => {
+                        if loads_done >= self.config.max_loads_per_frame {
+                            break
+                        }
+                        self.cells.insert(c, CellState.Loaded)
+                        events.push(CellHandoffEvent.PromoteFromProxy(c))
+                        self.attach_cell_entities(c, &mut events)
+                        loads_done = loads_done + 1
+                        dispatched = dispatched + 1
+                    }
+                    CellState.Unloaded => {
+                        if loads_done >= self.config.max_loads_per_frame {
+                            break
+                        }
+                        self.cells.insert(c, CellState.Loaded)
+                        events.push(CellHandoffEvent.LoadCell(c))
+                        self.attach_cell_entities(c, &mut events)
+                        loads_done = loads_done + 1
+                        dispatched = dispatched + 1
+                    }
+                    CellState.Loaded => { dispatched = dispatched + 1 }
+                }
+            }
+        }
+        self.pending_loads = load_candidates.len() - dispatched
+        events
+    }
+
+    /// Checks all internal consistency invariants for diagnostics and tests.
+    fn verify_invariants(&self): bool {
+        // Every attached entity must be registered and its home cell must be Loaded.
+        for id in self.attached_entities.iter() {
+            let Option.Some(coord) = self.entity_home.get(id) else {
+                return false
+            }
+            if self.cell_state(*coord) != CellState.Loaded {
+                return false
+            }
+        }
+        // Every registered entity in a Loaded cell must be attached, and must
+        // exist in its cell_entities reverse index.
+        for (id, coord) in self.entity_home.iter() {
+            let Option.Some(set) = self.cell_entities.get(coord) else {
+                return false
+            }
+            if !set.contains(id) {
+                return false
+            }
+            let should_be_attached = self.cell_state(*coord) == CellState.Loaded
+            if should_be_attached != self.attached_entities.contains(id) {
+                return false
+            }
+        }
+        true
+    }
+}
