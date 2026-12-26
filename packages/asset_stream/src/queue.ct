@@ -1,0 +1,901 @@
+//! Non-blocking, dependency-aware prioritized asset streaming queue.
+
+priv use crypto
+
+/// Asset categories streamed through background queues.
+enum StreamAssetKind : Copy, Clone, Eq, Hash, Ord, Debug {
+    Texture,
+    Mesh,
+    Animation,
+    Audio,
+}
+
+StreamAssetKind {
+    fn label(&self): str {
+        match *self {
+            StreamAssetKind.Texture => "texture",
+            StreamAssetKind.Mesh => "mesh",
+            StreamAssetKind.Animation => "animation",
+            StreamAssetKind.Audio => "audio",
+        }
+    }
+}
+
+/// Public lifecycle state of a streamed asset request.
+enum StreamState : Copy, Clone, Eq, Hash, Debug {
+    Pending,
+    InFlight,
+    FallbackProxy,
+    Resident,
+    Canceled,
+    Corrupt,
+}
+
+/// Structured error returned when configuring or enqueueing into the queue.
+struct StreamError : Clone, Eq, Debug {
+    code: String,
+    message: String,
+}
+
+priv fn stream_err(code: str, message: str): StreamError {
+    StreamError { code: code.to_string(), message: message.to_string() }
+}
+
+/// Streaming request submitted to an `AssetStreamQueue`.
+struct StreamRequest : Clone, Debug {
+    asset_id: u64,
+    kind: StreamAssetKind,
+    priority: u8,
+    expected_sha256_hex: String,
+    dependencies: List<u64>,
+    fallback_proxy_id: Option<u64>,
+}
+
+/// Concurrency, decode, and per-frame upload budgets for the queue.
+struct StreamConfig : Copy, Clone, Eq, Debug {
+    max_concurrent_io: usize,
+    max_decode_per_frame: usize,
+    max_upload_bytes_per_frame: usize,
+}
+
+StreamConfig {
+    fn default(): StreamConfig {
+        StreamConfig {
+            max_concurrent_io: 4,
+            max_decode_per_frame: 2,
+            max_upload_bytes_per_frame: 1024 * 1024,
+        }
+    }
+
+    fn validate(&self): Result<(), StreamError> {
+        if self.max_concurrent_io == 0 {
+            return Result.Err(stream_err("invalid_config", "max_concurrent_io must be >= 1"))
+        }
+        if self.max_decode_per_frame == 0 {
+            return Result.Err(stream_err("invalid_config", "max_decode_per_frame must be >= 1"))
+        }
+        if self.max_upload_bytes_per_frame == 0 {
+            return Result.Err(stream_err("invalid_config", "max_upload_bytes_per_frame must be >= 1"))
+        }
+        Result.Ok(())
+    }
+}
+
+/// Non-blocking result of polling a background I/O chunk source.
+enum IoPollResult : Clone, Debug {
+    Pending,
+    Ready(List<u8>),
+    IoError(String),
+}
+
+/// Abstract background I/O source polled once per frame without blocking.
+interface StreamChunkSource {
+    fn poll_io(&mut self, asset_id: u64, tick: u64): IoPollResult
+}
+
+/// Per-tick telemetry emitted by `AssetStreamQueue.tick`.
+struct StreamTickReport : Copy, Clone, Eq, Debug {
+    tick: u64,
+    dispatched: usize,
+    io_completed: usize,
+    io_errors: usize,
+    decoded: usize,
+    corrupt_rejected: usize,
+    uploaded_bytes: usize,
+    became_resident: usize,
+    in_flight_count: usize,
+    resident_count: usize,
+    resident_bytes: usize,
+}
+
+/// Snapshot of queue residency and error counters.
+struct StreamStats : Copy, Clone, Eq, Debug {
+    pending_count: usize,
+    in_flight_count: usize,
+    resident_count: usize,
+    resident_bytes: usize,
+    staged_bytes: usize,
+    canceled_count: usize,
+    corrupt_count: usize,
+    io_error_count: usize,
+    released_count: usize,
+}
+
+priv enum EntryPhase : Copy, Clone, Eq, Debug {
+    Queued,
+    IoInFlight,
+    AwaitingDecode,
+    AwaitingUpload,
+    Resident,
+    IoFailed,
+    Canceled,
+    Corrupt,
+}
+
+priv struct QueueEntry {
+    asset_id: u64,
+    kind: StreamAssetKind,
+    base_priority: u8,
+    effective_priority: u8,
+    expected_sha256_lower: String,
+    dependencies: List<u64>,
+    fallback_proxy_id: Option<u64>,
+    enqueue_seq: u64,
+    phase: EntryPhase,
+    pending_bytes: Option<List<u8>>,
+    verified_bytes: Option<List<u8>>,
+    total_bytes: usize,
+    uploaded_bytes: usize,
+    last_error: Option<String>,
+}
+
+priv fn normalize_hex_lower(text: str): String {
+    let trimmed = text.trim()
+    let mut out = String.new()
+    for ch in trimmed.chars() {
+        let lower = if ch >= 'A' && ch <= 'F' { ((ch as u32) + 32) as char } else { ch }
+        out.push(lower)
+    }
+    out
+}
+
+priv fn is_valid_sha256_hex(hex: str): bool {
+    if hex.len() != 64 {
+        return false
+    }
+    for b in hex.as_bytes() {
+        let is_digit = b >= ('0' as u8) && b <= ('9' as u8)
+        let is_lower_hex = b >= ('a' as u8) && b <= ('f' as u8)
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+    }
+    true
+}
+
+priv fn verify_sha256_constant_time(data: [u8], expected_lower: str): bool {
+    if !is_valid_sha256_hex(expected_lower) {
+        return false
+    }
+    let digest = crypto.sha256(data)
+    let actual_hex = digest.to_hex()
+    crypto.constant_time_eq(actual_hex.as_bytes(), expected_lower.as_bytes())
+}
+
+priv struct SortCandidate : Copy, Clone, Eq, Debug {
+    asset_id: u64,
+    effective_priority: u8,
+    dep_depth: usize,
+    enqueue_seq: u64,
+}
+
+priv fn sort_candidates(candidates: &mut List<SortCandidate>) {
+    candidates.sort_by(|a: &SortCandidate, b: &SortCandidate|: Ordering {
+        b.effective_priority
+            .cmp(&a.effective_priority)
+            .then(b.dep_depth.cmp(&a.dep_depth))
+            .then(a.enqueue_seq.cmp(&b.enqueue_seq))
+    })
+}
+
+/// Deterministic, dependency-aware background streaming queue.
+///
+/// The render thread never blocks on I/O: call `tick` once per frame to poll
+/// in-flight reads, SHA-256 verify decoded chunks, upload within the per-frame
+/// byte budget, and dispatch new reads up to `max_concurrent_io`.
+struct AssetStreamQueue {
+    priv config: StreamConfig,
+    priv entries: Map<u64, QueueEntry>,
+    priv reverse_deps: Map<u64, List<u64>>,
+    priv next_seq: u64,
+    priv in_flight_count: usize,
+    priv resident_count: usize,
+    priv resident_bytes: usize,
+    priv canceled_count: usize,
+    priv corrupt_count: usize,
+    priv io_error_count: usize,
+    priv released_count: usize,
+}
+
+AssetStreamQueue {
+    fn new(config: StreamConfig): Result<AssetStreamQueue, StreamError> {
+        config.validate()?
+        Result.Ok(
+            AssetStreamQueue {
+                config,
+                entries: Map<u64, QueueEntry>.new(),
+                reverse_deps: Map<u64, List<u64>>.new(),
+                next_seq: 0,
+                in_flight_count: 0,
+                resident_count: 0,
+                resident_bytes: 0,
+                canceled_count: 0,
+                corrupt_count: 0,
+                io_error_count: 0,
+                released_count: 0,
+            },
+        )
+    }
+
+    fn config(&self): StreamConfig {
+        self.config
+    }
+
+    fn in_flight_count(&self): usize {
+        self.in_flight_count
+    }
+
+    fn resident_count(&self): usize {
+        self.resident_count
+    }
+
+    fn resident_bytes(&self): usize {
+        self.resident_bytes
+    }
+
+    fn canceled_count(&self): usize {
+        self.canceled_count
+    }
+
+    fn corrupt_count(&self): usize {
+        self.corrupt_count
+    }
+
+    fn io_error_count(&self): usize {
+        self.io_error_count
+    }
+
+    fn released_count(&self): usize {
+        self.released_count
+    }
+
+    fn pending_count(&self): usize {
+        let mut count: usize = 0
+        for (_, entry) in self.entries.iter() {
+            if entry.phase == EntryPhase.Queued {
+                count += 1
+            }
+        }
+        count
+    }
+
+    fn staged_bytes(&self): usize {
+        let mut total: usize = 0
+        for (_, entry) in self.entries.iter() {
+            if let Option.Some(bytes) = entry.pending_bytes {
+                total += bytes.len()
+            }
+            if let Option.Some(bytes) = entry.verified_bytes {
+                if bytes.len() >= entry.uploaded_bytes {
+                    total += bytes.len() - entry.uploaded_bytes
+                }
+            }
+        }
+        total
+    }
+
+    fn stats(&self): StreamStats {
+        StreamStats {
+            pending_count: self.pending_count(),
+            in_flight_count: self.in_flight_count,
+            resident_count: self.resident_count,
+            resident_bytes: self.resident_bytes,
+            staged_bytes: self.staged_bytes(),
+            canceled_count: self.canceled_count,
+            corrupt_count: self.corrupt_count,
+            io_error_count: self.io_error_count,
+            released_count: self.released_count,
+        }
+    }
+
+    fn state_of(&self, asset_id: u64): Option<StreamState> {
+        let entry = match self.entries.get(&asset_id) {
+            Option.Some(e) => e,
+            Option.None => return Option.None,
+        }
+        let state = match entry.phase {
+            EntryPhase.Queued => StreamState.Pending,
+            EntryPhase.IoInFlight => StreamState.InFlight,
+            EntryPhase.AwaitingDecode => {
+                if entry.fallback_proxy_id.is_some() {
+                    StreamState.FallbackProxy
+                } else {
+                    StreamState.InFlight
+                }
+            }
+            EntryPhase.AwaitingUpload => {
+                if entry.fallback_proxy_id.is_some() {
+                    StreamState.FallbackProxy
+                } else {
+                    StreamState.Pending
+                }
+            }
+            EntryPhase.Resident => StreamState.Resident,
+            EntryPhase.IoFailed => StreamState.FallbackProxy,
+            EntryPhase.Canceled => StreamState.Canceled,
+            EntryPhase.Corrupt => StreamState.Corrupt,
+        }
+        Option.Some(state)
+    }
+
+    fn effective_priority(&self, asset_id: u64): Option<u8> {
+        self.entries.get(&asset_id).map(|e: &QueueEntry|: u8 { e.effective_priority })
+    }
+
+    fn last_error(&self, asset_id: u64): Option<String> {
+        match self.entries.get(&asset_id) {
+            Option.Some(e) => e.last_error.clone(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns the asset ID that the renderer should bind this frame.
+    ///
+    /// Resident assets return `Some(asset_id)`. Pending, in-flight, fallback,
+    /// and corrupt assets return `fallback_proxy_id` without stalling.
+    /// Canceled or unknown assets return `None`.
+    fn resolve_asset(&self, asset_id: u64): Option<u64> {
+        let entry = match self.entries.get(&asset_id) {
+            Option.Some(e) => e,
+            Option.None => return Option.None,
+        }
+        match entry.phase {
+            EntryPhase.Resident => Option.Some(asset_id),
+            EntryPhase.Canceled => Option.None,
+            _ => entry.fallback_proxy_id,
+        }
+    }
+
+    /// Enqueues an asset streaming request after enforcing DAG acyclicity and
+    /// propagating effective priority across dependencies in either enqueue order.
+    fn enqueue(&mut self, request: StreamRequest): Result<(), StreamError> {
+        let asset_id = request.asset_id
+
+        if let Option.Some(existing) = self.entries.get(&asset_id) {
+            if existing.phase != EntryPhase.Canceled && existing.phase != EntryPhase.Corrupt {
+                return Result.Err(stream_err("duplicate_request", "asset is already active in the streaming queue"))
+            }
+        }
+
+        // Deduplicate dependencies and reject self-dependencies.
+        let mut unique_deps = List<u64>.new()
+        let mut seen_deps = Set<u64>.new()
+        for dep in request.dependencies.iter() {
+            if dep == asset_id {
+                return Result.Err(stream_err("dependency_cycle", "asset cannot depend on itself"))
+            }
+            if !seen_deps.contains(&dep) {
+                seen_deps.insert(dep)
+                unique_deps.push(dep)
+            }
+        }
+
+        // Reject cycles introduced regardless of enqueue order.
+        for dep in unique_deps.iter() {
+            if self.is_reachable_dep(dep, asset_id) {
+                return Result.Err(stream_err("dependency_cycle", "enqueueing request would create a dependency cycle"))
+            }
+        }
+
+        // Remove stale reverse dependency edges if re-enqueueing after Cancel/Corrupt.
+        self.remove_reverse_edges_for(asset_id)
+
+        // Compute initial effective priority from request and any already-queued dependents.
+        let mut initial_priority = request.priority
+        if let Option.Some(dependents) = self.reverse_deps.get(&asset_id) {
+            for dependent_id in dependents.iter() {
+                if let Option.Some(dep_entry) = self.entries.get(&dependent_id) {
+                    if dep_entry.phase != EntryPhase.Canceled && dep_entry.phase != EntryPhase.Corrupt {
+                        if dep_entry.effective_priority > initial_priority {
+                            initial_priority = dep_entry.effective_priority
+                        }
+                    }
+                }
+            }
+        }
+
+        let seq = self.next_seq
+        self.next_seq += 1
+
+        // Register reverse edges so future priority promotions and late-enqueued
+        // dependencies inherit requester priority deterministically.
+        for dep in unique_deps.iter() {
+            let list = self.reverse_deps.get_or_insert(dep, List<u64>.new())
+            if !list.contains(&asset_id) {
+                list.push(asset_id)
+            }
+        }
+
+        let expected_lower = normalize_hex_lower(request.expected_sha256_hex.as_str())
+        let entry = QueueEntry {
+            asset_id,
+            kind: request.kind,
+            base_priority: request.priority,
+            effective_priority: initial_priority,
+            expected_sha256_lower: expected_lower,
+            dependencies: unique_deps,
+            fallback_proxy_id: request.fallback_proxy_id,
+            enqueue_seq: seq,
+            phase: EntryPhase.Queued,
+            pending_bytes: Option.None,
+            verified_bytes: Option.None,
+            total_bytes: 0,
+            uploaded_bytes: 0,
+            last_error: Option.None,
+        }
+        self.entries.insert(asset_id, entry)
+
+        // Promote all transitive dependencies already present in the queue.
+        self.promote_dependencies(asset_id, initial_priority)
+        Result.Ok(())
+    }
+
+    /// Boosts `asset_id` and its transitive dependencies to at least `min_priority`.
+    fn promote_priority(&mut self, asset_id: u64, min_priority: u8) {
+        if let Option.Some(entry) = self.entries.get_mut(&asset_id) {
+            if entry.phase != EntryPhase.Canceled
+                && entry.phase != EntryPhase.Corrupt
+                && min_priority > entry.effective_priority {
+                entry.effective_priority = min_priority
+            }
+        }
+        self.promote_dependencies(asset_id, min_priority)
+    }
+
+    /// Cancels an active non-resident request, immediately releasing its I/O slot
+    /// and any staged buffers. Idempotent on already-canceled entries.
+    fn cancel(&mut self, asset_id: u64): bool {
+        let entry = match self.entries.get_mut(&asset_id) {
+            Option.Some(e) => e,
+            Option.None => return false,
+        }
+        match entry.phase {
+            EntryPhase.Queued | EntryPhase.AwaitingDecode | EntryPhase.AwaitingUpload | EntryPhase.IoFailed => {
+                entry.phase = EntryPhase.Canceled
+                entry.pending_bytes = Option.None
+                entry.verified_bytes = Option.None
+                entry.uploaded_bytes = 0
+                entry.total_bytes = 0
+                self.canceled_count += 1
+                true
+            }
+            EntryPhase.IoInFlight => {
+                entry.phase = EntryPhase.Canceled
+                entry.pending_bytes = Option.None
+                entry.verified_bytes = Option.None
+                entry.uploaded_bytes = 0
+                entry.total_bytes = 0
+                if self.in_flight_count > 0 {
+                    self.in_flight_count -= 1
+                }
+                self.canceled_count += 1
+                true
+            }
+            EntryPhase.Resident | EntryPhase.Canceled | EntryPhase.Corrupt => false,
+        }
+    }
+
+    /// Releases a resident asset and updates residency counters deterministically.
+    fn release(&mut self, asset_id: u64): bool {
+        let is_resident = match self.entries.get(&asset_id) {
+            Option.Some(e) => e.phase == EntryPhase.Resident,
+            Option.None => false,
+        }
+        if !is_resident {
+            return false
+        }
+        let removed = match self.entries.remove(&asset_id) {
+            Option.Some(e) => e,
+            Option.None => return false,
+        }
+        self.remove_reverse_edges_for(asset_id)
+        if self.resident_count > 0 {
+            self.resident_count -= 1
+        }
+        if self.resident_bytes >= removed.total_bytes {
+            self.resident_bytes -= removed.total_bytes
+        } else {
+            self.resident_bytes = 0
+        }
+        self.released_count += 1
+        true
+    }
+
+    /// Advances the streaming pipeline by one non-blocking render frame:
+    /// 1. Poll currently in-flight I/O handles.
+    /// 2. Decode and SHA-256 verify up to `max_decode_per_frame` chunks.
+    /// 3. Upload verified chunks whose dependencies are `Resident`, bounded by
+    ///    `max_upload_bytes_per_frame`.
+    /// 4. Dispatch queued requests up to `max_concurrent_io`, prioritizing higher
+    ///    effective priority and dependencies before dependents.
+    fn tick<S: StreamChunkSource>(&mut self, source: &mut S, tick: u64): StreamTickReport {
+        let mut io_completed: usize = 0
+        let mut io_errors: usize = 0
+        let mut decoded: usize = 0
+        let mut corrupt_rejected: usize = 0
+        let mut uploaded_bytes: usize = 0
+        let mut became_resident: usize = 0
+        let mut dispatched: usize = 0
+
+        // 1. Poll currently in-flight I/O entries deterministically by enqueue order.
+        let mut in_flight_ids = List<SortCandidate>.new()
+        for (id, entry) in self.entries.iter() {
+            if entry.phase == EntryPhase.IoInFlight {
+                in_flight_ids.push(
+                    SortCandidate {
+                        asset_id: *id,
+                        effective_priority: entry.effective_priority,
+                        dep_depth: 0,
+                        enqueue_seq: entry.enqueue_seq,
+                    },
+                )
+            }
+        }
+        sort_candidates(&mut in_flight_ids)
+
+        for cand in in_flight_ids.iter() {
+            let poll = source.poll_io(cand.asset_id, tick)
+            match poll {
+                IoPollResult.Pending => {}
+                IoPollResult.Ready(bytes) => {
+                    if let Option.Some(entry) = self.entries.get_mut(&cand.asset_id) {
+                        if entry.phase == EntryPhase.IoInFlight {
+                            entry.pending_bytes = Option.Some(bytes)
+                            entry.phase = EntryPhase.AwaitingDecode
+                            if self.in_flight_count > 0 {
+                                self.in_flight_count -= 1
+                            }
+                            io_completed += 1
+                        }
+                    }
+                }
+                IoPollResult.IoError(msg) => {
+                    if let Option.Some(entry) = self.entries.get_mut(&cand.asset_id) {
+                        if entry.phase == EntryPhase.IoInFlight {
+                            entry.last_error = Option.Some(msg)
+                            entry.phase = EntryPhase.IoFailed
+                            if self.in_flight_count > 0 {
+                                self.in_flight_count -= 1
+                            }
+                            self.io_error_count += 1
+                            io_errors += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Decode & verify up to `max_decode_per_frame` chunks.
+        let depths = self.compute_dependency_depths()
+        let mut decode_candidates = List<SortCandidate>.new()
+        for (id, entry) in self.entries.iter() {
+            if entry.phase == EntryPhase.AwaitingDecode {
+                let d = depths.get(id).map(|v: &usize|: usize { *v }) orelse 0
+                decode_candidates.push(
+                    SortCandidate {
+                        asset_id: *id,
+                        effective_priority: entry.effective_priority,
+                        dep_depth: d,
+                        enqueue_seq: entry.enqueue_seq,
+                    },
+                )
+            }
+        }
+        sort_candidates(&mut decode_candidates)
+
+        for cand in decode_candidates.iter() {
+            if decoded >= self.config.max_decode_per_frame {
+                break
+            }
+            let payload = match self.entries.get_mut(&cand.asset_id) {
+                Option.Some(entry) => {
+                    if entry.phase != EntryPhase.AwaitingDecode {
+                        continue
+                    }
+                    let taken = entry.pending_bytes.take()
+                    match taken {
+                        Option.Some(b) => b,
+                        Option.None => continue,
+                    }
+                }
+                Option.None => continue,
+            }
+            let expected = match self.entries.get(&cand.asset_id) {
+                Option.Some(entry) => entry.expected_sha256_lower.clone(),
+                Option.None => continue,
+            }
+            let ok = verify_sha256_constant_time(payload.as_slice(), expected.as_str())
+            decoded += 1
+            if let Option.Some(entry) = self.entries.get_mut(&cand.asset_id) {
+                if ok {
+                    entry.total_bytes = payload.len()
+                    entry.uploaded_bytes = 0
+                    entry.verified_bytes = Option.Some(payload)
+                    entry.phase = EntryPhase.AwaitingUpload
+                } else {
+                    entry.phase = EntryPhase.Corrupt
+                    entry.pending_bytes = Option.None
+                    entry.verified_bytes = Option.None
+                    entry.total_bytes = 0
+                    entry.uploaded_bytes = 0
+                    entry.last_error = Option.Some("sha256 digest mismatch".to_string())
+                    self.corrupt_count += 1
+                    corrupt_rejected += 1
+                }
+            }
+        }
+
+        // 3. Upload verified chunks whose dependencies are all `Resident`.
+        let mut budget_left = self.config.max_upload_bytes_per_frame
+        loop {
+            let mut upload_candidates = List<SortCandidate>.new()
+            for (id, entry) in self.entries.iter() {
+                if entry.phase == EntryPhase.AwaitingUpload && self.all_dependencies_resident(&entry.dependencies) {
+                    let d = depths.get(id).map(|v: &usize|: usize { *v }) orelse 0
+                    upload_candidates.push(
+                        SortCandidate {
+                            asset_id: *id,
+                            effective_priority: entry.effective_priority,
+                            dep_depth: d,
+                            enqueue_seq: entry.enqueue_seq,
+                        },
+                    )
+                }
+            }
+            if upload_candidates.is_empty() {
+                break
+            }
+            sort_candidates(&mut upload_candidates)
+
+            let mut progressed = false
+            for cand in upload_candidates.iter() {
+                let (total, done) = match self.entries.get(&cand.asset_id) {
+                    Option.Some(e) => (e.total_bytes, e.uploaded_bytes),
+                    Option.None => continue,
+                }
+                let remaining = if total >= done { total - done } else { 0 }
+                if remaining == 0 {
+                    if let Option.Some(entry) = self.entries.get_mut(&cand.asset_id) {
+                        entry.verified_bytes = Option.None
+                        entry.phase = EntryPhase.Resident
+                        self.resident_count += 1
+                        self.resident_bytes += entry.total_bytes
+                        became_resident += 1
+                        progressed = true
+                    }
+                    // Restart outer loop so dependents unblocked by this asset can upload.
+                    break
+                }
+                if budget_left == 0 {
+                    continue
+                }
+                let chunk = if remaining < budget_left { remaining } else { budget_left }
+                budget_left -= chunk
+                uploaded_bytes += chunk
+                progressed = true
+
+                let finished = match self.entries.get_mut(&cand.asset_id) {
+                    Option.Some(entry) => {
+                        entry.uploaded_bytes += chunk
+                        if entry.uploaded_bytes >= entry.total_bytes {
+                            entry.verified_bytes = Option.None
+                            entry.phase = EntryPhase.Resident
+                            self.resident_count += 1
+                            self.resident_bytes += entry.total_bytes
+                            became_resident += 1
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Option.None => false,
+                }
+                if finished {
+                    // Restart outer loop so dependents unblocked by this asset can upload.
+                    break
+                }
+                if budget_left == 0 {
+                    break
+                }
+            }
+            if !progressed || (budget_left == 0 && !self.has_zero_byte_ready_upload()) {
+                break
+            }
+        }
+
+        // 4. Dispatch queued entries up to `max_concurrent_io`.
+        let mut dispatch_candidates = List<SortCandidate>.new()
+        for (id, entry) in self.entries.iter() {
+            if entry.phase == EntryPhase.Queued {
+                let d = depths.get(id).map(|v: &usize|: usize { *v }) orelse 0
+                dispatch_candidates.push(
+                    SortCandidate {
+                        asset_id: *id,
+                        effective_priority: entry.effective_priority,
+                        dep_depth: d,
+                        enqueue_seq: entry.enqueue_seq,
+                    },
+                )
+            }
+        }
+        sort_candidates(&mut dispatch_candidates)
+
+        for cand in dispatch_candidates.iter() {
+            if self.in_flight_count >= self.config.max_concurrent_io {
+                break
+            }
+            if let Option.Some(entry) = self.entries.get_mut(&cand.asset_id) {
+                if entry.phase == EntryPhase.Queued {
+                    entry.phase = EntryPhase.IoInFlight
+                    self.in_flight_count += 1
+                    dispatched += 1
+                }
+            }
+        }
+
+        StreamTickReport {
+            tick,
+            dispatched,
+            io_completed,
+            io_errors,
+            decoded,
+            corrupt_rejected,
+            uploaded_bytes,
+            became_resident,
+            in_flight_count: self.in_flight_count,
+            resident_count: self.resident_count,
+            resident_bytes: self.resident_bytes,
+        }
+    }
+
+    priv fn has_zero_byte_ready_upload(&self): bool {
+        for (_, entry) in self.entries.iter() {
+            if entry.phase == EntryPhase.AwaitingUpload
+                && entry.total_bytes == entry.uploaded_bytes
+                && self.all_dependencies_resident(&entry.dependencies) {
+                return true
+            }
+        }
+        false
+    }
+
+    priv fn all_dependencies_resident(&self, deps: &List<u64>): bool {
+        for dep in deps.iter() {
+            match self.entries.get(&dep) {
+                Option.Some(e) => {
+                    if e.phase != EntryPhase.Resident {
+                        return false
+                    }
+                }
+                Option.None => return false,
+            }
+        }
+        true
+    }
+
+    priv fn is_reachable_dep(&self, start: u64, target: u64): bool {
+        let mut stack = List<u64>.new()
+        let mut visited = Set<u64>.new()
+        stack.push(start)
+        while let Option.Some(node) = stack.pop() {
+            if node == target {
+                return true
+            }
+            if visited.contains(&node) {
+                continue
+            }
+            visited.insert(node)
+            if let Option.Some(entry) = self.entries.get(&node) {
+                for next in entry.dependencies.iter() {
+                    if !visited.contains(&next) {
+                        stack.push(next)
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    priv fn remove_reverse_edges_for(&mut self, asset_id: u64) {
+        let deps = match self.entries.get(&asset_id) {
+            Option.Some(e) => e.dependencies.clone(),
+            Option.None => return,
+        }
+        for dep in deps.iter() {
+            if let Option.Some(list) = self.reverse_deps.get_mut(&dep) {
+                list.retain(|id: &u64|: bool { *id != asset_id })
+            }
+        }
+    }
+
+    priv fn promote_dependencies(&mut self, root_id: u64, min_priority: u8) {
+        let mut stack = List<u64>.new()
+        let mut visited = Set<u64>.new()
+        stack.push(root_id)
+        while let Option.Some(node) = stack.pop() {
+            if visited.contains(&node) {
+                continue
+            }
+            visited.insert(node)
+            let deps = match self.entries.get(&node) {
+                Option.Some(e) => e.dependencies.clone(),
+                Option.None => continue,
+            }
+            for dep in deps.iter() {
+                if let Option.Some(dep_entry) = self.entries.get_mut(&dep) {
+                    if dep_entry.phase != EntryPhase.Canceled
+                        && dep_entry.phase != EntryPhase.Corrupt
+                        && min_priority > dep_entry.effective_priority {
+                        dep_entry.effective_priority = min_priority
+                    }
+                }
+                if !visited.contains(&dep) {
+                    stack.push(dep)
+                }
+            }
+        }
+    }
+
+    /// Computes longest active path distance from each node to any active root
+    /// dependent, so dependencies always receive a strictly larger depth than
+    /// their dependents when breaking priority ties.
+    priv fn compute_dependency_depths(&self): Map<u64, usize> {
+        let mut depths = Map<u64, usize>.new()
+        let mut stack = List<(u64, usize)>.new()
+
+        for (id, entry) in self.entries.iter() {
+            if entry.phase == EntryPhase.Canceled || entry.phase == EntryPhase.Corrupt {
+                continue
+            }
+            let cur = depths.get(id).map(|v: &usize|: usize { *v }) orelse 0
+            if cur == 0 {
+                depths.insert(*id, 0)
+            }
+            stack.push((*id, 0))
+        }
+
+        while let Option.Some((node, depth)) = stack.pop() {
+            let entry = match self.entries.get(&node) {
+                Option.Some(e) => e,
+                Option.None => continue,
+            }
+            if entry.phase == EntryPhase.Canceled || entry.phase == EntryPhase.Corrupt {
+                continue
+            }
+            let next_depth = depth + 1
+            for dep in entry.dependencies.iter() {
+                if let Option.Some(dep_entry) = self.entries.get(&dep) {
+                    if dep_entry.phase == EntryPhase.Canceled || dep_entry.phase == EntryPhase.Corrupt {
+                        continue
+                    }
+                    let existing = depths.get(&dep).map(|v: &usize|: usize { *v }) orelse 0
+                    if next_depth > existing {
+                        depths.insert(dep, next_depth)
+                        stack.push((dep, next_depth))
+                    }
+                }
+            }
+        }
+        depths
+    }
+}

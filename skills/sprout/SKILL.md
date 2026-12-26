@@ -128,3 +128,56 @@ validation path.
 Authoring documents accept up to **16,384 entities** and **8 MiB** of JSON.
 These are shared scene limits, not limits on a smaller transport page or the
 runtime ECS. Each individual command JSON is bounded to 4 KiB.
+
+## Remote JSON-RPC 2.0 & MCP (`sprout remote`)
+
+Headless remote automation is implemented in `sprout_remote` and exposed via
+`sprout remote`. It is **disabled by default**, loopback-only (`127.0.0.1`,
+`localhost`, or `::1`), requires a bearer token of at least **16 bytes** on
+every call (constant-time verified), bounds request size
+(`--max-request-bytes`, default `262144`), and enforces path containment under
+`--project-root`.
+
+Pass a single JSON-RPC 2.0 / MCP request with `--request`, or omit `--request`
+to send newline-delimited requests on stdin:
+
+```sh
+# Single request (returns JSON-RPC response on stdout)
+sprout remote \
+  --enable \
+  --host 127.0.0.1 \
+  --token "replace-with-random-token-16+" \
+  --project-root "$PWD" \
+  --world 0000000000000001 \
+  --request '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"auth_token":"replace-with-random-token-16+"}}'
+```
+
+Supported JSON-RPC methods include `schema.describe`, `scene.dispatch`,
+`scene.snapshot`, `scene.entity`, `play.start`, `play.pause`, `play.stop`,
+`play.step`, `input.inject`, `logs.read`, `profiler.snapshot`,
+`screenshot.capture`, and `asset.validate_path`. Supported MCP methods are
+`initialize`, `tools/list`, and `tools/call`. Every request requires
+`params.auth_token`. See [sprout_remote](../../packages/remote/README.md) for
+security defaults and error codes (`-32001` / `unauthorized` on invalid token).
+
+## Engine Packages
+
+In addition to the authoring CLI foundation, the workspace includes modular
+Carrot packages under `packages/` (check each package's `README.md` and tests
+for its exact public API before using it):
+
+- **World & streaming**: `sprout_streaming` (sector-relative coordinates,
+  predictive cell streaming, residency budgets, SSE LOD), `sprout_asset_stream`
+  (non-blocking prioritized background queues with dependency DAG ordering,
+  SHA-256 verification, proxy fallback, and per-frame upload budgets),
+  `sprout_world_sim`, `sprout_procgen`.
+- **Rendering, VFX & characters**: `sprout_render`, `sprout_render2d`,
+  `sprout_render3d`, `sprout_render_advanced`, `sprout_vfx`,
+  `sprout_characters`, `sprout_animation`, `sprout_sequencer`.
+- **Physics, navigation & AI**: `sprout_physics`, `sprout_physics3d`,
+  `sprout_ragdoll`, `sprout_vehicles`, `sprout_nav`, `sprout_ai`.
+- **Audio, UI, accessibility & localization**: `sprout_audio`,
+  `sprout_acoustics`, `sprout_ui`, `sprout_accessibility`, `sprout_l10n`.
+- **Networking, tooling & delivery**: `sprout_remote`, `sprout_net`,
+  `sprout_script_abi`, `sprout_diagnostics`, `sprout_playtest`,
+  `sprout_build_cache`, `sprout_patching`, `sprout_templates`.

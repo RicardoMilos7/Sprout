@@ -1,0 +1,401 @@
+//! Deterministic tests for `sprout_asset_stream`.
+
+priv use crypto
+
+priv use queue.{
+    AssetStreamQueue,
+    IoPollResult,
+    StreamAssetKind,
+    StreamChunkSource,
+    StreamConfig,
+    StreamRequest,
+    StreamState,
+}
+
+priv struct ScriptedAsset {
+    ready_tick: u64,
+    bytes: List<u8>,
+    io_error: Option<String>,
+}
+
+priv struct MockChunkSource {
+    assets: Map<u64, ScriptedAsset>,
+    poll_counts: Map<u64, usize>,
+}
+
+MockChunkSource {
+    fn new(): MockChunkSource {
+        MockChunkSource {
+            assets: Map<u64, ScriptedAsset>.new(),
+            poll_counts: Map<u64, usize>.new(),
+        }
+    }
+
+    fn insert_ready(&mut self, asset_id: u64, ready_tick: u64, bytes: List<u8>) {
+        self.assets.insert(asset_id, ScriptedAsset { ready_tick, bytes, io_error: Option.None })
+    }
+
+    fn insert_error(&mut self, asset_id: u64, ready_tick: u64, msg: str) {
+        self.assets.insert(
+            asset_id,
+            ScriptedAsset {
+                ready_tick,
+                bytes: List<u8>.new(),
+                io_error: Option.Some(msg.to_string()),
+            },
+        )
+    }
+
+    fn polls_for(&self, asset_id: u64): usize {
+        self.poll_counts.get(&asset_id).map(|v: &usize|: usize { *v }) orelse 0
+    }
+}
+
+MockChunkSource : StreamChunkSource {
+    fn poll_io(&mut self, asset_id: u64, tick: u64): IoPollResult {
+        *self.poll_counts.get_or_insert(asset_id, 0) += 1
+        let item = match self.assets.get(&asset_id) {
+            Option.Some(a) => a,
+            Option.None => return IoPollResult.IoError("missing asset in mock source".to_string()),
+        }
+        if tick < item.ready_tick {
+            return IoPollResult.Pending
+        }
+        if let Option.Some(err) = item.io_error {
+            return IoPollResult.IoError(err.clone())
+        }
+        IoPollResult.Ready(item.bytes.clone())
+    }
+}
+
+priv fn make_bytes(len: usize, seed: u8): List<u8> {
+    let mut out = List<u8>.new()
+    let mut i: usize = 0
+    while i < len {
+        out.push(seed.wrapping_add((i % 251) as u8))
+        i += 1
+    }
+    out
+}
+
+priv fn hex_sha256(bytes: &List<u8>): String {
+    crypto.sha256(bytes.as_slice()).to_hex()
+}
+
+priv fn req(
+    asset_id: u64,
+    kind: StreamAssetKind,
+    priority: u8,
+    expected_sha256_hex: String,
+    dependencies: List<u64>,
+    fallback_proxy_id: Option<u64>,
+): StreamRequest {
+    StreamRequest { asset_id, kind, priority, expected_sha256_hex, dependencies, fallback_proxy_id }
+}
+
+test "config validation rejects zero limits" {
+    assert(
+        StreamConfig { max_concurrent_io: 0, max_decode_per_frame: 1, max_upload_bytes_per_frame: 64 }
+            .validate()
+            .is_err(),
+    )?
+    assert(
+        StreamConfig { max_concurrent_io: 1, max_decode_per_frame: 0, max_upload_bytes_per_frame: 64 }
+            .validate()
+            .is_err(),
+    )?
+    assert(
+        StreamConfig { max_concurrent_io: 1, max_decode_per_frame: 1, max_upload_bytes_per_frame: 0 }
+            .validate()
+            .is_err(),
+    )?
+    assert(StreamConfig.default().validate().is_ok())?
+}
+
+test "priority promotion and dependency DAG ordering load dependencies first" {
+    let cfg = StreamConfig { max_concurrent_io: 1, max_decode_per_frame: 2, max_upload_bytes_per_frame: 1024 }
+    let mut q = AssetStreamQueue.new(cfg).unwrap()
+    let mut src = MockChunkSource.new()
+
+    let tex_bytes = make_bytes(64, 1)
+    let mat_bytes = make_bytes(48, 2)
+    let mesh_bytes = make_bytes(96, 3)
+    let low_bytes = make_bytes(32, 4)
+
+    src.insert_ready(10, 0, tex_bytes.clone())
+    src.insert_ready(20, 0, mat_bytes.clone())
+    src.insert_ready(30, 0, mesh_bytes.clone())
+    src.insert_ready(40, 0, low_bytes.clone())
+
+    // Enqueue texture (10) at low priority, material (20) mid, unrelated (40) high-ish,
+    // and hero mesh (30) at priority 250 depending on material (20) -> texture (10).
+    q.enqueue(req(10, StreamAssetKind.Texture, 10, hex_sha256(&tex_bytes), List<u64>.new(), Option.Some(910))).unwrap()
+    q
+        .enqueue(req(20, StreamAssetKind.Animation, 30, hex_sha256(&mat_bytes), List.from([10]), Option.Some(920)))
+        .unwrap()
+    q.enqueue(req(40, StreamAssetKind.Audio, 120, hex_sha256(&low_bytes), List<u64>.new(), Option.None)).unwrap()
+    q.enqueue(req(30, StreamAssetKind.Mesh, 250, hex_sha256(&mesh_bytes), List.from([20]), Option.Some(930))).unwrap()
+
+    // Transitive priority promotion must lift both 10 and 20 to 250 immediately.
+    assert_eq(q.effective_priority(10), Option.Some(250))?
+    assert_eq(q.effective_priority(20), Option.Some(250))?
+    assert_eq(q.effective_priority(30), Option.Some(250))?
+    assert_eq(q.effective_priority(40), Option.Some(120))?
+
+    // Tick 0: max_concurrent_io=1 must dispatch root dependency 10 first.
+    let r0 = q.tick(&mut src, 0)
+    assert_eq(r0.dispatched, 1)?
+    assert_eq(q.state_of(10), Option.Some(StreamState.InFlight))?
+    assert_eq(q.state_of(20), Option.Some(StreamState.Pending))?
+    assert_eq(q.state_of(30), Option.Some(StreamState.Pending))?
+    assert_eq(q.state_of(40), Option.Some(StreamState.Pending))?
+
+    // Tick 1: 10 becomes Resident, 20 dispatches next.
+    let r1 = q.tick(&mut src, 1)
+    assert_eq(r1.became_resident, 1)?
+    assert_eq(q.state_of(10), Option.Some(StreamState.Resident))?
+    assert_eq(q.state_of(20), Option.Some(StreamState.InFlight))?
+    assert_eq(q.state_of(30), Option.Some(StreamState.Pending))?
+
+    // Tick 2: 20 becomes Resident, 30 dispatches next.
+    let r2 = q.tick(&mut src, 2)
+    assert_eq(r2.became_resident, 1)?
+    assert_eq(q.state_of(20), Option.Some(StreamState.Resident))?
+    assert_eq(q.state_of(30), Option.Some(StreamState.InFlight))?
+
+    // Tick 3: 30 becomes Resident, unrelated lower-priority 40 finally dispatches.
+    let r3 = q.tick(&mut src, 3)
+    assert_eq(r3.became_resident, 1)?
+    assert_eq(q.state_of(30), Option.Some(StreamState.Resident))?
+    assert_eq(q.state_of(40), Option.Some(StreamState.InFlight))?
+
+    // Tick 4: 40 becomes Resident.
+    let r4 = q.tick(&mut src, 4)
+    assert_eq(r4.became_resident, 1)?
+    assert_eq(q.resident_count(), 4)?
+    assert_eq(q.resident_bytes(), 64 + 48 + 96 + 32)?
+}
+
+test "late-enqueued dependency inherits requester priority and cycles are rejected" {
+    let cfg = StreamConfig { max_concurrent_io: 2, max_decode_per_frame: 2, max_upload_bytes_per_frame: 1024 }
+    let mut q = AssetStreamQueue.new(cfg).unwrap()
+    let mut src = MockChunkSource.new()
+
+    let a_bytes = make_bytes(16, 10)
+    let b_bytes = make_bytes(16, 20)
+    src.insert_ready(1, 0, a_bytes.clone())
+    src.insert_ready(2, 0, b_bytes.clone())
+
+    // Dependent 1 enqueued BEFORE dependency 2.
+    q.enqueue(req(1, StreamAssetKind.Mesh, 220, hex_sha256(&a_bytes), List.from([2]), Option.Some(901))).unwrap()
+    q.enqueue(req(2, StreamAssetKind.Texture, 5, hex_sha256(&b_bytes), List<u64>.new(), Option.Some(902))).unwrap()
+    assert_eq(q.effective_priority(2), Option.Some(220))?
+
+    // Self-dependency and 2-node cycle must be rejected.
+    let self_err = q
+        .enqueue(req(99, StreamAssetKind.Audio, 10, hex_sha256(&a_bytes), List.from([99]), Option.None))
+        .unwrap_err()
+    assert_eq(self_err.code.as_str(), "dependency_cycle")?
+
+    q.enqueue(req(50, StreamAssetKind.Texture, 10, hex_sha256(&a_bytes), List.from([51]), Option.None)).unwrap()
+    let cyc_err = q
+        .enqueue(req(51, StreamAssetKind.Texture, 10, hex_sha256(&b_bytes), List.from([50]), Option.None))
+        .unwrap_err()
+    assert_eq(cyc_err.code.as_str(), "dependency_cycle")?
+
+    // Even if dependent finishes I/O first, it waits until dependency is Resident.
+    src.insert_ready(1, 1, a_bytes)
+    src.insert_ready(2, 4, b_bytes)
+    let _ = q.tick(&mut src, 0)
+    let _ = q.tick(&mut src, 1)
+    assert_eq(q.state_of(1), Option.Some(StreamState.FallbackProxy))?
+    assert_eq(q.resolve_asset(1), Option.Some(901))?
+    assert_eq(q.state_of(2), Option.Some(StreamState.InFlight))?
+    assert_eq(q.resolve_asset(2), Option.Some(902))?
+
+    let _ = q.tick(&mut src, 2)
+    let _ = q.tick(&mut src, 3)
+    assert_eq(q.state_of(1), Option.Some(StreamState.FallbackProxy))?
+
+    // Once dependency 2 completes at tick 4, both 2 and 1 become Resident in dependency order.
+    let r4 = q.tick(&mut src, 4)
+    assert_eq(r4.became_resident, 2)?
+    assert_eq(q.state_of(2), Option.Some(StreamState.Resident))?
+    assert_eq(q.state_of(1), Option.Some(StreamState.Resident))?
+    assert_eq(q.resolve_asset(1), Option.Some(1))?
+    assert_eq(q.resolve_asset(2), Option.Some(2))?
+}
+
+test "concurrency cap and per-frame upload budget are strictly enforced" {
+    let cfg = StreamConfig { max_concurrent_io: 2, max_decode_per_frame: 2, max_upload_bytes_per_frame: 64 }
+    let mut q = AssetStreamQueue.new(cfg).unwrap()
+    let mut src = MockChunkSource.new()
+
+    let b1 = make_bytes(160, 11)
+    let b2 = make_bytes(80, 22)
+    let b3 = make_bytes(40, 33)
+    let b4 = make_bytes(40, 44)
+    src.insert_ready(1, 3, b1.clone())
+    src.insert_ready(2, 3, b2.clone())
+    src.insert_ready(3, 3, b3.clone())
+    src.insert_ready(4, 3, b4.clone())
+
+    q.enqueue(req(1, StreamAssetKind.Texture, 100, hex_sha256(&b1), List<u64>.new(), Option.Some(1001))).unwrap()
+    q.enqueue(req(2, StreamAssetKind.Mesh, 90, hex_sha256(&b2), List<u64>.new(), Option.Some(1002))).unwrap()
+    q.enqueue(req(3, StreamAssetKind.Animation, 80, hex_sha256(&b3), List<u64>.new(), Option.Some(1003))).unwrap()
+    q.enqueue(req(4, StreamAssetKind.Audio, 70, hex_sha256(&b4), List<u64>.new(), Option.Some(1004))).unwrap()
+
+    let mut tick: u64 = 0
+    while tick < 20 {
+        let rep = q.tick(&mut src, tick)
+        assert(rep.in_flight_count <= cfg.max_concurrent_io)?
+        assert(q.in_flight_count() <= cfg.max_concurrent_io)?
+        assert(rep.uploaded_bytes <= cfg.max_upload_bytes_per_frame)?
+        tick += 1
+    }
+
+    assert_eq(q.resident_count(), 4)?
+    assert_eq(q.resident_bytes(), 160 + 80 + 40 + 40)?
+    assert_eq(q.staged_bytes(), 0)?
+    assert_eq(q.in_flight_count(), 0)?
+}
+
+test "delayed reads serve fallback proxy without blocking and io errors keep proxy active" {
+    let cfg = StreamConfig { max_concurrent_io: 2, max_decode_per_frame: 2, max_upload_bytes_per_frame: 128 }
+    let mut q = AssetStreamQueue.new(cfg).unwrap()
+    let mut src = MockChunkSource.new()
+
+    let slow_bytes = make_bytes(40, 7)
+    src.insert_ready(100, 5, slow_bytes.clone())
+    src.insert_error(200, 2, "disk read timeout")
+
+    q
+        .enqueue(req(100, StreamAssetKind.Texture, 50, hex_sha256(&slow_bytes), List<u64>.new(), Option.Some(9100)))
+        .unwrap()
+    q.enqueue(req(200, StreamAssetKind.Audio, 50, hex_sha256(&slow_bytes), List<u64>.new(), Option.Some(9200))).unwrap()
+
+    // Before first tick: pending still resolves to proxy.
+    assert_eq(q.resolve_asset(100), Option.Some(9100))?
+    assert_eq(q.resolve_asset(200), Option.Some(9200))?
+
+    let _ = q.tick(&mut src, 0)
+    assert_eq(q.state_of(100), Option.Some(StreamState.InFlight))?
+    assert_eq(q.state_of(200), Option.Some(StreamState.InFlight))?
+
+    // While delayed (ticks 1..4), proxy stays active and never blocks.
+    let mut t: u64 = 1
+    while t < 5 {
+        let _ = q.tick(&mut src, t)
+        assert_eq(q.resolve_asset(100), Option.Some(9100))?
+        assert_eq(q.resolve_asset(200), Option.Some(9200))?
+        t += 1
+    }
+
+    assert_eq(q.state_of(200), Option.Some(StreamState.FallbackProxy))?
+    assert_eq(q.io_error_count(), 1)?
+    assert(q.last_error(200).is_some())?
+
+    // At tick 5, delayed asset finishes cleanly and swaps from proxy to resident.
+    let _ = q.tick(&mut src, 5)
+    assert_eq(q.state_of(100), Option.Some(StreamState.Resident))?
+    assert_eq(q.resolve_asset(100), Option.Some(100))?
+    assert_eq(q.resolve_asset(200), Option.Some(9200))?
+}
+
+test "corrupt chunk fails SHA-256 verification and keeps fallback proxy active" {
+    let cfg = StreamConfig.default()
+    let mut q = AssetStreamQueue.new(cfg).unwrap()
+    let mut src = MockChunkSource.new()
+
+    let expected_bytes = make_bytes(64, 42)
+    let mut tampered_bytes = expected_bytes.clone()
+    tampered_bytes[17] = tampered_bytes[17] ^ 0x01
+
+    src.insert_ready(77, 0, tampered_bytes)
+    src.insert_ready(78, 0, expected_bytes.clone())
+
+    q
+        .enqueue(req(77, StreamAssetKind.Texture, 100, hex_sha256(&expected_bytes), List<u64>.new(), Option.Some(9077)))
+        .unwrap()
+    // Malformed expected SHA-256 hex also fails safely as Corrupt.
+    q
+        .enqueue(
+            req(78, StreamAssetKind.Mesh, 100, "not-a-valid-digest".to_string(), List<u64>.new(), Option.Some(9078)),
+        )
+        .unwrap()
+
+    let _ = q.tick(&mut src, 0)
+    let r1 = q.tick(&mut src, 1)
+
+    assert_eq(r1.corrupt_rejected, 2)?
+    assert_eq(q.corrupt_count(), 2)?
+    assert_eq(q.resident_count(), 0)?
+    assert_eq(q.resident_bytes(), 0)?
+    assert_eq(q.staged_bytes(), 0)?
+    assert_eq(q.state_of(77), Option.Some(StreamState.Corrupt))?
+    assert_eq(q.state_of(78), Option.Some(StreamState.Corrupt))?
+    assert_eq(q.resolve_asset(77), Option.Some(9077))?
+    assert_eq(q.resolve_asset(78), Option.Some(9078))?
+}
+
+test "repeated traversals with cancellation and deterministic residency release return to zero bytes" {
+    let cfg = StreamConfig { max_concurrent_io: 2, max_decode_per_frame: 2, max_upload_bytes_per_frame: 256 }
+    let mut q = AssetStreamQueue.new(cfg).unwrap()
+    let mut src = MockChunkSource.new()
+
+    let mut pass: u64 = 0
+    let mut expected_canceled: usize = 0
+    let mut expected_released: usize = 0
+
+    while pass < 5 {
+        let base = pass * 100
+        let b1 = make_bytes(128, pass as u8)
+        let b2 = make_bytes(64, (pass + 1) as u8)
+        let b3 = make_bytes(96, (pass + 2) as u8)
+
+        src.insert_ready(base + 1, pass * 10 + 1, b1.clone())
+        src.insert_ready(base + 2, pass * 10 + 5, b2.clone())
+        src.insert_ready(base + 3, pass * 10 + 1, b3.clone())
+
+        q
+            .enqueue(req(base + 1, StreamAssetKind.Texture, 100, hex_sha256(&b1), List<u64>.new(), Option.Some(8001)))
+            .unwrap()
+        q.enqueue(req(base + 2, StreamAssetKind.Mesh, 80, hex_sha256(&b2), List<u64>.new(), Option.Some(8002))).unwrap()
+        q.enqueue(req(base + 3, StreamAssetKind.Audio, 60, hex_sha256(&b3), List<u64>.new(), Option.None)).unwrap()
+
+        let _ = q.tick(&mut src, pass * 10)
+        // Cancel one in-flight asset and one still-pending asset before completion.
+        assert(q.cancel(base + 2))?
+        assert(!q.cancel(base + 2))?
+        assert(q.cancel(base + 3))?
+        expected_canceled += 2
+        assert_eq(q.resolve_asset(base + 2), Option.None)?
+        assert_eq(q.state_of(base + 2), Option.Some(StreamState.Canceled))?
+
+        let _ = q.tick(&mut src, pass * 10 + 1)
+        assert_eq(q.state_of(base + 1), Option.Some(StreamState.Resident))?
+        assert_eq(q.resident_count(), 1)?
+        assert_eq(q.resident_bytes(), 128)?
+        assert_eq(q.in_flight_count(), 0)?
+        assert_eq(q.staged_bytes(), 0)?
+
+        // Deterministic release returns residency strictly to zero.
+        assert(q.release(base + 1))?
+        assert(!q.release(base + 1))?
+        expected_released += 1
+        assert_eq(q.resident_count(), 0)?
+        assert_eq(q.resident_bytes(), 0)?
+        assert_eq(q.staged_bytes(), 0)?
+
+        pass += 1
+    }
+
+    assert_eq(q.canceled_count(), expected_canceled)?
+    assert_eq(q.released_count(), expected_released)?
+    let st = q.stats()
+    assert_eq(st.pending_count, 0)?
+    assert_eq(st.in_flight_count, 0)?
+    assert_eq(st.resident_count, 0)?
+    assert_eq(st.resident_bytes, 0)?
+    assert_eq(st.staged_bytes, 0)?
+}

@@ -1,0 +1,69 @@
+# sprout_asset_stream
+
+Dependency-aware, prioritized, budget-bounded background asset streaming queues
+for textures, meshes, animation, and audio in Sprout.
+
+The package contains zero `unsafe` code and uses only the Carrot standard
+library and official `crypto` package (`crypto.sha256`,
+`crypto.constant_time_eq`).
+
+## Asset & Texture Streaming Design Note
+
+Background streaming decouples disk/network latency and CPU decode cost from
+the render loop so late, missing, or corrupt content never stalls a frame:
+
+- **Priority promotion**: Each request carries a `u8` priority (`255` highest).
+  When a high-priority asset depends on a lower-priority asset—regardless of
+  enqueue order—the dependency's `effective_priority` is transitively promoted
+  to at least the requester's priority so critical assets are never starved by
+  their own dependencies.
+- **Dependency DAG ordering**: `enqueue` rejects self-dependencies and any edge
+  that would introduce a cycle. Tie-breaking ranks dependencies above their
+  dependents by active dependency depth, and the upload stage promotes an asset
+  to `Resident` only after every declared dependency is already `Resident`.
+- **Mip / proxy fallback while in flight**: Callers bind `resolve_asset(id)`
+  instead of blocking on residency. While an asset is `Pending`, `InFlight`,
+  `FallbackProxy`, or `Corrupt`, `resolve_asset` returns `fallback_proxy_id`
+  (such as a low-resolution mip, stand-in mesh, or silent clip), swapping
+  atomically to the full asset once `Resident`.
+- **Per-frame upload byte budgets**: `StreamConfig` caps concurrent background
+  reads (`max_concurrent_io`), per-frame decode/verification work
+  (`max_decode_per_frame`), and per-frame GPU/memory upload bytes
+  (`max_upload_bytes_per_frame`). Verified assets larger than a single frame's
+  budget upload progressively across consecutive ticks without exceeding the
+  cap or starving.
+- **Zero-blocking render-thread decoupling**: `StreamChunkSource.poll_io` is
+  strictly non-blocking (`Pending` / `Ready(bytes)` / `IoError(msg)`). All
+  pipeline stages run deterministically inside `tick(source, tick)` with full
+  integrity verification via `crypto.sha256` and `crypto.constant_time_eq`
+  before upload; corrupt payloads transition cleanly to `StreamState.Corrupt`,
+  keep the fallback proxy active, and increment `corrupt_count`.
+- **Deterministic cancellation and residency release**: `cancel(asset_id)`
+  immediately releases any in-flight I/O slot and staged bytes.
+  `release(asset_id)` unloads a resident asset and decrements `resident_count`
+  and `resident_bytes` cleanly back to `0`.
+
+## API Overview (`src/queue.ct`)
+
+- `StreamAssetKind` — `Texture`, `Mesh`, `Animation`, `Audio`.
+- `StreamState` — `Pending`, `InFlight`, `FallbackProxy`, `Resident`,
+  `Canceled`, `Corrupt`.
+- `StreamRequest` — asset ID, kind, priority, expected SHA-256 hex digest,
+  dependencies, and optional fallback proxy ID.
+- `StreamConfig` — `max_concurrent_io`, `max_decode_per_frame`,
+  `max_upload_bytes_per_frame`.
+- `StreamChunkSource` / `IoPollResult` — non-blocking I/O polling interface.
+- `AssetStreamQueue` — `new`, `enqueue`, `promote_priority`, `tick`,
+  `resolve_asset`, `state_of`, `effective_priority`, `last_error`, `cancel`,
+  `release`, `stats`, and residency/error counters.
+- `StreamTickReport`, `StreamStats`, `StreamError`.
+
+## Verification
+
+```sh
+carrot fmt packages/asset_stream
+carrot check packages/asset_stream
+carrot lint packages/asset_stream --deny-warnings
+carrot test packages/asset_stream
+python scripts/unsafe_inventory.py
+```
