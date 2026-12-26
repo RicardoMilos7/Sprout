@@ -1,0 +1,157 @@
+priv use errors.AcousticError
+priv use voices.{DialogueCue, DialogueDirector, VoicePoolConfig, VoicePriority, VoicePriorityPool}
+
+priv fn approx(a: f32, b: f32, eps: f32): bool {
+    (a - b).abs() <= eps
+}
+
+test "voice pool steals lowest-priority quietest voice and tracks metrics" {
+    let mut pool = VoicePriorityPool.new(VoicePoolConfig {
+        max_voices: 3,
+        max_stream_bytes: 1024,
+    })?
+
+    let amb_loud = pool.acquire("wind", VoicePriority.Ambient, 0.8, 100)?
+    let amb_quiet = pool.acquire("rustle", VoicePriority.Ambient, 0.1, 100)?
+    let dlg = pool.acquire("hero", VoicePriority.Dialogue, 0.9, 100)?
+
+    // Pool is full (3/3). Incoming Sfx steals the quietest Ambient voice.
+    let sfx = pool.acquire("sword", VoicePriority.Sfx, 0.7, 100)?
+    assert_eq(pool.is_active(amb_quiet), false)?
+    assert_eq(pool.is_active(amb_loud), true)?
+    assert_eq(pool.is_active(dlg), true)?
+    assert_eq(pool.is_active(sfx), true)?
+
+    // Incoming Sfx now steals the remaining Ambient voice.
+    let sfx2 = pool.acquire("shield", VoicePriority.Sfx, 0.2, 100)?
+    assert_eq(pool.is_active(amb_loud), false)?
+    assert_eq(pool.is_active(sfx2), true)?
+
+    // Pool has [Dialogue(0.9), Sfx(0.7), Sfx(0.2)]. Incoming Ambient is rejected.
+    let rejected = pool.acquire("leaves", VoicePriority.Ambient, 1.0, 50)
+    assert_eq(rejected, Result.Err(AcousticError.VoicePoolFull))?
+
+    // Release stale handle fails harmlessly.
+    assert_eq(pool.release(amb_quiet), false)?
+    pool.record_underrun()
+
+    let m = pool.metrics()
+    assert_eq(m.active_voices, 3)?
+    assert_eq(m.peak_voices, 3)?
+    assert_eq(m.stolen_voices, 2)?
+    assert_eq(m.rejected_voices, 1)?
+    assert_eq(m.underrun_count, 1)?
+    assert_eq(m.stream_bytes_used, 300)?
+}
+
+test "voice pool refuses to steal Critical voices" {
+    let mut pool = VoicePriorityPool.new(VoicePoolConfig {
+        max_voices: 2,
+        max_stream_bytes: 1024,
+    })?
+
+    let c1 = pool.acquire("alarm", VoicePriority.Critical, 0.5, 100)?
+    let c2 = pool.acquire("boss_roar", VoicePriority.Critical, 0.4, 100)?
+
+    // Lower priority rejected.
+    assert_eq(pool.acquire("footstep", VoicePriority.Sfx, 1.0, 10), Result.Err(AcousticError.VoicePoolFull))?
+    // Even another Critical voice refuses to steal an active Critical voice.
+    assert_eq(pool.acquire("cutscene", VoicePriority.Critical, 1.0, 10), Result.Err(AcousticError.VoicePoolFull))?
+
+    assert_eq(pool.is_active(c1), true)?
+    assert_eq(pool.is_active(c2), true)?
+    assert_eq(pool.metrics().stolen_voices, 0)?
+    assert_eq(pool.metrics().rejected_voices, 2)?
+}
+
+test "voice pool enforces streaming memory cap without destroying active voices" {
+    let mut pool = VoicePriorityPool.new(VoicePoolConfig {
+        max_voices: 2,
+        max_stream_bytes: 500,
+    })?
+
+    let v1 = pool.acquire("bed", VoicePriority.Ambient, 0.3, 300)?
+    // Second voice fits in slot count, but exceeds streaming memory cap (300 + 250 > 500).
+    assert_eq(
+        pool.acquire("music", VoicePriority.Music, 0.8, 250),
+        Result.Err(AcousticError.StreamBudgetExceeded),
+    )?
+    assert_eq(pool.metrics().stream_bytes_used, 300)?
+
+    // Fill slot 2 with 200 bytes => 500/500 used.
+    let v2 = pool.acquire("rain", VoicePriority.Ambient, 0.5, 200)?
+    // Incoming Music wants 400 bytes, quietest victim v1 only frees 300 (200 + 400 > 500).
+    // Must reject AND keep v1 alive!
+    assert_eq(
+        pool.acquire("boss_theme", VoicePriority.Music, 1.0, 400),
+        Result.Err(AcousticError.StreamBudgetExceeded),
+    )?
+    assert_eq(pool.is_active(v1), true)?
+    assert_eq(pool.is_active(v2), true)?
+
+    // Incoming Music wanting 250 bytes succeeds by stealing v1 (frees 300 => 200 + 250 = 450 <= 500).
+    let v3 = pool.acquire("theme", VoicePriority.Music, 1.0, 250)?
+    assert_eq(pool.is_active(v1), false)?
+    assert_eq(pool.is_active(v3), true)?
+    assert_eq(pool.metrics().stream_bytes_used, 450)?
+
+    // Auto-expiry frees slots and bytes via update(dt).
+    let mut finite_pool = VoicePriorityPool.new(VoicePoolConfig {
+        max_voices: 2,
+        max_stream_bytes: 500,
+    })?
+    let fx = finite_pool.acquire("spark", VoicePriority.Sfx, 0.5, 120, duration_sec: 0.4)?
+    assert_eq(finite_pool.update(0.2)?, 0)?
+    assert_eq(finite_pool.is_active(fx), true)?
+    assert_eq(finite_pool.update(0.25)?, 1)?
+    assert_eq(finite_pool.is_active(fx), false)?
+    assert_eq(finite_pool.metrics().stream_bytes_used, 0)?
+}
+
+test "dialogue director synchronizes subtitle timeline and falls back on missing locale" {
+    let mut pool = VoicePriorityPool.new(VoicePoolConfig {
+        max_voices: 4,
+        max_stream_bytes: 4096,
+    })?
+    let mut director = DialogueDirector.new("en-US")?
+    director.register_cue(DialogueCue.new("intro_01", "en-US", "Hold the line!", 2.0)?)?
+    director.register_cue(DialogueCue.new("intro_01", "es-ES", "Mantened la linea!", 2.0)?)?
+    director.register_cue(DialogueCue.new("intro_02", "en-US", "Watch out above!", 1.0)?)?
+
+    // Preferred locale hit.
+    director.set_locale("es-ES")?
+    let h1 = director.play_cue("intro_01", &mut pool, stream_bytes: 256)?
+    assert_eq(pool.is_active(h1), true)?
+
+    let s0 = director.active_subtitle().unwrap()
+    assert_eq(s0.resolved_locale, String.from("es-ES"))?
+    assert_eq(s0.used_fallback, false)?
+    assert_eq(s0.active_text, String.from("Mantened la linea!"))?
+    assert(approx(s0.progress, 0.0, 0.0001))?
+    assert(approx(s0.remaining_sec, 2.0, 0.0001))?
+
+    director.update(0.5, &mut pool)?
+    let s1 = director.active_subtitle().unwrap()
+    assert(approx(s1.progress, 0.25, 0.0005))?
+    assert(approx(s1.remaining_sec, 1.5, 0.0005))?
+
+    // Complete playback releases voice and clears subtitle.
+    director.update(1.5, &mut pool)?
+    assert(director.active_subtitle().is_none())?
+    assert_eq(pool.is_active(h1), false)?
+
+    // Missing locale falls back deterministically to default locale ("en-US").
+    let h2 = director.play_cue("intro_02", &mut pool, stream_bytes: 128)?
+    let sf = director.active_subtitle().unwrap()
+    assert_eq(sf.resolved_locale, String.from("en-US"))?
+    assert_eq(sf.used_fallback, true)?
+    assert_eq(sf.active_text, String.from("Watch out above!"))?
+
+    // External voice release clears subtitle on next update.
+    assert_eq(pool.release(h2), true)?
+    director.update(0.1, &mut pool)?
+    assert(director.active_subtitle().is_none())?
+
+    // Missing cue returns CueNotFound.
+    assert_eq(director.play_cue("unknown_cue", &mut pool), Result.Err(AcousticError.CueNotFound))?
+}

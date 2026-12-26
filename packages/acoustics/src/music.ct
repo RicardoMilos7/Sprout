@@ -1,0 +1,676 @@
+//! Interactive music state graph, beat/bar-quantized transitions,
+//! intensity-driven stem layering, and equal-power crossfades.
+priv use errors.AcousticError
+
+const PI: f32 = 3.14159265
+const HALF_PI: f32 = 1.57079633
+const BOUNDARY_EPSILON: f64 = 0.000001
+const DEFAULT_STEM_RESPONSE_SEC: f32 = 0.15
+
+/// Musical grid used to schedule a transition between music states.
+enum QuantizeGrid : Copy, Clone, Eq, Debug {
+    Immediate,
+    NextBeat,
+    NextBar,
+}
+
+/// Phase of the music director's transition state machine.
+enum TransitionPhase : Copy, Clone, Eq, Debug {
+    Idle,
+    WaitingForQuantize,
+    Crossfading,
+}
+
+/// Constant-power gain pair produced by `equal_power_crossfade`.
+struct EqualPowerGains : Copy, Clone, Debug {
+    outgoing: f32,
+    incoming: f32,
+}
+
+/// Compute equal-power crossfade gains `(cos(t * pi/2), sin(t * pi/2))` for
+/// normalized progress `t` clamped to `[0, 1]`. Satisfies `outgoing^2 + incoming^2 == 1`.
+fn equal_power_crossfade(t: f32): EqualPowerGains {
+    let p = t.clamp(0.0, 1.0)
+    let angle = p * HALF_PI
+    EqualPowerGains {
+        outgoing: angle.cos(),
+        incoming: angle.sin(),
+    }
+}
+
+/// One vertical stem layer inside a `MusicState`.
+struct MusicStem : Clone, Debug {
+    id: String,
+    bus: String,
+    min_intensity: f32,
+    max_intensity: f32,
+    current_gain: f32,
+}
+
+MusicStem {
+    /// Create a validated music stem starting at gain `0.0`.
+    fn new(id: str, bus: str, min_intensity: f32, max_intensity: f32): Result<MusicStem, AcousticError> {
+        if id.is_empty() || bus.is_empty() {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        if !min_intensity.is_finite() || !max_intensity.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if min_intensity < 0.0 || max_intensity > 1.0 || min_intensity > max_intensity {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        Result.Ok(MusicStem {
+            id: String.from(id),
+            bus: String.from(bus),
+            min_intensity,
+            max_intensity,
+            current_gain: 0.0,
+        })
+    }
+
+    /// Compute the target normalized gain `[0, 1]` for game intensity `[0, 1]`.
+    /// When `min_intensity == max_intensity`, the stem acts as a threshold gate
+    /// (always `1.0` when both are `0.0`).
+    fn target_gain_for(&self, intensity: f32): f32 {
+        let clamped = intensity.clamp(0.0, 1.0)
+        if self.min_intensity == self.max_intensity {
+            return if clamped >= self.min_intensity { 1.0 } else { 0.0 }
+        }
+        ((clamped - self.min_intensity) / (self.max_intensity - self.min_intensity)).clamp(0.0, 1.0)
+    }
+
+    priv fn advance(&mut self, intensity: f32, dt_sec: f32, response_sec: f32) {
+        let target = self.target_gain_for(intensity)
+        if response_sec <= 0.0 {
+            self.current_gain = target
+            return
+        }
+        let max_step = dt_sec / response_sec
+        let delta = target - self.current_gain
+        if delta.abs() <= max_step {
+            self.current_gain = target
+        } else if delta > 0.0 {
+            self.current_gain = self.current_gain + max_step
+        } else {
+            self.current_gain = self.current_gain - max_step
+        }
+        self.current_gain = self.current_gain.clamp(0.0, 1.0)
+    }
+
+    priv fn snap(&mut self, intensity: f32) {
+        self.current_gain = self.target_gain_for(intensity)
+    }
+}
+
+/// A named interactive music state with tempo, meter, and vertical stems.
+struct MusicState : Clone, Debug {
+    name: String,
+    bpm: f32,
+    beats_per_bar: u32,
+    stems: List<MusicStem>,
+}
+
+MusicState {
+    /// Construct and validate a music state with unique stem identifiers.
+    fn new(name: str, bpm: f32, beats_per_bar: u32, stems: List<MusicStem>): Result<MusicState, AcousticError> {
+        if name.is_empty() || beats_per_bar == 0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        if !bpm.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if bpm <= 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        let mut i: usize = 0
+        while i < stems.len() {
+            let s = &stems[i]
+            if s.id.is_empty() || s.bus.is_empty() {
+                return Result.Err(AcousticError.InvalidParameter)
+            }
+            if !s.min_intensity.is_finite() || !s.max_intensity.is_finite() || !s.current_gain.is_finite() {
+                return Result.Err(AcousticError.NonFinite)
+            }
+            if s.min_intensity < 0.0 || s.max_intensity > 1.0 || s.min_intensity > s.max_intensity {
+                return Result.Err(AcousticError.InvalidParameter)
+            }
+            let mut j: usize = i + 1
+            while j < stems.len() {
+                if stems[j].id == s.id {
+                    return Result.Err(AcousticError.DuplicateEntry)
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        Result.Ok(MusicState {
+            name: String.from(name),
+            bpm,
+            beats_per_bar,
+            stems,
+        })
+    }
+
+    /// Seconds per quarter-note beat.
+    fn beat_duration_sec(&self): f32 {
+        60.0 / self.bpm
+    }
+
+    /// Seconds per full bar.
+    fn bar_duration_sec(&self): f32 {
+        (60.0 / self.bpm) * (self.beats_per_bar as f32)
+    }
+
+    priv fn beat_duration_f64(&self): f64 {
+        60.0 / (self.bpm as f64)
+    }
+
+    priv fn bar_duration_f64(&self): f64 {
+        (60.0 / (self.bpm as f64)) * (self.beats_per_bar as f64)
+    }
+}
+
+/// Directed edge in the music state graph specifying quantization and fade time.
+/// Use `from_state = "*"` to declare a fallback wildcard transition into `to_state`.
+struct MusicTransition : Clone, Debug {
+    from_state: String,
+    to_state: String,
+    quantize: QuantizeGrid,
+    fade_sec: f32,
+}
+
+MusicTransition {
+    fn new(from_state: str, to_state: str, quantize: QuantizeGrid, fade_sec: f32): Result<
+        MusicTransition,
+        AcousticError,
+    > {
+        if from_state.is_empty() || to_state.is_empty() {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        if !fade_sec.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if fade_sec < 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        Result.Ok(MusicTransition {
+            from_state: String.from(from_state),
+            to_state: String.from(to_state),
+            quantize,
+            fade_sec,
+        })
+    }
+}
+
+/// Per-stem mix output combining intensity modulation and state crossfade gain.
+struct StemMixLevel : Clone, Debug {
+    state_name: String,
+    stem_id: String,
+    bus: String,
+    base_gain: f32,
+    state_gain: f32,
+    final_gain: f32,
+}
+
+/// Deterministic timing, gain, and transition telemetry from `AdaptiveMusicDirector`.
+struct MusicTelemetry : Clone, Debug {
+    current_state: String,
+    target_state: Option<String>,
+    phase: TransitionPhase,
+    beat_in_bar: u32,
+    total_beats: u64,
+    bar_index: u64,
+    beat_phase: f32,
+    intensity: f32,
+    outgoing_gain: f32,
+    incoming_gain: f32,
+    crossfade_progress: f32,
+    time_until_transition_sec: f32,
+    transition_count: u64,
+    state_time_sec: f32,
+}
+
+/// Full deterministic snapshot of music telemetry and every audible stem level.
+struct MusicMixSnapshot : Clone, Debug {
+    telemetry: MusicTelemetry,
+    stems: List<StemMixLevel>,
+}
+
+/// Drives adaptive interactive music states, beat/bar-quantized transitions,
+/// vertical stem gains, and equal-power crossfades.
+struct AdaptiveMusicDirector {
+    priv states: List<MusicState>,
+    priv transitions: List<MusicTransition>,
+    priv current_idx: usize,
+    priv target_idx: Option<usize>,
+    priv phase: TransitionPhase,
+    priv state_time_sec: f64,
+    priv beat_accumulator_sec: f64,
+    priv total_beats: u64,
+    priv intensity: f32,
+    priv stem_response_sec: f32,
+    priv wait_remaining_sec: f64,
+    priv active_fade_sec: f64,
+    priv fade_elapsed_sec: f64,
+    priv outgoing_gain: f32,
+    priv incoming_gain: f32,
+    priv transition_count: u64,
+}
+
+AdaptiveMusicDirector {
+    /// Create a director initialized to `initial_state` at intensity `0.0`.
+    fn new(initial_state: MusicState): Result<AdaptiveMusicDirector, AcousticError> {
+        let mut init = initial_state
+        for s in init.stems.iter_mut() {
+            s.snap(0.0)
+        }
+        let mut states: List<MusicState> = .new()
+        states.push(init)
+        Result.Ok(AdaptiveMusicDirector {
+            states,
+            transitions: .new(),
+            current_idx: 0,
+            target_idx: Option.None,
+            phase: TransitionPhase.Idle,
+            state_time_sec: 0.0,
+            beat_accumulator_sec: 0.0,
+            total_beats: 0,
+            intensity: 0.0,
+            stem_response_sec: DEFAULT_STEM_RESPONSE_SEC,
+            wait_remaining_sec: 0.0,
+            active_fade_sec: 0.0,
+            fade_elapsed_sec: 0.0,
+            outgoing_gain: 1.0,
+            incoming_gain: 0.0,
+            transition_count: 0,
+        })
+    }
+
+    /// Configure the stem gain slew time in seconds (`0.0` snaps instantaneously).
+    fn set_stem_response_sec(&mut self, response_sec: f32): Result<(), AcousticError> {
+        if !response_sec.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if response_sec < 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        self.stem_response_sec = response_sec
+        Result.Ok(())
+    }
+
+    /// Register an additional state in the graph. Duplicate names are rejected.
+    fn add_state(&mut self, state: MusicState): Result<(), AcousticError> {
+        if self.find_state_index(state.name).is_some() {
+            return Result.Err(AcousticError.DuplicateEntry)
+        }
+        self.states.push(state)
+        Result.Ok(())
+    }
+
+    /// Register or replace a transition rule in the graph.
+    fn add_transition(&mut self, transition: MusicTransition): Result<(), AcousticError> {
+        if transition.from_state != "*" && self.find_state_index(transition.from_state).is_none() {
+            return Result.Err(AcousticError.StateNotFound)
+        }
+        if self.find_state_index(transition.to_state).is_none() {
+            return Result.Err(AcousticError.StateNotFound)
+        }
+        for existing in self.transitions.iter_mut() {
+            if existing.from_state == transition.from_state && existing.to_state == transition.to_state {
+                *existing = transition
+                return Result.Ok(())
+            }
+        }
+        self.transitions.push(transition)
+        Result.Ok(())
+    }
+
+    /// Update the normalized intensity `[0, 1]` without advancing time.
+    fn set_intensity(&mut self, intensity: f32): Result<(), AcousticError> {
+        if !intensity.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        self.intensity = intensity.clamp(0.0, 1.0)
+        Result.Ok(())
+    }
+
+    /// Snap current (and crossfading target) stem gains directly to `intensity`.
+    fn snap_stems(&mut self, intensity: f32): Result<(), AcousticError> {
+        self.set_intensity(intensity)?
+        let level = self.intensity
+        for s in self.states[self.current_idx].stems.iter_mut() {
+            s.snap(level)
+        }
+        if let Option.Some(tidx) = self.target_idx {
+            for s in self.states[tidx].stems.iter_mut() {
+                s.snap(level)
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Schedule a transition to `to_state` using the registered graph rule
+    /// (exact `(current, to_state)` first, then wildcard `("*", to_state)`).
+    fn request_transition(&mut self, to_state: str): Result<(), AcousticError> {
+        let current_name = self.states[self.current_idx].name.clone()
+        let rule =
+            self.find_transition(current_name, to_state)
+            orelse return Result.Err(
+                AcousticError.TransitionNotFound,
+            )
+        let quantize = rule.quantize
+        let fade_sec = rule.fade_sec
+        self.request_transition_with(to_state, quantize, fade_sec)
+    }
+
+    /// Schedule a transition to `to_state` with explicit quantization and fade duration.
+    fn request_transition_with(
+        &mut self,
+        to_state: str,
+        quantize: QuantizeGrid,
+        fade_sec: f32,
+    ): Result<(), AcousticError> {
+        if !fade_sec.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if fade_sec < 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        let target_idx = self.find_state_index(to_state) orelse return Result.Err(AcousticError.StateNotFound)
+        if target_idx == self.current_idx && self.phase == TransitionPhase.Idle {
+            return Result.Ok(())
+        }
+        self.target_idx = Option.Some(target_idx)
+        self.active_fade_sec = fade_sec as f64
+        self.fade_elapsed_sec = 0.0
+        let wait = self.compute_wait_sec(quantize)
+        if wait <= BOUNDARY_EPSILON {
+            self.begin_crossfade()
+        } else {
+            self.wait_remaining_sec = wait
+            self.phase = TransitionPhase.WaitingForQuantize
+            self.outgoing_gain = 1.0
+            self.incoming_gain = 0.0
+        }
+        Result.Ok(())
+    }
+
+    /// Cancel a queued transition that has not yet entered its crossfade.
+    fn cancel_pending_transition(&mut self) {
+        if self.phase == TransitionPhase.WaitingForQuantize {
+            self.target_idx = Option.None
+            self.phase = TransitionPhase.Idle
+            self.wait_remaining_sec = 0.0
+            self.active_fade_sec = 0.0
+            self.fade_elapsed_sec = 0.0
+            self.outgoing_gain = 1.0
+            self.incoming_gain = 0.0
+        }
+    }
+
+    /// Advance musical clocks, execute queued quantized transitions on exact
+    /// beat/bar boundaries, update equal-power crossfades, and modulate stems.
+    fn update(&mut self, dt_sec: f32, intensity: f32): Result<(), AcousticError> {
+        if !dt_sec.is_finite() || !intensity.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if dt_sec < 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        self.intensity = intensity.clamp(0.0, 1.0)
+        let mut remaining = dt_sec as f64
+
+        // Advance stem gains across the full step.
+        let level = self.intensity
+        let resp = self.stem_response_sec
+        for s in self.states[self.current_idx].stems.iter_mut() {
+            s.advance(level, dt_sec, resp)
+        }
+        if let Option.Some(tidx) = self.target_idx {
+            for s in self.states[tidx].stems.iter_mut() {
+                s.advance(level, dt_sec, resp)
+            }
+        }
+
+        if remaining == 0.0 {
+            return Result.Ok(())
+        }
+
+        // Phase 1: Waiting for a beat or bar boundary.
+        if self.phase == TransitionPhase.WaitingForQuantize {
+            if remaining + BOUNDARY_EPSILON >= self.wait_remaining_sec {
+                let consumed = if remaining >= self.wait_remaining_sec { self.wait_remaining_sec } else { remaining }
+                self.advance_clock(consumed)
+                remaining = (remaining - consumed).max(0.0)
+                self.wait_remaining_sec = 0.0
+                self.begin_crossfade()
+            } else {
+                self.advance_clock(remaining)
+                self.wait_remaining_sec = self.wait_remaining_sec - remaining
+                return Result.Ok(())
+            }
+        }
+
+        // Phase 2: Equal-power crossfade between outgoing and incoming states.
+        if self.phase == TransitionPhase.Crossfading {
+            self.advance_clock(remaining)
+            self.fade_elapsed_sec = self.fade_elapsed_sec + remaining
+            if self.active_fade_sec <= BOUNDARY_EPSILON
+                || self.fade_elapsed_sec + BOUNDARY_EPSILON >= self.active_fade_sec {
+                self.finish_crossfade()
+            } else {
+                let progress = (self.fade_elapsed_sec / self.active_fade_sec) as f32
+                let gains = equal_power_crossfade(progress)
+                self.outgoing_gain = gains.outgoing
+                self.incoming_gain = gains.incoming
+            }
+            return Result.Ok(())
+        }
+
+        // Phase 3: Steady playback in current state.
+        self.advance_clock(remaining)
+        Result.Ok(())
+    }
+
+    fn current_state_name(&self): str {
+        self.states[self.current_idx].name.as_str()
+    }
+
+    fn state_count(&self): usize {
+        self.states.len()
+    }
+
+    /// Return the final mixed gain of a stem (`stem_gain * state_crossfade_gain`).
+    fn stem_gain(&self, state_name: str, stem_id: str): Option<f32> {
+        let idx = self.find_state_index(state_name) orelse return Option.None
+        let state_gain = self.state_mix_gain(idx)
+        for s in self.states[idx].stems.iter() {
+            if s.id == stem_id {
+                return Option.Some(s.current_gain * state_gain)
+            }
+        }
+        Option.None
+    }
+
+    /// Build deterministic telemetry for the director's current state.
+    fn telemetry(&self): MusicTelemetry {
+        let cur = &self.states[self.current_idx]
+        let beat_dur = cur.beat_duration_f64()
+        let bpb = cur.beats_per_bar as u64
+        let target_state = match self.target_idx {
+            Option.Some(idx) => Option.Some(self.states[idx].name.clone()),
+            Option.None => Option.None,
+        }
+        let crossfade_progress = if self.phase == TransitionPhase.Crossfading && self.active_fade_sec > 0.0 {
+            (self.fade_elapsed_sec / self.active_fade_sec).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+        let time_until = if self.phase == TransitionPhase.WaitingForQuantize {
+            self.wait_remaining_sec as f32
+        } else {
+            0.0
+        }
+        MusicTelemetry {
+            current_state: cur.name.clone(),
+            target_state,
+            phase: self.phase,
+            beat_in_bar: (self.total_beats % bpb) as u32,
+            total_beats: self.total_beats,
+            bar_index: self.total_beats / bpb,
+            beat_phase: (self.beat_accumulator_sec / beat_dur).clamp(0.0, 1.0) as f32,
+            intensity: self.intensity,
+            outgoing_gain: self.outgoing_gain,
+            incoming_gain: self.incoming_gain,
+            crossfade_progress,
+            time_until_transition_sec: time_until,
+            transition_count: self.transition_count,
+            state_time_sec: self.state_time_sec as f32,
+        }
+    }
+
+    /// Build a full mix snapshot containing telemetry and all active/fading stems.
+    fn mix_snapshot(&self): MusicMixSnapshot {
+        let mut stems: List<StemMixLevel> = .new()
+        let cur = &self.states[self.current_idx]
+        for s in cur.stems.iter() {
+            stems.push(StemMixLevel {
+                state_name: cur.name.clone(),
+                stem_id: s.id.clone(),
+                bus: s.bus.clone(),
+                base_gain: s.current_gain,
+                state_gain: self.outgoing_gain,
+                final_gain: s.current_gain * self.outgoing_gain,
+            })
+        }
+        if self.phase == TransitionPhase.Crossfading {
+            if let Option.Some(tidx) = self.target_idx {
+                let target = &self.states[tidx]
+                for s in target.stems.iter() {
+                    stems.push(StemMixLevel {
+                        state_name: target.name.clone(),
+                        stem_id: s.id.clone(),
+                        bus: s.bus.clone(),
+                        base_gain: s.current_gain,
+                        state_gain: self.incoming_gain,
+                        final_gain: s.current_gain * self.incoming_gain,
+                    })
+                }
+            }
+        }
+        MusicMixSnapshot {
+            telemetry: self.telemetry(),
+            stems,
+        }
+    }
+
+    priv fn state_mix_gain(&self, idx: usize): f32 {
+        if idx == self.current_idx {
+            return self.outgoing_gain
+        }
+        if self.phase == TransitionPhase.Crossfading {
+            if let Option.Some(tidx) = self.target_idx {
+                if idx == tidx {
+                    return self.incoming_gain
+                }
+            }
+        }
+        0.0
+    }
+
+    priv fn find_state_index(&self, name: str): Option<usize> {
+        let mut i: usize = 0
+        while i < self.states.len() {
+            if self.states[i].name == name {
+                return Option.Some(i)
+            }
+            i = i + 1
+        }
+        Option.None
+    }
+
+    priv fn find_transition(&self, from_state: str, to_state: str): Option<&MusicTransition> {
+        for tr in self.transitions.iter() {
+            if tr.from_state == from_state && tr.to_state == to_state {
+                return Option.Some(&tr)
+            }
+        }
+        for tr in self.transitions.iter() {
+            if tr.from_state == "*" && tr.to_state == to_state {
+                return Option.Some(&tr)
+            }
+        }
+        Option.None
+    }
+
+    priv fn compute_wait_sec(&self, quantize: QuantizeGrid): f64 {
+        let cur = &self.states[self.current_idx]
+        let beat_dur = cur.beat_duration_f64()
+        let bar_dur = cur.bar_duration_f64()
+        match quantize {
+            QuantizeGrid.Immediate => 0.0,
+            QuantizeGrid.NextBeat => {
+                if self.beat_accumulator_sec <= BOUNDARY_EPSILON {
+                    0.0
+                } else {
+                    (beat_dur - self.beat_accumulator_sec).max(0.0)
+                }
+            }
+            QuantizeGrid.NextBar => {
+                let bpb = cur.beats_per_bar as u64
+                let beat_in_bar = self.total_beats % bpb
+                let pos_in_bar = (beat_in_bar as f64) * beat_dur + self.beat_accumulator_sec
+                if pos_in_bar <= BOUNDARY_EPSILON {
+                    0.0
+                } else {
+                    (bar_dur - pos_in_bar).max(0.0)
+                }
+            }
+        }
+    }
+
+    priv fn advance_clock(&mut self, dt: f64) {
+        self.state_time_sec = self.state_time_sec + dt
+        let beat_dur = self.states[self.current_idx].beat_duration_f64()
+        self.beat_accumulator_sec = self.beat_accumulator_sec + dt
+        while self.beat_accumulator_sec + BOUNDARY_EPSILON >= beat_dur {
+            self.total_beats = self.total_beats + 1
+            self.beat_accumulator_sec = (self.beat_accumulator_sec - beat_dur).max(0.0)
+        }
+    }
+
+    priv fn begin_crossfade(&mut self) {
+        let Option.Some(tidx) = self.target_idx else {
+            return
+        }
+        let level = self.intensity
+        for s in self.states[tidx].stems.iter_mut() {
+            s.snap(level)
+        }
+        self.fade_elapsed_sec = 0.0
+        if self.active_fade_sec <= BOUNDARY_EPSILON {
+            self.finish_crossfade()
+        } else {
+            self.phase = TransitionPhase.Crossfading
+            self.outgoing_gain = 1.0
+            self.incoming_gain = 0.0
+        }
+    }
+
+    priv fn finish_crossfade(&mut self) {
+        if let Option.Some(tidx) = self.target_idx {
+            self.current_idx = tidx
+        }
+        self.target_idx = Option.None
+        self.phase = TransitionPhase.Idle
+        self.state_time_sec = 0.0
+        self.beat_accumulator_sec = 0.0
+        self.total_beats = 0
+        self.wait_remaining_sec = 0.0
+        self.active_fade_sec = 0.0
+        self.fade_elapsed_sec = 0.0
+        self.outgoing_gain = 1.0
+        self.incoming_gain = 0.0
+        self.transition_count = self.transition_count + 1
+    }
+}

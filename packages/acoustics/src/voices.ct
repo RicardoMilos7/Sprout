@@ -1,0 +1,561 @@
+//! Fixed-capacity priority voice pool with streaming memory budgets and
+//! localized dialogue/subtitle synchronization.
+priv use errors.AcousticError
+
+/// Mixing and voice-stealing priority class.
+enum VoicePriority : Copy, Clone, Eq, Debug {
+    Ambient,
+    Sfx,
+    Dialogue,
+    Music,
+    Critical,
+}
+
+VoicePriority {
+    /// Numeric priority rank (higher is more important).
+    fn rank(self): u8 {
+        match self {
+            VoicePriority.Ambient => 0,
+            VoicePriority.Sfx => 1,
+            VoicePriority.Dialogue => 2,
+            VoicePriority.Music => 3,
+            VoicePriority.Critical => 4,
+        }
+    }
+}
+
+/// Resource ceilings enforced by `VoicePriorityPool`.
+struct VoicePoolConfig : Copy, Clone, Debug {
+    max_voices: usize,
+    max_stream_bytes: usize,
+}
+
+/// Runtime telemetry reported by `VoicePriorityPool`.
+struct VoicePoolMetrics : Copy, Clone, Eq, Debug {
+    active_voices: usize,
+    peak_voices: usize,
+    stolen_voices: u64,
+    rejected_voices: u64,
+    underrun_count: u64,
+    stream_bytes_used: usize,
+}
+
+/// Generational handle identifying a voice slot allocation.
+struct VoiceHandle : Copy, Clone, Eq, Debug {
+    slot: usize,
+    generation: u64,
+}
+
+priv struct VoiceSlot {
+    occupied: bool,
+    generation: u64,
+    label: String,
+    priority: VoicePriority,
+    gain: f32,
+    stream_bytes: usize,
+    elapsed_sec: f32,
+    duration_sec: f32,
+}
+
+/// Fixed-capacity voice slot pool. When full, steals the lowest-priority
+/// quietest non-`Critical` active voice whose priority does not exceed the
+/// incoming request, while strictly enforcing the streaming byte budget.
+struct VoicePriorityPool {
+    priv config: VoicePoolConfig,
+    priv slots: List<VoiceSlot>,
+    priv active_voices: usize,
+    priv peak_voices: usize,
+    priv stolen_voices: u64,
+    priv rejected_voices: u64,
+    priv underrun_count: u64,
+    priv stream_bytes_used: usize,
+    priv next_generation: u64,
+}
+
+VoicePriorityPool {
+    /// Pre-allocate a fixed-capacity pool of `config.max_voices` slots.
+    fn new(config: VoicePoolConfig): Result<VoicePriorityPool, AcousticError> {
+        if config.max_voices == 0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        let mut slots: List<VoiceSlot> = .with_capacity(config.max_voices)
+        let mut i: usize = 0
+        while i < config.max_voices {
+            slots.push(VoiceSlot {
+                occupied: false,
+                generation: 0,
+                label: String.from(""),
+                priority: VoicePriority.Ambient,
+                gain: 0.0,
+                stream_bytes: 0,
+                elapsed_sec: 0.0,
+                duration_sec: 0.0,
+            })
+            i = i + 1
+        }
+        Result.Ok(VoicePriorityPool {
+            config,
+            slots,
+            active_voices: 0,
+            peak_voices: 0,
+            stolen_voices: 0,
+            rejected_voices: 0,
+            underrun_count: 0,
+            stream_bytes_used: 0,
+            next_generation: 1,
+        })
+    }
+
+    fn config(&self): VoicePoolConfig {
+        self.config
+    }
+
+    fn metrics(&self): VoicePoolMetrics {
+        VoicePoolMetrics {
+            active_voices: self.active_voices,
+            peak_voices: self.peak_voices,
+            stolen_voices: self.stolen_voices,
+            rejected_voices: self.rejected_voices,
+            underrun_count: self.underrun_count,
+            stream_bytes_used: self.stream_bytes_used,
+        }
+    }
+
+    /// Record a streaming buffer underrun event.
+    fn record_underrun(&mut self) {
+        self.underrun_count = self.underrun_count + 1
+    }
+
+    /// Acquire a voice slot. `duration_sec == 0.0` marks a persistent/looping voice.
+    fn acquire(
+        &mut self,
+        label: str,
+        priority: VoicePriority,
+        gain: f32,
+        stream_bytes: usize,
+        duration_sec: f32 = 0.0,
+    ): Result<VoiceHandle, AcousticError> {
+        if label.is_empty() {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        if !gain.is_finite() || !duration_sec.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if gain < 0.0 || duration_sec < 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        if stream_bytes > self.config.max_stream_bytes {
+            self.rejected_voices = self.rejected_voices + 1
+            return Result.Err(AcousticError.StreamBudgetExceeded)
+        }
+
+        // First try to fill a free slot without stealing.
+        if let Option.Some(free_idx) = self.find_free_slot() {
+            if self.stream_bytes_used + stream_bytes > self.config.max_stream_bytes {
+                self.rejected_voices = self.rejected_voices + 1
+                return Result.Err(AcousticError.StreamBudgetExceeded)
+            }
+            return Result.Ok(self.occupy_slot(free_idx, label, priority, gain, stream_bytes, duration_sec, false))
+        }
+
+        // Pool is full: find lowest-priority, quietest stealable victim.
+        let Option.Some(victim_idx) = self.find_steal_candidate(priority) else {
+            self.rejected_voices = self.rejected_voices + 1
+            return Result.Err(AcousticError.VoicePoolFull)
+        }
+        let freed_bytes = self.slots[victim_idx].stream_bytes
+        if self.stream_bytes_used - freed_bytes + stream_bytes > self.config.max_stream_bytes {
+            self.rejected_voices = self.rejected_voices + 1
+            return Result.Err(AcousticError.StreamBudgetExceeded)
+        }
+        Result.Ok(self.occupy_slot(victim_idx, label, priority, gain, stream_bytes, duration_sec, true))
+    }
+
+    /// Release an active voice slot. Returns `false` if the handle is already stale.
+    fn release(&mut self, handle: VoiceHandle): bool {
+        if handle.slot >= self.slots.len() {
+            return false
+        }
+        let slot = &mut self.slots[handle.slot]
+        if !slot.occupied || slot.generation != handle.generation {
+            return false
+        }
+        let freed = slot.stream_bytes
+        slot.occupied = false
+        slot.label = String.from("")
+        slot.gain = 0.0
+        slot.stream_bytes = 0
+        slot.elapsed_sec = 0.0
+        slot.duration_sec = 0.0
+        self.active_voices = self.active_voices - 1
+        self.stream_bytes_used = self.stream_bytes_used - freed
+        true
+    }
+
+    /// Update the instantaneous audibility gain used for tie-breaking voice steals.
+    fn set_gain(&mut self, handle: VoiceHandle, gain: f32): Result<(), AcousticError> {
+        if !gain.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if gain < 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        if !self.is_active(handle) {
+            return Result.Err(AcousticError.InvalidVoiceHandle)
+        }
+        self.slots[handle.slot].gain = gain
+        Result.Ok(())
+    }
+
+    /// Return whether `handle` refers to a currently active voice.
+    fn is_active(&self, handle: VoiceHandle): bool {
+        if handle.slot >= self.slots.len() {
+            return false
+        }
+        let slot = &self.slots[handle.slot]
+        slot.occupied && slot.generation == handle.generation
+    }
+
+    /// Return the label of an active voice handle.
+    fn voice_label(&self, handle: VoiceHandle): Option<str> {
+        if !self.is_active(handle) {
+            return Option.None
+        }
+        Option.Some(self.slots[handle.slot].label.as_str())
+    }
+
+    /// Advance elapsed time on active voices and auto-release completed finite voices.
+    fn update(&mut self, dt_sec: f32): Result<usize, AcousticError> {
+        if !dt_sec.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if dt_sec < 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        let mut released: usize = 0
+        let mut i: usize = 0
+        while i < self.slots.len() {
+            let mut expired = false
+            {
+                let slot = &mut self.slots[i]
+                if slot.occupied && slot.duration_sec > 0.0 {
+                    slot.elapsed_sec = slot.elapsed_sec + dt_sec
+                    if slot.elapsed_sec >= slot.duration_sec {
+                        expired = true
+                    }
+                }
+            }
+            if expired {
+                let handle = VoiceHandle {
+                    slot: i,
+                    generation: self.slots[i].generation,
+                }
+                if self.release(handle) {
+                    released = released + 1
+                }
+            }
+            i = i + 1
+        }
+        Result.Ok(released)
+    }
+
+    priv fn find_free_slot(&self): Option<usize> {
+        let mut i: usize = 0
+        while i < self.slots.len() {
+            if !self.slots[i].occupied {
+                return Option.Some(i)
+            }
+            i = i + 1
+        }
+        Option.None
+    }
+
+    priv fn find_steal_candidate(&self, incoming: VoicePriority): Option<usize> {
+        let incoming_rank = incoming.rank()
+        let mut best_idx: Option<usize> = Option.None
+        let mut best_rank: u8 = 255
+        let mut best_gain: f32 = 0.0
+        let mut i: usize = 0
+        while i < self.slots.len() {
+            let slot = &self.slots[i]
+            if slot.occupied && slot.priority != VoicePriority.Critical {
+                let r = slot.priority.rank()
+                if r <= incoming_rank {
+                    let is_better = match best_idx {
+                        Option.None => true,
+                        Option.Some(_) => r < best_rank || (r == best_rank && slot.gain < best_gain),
+                    }
+                    if is_better {
+                        best_idx = Option.Some(i)
+                        best_rank = r
+                        best_gain = slot.gain
+                    }
+                }
+            }
+            i = i + 1
+        }
+        best_idx
+    }
+
+    priv fn occupy_slot(
+        &mut self,
+        idx: usize,
+        label: str,
+        priority: VoicePriority,
+        gain: f32,
+        stream_bytes: usize,
+        duration_sec: f32,
+        stealing: bool,
+    ): VoiceHandle {
+        let generation = self.next_generation
+        self.next_generation = self.next_generation + 1
+        if stealing {
+            let old_bytes = self.slots[idx].stream_bytes
+            self.stream_bytes_used = self.stream_bytes_used - old_bytes
+            self.stolen_voices = self.stolen_voices + 1
+        } else {
+            self.active_voices = self.active_voices + 1
+            if self.active_voices > self.peak_voices {
+                self.peak_voices = self.active_voices
+            }
+        }
+        self.stream_bytes_used = self.stream_bytes_used + stream_bytes
+        let slot = &mut self.slots[idx]
+        slot.occupied = true
+        slot.generation = generation
+        slot.label = String.from(label)
+        slot.priority = priority
+        slot.gain = gain
+        slot.stream_bytes = stream_bytes
+        slot.elapsed_sec = 0.0
+        slot.duration_sec = duration_sec
+        VoiceHandle { slot: idx, generation }
+    }
+}
+
+/// Localized voice-over cue paired with subtitle text and timing.
+struct DialogueCue : Clone, Debug {
+    cue_id: String,
+    locale: String,
+    text: String,
+    duration_sec: f32,
+    priority: VoicePriority,
+}
+
+DialogueCue {
+    fn new(
+        cue_id: str,
+        locale: str,
+        text: str,
+        duration_sec: f32,
+        priority: VoicePriority = VoicePriority.Dialogue,
+    ): Result<DialogueCue, AcousticError> {
+        if cue_id.is_empty() || locale.is_empty() || text.is_empty() {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        if !duration_sec.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if duration_sec <= 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        Result.Ok(DialogueCue {
+            cue_id: String.from(cue_id),
+            locale: String.from(locale),
+            text: String.from(text),
+            duration_sec,
+            priority,
+        })
+    }
+}
+
+/// Cue resolution result indicating whether the default locale fallback was used.
+struct ResolvedDialogueCue : Clone, Debug {
+    cue: DialogueCue,
+    used_fallback: bool,
+}
+
+/// Frame-synchronized active subtitle state emitted by `DialogueDirector`.
+struct ActiveSubtitle : Clone, Debug {
+    cue_id: String,
+    resolved_locale: String,
+    used_fallback: bool,
+    active_text: String,
+    progress: f32,
+    elapsed_sec: f32,
+    remaining_sec: f32,
+    duration_sec: f32,
+    voice: VoiceHandle,
+}
+
+priv struct ActiveDialogue {
+    cue_id: String,
+    resolved_locale: String,
+    used_fallback: bool,
+    text: String,
+    elapsed_sec: f32,
+    duration_sec: f32,
+    voice: VoiceHandle,
+}
+
+/// Manages localized dialogue banks, fallback resolution, voice-pool playback,
+/// and frame-synchronized subtitle timing.
+struct DialogueDirector {
+    priv default_locale: String,
+    priv preferred_locale: String,
+    priv cues: List<DialogueCue>,
+    priv active: List<ActiveDialogue>,
+}
+
+DialogueDirector {
+    fn new(default_locale: str): Result<DialogueDirector, AcousticError> {
+        if default_locale.is_empty() {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        Result.Ok(DialogueDirector {
+            default_locale: String.from(default_locale),
+            preferred_locale: String.from(default_locale),
+            cues: .new(),
+            active: .new(),
+        })
+    }
+
+    fn set_locale(&mut self, locale: str): Result<(), AcousticError> {
+        if locale.is_empty() {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        self.preferred_locale = String.from(locale)
+        Result.Ok(())
+    }
+
+    fn default_locale(&self): str {
+        self.default_locale.as_str()
+    }
+
+    fn locale(&self): str {
+        self.preferred_locale.as_str()
+    }
+
+    fn cue_count(&self): usize {
+        self.cues.len()
+    }
+
+    fn register_cue(&mut self, cue: DialogueCue): Result<(), AcousticError> {
+        for existing in self.cues.iter() {
+            if existing.cue_id == cue.cue_id && existing.locale == cue.locale {
+                return Result.Err(AcousticError.DuplicateEntry)
+            }
+        }
+        self.cues.push(cue)
+        Result.Ok(())
+    }
+
+    /// Resolve `cue_id` for `locale`, falling back deterministically to `default_locale`.
+    fn resolve_cue(&self, cue_id: str, locale: str): Option<ResolvedDialogueCue> {
+        for c in self.cues.iter() {
+            if c.cue_id == cue_id && c.locale == locale {
+                return Option.Some(ResolvedDialogueCue {
+                    cue: c.clone(),
+                    used_fallback: false,
+                })
+            }
+        }
+        if locale != self.default_locale {
+            for c in self.cues.iter() {
+                if c.cue_id == cue_id && c.locale == self.default_locale {
+                    return Option.Some(ResolvedDialogueCue {
+                        cue: c.clone(),
+                        used_fallback: true,
+                    })
+                }
+            }
+        }
+        Option.None
+    }
+
+    /// Play `cue_id` in the preferred locale (with default fallback) through `pool`.
+    fn play_cue(
+        &mut self,
+        cue_id: str,
+        pool: &mut VoicePriorityPool,
+        stream_bytes: usize = 0,
+        gain: f32 = 1.0,
+    ): Result<VoiceHandle, AcousticError> {
+        let resolved =
+            self.resolve_cue(cue_id, self.preferred_locale)
+            orelse return Result.Err(
+                AcousticError.CueNotFound,
+            )
+        let cue = resolved.cue
+        let handle = pool.acquire(cue.cue_id, cue.priority, gain, stream_bytes, cue.duration_sec)?
+        if !self.active.is_empty() {
+            let prev_voice = self.active[0].voice
+            let _ = pool.release(prev_voice)
+            self.active.clear()
+        }
+        self.active.push(ActiveDialogue {
+            cue_id: cue.cue_id,
+            resolved_locale: cue.locale,
+            used_fallback: resolved.used_fallback,
+            text: cue.text,
+            elapsed_sec: 0.0,
+            duration_sec: cue.duration_sec,
+            voice: handle,
+        })
+        Result.Ok(handle)
+    }
+
+    /// Advance active dialogue playback and subtitle timing in lockstep with `pool`.
+    fn update(&mut self, dt_sec: f32, pool: &mut VoicePriorityPool): Result<(), AcousticError> {
+        if !dt_sec.is_finite() {
+            return Result.Err(AcousticError.NonFinite)
+        }
+        if dt_sec < 0.0 {
+            return Result.Err(AcousticError.InvalidParameter)
+        }
+        if self.active.is_empty() {
+            return Result.Ok(())
+        }
+        let voice = self.active[0].voice
+        if !pool.is_active(voice) {
+            self.active.clear()
+            return Result.Ok(())
+        }
+        let elapsed = self.active[0].elapsed_sec + dt_sec
+        self.active[0].elapsed_sec = elapsed
+        if elapsed >= self.active[0].duration_sec {
+            let _ = pool.release(voice)
+            self.active.clear()
+        }
+        Result.Ok(())
+    }
+
+    /// Immediately stop the active dialogue line and release its voice slot.
+    fn stop(&mut self, pool: &mut VoicePriorityPool) {
+        if !self.active.is_empty() {
+            let _ = pool.release(self.active[0].voice)
+            self.active.clear()
+        }
+    }
+
+    /// Query the frame-synchronized active subtitle state, if any cue is playing.
+    fn active_subtitle(&self): Option<ActiveSubtitle> {
+        if self.active.is_empty() {
+            return Option.None
+        }
+        let active = &self.active[0]
+        let progress = (active.elapsed_sec / active.duration_sec).clamp(0.0, 1.0)
+        let remaining = (active.duration_sec - active.elapsed_sec).max(0.0)
+        Option.Some(ActiveSubtitle {
+            cue_id: active.cue_id.clone(),
+            resolved_locale: active.resolved_locale.clone(),
+            used_fallback: active.used_fallback,
+            active_text: active.text.clone(),
+            progress,
+            elapsed_sec: active.elapsed_sec,
+            remaining_sec: remaining,
+            duration_sec: active.duration_sec,
+            voice: active.voice,
+        })
+    }
+}
