@@ -14,7 +14,8 @@ From the **Sprout repository root**, clone Carrot into an ignored directory:
 
 ```sh
 git clone https://github.com/RicardoMilos7/carrot.git .toolchain/carrot
-git -C .toolchain/carrot checkout --detach 831b822ad5d169dc7203901125bfe1020b076fd0
+pin=$(python3 -c 'import json; print(json.load(open("toolchain/carrot.json"))["commit"])')
+git -C .toolchain/carrot checkout --detach "$pin"
 cd .toolchain/carrot
 cargo build --locked -p carrot_driver
 cd ../..
@@ -22,7 +23,7 @@ cd ../..
 
 The build requires the Rust version in the compiler's `rust-toolchain.toml`, an
 LLVM 23.1 development installation and a native linker. Use the
-[upstream build instructions at the pin](https://github.com/RicardoMilos7/carrot/tree/831b822ad5d169dc7203901125bfe1020b076fd0#build-from-source).
+[upstream build instructions at the pin](https://github.com/RicardoMilos7/carrot#build-from-source).
 If necessary set `LLVM_SYS_231_PREFIX` to the LLVM installation before running
 Cargo. On Windows, run from a Visual Studio x64 developer prompt and put
 LLVM's `bin` on PATH so `LLVM-C.dll` can be loaded.
@@ -43,7 +44,9 @@ $env:CARROT_PACKAGES = "$PWD/.toolchain/carrot/packages"
 carrot --version
 ```
 
-The compiler output must include `carrot 0.12.1` and `commit: 831b822ad5d1`.
+The compiler output must match the version, commit prefix and LLVM series in
+`toolchain/carrot.json`. Run `python3 scripts/check.py --profile debug` to validate
+the actual receipt before any workspace checks.
 The compiler embeds its matching standard library; the official packages
 come from the same checkout.
 
@@ -58,7 +61,8 @@ carrot test . --workspace --release
 carrot run packages/core --example fixed_clock
 ```
 
-Workspace members are discovered under `packages/*` and `games/*`. Standalone capability
+Workspace members are declared in the root `carrot.toml`, including engine
+packages, game examples, the CLI and editor. Standalone capability
 spikes live under `spikes/` and have their own acceptance criteria; a green core
 test is not a GPU, device, scripting or physics verification. Keep real
 device and native execution evidence separate from cross-compilation.
