@@ -1,0 +1,267 @@
+//! The images of a material: base color, metallic-roughness, normal, occlusion
+//! and emissive. The shader decodes sRGB texels before it filters them; alpha
+//! and data maps stay linear. Sampling needs no CPU readback or per-frame upload.
+priv use gpu.{
+    BindGroup,
+    BindGroupLayout,
+    Binding,
+    BindingType,
+    Buffer,
+    BufferUsage,
+    Device,
+    GpuError,
+    Queue,
+    SamplerAddress,
+    SamplerFilter,
+    Texture,
+    TextureAlpha,
+    TextureFormat,
+    TextureUsage,
+    TextureView,
+}
+
+const MAP_COUNT: usize = 5
+// Group 2: slot 0 is the base color, 1 the settings, then the other maps.
+priv const SLOTS: [u32; 5] = [0, 2, 3, 4, 5]
+// One vec4 per map and one for the two strengths.
+priv const WORDS: usize = 24
+
+/// Which image of a material. Each multiplies or replaces what its factor says.
+enum MaterialMap : Copy, Clone, Eq, Debug {
+    /// sRGB color with linear alpha.
+    BaseColor,
+    /// Linear: roughness in green, metallic in blue.
+    MetallicRoughness,
+    /// Linear tangent-space normals, +Y toward the top of the image. Strength scales X and Y.
+    Normal,
+    /// Linear: ambient visibility in red. Strength 0 ignores it. Direct light is unaffected.
+    Occlusion,
+    /// sRGB color.
+    Emissive,
+}
+MaterialMap {
+    priv fn index(self): usize {
+        match self {
+            MaterialMap.BaseColor => 0,
+            MaterialMap.MetallicRoughness => 1,
+            MaterialMap.Normal => 2,
+            MaterialMap.Occlusion => 3,
+            MaterialMap.Emissive => 4,
+        }
+    }
+    /// Whether RGB holds sRGB color. The other maps hold linear data.
+    fn is_color(self): bool {
+        self == MaterialMap.BaseColor || self == MaterialMap.Emissive
+    }
+}
+
+struct MapOptions : Copy, Clone, Debug {
+    u: SamplerAddress,
+    v: SamplerAddress,
+    filter: SamplerFilter,
+}
+MapOptions {
+    fn nearest(): MapOptions {
+        MapOptions { u: .ClampToEdge, v: .ClampToEdge, filter: .Nearest }
+    }
+    fn linear(): MapOptions {
+        MapOptions { u: .Repeat, v: .Repeat, filter: .Linear }
+    }
+}
+priv fn address(a: SamplerAddress): f32 {
+    match a {
+        .ClampToEdge => 0.0,
+        .Repeat => 1.0,
+        .MirrorRepeat => 2.0,
+    }
+}
+priv fn reject(m: str): GpuError {
+    GpuError { operation: "MaterialMap".to_string(), message: m.to_string() }
+}
+fn map_layout(device: &Device): Result<BindGroupLayout, GpuError> {
+    let s = [
+        Binding.new(0, BindingType.Texture, .Fragment),
+        Binding.new(1, .Uniform, .Fragment),
+        Binding.new(2, .Texture, .Fragment),
+        Binding.new(3, .Texture, .Fragment),
+        Binding.new(4, .Texture, .Fragment),
+        Binding.new(5, .Texture, .Fragment),
+    ]
+    device.bind_group_layout(s[0..6])
+}
+
+priv struct MapSet {
+    views: List<Option<TextureView>>,
+    settings: [f32; 24],
+    uniform: Buffer,
+    group: BindGroup,
+}
+priv fn blank_settings(): [f32; 24] {
+    let mut s: [f32; 24] = [0.0; 24]
+    s[20] = 1.0
+    s[21] = 1.0
+    s
+}
+priv fn write_map(settings: &mut [f32; 24], at: usize, opts: MapOptions, strength: f32) {
+    settings[at * 4] = address(opts.u)
+    settings[at * 4 + 1] = address(opts.v)
+    settings[at * 4 + 2] = if opts.filter == SamplerFilter.Linear { 1.0 } else { 0.0 }
+    settings[at * 4 + 3] = 1.0
+    if at == 2 {
+        settings[20] = strength
+    }
+    if at == 3 {
+        settings[21] = strength
+    }
+}
+priv fn check_image(tex: &Texture): Result<(), GpuError> {
+    if tex.format() != TextureFormat.Rgba8Unorm
+        || tex.alpha() != TextureAlpha.Straight
+        || !tex.usage().contains(TextureUsage.texture_binding()) {
+        return Result.Err(reject("requires a sampleable straight RGBA8 image"))
+    }
+    Result.Ok(())
+}
+priv fn bind(
+    l: &BindGroupLayout,
+    white: &TextureView,
+    views: &List<Option<TextureView>>,
+    uniform: &Buffer,
+): Result<BindGroup, GpuError> {
+    let mut group = l.bindings()?
+    for i in 0..MAP_COUNT {
+        match views[i] {
+            Option.Some(view) => group.texture(SLOTS[i], &view)?,
+            Option.None => group.texture(SLOTS[i], white)?,
+        }
+    }
+    group.buffer(1, uniform)?
+    group.finish()
+}
+priv fn no_views(): List<Option<TextureView>> {
+    let mut views: List<Option<TextureView>> = .with_capacity(MAP_COUNT)
+    for _ in 0..MAP_COUNT {
+        views.push(Option.None)
+    }
+    views
+}
+priv fn white_view(device: &Device): Result<TextureView, GpuError> {
+    let white: [u8; 4] = [255; 4]
+    device.rgba_texture(1, 1, white[0..4])?.view()
+}
+
+/// A stand-alone group whose base color is `tex`: the sky panorama.
+fn bind_panorama(device: &Device, l: &BindGroupLayout, tex: &Texture, opts: MapOptions): Result<BindGroup, GpuError> {
+    check_image(tex)?
+    let mut settings = blank_settings()
+    write_map(&mut settings, 0, opts, 1.0)
+    let uniform = device.buffer(WORDS as u64 * 4, BufferUsage.uniform())?
+    device.queue()?.write_f32(&uniform, 0, settings[0..WORDS])?
+    let mut views = no_views()
+    views[0] = Option.Some(tex.view()?)
+    bind(l, &white_view(device)?, &views, &uniform)
+}
+
+struct MaterialMaps {
+    priv white: TextureView,
+    priv absent: BindGroup,
+    priv slots: List<Option<MapSet>>,
+}
+MaterialMaps {
+    fn new(device: &Device, l: &BindGroupLayout, max: usize): Result<MaterialMaps, GpuError> {
+        let white = white_view(device)?
+        let uniform = device.buffer(WORDS as u64 * 4, BufferUsage.uniform())?
+        let settings = blank_settings()
+        device.queue()?.write_f32(&uniform, 0, settings[0..WORDS])?
+        let absent = bind(l, &white, &no_views(), &uniform)?
+        Result.Ok(MaterialMaps { white, absent, slots: List<Option<MapSet>>.with_capacity(max) })
+    }
+    fn add(&mut self) {
+        self.slots.push(Option.None)
+    }
+    /// A failed call leaves the material's maps as they were.
+    fn set(
+        &mut self,
+        device: &Device,
+        l: &BindGroupLayout,
+        id: u32,
+        kind: MaterialMap,
+        tex: &Texture,
+        opts: MapOptions,
+        strength: f32,
+    ): Result<
+        (),
+        GpuError,
+    > {
+        if id as usize >= self.slots.len() {
+            return Result.Err(reject("unknown material"))
+        }
+        let fits = match kind {
+            MaterialMap.Normal => strength.is_finite(),
+            MaterialMap.Occlusion => strength >= 0.0 && strength <= 1.0,
+            _ => strength == 1.0,
+        }
+        if !fits {
+            return Result.Err(reject("strength is finite for normals, 0..=1 for occlusion and 1 for other maps"))
+        }
+        check_image(tex)?
+        let at = kind.index()
+        let view = tex.view()?
+        match self.slots[id as usize] {
+            Option.Some(mut set) => {
+                let before = set.views[at].replace(view)
+                match bind(l, &self.white, &set.views, &set.uniform) {
+                    Result.Ok(group) => { set.group = group }
+                    Result.Err(e) => {
+                        set.views[at] = before
+                        return Result.Err(e)
+                    }
+                }
+                write_map(&mut set.settings, at, opts, strength)
+                device.queue()?.write_f32(&set.uniform, 0, set.settings[0..WORDS])
+            }
+            Option.None => {
+                let mut settings = blank_settings()
+                write_map(&mut settings, at, opts, strength)
+                let uniform = device.buffer(WORDS as u64 * 4, BufferUsage.uniform())?
+                device.queue()?.write_f32(&uniform, 0, settings[0..WORDS])?
+                let mut views = no_views()
+                views[at] = Option.Some(view)
+                let group = bind(l, &self.white, &views, &uniform)?
+                self.slots[id as usize] = Option.Some(MapSet { views, settings, uniform, group })
+                Result.Ok(())
+            }
+        }
+    }
+    fn clear(&mut self, queue: &Queue, id: u32, kind: MaterialMap): Result<(), GpuError> {
+        if id as usize >= self.slots.len() {
+            return Result.Err(reject("unknown material"))
+        }
+        let mut empty = false
+        if let Option.Some(mut set) = self.slots[id as usize] {
+            let at = kind.index()
+            set.views[at] = Option.None
+            set.settings[at * 4 + 3] = 0.0
+            queue.write_f32(&set.uniform, 0, set.settings[0..WORDS])?
+            empty = true
+            for i in 0..MAP_COUNT {
+                if set.views[i].is_some() {
+                    empty = false
+                }
+            }
+        }
+        if empty {
+            self.slots[id as usize] = Option.None
+        }
+        Result.Ok(())
+    }
+    fn fallback(&self): &BindGroup {
+        &self.absent
+    }
+    fn get(&self, id: u32): &BindGroup {
+        match self.slots[id as usize] {
+            Option.Some(set) => &set.group,
+            Option.None => &self.absent,
+        }
+    }
+}

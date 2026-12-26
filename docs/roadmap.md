@@ -12,8 +12,7 @@ M0 → M1 → M2 → M3 → M4 → M5 → M6 → M7 → M8 → M14
 M14 deliberately follows M8: verify world/asset streaming and eviction on a real traversal **before** building content-heavy features. Within a milestone, each issue has prerequisites and acceptance criteria. Leave an unpassed gate open; when an upstream limitation blocks work, link its reproduction and exit plan rather than marking it done.
 
 Stage A now imports authored glTF vertices and materials (#96) and renders through
-a float HDR target (#97). Sampling the metallic-roughness, normal, occlusion and
-emissive maps is the next material step.
+a float HDR target (#97), with all five glTF material maps.
 
 
 ## M0: start here

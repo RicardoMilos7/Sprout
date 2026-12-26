@@ -27,7 +27,7 @@ Stage-A forward 3D rendering building blocks for Sprout. Uses right-handed world
 | `5` | `storage, read` | `array<PointLight>` (48 bytes/light) |
 | `6` | `storage, read` | `array<SpotLight>` (64 bytes/light) |
 
-The portable pipeline uses one RGBA8 color pass and, when requested, a separate velocity pass with its own depth. Group 1 supplies sun-shadow state, group 2 the material texture state; group 3 only supplies the current shadow-cascade matrix in the caster pass.
+The portable pipeline uses one RGBA8 color pass and, when requested, a separate velocity pass with its own depth. Group 1 supplies sun-shadow state, group 2 the five material maps and their settings; group 3 only supplies the current shadow-cascade matrix in the caster pass.
 
 ## Verification
 
@@ -117,6 +117,24 @@ renderer.set_base_color_map(&device, material, &tex, MapOptions.linear())?
 
 The optional map uses straight RGBA8; RGB is decoded from sRGB before filtering and lighting, while alpha remains linear. `MapOptions.nearest()` clamps both axes; `linear()` repeats and bilinearly filters. Set `u` and `v` independently to `.ClampToEdge`, `.Repeat`, or `.MirrorRepeat`. Single-level textures sample LOD 0; a populated `device.rgba_mip_chain` uses screen-space UV gradients for nearest-level nearest filtering or trilinear filtering in **linear light**. Upload every intended level with `device.update_rgba_mip`; the renderer does not invent missing mips or claim anisotropic filtering. Panorama longitude derivatives follow the short arc across the wrap seam. A map is uploaded upon creation, not per draw. `clear_base_color_map(material)?` restores the material factor alone. Color, motion, and masked sun-shadow passes share the same UV/alpha semantics.
 
+**Other material maps:** `set_material_map` binds the remaining glTF images, each with its own wrap and filter:
+
+```carrot
+renderer.set_material_map(&device, material, MaterialMap.Normal, &bumps, MapOptions.linear(), 0.8)?
+renderer.clear_material_map(material, MaterialMap.Normal)?
+```
+
+| Map | Channels | `strength` |
+| --- | --- | --- |
+| `MetallicRoughness` | linear; roughness in green, metallic in blue, times the factors | 1 |
+| `Normal` | linear tangent space, +Y toward the top of the image | scales the tilt |
+| `Occlusion` | linear red; dims ambient light only | 0 ignores it, 1 is full |
+| `Emissive` | sRGB, times the emissive factor | 1 |
+
+The normal map's tangent frame comes from screen-space derivatives of position and UV, so mirrored and rotated UVs work
+without vertex tangents. Tangents stored in a model are kept in the artifact but not used; a map baked against
+interpolated tangents can differ slightly on curved, low-polygon surfaces. Shadow bias and SSAO use the unmapped normal.
+
 **Imported models:** a GLB with normals, UVs or textures cooks to one SMH2 artifact, which `add_model` uploads whole:
 
 ```carrot
@@ -124,8 +142,8 @@ let loaded = renderer.add_model(&device, &artifact.model()?)?
 let queue = RenderQueue.build(&camera, loaded.instances(world).as_slice())
 ```
 
-Material factors, alpha modes and base-color maps are rendered. Metallic-roughness, normal, occlusion and emissive maps
-are kept in the artifact but **not sampled yet**; `loaded.unused_maps` counts them so that a tool can say so.
+All factors, alpha modes and maps of the source material are used. Maps with a linear filter get mip levels at upload:
+colors average in linear light weighted by alpha, other maps as plain data.
 
 ### Retaining a static scene
 

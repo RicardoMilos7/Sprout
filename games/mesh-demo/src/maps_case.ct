@@ -1,0 +1,281 @@
+//! Every material map against an equivalent scene without that map: constant
+//! factors for metallic-roughness, occlusion and emissive, and hand-computed
+//! vertex normals for the normal map.
+priv use gpu.{Device, Texture}
+priv use sprout_asset_import.cook_source
+priv use sprout_assets.{
+    AssetId,
+    AssetKind,
+    AssetStore,
+    ModelData,
+    ModelImage,
+    ModelMap,
+    ModelMaterial,
+    ModelPart,
+    ModelVertex,
+    Sidecar,
+    Source,
+}
+priv use sprout_math.{Mat4f, Transform3, Vec3f}
+priv use sprout_render3d.{
+    Camera3d,
+    DirectionalLight,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    MapOptions,
+    MaterialMap,
+    MeshData,
+    MeshVertex,
+    PbrMaterial,
+    PointLight,
+    Render3dConfig,
+    RenderQueue,
+}
+
+priv const N: usize = 64
+priv const BACK: u32 = 0x030507ff
+
+priv struct Stage {
+    camera: Camera3d,
+    lights: LightRig,
+}
+Stage {
+    fn new(lit: bool): Result<Stage> {
+        let mut lights = LightRig.new()
+        if lit {
+            let _ = lights.add_directional(DirectionalLight.new(Vec3f.new(-0.5, -0.3, -0.7), [1.0, 0.9, 0.8], 5.0)?)?
+            let _ = lights.add_point(PointLight.new(Vec3f.new(0.6, 0.5, 1.0), [0.4, 0.7, 1.0], 20.0, 8.0)?)?
+        }
+        let camera = Camera3d.look_at(
+            Vec3f.new(0.0, 0.0, 3.0),
+            Vec3f.new(0.0, 0.0, 0.0),
+            Vec3f.new(0.0, 1.0, 0.0),
+            Mat4f.perspective_rh(0.9, 1.0, 0.1, 10.0)?,
+        )?
+        Result.Ok(Stage { camera, lights })
+    }
+    fn renderer(&self, d: &Device): Result<ForwardRenderer> {
+        let mut r = ForwardRenderer.new(d, Render3dConfig.portable(N as u32, N as u32), 4, 4)?
+        r.set_lights(&self.lights)?
+        Result.Ok(r)
+    }
+    fn picture(&self, d: &Device, r: &mut ForwardRenderer, items: [DrawInstance]): Result<List<u8>> {
+        let _ = r.draw(d, &self.camera, &RenderQueue.build(&self.camera, items), BACK)?
+        Result.Ok(d.read_rgba(r.output())?)
+    }
+    fn quad(&self, d: &Device, r: &mut ForwardRenderer, data: MeshData, mat: u32): Result<List<u8>> {
+        let mesh = r.add_mesh(data.upload(d)?)?
+        let one = [DrawInstance.new(mesh, mat, Transform3.identity(), data.bounds())]
+        self.picture(d, r, one[0..1])
+    }
+}
+/// How UVs lie on the quad: the scene direction of +U and of +V (down the image).
+priv struct Layout : Copy {
+    name: str,
+    u: [f32; 3],
+    v: [f32; 3],
+    away: bool,
+}
+priv const RIGHT: [f32; 3] = [1.0, 0.0, 0.0]
+priv const LEFT: [f32; 3] = [-1.0, 0.0, 0.0]
+priv const UP: [f32; 3] = [0.0, 1.0, 0.0]
+priv const DOWN: [f32; 3] = [0.0, -1.0, 0.0]
+
+priv fn plate(l: Layout, normal: [f32; 3]): Result<MeshData> {
+    let mut corners: List<MeshVertex> = .new()
+    for (x, y) in [(-1.0 as f32, -1.0 as f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        // Three repeats, so the texture gradient is not the unit one.
+        let uv = [(l.u[0] * x + l.u[1] * y) * 1.5, (l.v[0] * x + l.v[1] * y) * 1.5]
+        corners.push(MeshVertex { position: [x, y, 0.0], normal, color: [1.0; 4], uv })
+    }
+    let front: [u32; 6] = [0, 1, 2, 0, 2, 3]
+    let back: [u32; 6] = [2, 1, 0, 3, 2, 0]
+    Result.Ok(MeshData.from_indexed(corners.as_slice(), if l.away { back[0..6] } else { front[0..6] })?)
+}
+priv fn same(got: &List<u8>, want: &List<u8>, what: str): usize {
+    let mut drawn: usize = 0
+    for i in 0..got.len() {
+        if (got[i] as i32 - want[i] as i32).abs() > 1 {
+            panic(
+                "{what}: pixel ({i / 4 % N},{i / 4 / N}) channel {i % 4} is {got[i]}, the reference has {want[i]}",
+            )
+        }
+        if i % 4 == 0 && (got[i] != 3 || got[i + 1] != 5) {
+            drawn += 1
+        }
+    }
+    // A two-metre quad three metres away projects to 44 x 44 pixel centers.
+    if drawn != 44 * 44 {
+        panic("{what}: {drawn} covered pixels")
+    }
+    drawn
+}
+priv fn distinct(a: &List<u8>, b: &List<u8>, what: str) {
+    let mut n: usize = 0
+    for i in 0..a.len() {
+        if (a[i] as i32 - b[i] as i32).abs() > 4 {
+            n += 1
+        }
+    }
+    if n < 1000 {
+        panic("{what} had no visible effect")
+    }
+}
+priv fn pixel(d: &Device, c: [u8; 4]): Result<Texture> {
+    Result.Ok(d.rgba_texture(1, 1, c[0..4])?)
+}
+priv fn light_of(code: u8): f32 {
+    ((code as f32 / 255.0 + 0.055) / 1.055).powf(2.4)
+}
+fn verify(d: &Device): Result<()> {
+    let day = Stage.new(true)?
+    let night = Stage.new(false)?
+    let facing = Layout { name: "upright", u: RIGHT, v: DOWN, away: false }
+    let ahead: [f32; 3] = [0.0, 0.0, 1.0]
+    let base: [f32; 4] = [0.8, 0.5, 0.2, 1.0]
+    let look = |metal: f32, rough: f32, glow: [f32; 3], color: [f32; 4]| PbrMaterial
+        .new(color, metal, rough, glow, 0.5, .Opaque, true)
+        .unwrap()
+    let mut checked: usize = 0
+
+    // Metallic-roughness and emissive under direct light.
+    let mut r = day.renderer(d)?
+    let mapped = r.add_material(look(0.9, 0.8, [0.5, 0.25, 1.5], base))?
+    let bare = day.quad(d, &mut r, plate(facing, ahead)?, mapped)?
+    r.set_material_map(d, mapped, MaterialMap.MetallicRoughness, &pixel(d, [9, 100, 60, 0])?, MapOptions.linear())?
+    let metal_only = day.quad(d, &mut r, plate(facing, ahead)?, mapped)?
+    distinct(&bare, &metal_only, "metallic-roughness map")
+    r.set_material_map(d, mapped, MaterialMap.Emissive, &pixel(d, [188, 100, 60, 0])?, MapOptions.nearest())?
+    let glow = [0.5 * light_of(188), 0.25 * light_of(100), 1.5 * light_of(60)]
+    let plain = r.add_material(look(0.9 * 60.0 / 255.0, 0.8 * 100.0 / 255.0, glow, base))?
+    checked += same(
+        &day.quad(d, &mut r, plate(facing, ahead)?, mapped)?,
+        &day.quad(d, &mut r, plate(facing, ahead)?, plain)?,
+        "metallic-roughness and emissive",
+    )
+    // Clearing one map must leave the other working.
+    r.clear_material_map(mapped, MaterialMap.Emissive)?
+    r.set_material(mapped, look(0.9, 0.8, glow, base))?
+    checked += same(
+        &day.quad(d, &mut r, plate(facing, ahead)?, mapped)?,
+        &day.quad(d, &mut r, plate(facing, ahead)?, plain)?,
+        "clearing one map",
+    )
+
+    // Occlusion dims ambient light only, so the reference scales the albedo.
+    let mut dim = night.renderer(d)?
+    let shaded = dim.add_material(look(0.0, 0.7, [0.0; 3], base))?
+    dim.set_material_map(d, shaded, MaterialMap.Occlusion, &pixel(d, [51, 255, 255, 255])?, MapOptions.linear(), 0.5)?
+    let left: f32 = 1.0 + 0.5 * (0.2 - 1.0)
+    let darker = dim.add_material(look(0.0, 0.7, [0.0; 3], [base[0] * left, base[1] * left, base[2] * left, 1.0]))?
+    checked += same(
+        &night.quad(d, &mut dim, plate(facing, ahead)?, shaded)?,
+        &night.quad(d, &mut dim, plate(facing, ahead)?, darker)?,
+        "occlusion",
+    )
+
+    // One tilted texel. Its X follows +U and its Y points up the image, so the
+    // direction in the scene depends on how the UVs lie on the surface.
+    let code: [u8; 4] = [190, 80, 210, 255]
+    let scale: f32 = 1.4
+    let tilt = [
+        (code[0] as f32 / 127.5 - 1.0) * scale,
+        (code[1] as f32 / 127.5 - 1.0) * scale,
+        code[2] as f32 / 127.5 - 1.0,
+    ]
+    let bumps = pixel(d, code)?
+    for l in [
+        facing,
+        Layout { name: "mirrored", u: LEFT, v: DOWN, away: false },
+        Layout { name: "flipped", u: RIGHT, v: UP, away: false },
+        Layout { name: "quarter turn", u: UP, v: RIGHT, away: false },
+        Layout { name: "back face", u: RIGHT, v: DOWN, away: true },
+    ] {
+        let n: [f32; 3] = [0.0, 0.0, if l.away { -1.0 } else { 1.0 }]
+        let mut bent: [f32; 3] = [0.0; 3]
+        for k in 0..3 as usize {
+            bent[k] = l.u[k] * tilt[0] - l.v[k] * tilt[1] + n[k] * tilt[2]
+        }
+        let mut s = day.renderer(d)?
+        let rough = s.add_material(look(0.2, 0.4, [0.0; 3], base))?
+        let flat = day.quad(d, &mut s, plate(l, n)?, rough)?
+        let want = day.quad(d, &mut s, plate(l, bent)?, rough)?
+        s.set_material_map(d, rough, MaterialMap.Normal, &bumps, MapOptions.linear(), scale)?
+        let got = day.quad(d, &mut s, plate(l, n)?, rough)?
+        distinct(&flat, &got, "normal map")
+        checked += same(&got, &want, "normal map, {l.name}")
+    }
+    imported(d, &day)?
+
+    // Refused settings leave the material alone.
+    if r.set_material_map(d, mapped, MaterialMap.Occlusion, &bumps, MapOptions.linear(), 1.5).is_ok()
+        || r.set_material_map(d, mapped, MaterialMap.Emissive, &bumps, MapOptions.linear(), 0.5).is_ok()
+        || r.set_material_map(d, mapped, MaterialMap.Normal, &bumps, MapOptions.linear(), f32.NAN).is_ok()
+        || r.set_material_map(d, 99, MaterialMap.Normal, &bumps, MapOptions.linear()).is_ok() {
+        panic("invalid map setting accepted")
+    }
+    println("PASS material maps: {checked} pixels match map-free references; 5 UV layouts, imported model, refusals")
+    Result.Ok(())
+}
+priv fn slot(image: u32, linear: bool): Option<ModelMap> {
+    Option.Some(ModelMap { image, wrap_u: .Repeat, wrap_v: .Repeat, linear })
+}
+/// A cooked model with all five maps must draw like the same maps set by hand.
+priv fn imported(d: &Device, stage: &Stage): Result<()> {
+    // One 2x2 image serves two maps, so sharing and per-use mip levels matter.
+    let shared: [u8; 16] = [250, 40, 90, 255, 60, 200, 120, 255, 110, 90, 240, 255, 180, 220, 30, 255]
+    let bump: [u8; 4] = [190, 80, 210, 255]
+    let mut m = ModelData.new()
+    for (x, y) in [(-1.0 as f32, -1.0 as f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        m.vertices.push(
+            ModelVertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], tangent: [0.0; 4], uv: [x * 1.5, y * -1.5] },
+        )
+    }
+    for i in [0 as u32, 1, 2, 0, 2, 3] {
+        m.indices.push(i)
+    }
+    m.parts.push(ModelPart { first_index: 0, index_count: 6, material: 0 })
+    m.images.push(ModelImage { width: 2, height: 2, pixels: List<u8>.from(shared) })
+    m.images.push(ModelImage { width: 1, height: 1, pixels: List<u8>.from(bump) })
+    m.materials.push(
+        ModelMaterial {
+            base_color: [0.9, 0.8, 0.7, 1.0],
+            metallic: 0.6,
+            roughness: 0.9,
+            emissive: [0.2, 0.3, 0.1],
+            alpha: .Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            normal_scale: 0.7,
+            occlusion_strength: 0.6,
+            base_color_map: slot(0, false),
+            metallic_roughness_map: slot(0, false),
+            normal_map: slot(1, true),
+            occlusion_map: slot(0, false),
+            emissive_map: slot(0, false),
+        },
+    )
+    let id = AssetId.parse("9f0a7f1e-7a55-4a0c-9d6e-3f6b1f3f1a52")?
+    let meta = Sidecar.new(id, AssetKind.Mesh, "Sprout maps_case.ct", "CC0-1.0")?
+    let mut store = AssetStore.new(10000)?
+    let _ = store.import(cook_source(Source.new("maps.smh2", meta, m.encode()?)?)?)?
+    let held = store.acquire(id)?
+    let mut a = stage.renderer(d)?
+    let parts = a.add_model(d, &store.get(&held).unwrap().model()?)?.instances(Transform3.identity())
+    let got = stage.picture(d, &mut a, parts.as_slice())?
+
+    let mut b = stage.renderer(d)?
+    let mat = b.add_material(PbrMaterial.new([0.9, 0.8, 0.7, 1.0], 0.6, 0.9, [0.2, 0.3, 0.1], 0.5, .Opaque, false)?)?
+    let near = MapOptions { u: .Repeat, v: .Repeat, filter: .Nearest }
+    let sheet = d.rgba_texture(2, 2, shared[0..16])?
+    b.set_base_color_map(d, mat, &sheet, near)?
+    b.set_material_map(d, mat, MaterialMap.MetallicRoughness, &sheet, near)?
+    b.set_material_map(d, mat, MaterialMap.Occlusion, &sheet, near, 0.6)?
+    b.set_material_map(d, mat, MaterialMap.Emissive, &sheet, near)?
+    b.set_material_map(d, mat, MaterialMap.Normal, &pixel(d, bump)?, near, 0.7)?
+    let facing = Layout { name: "upright", u: RIGHT, v: DOWN, away: false }
+    let want = stage.quad(d, &mut b, plate(facing, [0.0, 0.0, 1.0])?, mat)?
+    let _ = same(&got, &want, "imported maps")
+    Result.Ok(())
+}
