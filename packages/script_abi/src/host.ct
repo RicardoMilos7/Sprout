@@ -1,0 +1,800 @@
+//! Dynamic library handle and transactional frame-boundary reload coordinator.
+use std.dylib.Library
+use std.target.{Os, os}
+
+use abi.{
+    ABI_VERSION,
+    AbiError,
+    AbiFieldDesc,
+    AbiHeader,
+    AbiScalarValue,
+    AbiStatus,
+    AbiTickInput,
+    AbiTickOutput,
+    MAX_FIELD_COUNT,
+    SYM_ABI_VERSION,
+    SYM_FIELD_DESC,
+    SYM_HEADER,
+    SYM_ON_UNLOAD,
+    SYM_READ_FIELD,
+    SYM_TICK,
+    SYM_WRITE_FIELD,
+}
+use facade.{ScriptBehavior, TickContext}
+use state.{FieldDef, FieldKind, FieldValue, MigrationReport, ScriptSchema, StateSnapshot, migrate_state_with_report}
+
+/// Runtime module contract managed by `TransactionalHost`.
+/// Both `DynamicLibraryHandle` and `BehaviorModule<T>` implement this interface.
+interface ScriptModule {
+    fn abi_version(&self): u32
+    fn header(&self): AbiHeader
+    fn schema(&self): Result<ScriptSchema, AbiError>
+    fn artifact_id(&self): String
+    fn read_state(&self): Result<StateSnapshot, AbiError>
+    fn apply_state(&mut self, state: &StateSnapshot): Result<(), AbiError>
+    fn tick(&mut self, ctx: TickContext): Result<(), AbiError>
+    fn drain_pending(&mut self): Result<u32, AbiError>
+    fn teardown(&mut self): Result<(), AbiError>
+    fn is_torn_down(&self): bool
+}
+
+/// Safe in-process `ScriptModule` adapter wrapping any `ScriptBehavior`.
+/// Used for static shipping modules, embedded scripts, and deterministic reload tests.
+struct BehaviorModule<T> {
+    priv id: String,
+    priv behavior: T,
+    priv reported_abi_version: u32,
+    priv header_override: Option<AbiHeader>,
+    priv pending_work: u32,
+    priv torn_down: bool,
+    priv fail_apply_code: Option<i32>,
+}
+
+BehaviorModule<T> where T: ScriptBehavior {
+    fn new(id: str, behavior: T): BehaviorModule<T> {
+        BehaviorModule {
+            id: id.to_string(),
+            behavior,
+            reported_abi_version: ABI_VERSION,
+            header_override: Option.None,
+            pending_work: 0,
+            torn_down: false,
+            fail_apply_code: Option.None,
+        }
+    }
+
+    fn with_abi_version(self, version: u32): BehaviorModule<T> {
+        let mut out = self
+        out.reported_abi_version = version
+        out
+    }
+
+    fn with_header(self, header: AbiHeader): BehaviorModule<T> {
+        let mut out = self
+        out.header_override = Option.Some(header)
+        out
+    }
+
+    fn with_pending_work(self, count: u32): BehaviorModule<T> {
+        let mut out = self
+        out.pending_work = count
+        out
+    }
+
+    fn with_apply_failure(self, code: i32): BehaviorModule<T> {
+        let mut out = self
+        out.fail_apply_code = Option.Some(code)
+        out
+    }
+}
+
+BehaviorModule<T> : ScriptModule where T: ScriptBehavior {
+    fn abi_version(&self): u32 {
+        self.reported_abi_version
+    }
+
+    fn header(&self): AbiHeader {
+        match self.header_override {
+            Option.Some(h) => h,
+            Option.None => self.behavior.schema().to_abi_header(),
+        }
+    }
+
+    fn schema(&self): Result<ScriptSchema, AbiError> {
+        if self.torn_down {
+            return Result.Err(AbiError.TornDown(self.id.clone()))
+        }
+        Result.Ok(self.behavior.schema())
+    }
+
+    fn artifact_id(&self): String {
+        self.id.clone()
+    }
+
+    fn read_state(&self): Result<StateSnapshot, AbiError> {
+        if self.torn_down {
+            return Result.Err(AbiError.TornDown(self.id.clone()))
+        }
+        Result.Ok(self.behavior.read_state())
+    }
+
+    fn apply_state(&mut self, state: &StateSnapshot): Result<(), AbiError> {
+        if self.torn_down {
+            return Result.Err(AbiError.TornDown(self.id.clone()))
+        }
+        if let Option.Some(code) = self.fail_apply_code {
+            return Result.Err(AbiError.CallbackFailed { context: String.from("apply_state"), code })
+        }
+        let schema = self.behavior.schema()
+        state.validate_against(&schema)?
+        self.behavior.apply_state(state)
+    }
+
+    fn tick(&mut self, ctx: TickContext): Result<(), AbiError> {
+        if self.torn_down {
+            return Result.Err(AbiError.TornDown(self.id.clone()))
+        }
+        self.behavior.tick(ctx)
+    }
+
+    fn drain_pending(&mut self): Result<u32, AbiError> {
+        if self.torn_down {
+            return Result.Err(AbiError.TornDown(self.id.clone()))
+        }
+        let count = self.pending_work
+        self.pending_work = 0
+        Result.Ok(count)
+    }
+
+    fn teardown(&mut self): Result<(), AbiError> {
+        if self.torn_down {
+            return Result.Err(AbiError.TornDown(self.id.clone()))
+        }
+        self.torn_down = true
+        self.pending_work = 0
+        self.behavior.on_unload()
+        Result.Ok(())
+    }
+
+    fn is_torn_down(&self): bool {
+        self.torn_down
+    }
+}
+
+priv fn resolve_symbol(image: &Library, path: str, symbol: str): Result<CPtr<CVoid>, AbiError> {
+    // SAFETY: `image` remains owned and live for every call through the returned address.
+    unsafe {
+        let addr = image.symbol(symbol).map_err(|why| {
+                AbiError.SymbolMissing {
+                    path: path.to_string(),
+                    symbol: symbol.to_string(),
+                    message: format("{why}"),
+                }
+            })?
+        if addr.is_null() {
+            return Result.Err(
+                AbiError.SymbolMissing {
+                    path: path.to_string(),
+                    symbol: symbol.to_string(),
+                    message: String.from("null export address"),
+                },
+            )
+        }
+        Result.Ok(addr)
+    }
+}
+
+priv fn dylib_supported(): bool {
+    os == Os.Linux || os == Os.MacOs || os == Os.Windows
+}
+
+priv fn target_label(): str {
+    match os {
+        Os.Linux => "linux",
+        Os.MacOs => "macos",
+        Os.Windows => "windows",
+        Os.Wasi => "wasi",
+        Os.Browser => "browser",
+        Os.Android => "android",
+        Os.Ios => "ios",
+    }
+}
+
+/// Owned handle to a C ABI v1 dynamic script library on desktop targets.
+/// On non-dylib targets, `open` returns `AbiError.UnsupportedTarget`.
+/// Dropping or calling `teardown` invokes `sprout_on_unload` once and unmaps the image.
+struct DynamicLibraryHandle {
+    priv path: String,
+    priv image: Option<Library>,
+    priv reported_version: u32,
+    priv cached_header: AbiHeader,
+    priv cached_schema: ScriptSchema,
+    priv read_field_fn: c fn(u32, CPtr<AbiScalarValue>): AbiStatus,
+    priv write_field_fn: c fn(u32, CPtr<AbiScalarValue>): AbiStatus,
+    priv tick_fn: c fn(CPtr<AbiTickInput>, CPtr<AbiTickOutput>): AbiStatus,
+    priv on_unload_fn: c fn(): AbiStatus,
+    priv torn_down: bool,
+}
+
+DynamicLibraryHandle {
+    fn open(path: str): Result<DynamicLibraryHandle, AbiError> {
+        if !dylib_supported() {
+            return Result.Err(AbiError.UnsupportedTarget(target_label().to_string()))
+        }
+        let image = Library
+            .open(path)
+            .map_err(|why| { AbiError.LoadFailed { path: path.to_string(), message: format("{why}") } })?
+
+        // Probe ABI version strictly before touching any other export.
+        // SAFETY: `sprout_abi_version` is the sole pre-negotiation ABI v1 export and `image` is live.
+        let version = unsafe {
+            let ver_fn = resolve_symbol(&image, path, SYM_ABI_VERSION)? as c fn(): u32
+            ver_fn()
+        }
+        if version != ABI_VERSION {
+            return Result.Err(AbiError.VersionMismatch { expected: ABI_VERSION, found: version })
+        }
+
+        // Probe and validate header.
+        let mut header = AbiHeader.new(0)
+        // SAFETY: `header` is a valid caller-owned `: C` record borrowed solely for this call; `image` is live.
+        let header_status = unsafe {
+            let header_fn = resolve_symbol(&image, path, SYM_HEADER)? as c fn(CPtr<AbiHeader>): AbiStatus
+            header_fn((&mut header) as CPtr<AbiHeader>)
+        }
+        if !header_status.is_ok() {
+            return Result.Err(
+                AbiError.CallbackFailed { context: SYM_HEADER.to_string(), code: header_status.code },
+            )
+        }
+        header.validate()?
+        if header.field_count as usize > MAX_FIELD_COUNT {
+            return Result.Err(
+                AbiError.InvalidFieldCount { count: header.field_count as usize, max: MAX_FIELD_COUNT },
+            )
+        }
+
+        // Probe field descriptors and build validated schema.
+        let mut fields = List<FieldDef>.new()
+        // SAFETY: `desc_fn` matches ABI v1 signature; `image` remains live throughout the loop.
+        let desc_fn = unsafe {
+            resolve_symbol(&image, path, SYM_FIELD_DESC)? as c fn(u32, CPtr<AbiFieldDesc>): AbiStatus
+        }
+        for slot in 0..header.field_count {
+            let mut desc = AbiFieldDesc.empty()
+            // SAFETY: `desc` is caller-owned and borrowed only for the duration of this synchronous call.
+            let st = unsafe { desc_fn(slot, (&mut desc) as CPtr<AbiFieldDesc>) }
+            if !st.is_ok() {
+                return Result.Err(
+                    AbiError.CallbackFailed { context: SYM_FIELD_DESC.to_string(), code: st.code },
+                )
+            }
+            let name = desc.decode_name()?
+            let kind = FieldKind.from_abi(desc.kind)?
+            fields.push(FieldDef { name, kind, default_value: kind.default_value() })
+        }
+        let schema = ScriptSchema.new(version, fields)?
+
+        // Resolve remaining ABI v1 function pointers while `image` stays owned by this struct.
+        // SAFETY: ABI v1 fixes all four signatures; moving `image` into the returned handle prevents dangling calls.
+        unsafe {
+            let read_field_fn = resolve_symbol(&image, path, SYM_READ_FIELD)? as c fn(
+                u32,
+                CPtr<AbiScalarValue>,
+            ): AbiStatus
+            let write_field_fn = resolve_symbol(&image, path, SYM_WRITE_FIELD)? as c fn(
+                u32,
+                CPtr<AbiScalarValue>,
+            ): AbiStatus
+            let tick_fn = resolve_symbol(&image, path, SYM_TICK)? as c fn(
+                CPtr<AbiTickInput>,
+                CPtr<AbiTickOutput>,
+            ): AbiStatus
+            let on_unload_fn = resolve_symbol(&image, path, SYM_ON_UNLOAD)? as c fn(): AbiStatus
+            Result.Ok(
+                DynamicLibraryHandle {
+                    path: path.to_string(),
+                    image: Option.Some(image),
+                    reported_version: version,
+                    cached_header: header,
+                    cached_schema: schema,
+                    read_field_fn,
+                    write_field_fn,
+                    tick_fn,
+                    on_unload_fn,
+                    torn_down: false,
+                },
+            )
+        }
+    }
+}
+
+DynamicLibraryHandle : ScriptModule {
+    fn abi_version(&self): u32 {
+        self.reported_version
+    }
+
+    fn header(&self): AbiHeader {
+        self.cached_header
+    }
+
+    fn schema(&self): Result<ScriptSchema, AbiError> {
+        if self.torn_down || self.image.is_none() {
+            return Result.Err(AbiError.TornDown(self.path.clone()))
+        }
+        Result.Ok(self.cached_schema.clone())
+    }
+
+    fn artifact_id(&self): String {
+        self.path.clone()
+    }
+
+    fn read_state(&self): Result<StateSnapshot, AbiError> {
+        if self.torn_down || self.image.is_none() {
+            return Result.Err(AbiError.TornDown(self.path.clone()))
+        }
+        let mut snap = StateSnapshot.new()
+        let fields = self.cached_schema.fields()
+        for i in 0..fields.len() {
+            let mut raw = AbiScalarValue.zero()
+            // SAFETY: `self.image` is live, `i` is within the validated schema, and `raw` is caller-owned.
+            let st = unsafe { (self.read_field_fn)(i as u32, (&mut raw) as CPtr<AbiScalarValue>) }
+            if !st.is_ok() {
+                return Result.Err(
+                    AbiError.CallbackFailed { context: SYM_READ_FIELD.to_string(), code: st.code },
+                )
+            }
+            let value = FieldValue.from_abi(&raw)?
+            snap.set(fields[i].name.as_str(), value)?
+        }
+        Result.Ok(snap)
+    }
+
+    fn apply_state(&mut self, state: &StateSnapshot): Result<(), AbiError> {
+        if self.torn_down || self.image.is_none() {
+            return Result.Err(AbiError.TornDown(self.path.clone()))
+        }
+        state.validate_against(&self.cached_schema)?
+        let fields = self.cached_schema.fields()
+        for i in 0..fields.len() {
+            if let Option.Some(value) = state.get(fields[i].name.as_str()) {
+                let raw = value.to_abi()
+                // SAFETY: `self.image` is live, `i` is within the validated schema, and `raw` outlives the call.
+                let st = unsafe { (self.write_field_fn)(i as u32, (&raw) as CPtr<AbiScalarValue>) }
+                if !st.is_ok() {
+                    return Result.Err(
+                        AbiError.CallbackFailed { context: SYM_WRITE_FIELD.to_string(), code: st.code },
+                    )
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn tick(&mut self, ctx: TickContext): Result<(), AbiError> {
+        if self.torn_down || self.image.is_none() {
+            return Result.Err(AbiError.TornDown(self.path.clone()))
+        }
+        let input = ctx.to_abi()
+        let mut output = AbiTickOutput.ok()
+        // SAFETY: `self.image` is live and both `input` and `output` are stack values borrowed only for this call.
+        let st = unsafe { (self.tick_fn)((&input) as CPtr<AbiTickInput>, (&mut output) as CPtr<AbiTickOutput>) }
+        if !st.is_ok() {
+            return Result.Err(AbiError.CallbackFailed { context: SYM_TICK.to_string(), code: st.code })
+        }
+        if !output.status.is_ok() {
+            return Result.Err(
+                AbiError.CallbackFailed { context: SYM_TICK.to_string(), code: output.status.code },
+            )
+        }
+        Result.Ok(())
+    }
+
+    fn drain_pending(&mut self): Result<u32, AbiError> {
+        if self.torn_down || self.image.is_none() {
+            return Result.Err(AbiError.TornDown(self.path.clone()))
+        }
+        // ABI v1 ticks are strictly synchronous, so no asynchronous jobs escape a frame boundary.
+        Result.Ok(0)
+    }
+
+    fn teardown(&mut self): Result<(), AbiError> {
+        if self.torn_down || self.image.is_none() {
+            return Result.Err(AbiError.TornDown(self.path.clone()))
+        }
+        self.torn_down = true
+        // SAFETY: `self.image` is still live because `Option.None` is assigned only after `on_unload_fn` returns.
+        let st = unsafe { (self.on_unload_fn)() }
+        self.image = Option.None
+        if !st.is_ok() {
+            return Result.Err(
+                AbiError.CallbackFailed { context: SYM_ON_UNLOAD.to_string(), code: st.code },
+            )
+        }
+        Result.Ok(())
+    }
+
+    fn is_torn_down(&self): bool {
+        self.torn_down || self.image.is_none()
+    }
+}
+
+DynamicLibraryHandle : Drop {
+    fn drop(&mut self) {
+        if !self.torn_down && self.image.is_some() {
+            self.torn_down = true
+            // SAFETY: `self.image` is still owned and live until assigned `Option.None` right after this call.
+            unsafe {
+                let _ = (self.on_unload_fn)()
+            }
+            self.image = Option.None
+        }
+    }
+}
+
+/// Outcome of a transactional frame-boundary reload attempt.
+enum ReloadOutcome : Clone, Debug {
+    Swapped { from_id: String, to_id: String, report: MigrationReport, drained_work: u32 },
+    Kept { active_id: String, rejected_id: String, reason: AbiError },
+    Stopped { failed_id: String, reason: AbiError, rollback_reason: AbiError },
+}
+
+priv fn probe_module(candidate: &any ScriptModule): Result<ScriptSchema, AbiError> {
+    let version = candidate.abi_version()
+    if version != ABI_VERSION {
+        return Result.Err(AbiError.VersionMismatch { expected: ABI_VERSION, found: version })
+    }
+    let header = candidate.header()
+    header.validate()?
+    let schema = candidate.schema()?
+    if header.field_count as usize != schema.len() {
+        return Result.Err(
+            AbiError.InvalidHeader(
+                format("header field_count {} does not match schema length {}", header.field_count, schema.len()),
+            ),
+        )
+    }
+    Result.Ok(schema)
+}
+
+/// Frame-boundary transactional reload coordinator.
+///
+/// Reload protocol:
+/// 1. Reject reusing the active artifact id/path (must be fresh).
+/// 2. Load and probe candidate ABI version, header, and schema BEFORE touching active.
+/// 3. Pre-validate state migration against the active snapshot BEFORE tearing down active.
+/// 4. At frame boundary: drain pending work, capture final snapshot, re-validate migration.
+/// 5. Tear down old module (enforcing zero callbacks after teardown) and drop it.
+/// 6. Install candidate and apply migrated state; on failure, roll back to the previous artifact
+///    or fail closed (`is_stopped() == true`).
+struct TransactionalHost {
+    priv active: Option<any ScriptModule>,
+    priv active_id: String,
+    priv frame_count: u64,
+    priv reload_count: u64,
+    priv stopped: bool,
+}
+
+TransactionalHost {
+    fn new(initial: any ScriptModule): Result<TransactionalHost, AbiError> {
+        let _ = probe_module(&initial)?
+        let id = initial.artifact_id()
+        if id.is_empty() {
+            return Result.Err(AbiError.InvalidHeader(String.from("artifact id must be non-empty")))
+        }
+        Result.Ok(
+            TransactionalHost {
+                active: Option.Some(initial),
+                active_id: id,
+                frame_count: 0,
+                reload_count: 0,
+                stopped: false,
+            },
+        )
+    }
+
+    fn is_active(&self): bool {
+        !self.stopped && self.active.is_some()
+    }
+
+    fn is_stopped(&self): bool {
+        self.stopped
+    }
+
+    fn active_id(&self): Option<str> {
+        if self.active.is_some() {
+            Option.Some(self.active_id.as_str())
+        } else {
+            Option.None
+        }
+    }
+
+    fn frame_count(&self): u64 {
+        self.frame_count
+    }
+
+    fn reload_count(&self): u64 {
+        self.reload_count
+    }
+
+    fn schema(&self): Result<ScriptSchema, AbiError> {
+        if self.stopped {
+            return Result.Err(AbiError.TornDown(self.active_id.clone()))
+        }
+        match self.active {
+            Option.Some(module) => module.schema(),
+            Option.None => Result.Err(AbiError.NotLoaded),
+        }
+    }
+
+    fn read_state(&self): Result<StateSnapshot, AbiError> {
+        if self.stopped {
+            return Result.Err(AbiError.TornDown(self.active_id.clone()))
+        }
+        match self.active {
+            Option.Some(module) => module.read_state(),
+            Option.None => Result.Err(AbiError.NotLoaded),
+        }
+    }
+
+    fn tick(&mut self, dt_seconds: f64, flags: u32 = 0): Result<TickContext, AbiError> {
+        if self.stopped {
+            return Result.Err(AbiError.TornDown(self.active_id.clone()))
+        }
+        let ctx = TickContext { frame_index: self.frame_count, dt_seconds, flags }
+        let mut module = match self.active.take() {
+            Option.Some(m) => m,
+            Option.None => return Result.Err(AbiError.NotLoaded),
+        }
+        let res = module.tick(ctx)
+        self.active = Option.Some(module)
+        res?
+        self.frame_count += 1
+        Result.Ok(ctx)
+    }
+
+    fn teardown(&mut self): Result<StateSnapshot, AbiError> {
+        if self.stopped || self.active.is_none() {
+            return Result.Err(AbiError.TornDown(self.active_id.clone()))
+        }
+        let mut old = match self.active.take() {
+            Option.Some(m) => m,
+            Option.None => return Result.Err(AbiError.NotLoaded),
+        }
+        let final_state = old.read_state()
+        self.stopped = true
+        let _ = old.teardown()
+        final_state
+    }
+
+    fn reload(&mut self, candidate_id: str, loader: Fn(str): Result<any ScriptModule, AbiError>): ReloadOutcome {
+        if self.stopped || self.active.is_none() {
+            return ReloadOutcome.Kept {
+                active_id: self.active_id.clone(),
+                rejected_id: candidate_id.to_string(),
+                reason: AbiError.TornDown(self.active_id.clone()),
+            }
+        }
+        if candidate_id.is_empty() {
+            return ReloadOutcome.Kept {
+                active_id: self.active_id.clone(),
+                rejected_id: String.new(),
+                reason: AbiError.InvalidHeader(String.from("candidate artifact id must be non-empty")),
+            }
+        }
+        if candidate_id == self.active_id.as_str() {
+            return ReloadOutcome.Kept {
+                active_id: self.active_id.clone(),
+                rejected_id: candidate_id.to_string(),
+                reason: AbiError.DuplicateCandidate(candidate_id.to_string()),
+            }
+        }
+
+        // Step 2: Load and probe candidate BEFORE touching active module.
+        let mut candidate = match loader(candidate_id) {
+            Result.Ok(m) => m,
+            Result.Err(err) => {
+                return ReloadOutcome.Kept {
+                    active_id: self.active_id.clone(),
+                    rejected_id: candidate_id.to_string(),
+                    reason: err,
+                }
+            }
+        }
+        let candidate_schema = match probe_module(&candidate) {
+            Result.Ok(s) => s,
+            Result.Err(err) => {
+                let _ = candidate.teardown()
+                return ReloadOutcome.Kept {
+                    active_id: self.active_id.clone(),
+                    rejected_id: candidate_id.to_string(),
+                    reason: err,
+                }
+            }
+        }
+
+        // Step 3: Capture snapshot and verify migration compatibility BEFORE draining or unloading active.
+        let pre_snapshot = match self.active {
+            Option.Some(m) => match m.read_state() {
+                Result.Ok(s) => s,
+                Result.Err(err) => {
+                    let _ = candidate.teardown()
+                    return ReloadOutcome.Kept {
+                        active_id: self.active_id.clone(),
+                        rejected_id: candidate_id.to_string(),
+                        reason: err,
+                    }
+                }
+            }
+            Option.None => {
+                let _ = candidate.teardown()
+                return ReloadOutcome.Kept {
+                    active_id: self.active_id.clone(),
+                    rejected_id: candidate_id.to_string(),
+                    reason: AbiError.NotLoaded,
+                }
+            }
+        }
+        if let Result.Err(err) = migrate_state_with_report(&pre_snapshot, &candidate_schema) {
+            let _ = candidate.teardown()
+            return ReloadOutcome.Kept {
+                active_id: self.active_id.clone(),
+                rejected_id: candidate_id.to_string(),
+                reason: err,
+            }
+        }
+
+        // Step 4: Drain pending work at frame boundary, then capture final snapshot and migrate.
+        let mut active_module = match self.active.take() {
+            Option.Some(m) => m,
+            Option.None => {
+                let _ = candidate.teardown()
+                return ReloadOutcome.Kept {
+                    active_id: self.active_id.clone(),
+                    rejected_id: candidate_id.to_string(),
+                    reason: AbiError.NotLoaded,
+                }
+            }
+        }
+        let drained_work: u32 = match active_module.drain_pending() {
+            Result.Ok(n) => n,
+            Result.Err(err) => {
+                self.active = Option.Some(active_module)
+                let _ = candidate.teardown()
+                return ReloadOutcome.Kept {
+                    active_id: self.active_id.clone(),
+                    rejected_id: candidate_id.to_string(),
+                    reason: err,
+                }
+            }
+        }
+        let final_snapshot = match active_module.read_state() {
+            Result.Ok(s) => s,
+            Result.Err(err) => {
+                self.active = Option.Some(active_module)
+                let _ = candidate.teardown()
+                return ReloadOutcome.Kept {
+                    active_id: self.active_id.clone(),
+                    rejected_id: candidate_id.to_string(),
+                    reason: err,
+                }
+            }
+        }
+        let report = match migrate_state_with_report(&final_snapshot, &candidate_schema) {
+            Result.Ok(r) => r,
+            Result.Err(err) => {
+                self.active = Option.Some(active_module)
+                let _ = candidate.teardown()
+                return ReloadOutcome.Kept {
+                    active_id: self.active_id.clone(),
+                    rejected_id: candidate_id.to_string(),
+                    reason: err,
+                }
+            }
+        }
+
+        // Step 5: Tear down and drop the old module so zero callbacks can run on it after commit starts.
+        let old_id = self.active_id.clone()
+        let _ = active_module.teardown()
+
+        // Step 6: Commit candidate and apply migrated state; roll back cleanly on failure.
+        match candidate.apply_state(&report.migrated) {
+            Result.Ok(()) => {
+                let new_id = candidate_id.to_string()
+                self.active = Option.Some(candidate)
+                self.active_id = new_id.clone()
+                self.reload_count += 1
+                ReloadOutcome.Swapped { from_id: old_id, to_id: new_id, report, drained_work }
+            }
+            Result.Err(apply_err) => {
+                let _ = candidate.teardown()
+                match loader(old_id.as_str()) {
+                    Result.Ok(mut restored_old) => {
+                        match restored_old.apply_state(&final_snapshot) {
+                            Result.Ok(()) => {
+                                self.active = Option.Some(restored_old)
+                                self.active_id = old_id.clone()
+                                ReloadOutcome.Kept {
+                                    active_id: old_id,
+                                    rejected_id: candidate_id.to_string(),
+                                    reason: apply_err,
+                                }
+                            }
+                            Result.Err(rollback_err) => {
+                                let _ = restored_old.teardown()
+                                self.stopped = true
+                                self.active = Option.None
+                                ReloadOutcome.Stopped {
+                                    failed_id: candidate_id.to_string(),
+                                    reason: apply_err,
+                                    rollback_reason: rollback_err,
+                                }
+                            }
+                        }
+                    }
+                    Result.Err(rollback_err) => {
+                        self.stopped = true
+                        self.active = Option.None
+                        ReloadOutcome.Stopped {
+                            failed_id: candidate_id.to_string(),
+                            reason: apply_err,
+                            rollback_reason: rollback_err,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Convenience wrapper around `TransactionalHost` backed by `DynamicLibraryHandle`.
+struct ReloadHost {
+    priv inner: TransactionalHost,
+}
+
+ReloadHost {
+    fn open(path: str): Result<ReloadHost, AbiError> {
+        let initial = DynamicLibraryHandle.open(path)?
+        let inner = TransactionalHost.new(initial)?
+        Result.Ok(ReloadHost { inner })
+    }
+
+    fn is_active(&self): bool {
+        self.inner.is_active()
+    }
+
+    fn is_stopped(&self): bool {
+        self.inner.is_stopped()
+    }
+
+    fn active_path(&self): Option<str> {
+        self.inner.active_id()
+    }
+
+    fn frame_count(&self): u64 {
+        self.inner.frame_count()
+    }
+
+    fn reload_count(&self): u64 {
+        self.inner.reload_count()
+    }
+
+    fn tick(&mut self, dt_seconds: f64, flags: u32 = 0): Result<TickContext, AbiError> {
+        self.inner.tick(dt_seconds, flags)
+    }
+
+    fn read_state(&self): Result<StateSnapshot, AbiError> {
+        self.inner.read_state()
+    }
+
+    fn reload(&mut self, candidate_path: str): ReloadOutcome {
+        self.inner.reload(candidate_path, |path: str| {
+            let handle = DynamicLibraryHandle.open(path)?
+            Result.Ok(handle)
+        })
+    }
+
+    fn teardown(&mut self): Result<StateSnapshot, AbiError> {
+        self.inner.teardown()
+    }
+}
