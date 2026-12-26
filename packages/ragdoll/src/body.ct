@@ -1,0 +1,1189 @@
+//! Ragdoll bone definitions, validated joint swing/twist limits, and
+//! iterative Position-Based Dynamics (PBD) solver with distance constraints,
+//! angular cone limits, twist clamping, ground collision, Coulomb friction,
+//! and sleeping.
+
+priv use sprout_animation.{
+    BonePose,
+    Skeleton,
+    SkeletonPose,
+    quat_angle_between,
+    quat_conjugate,
+    quat_dot,
+    quat_from_axis_angle,
+    quat_mul,
+    quat_normalize,
+    quat_rotate_vec3,
+    quat_slerp,
+}
+priv use sprout_math.Vec3f
+
+const PI: f32 = 3.141592653589793
+const GRAVITY: f32 = 9.81
+const MAX_RAGDOLL_BONES: usize = 256
+const MAX_DT: f32 = 0.1
+const MAX_LINEAR_SPEED: f32 = 100.0
+const MAX_SUBSTEP_DT: f32 = 1.0 / 120.0
+const MAX_SUBSTEPS: usize = 16
+const DEFAULT_SOLVER_ITERATIONS: usize = 12
+const DEFAULT_GROUND_FRICTION: f32 = 0.85
+const DEFAULT_LINEAR_DAMPING: f32 = 0.04
+const DEFAULT_RESTITUTION: f32 = 0.05
+const DEFAULT_SLEEP_SPEED: f32 = 0.12
+const DEFAULT_SLEEP_TIME: f32 = 0.5
+const EPS_F64: f64 = 1e-12
+
+/// Validation and runtime errors returned by ragdoll constructors and solvers.
+error enum RagdollError : Copy, Clone, Eq, Debug {
+    InvalidMass "ragdoll bone mass must be finite and positive",
+    InvalidLimit "joint limit angles, stiffness, or damping are invalid",
+    BoneMismatch "ragdoll bone mapping or pose does not match skeleton",
+    NonFinite "ragdoll state or input contains a non-finite value",
+    EmptyRagdoll "ragdoll must contain at least one bone",
+}
+
+/// Angular cone (swing) and axial (twist) limits for a ragdoll joint.
+struct JointLimit : Copy, Clone, Debug {
+    swing_limit_rad: f32,
+    twist_limit_rad: f32,
+    stiffness: f32,
+    damping: f32,
+}
+
+JointLimit {
+    /// Construct and validate a joint limit (`0 <= limit <= PI`, `0 <= stiffness <= 1`, `damping >= 0`).
+    fn new(swing_limit_rad: f32, twist_limit_rad: f32, stiffness: f32, damping: f32): Result<
+        JointLimit,
+        RagdollError,
+    > {
+        let limit = JointLimit { swing_limit_rad, twist_limit_rad, stiffness, damping }
+        limit.validate()?
+        Result.Ok(limit)
+    }
+
+    /// Ball-and-socket style joint limit with full stiffness and mild damping.
+    fn ball_socket(swing_limit_rad: f32, twist_limit_rad: f32): Result<JointLimit, RagdollError> {
+        JointLimit.new(swing_limit_rad, twist_limit_rad, 0.9, 0.2)
+    }
+
+    /// Tight hinge-like joint limit suitable for knees and elbows.
+    fn hinge(swing_limit_rad: f32): Result<JointLimit, RagdollError> {
+        JointLimit.new(swing_limit_rad, 0.15, 0.95, 0.25)
+    }
+
+    /// Unrestricted finite limit up to `PI` radians on both swing and twist.
+    fn free(): JointLimit {
+        JointLimit { swing_limit_rad: PI, twist_limit_rad: PI, stiffness: 0.85, damping: 0.15 }
+    }
+
+    /// Verify all limit fields are finite and within physical ranges.
+    fn validate(&self): Result<(), RagdollError> {
+        if !(
+            self.swing_limit_rad.is_finite()
+                && self.twist_limit_rad.is_finite()
+                && self.stiffness.is_finite()
+                && self.damping.is_finite()
+        ) {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        if self.swing_limit_rad < 0.0 || self.swing_limit_rad > PI {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        if self.twist_limit_rad < 0.0 || self.twist_limit_rad > PI {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        if self.stiffness < 0.0 || self.stiffness > 1.0 {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        if self.damping < 0.0 {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Static definition of a simulated bone within a `RagdollBody`.
+struct RagdollBoneDef : Copy, Clone, Debug {
+    bone_index: usize,
+    parent_ragdoll_bone: Option<usize>,
+    rest_length: f32,
+    mass: f32,
+    radius: f32,
+    limit: JointLimit,
+}
+
+RagdollBoneDef {
+    fn new(
+        bone_index: usize,
+        parent_ragdoll_bone: Option<usize>,
+        rest_length: f32,
+        mass: f32,
+        radius: f32,
+        limit: JointLimit,
+    ): Result<RagdollBoneDef, RagdollError> {
+        let def = RagdollBoneDef { bone_index, parent_ragdoll_bone, rest_length, mass, radius, limit }
+        def.validate()?
+        Result.Ok(def)
+    }
+
+    fn validate(&self): Result<(), RagdollError> {
+        if !(self.mass.is_finite() && self.mass > 0.0) {
+            return Result.Err(RagdollError.InvalidMass)
+        }
+        if !(self.rest_length.is_finite() && self.rest_length >= 0.0) {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        if !(self.radius.is_finite() && self.radius >= 0.0) {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        self.limit.validate()
+    }
+}
+
+/// Runtime simulation state for one ragdoll bone endpoint particle.
+struct RagdollParticle : Copy, Clone {
+    position: Vec3f,
+    prev_position: Vec3f,
+    velocity: Vec3f,
+    orientation: [f32; 4],
+    rest_local_dir: Vec3f,
+    rest_local_rot: [f32; 4],
+    inv_mass: f32,
+    sleeping: bool,
+    sleep_timer: f32,
+}
+
+// ---------------------------------------------------------------------------
+// Internal f64 math helpers (no allocations, NaN-safe)
+// ---------------------------------------------------------------------------
+
+priv fn v3_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn q4_finite(q: [f32; 4]): bool {
+    q[0].is_finite() && q[1].is_finite() && q[2].is_finite() && q[3].is_finite()
+}
+
+priv fn v3_add(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+priv fn v3_sub(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn v3_scale(a: Vec3f, s: f32): Vec3f {
+    Vec3f.new(a.x * s, a.y * s, a.z * s)
+}
+
+priv fn v3_dot_f64(a: Vec3f, b: Vec3f): f64 {
+    (a.x as f64) * (b.x as f64) + (a.y as f64) * (b.y as f64) + (a.z as f64) * (b.z as f64)
+}
+
+priv fn v3_cross_f64(a: Vec3f, b: Vec3f): [f64; 3] {
+    [
+        (a.y as f64) * (b.z as f64) - (a.z as f64) * (b.y as f64),
+        (a.z as f64) * (b.x as f64) - (a.x as f64) * (b.z as f64),
+        (a.x as f64) * (b.y as f64) - (a.y as f64) * (b.x as f64),
+    ]
+}
+
+priv fn v3_len_f64(v: Vec3f): f64 {
+    v3_dot_f64(v, v).sqrt()
+}
+
+priv fn v3_len(v: Vec3f): f32 {
+    v3_len_f64(v) as f32
+}
+
+priv fn v3_normalize_or(v: Vec3f, fallback: Vec3f): Vec3f {
+    if !v3_finite(v) {
+        return fallback
+    }
+    let len = v3_len_f64(v)
+    if !len.is_finite() || len <= EPS_F64 {
+        return fallback
+    }
+    let inv = 1.0 / len
+    Vec3f.new(((v.x as f64) * inv) as f32, ((v.y as f64) * inv) as f32, ((v.z as f64) * inv) as f32)
+}
+
+priv fn v3_clamp_len(v: Vec3f, max_len: f32): Vec3f {
+    if !v3_finite(v) {
+        return Vec3f.new(0.0, 0.0, 0.0)
+    }
+    let len = v3_len_f64(v)
+    let limit = max_len as f64
+    if len <= limit || len <= EPS_F64 {
+        return v
+    }
+    let scale = limit / len
+    Vec3f.new(((v.x as f64) * scale) as f32, ((v.y as f64) * scale) as f32, ((v.z as f64) * scale) as f32)
+}
+
+priv fn quat_norm_safe(q: [f32; 4]): [f32; 4] {
+    match quat_normalize(q) {
+        Result.Ok(u) => u,
+        Result.Err(_) => [0.0, 0.0, 0.0, 1.0],
+    }
+}
+
+priv fn quat_axis_angle_safe(axis: Vec3f, angle: f32): [f32; 4] {
+    match quat_from_axis_angle(axis, angle) {
+        Result.Ok(q) => q,
+        Result.Err(_) => [0.0, 0.0, 0.0, 1.0],
+    }
+}
+
+priv fn quat_canonical(q: [f32; 4]): [f32; 4] {
+    if q[3] < 0.0 {
+        [-q[0], -q[1], -q[2], -q[3]]
+    } else {
+        q
+    }
+}
+
+priv fn quat_angle_from_identity(q: [f32; 4]): f32 {
+    let c = quat_canonical(quat_norm_safe(q))
+    let vx = c[0] as f64
+    let vy = c[1] as f64
+    let vz = c[2] as f64
+    let w = c[3] as f64
+    let v_len = (vx * vx + vy * vy + vz * vz).sqrt()
+    (2.0 * v_len.atan2(w.max(0.0))) as f32
+}
+
+priv fn quat_clamp_angle(q: [f32; 4], max_angle: f32): [f32; 4] {
+    let c = quat_canonical(quat_norm_safe(q))
+    let angle = quat_angle_from_identity(c)
+    if angle <= max_angle || angle <= 1e-6 {
+        return c
+    }
+    let ratio = (max_angle / angle).clamp(0.0, 1.0)
+    quat_slerp([0.0, 0.0, 0.0, 1.0], c, ratio)
+}
+
+/// Shortest-arc unit quaternion rotating unit vector `from_dir` to `to_dir`.
+priv fn quat_from_two_unit_vecs(from_dir: Vec3f, to_dir: Vec3f): [f32; 4] {
+    let a = v3_normalize_or(from_dir, Vec3f.new(0.0, 1.0, 0.0))
+    let b = v3_normalize_or(to_dir, a)
+    let dot = v3_dot_f64(a, b).clamp(-1.0, 1.0)
+    if dot >= 1.0 - 1e-9 {
+        return [0.0, 0.0, 0.0, 1.0]
+    }
+    if dot <= -1.0 + 1e-9 {
+        // 180-degree rotation around any axis orthogonal to `a`.
+        let fallback = if a.y.abs() < 0.9 { Vec3f.new(0.0, 1.0, 0.0) } else { Vec3f.new(1.0, 0.0, 0.0) }
+        let raw = v3_cross_f64(a, fallback)
+        let ortho = v3_normalize_or(Vec3f.new(raw[0] as f32, raw[1] as f32, raw[2] as f32), Vec3f.new(1.0, 0.0, 0.0))
+        return [ortho.x, ortho.y, ortho.z, 0.0]
+    }
+    let cross = v3_cross_f64(a, b)
+    let w = 1.0 + dot
+    quat_norm_safe([cross[0] as f32, cross[1] as f32, cross[2] as f32, w as f32])
+}
+
+/// Swing-twist decomposition of `q` around unit `axis`: returns `(swing, twist)`
+/// such that `quat_mul(swing, twist) == q`.
+priv fn swing_twist_decompose(q: [f32; 4], axis: Vec3f): ([f32; 4], [f32; 4]) {
+    let c = quat_canonical(quat_norm_safe(q))
+    let ax = v3_normalize_or(axis, Vec3f.new(0.0, 1.0, 0.0))
+    let proj = (c[0] as f64) * (ax.x as f64) + (c[1] as f64) * (ax.y as f64) + (c[2] as f64) * (ax.z as f64)
+    let tx = (ax.x as f64) * proj
+    let ty = (ax.y as f64) * proj
+    let tz = (ax.z as f64) * proj
+    let tw = c[3] as f64
+    let norm_sq = tx * tx + ty * ty + tz * tz + tw * tw
+    let twist = if norm_sq > 1e-18 && norm_sq.is_finite() {
+        let inv = 1.0 / norm_sq.sqrt()
+        [(tx * inv) as f32, (ty * inv) as f32, (tz * inv) as f32, (tw * inv) as f32]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+    let swing = quat_norm_safe(quat_mul(c, quat_conjugate(twist)))
+    (swing, twist)
+}
+
+/// Clamp relative orientation `q_rel` around `rest_local_rot` using swing-twist
+/// limits around `rest_local_dir`, blended by `stiffness`.
+priv fn clamp_relative_orientation(
+    q_rel: [f32; 4],
+    rest_local_rot: [f32; 4],
+    rest_local_dir: Vec3f,
+    limit: JointLimit,
+): [f32; 4] {
+    let delta = quat_norm_safe(quat_mul(q_rel, quat_conjugate(rest_local_rot)))
+    let (swing, twist) = swing_twist_decompose(delta, rest_local_dir)
+    let clamped_swing = quat_clamp_angle(swing, limit.swing_limit_rad)
+    let clamped_twist = quat_clamp_angle(twist, limit.twist_limit_rad)
+    let clamped_delta = quat_norm_safe(quat_mul(clamped_swing, clamped_twist))
+    let blended_delta = quat_slerp(delta, clamped_delta, limit.stiffness)
+    quat_norm_safe(quat_mul(blended_delta, rest_local_rot))
+}
+
+/// Compute world positions and rotations for every bone in `skeleton` without
+/// sensitivity to non-uniform scale or shear.
+priv fn evaluate_skeleton_world_pr(pose: &SkeletonPose, skeleton: &Skeleton): Result<
+    (List<Vec3f>, List<[f32; 4]>),
+    RagdollError,
+> {
+    let count = skeleton.len()
+    if pose.len() != count {
+        return Result.Err(RagdollError.BoneMismatch)
+    }
+    let mut positions: List<Vec3f> = .new()
+    let mut rotations: List<[f32; 4]> = .new()
+    for _ in 0..count {
+        positions.push(Vec3f.new(0.0, 0.0, 0.0))
+        rotations.push([0.0, 0.0, 0.0, 1.0])
+    }
+    for idx in skeleton.topo_order() {
+        let local = pose.locals[idx]
+        if !(v3_finite(local.translation) && q4_finite(local.rotation) && v3_finite(local.scale)) {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        let local_rot = quat_norm_safe(local.rotation)
+        match skeleton.bone(idx) {
+            Option.Some(desc) => {
+                match desc.parent {
+                    Option.Some(p) => {
+                        let parent_pos = positions[p]
+                        let parent_rot = rotations[p]
+                        let parent_scale = pose.locals[p].scale
+                        let scaled_t = Vec3f.new(
+                            local.translation.x * parent_scale.x,
+                            local.translation.y * parent_scale.y,
+                            local.translation.z * parent_scale.z,
+                        )
+                        positions[idx] = v3_add(parent_pos, quat_rotate_vec3(parent_rot, scaled_t))
+                        rotations[idx] = quat_norm_safe(quat_mul(parent_rot, local_rot))
+                    }
+                    Option.None => {
+                        positions[idx] = local.translation
+                        rotations[idx] = local_rot
+                    }
+                }
+            }
+            Option.None => return Result.Err(RagdollError.BoneMismatch),
+        }
+    }
+    Result.Ok((positions, rotations))
+}
+
+priv fn safe_inv_scale(s: Vec3f): Vec3f {
+    let ix = if s.x.abs() > 1e-6 { 1.0 / s.x } else { 1.0 }
+    let iy = if s.y.abs() > 1e-6 { 1.0 / s.y } else { 1.0 }
+    let iz = if s.z.abs() > 1e-6 { 1.0 / s.z } else { 1.0 }
+    Vec3f.new(ix, iy, iz)
+}
+
+/// Deterministic articulated ragdoll body simulated with iterative PBD
+/// distance constraints, angular cone limits, twist limits, ground collision
+/// with Coulomb friction, and whole-body sleeping.
+struct RagdollBody : Clone {
+    defs: List<RagdollBoneDef>,
+    particles: List<RagdollParticle>,
+    topo_order: List<usize>,
+    primary_child: List<Option<usize>>,
+    gravity: Vec3f,
+    ground_friction: f32,
+    linear_damping: f32,
+    restitution: f32,
+    solver_iterations: usize,
+    sleep_speed_threshold: f32,
+    sleep_time_threshold: f32,
+    total_time: f32,
+}
+
+RagdollBody {
+    /// Validate ragdoll definitions against `skeleton` and initialize particles
+    /// from the skeleton's bind pose.
+    fn new(defs: List<RagdollBoneDef>, skeleton: &Skeleton): Result<RagdollBody, RagdollError> {
+        let count = defs.len()
+        if count == 0 {
+            return Result.Err(RagdollError.EmptyRagdoll)
+        }
+        if count > MAX_RAGDOLL_BONES {
+            return Result.Err(RagdollError.BoneMismatch)
+        }
+
+        let skel_count = skeleton.len()
+        let mut used_skel: List<bool> = .new()
+        for _ in 0..skel_count {
+            used_skel.push(false)
+        }
+
+        for i in 0..count {
+            let def = defs[i]
+            def.validate()?
+            if def.bone_index >= skel_count {
+                return Result.Err(RagdollError.BoneMismatch)
+            }
+            if used_skel[def.bone_index] {
+                return Result.Err(RagdollError.BoneMismatch)
+            }
+            used_skel[def.bone_index] = true
+            if let Option.Some(p) = def.parent_ragdoll_bone {
+                if p >= count || p == i {
+                    return Result.Err(RagdollError.BoneMismatch)
+                }
+            }
+        }
+
+        // Iterative topological sort with cycle detection (0=unvisited, 1=visiting, 2=done).
+        let mut visit: List<u8> = .new()
+        for _ in 0..count {
+            visit.push(0)
+        }
+        let mut topo_order: List<usize> = .new()
+        let mut stack: List<usize> = .new()
+        for start in 0..count {
+            if visit[start] == 2 {
+                continue
+            }
+            let mut cur = start
+            loop {
+                if visit[cur] == 1 {
+                    return Result.Err(RagdollError.BoneMismatch)
+                }
+                if visit[cur] == 2 {
+                    break
+                }
+                visit[cur] = 1
+                stack.push(cur)
+                match defs[cur].parent_ragdoll_bone {
+                    Option.Some(p) => { cur = p }
+                    Option.None => break,
+                }
+            }
+            while !stack.is_empty() {
+                let node = stack.pop().unwrap()
+                visit[node] = 2
+                topo_order.push(node)
+            }
+        }
+
+        // First child with non-degenerate length drives root torso orientation.
+        let mut primary_child: List<Option<usize>> = .new()
+        for _ in 0..count {
+            primary_child.push(Option.None)
+        }
+        for i in 0..count {
+            if let Option.Some(p) = defs[i].parent_ragdoll_bone {
+                if primary_child[p].is_none() && defs[i].rest_length > 1e-5 {
+                    primary_child[p] = Option.Some(i)
+                }
+            }
+        }
+
+        let bind_pose = skeleton.bind_pose()
+        let (world_pos, world_rot) = evaluate_skeleton_world_pr(&bind_pose, skeleton)?
+
+        let mut particles: List<RagdollParticle> = .new()
+        for i in 0..count {
+            let def = defs[i]
+            let pos = world_pos[def.bone_index]
+            let rot = world_rot[def.bone_index]
+            // lint: expect(large_copy_in_loop, reason = "RagdollParticle is constructed once per bone and stored directly in the returned List<RagdollParticle>")
+            particles.push(RagdollParticle {
+                position: pos,
+                prev_position: pos,
+                velocity: Vec3f.new(0.0, 0.0, 0.0),
+                orientation: rot,
+                rest_local_dir: Vec3f.new(0.0, 1.0, 0.0),
+                rest_local_rot: rot,
+                inv_mass: 1.0 / def.mass,
+                sleeping: false,
+                sleep_timer: 0.0,
+            })
+        }
+
+        // Populate parent-relative rest directions and rotations in topological order.
+        for idx in topo_order.iter() {
+            if let Option.Some(p) = defs[idx].parent_ragdoll_bone {
+                let parent_pos = particles[p].position
+                let parent_rot = particles[p].orientation
+                let world_dir = v3_normalize_or(v3_sub(particles[idx].position, parent_pos), Vec3f.new(0.0, 1.0, 0.0))
+                particles[idx].rest_local_dir = v3_normalize_or(
+                    quat_rotate_vec3(quat_conjugate(parent_rot), world_dir),
+                    Vec3f.new(0.0, 1.0, 0.0),
+                )
+                particles[idx].rest_local_rot = quat_norm_safe(
+                    quat_mul(quat_conjugate(parent_rot), particles[idx].orientation),
+                )
+            }
+        }
+
+        Result.Ok(RagdollBody {
+            defs,
+            particles,
+            topo_order,
+            primary_child,
+            gravity: Vec3f.new(0.0, -GRAVITY, 0.0),
+            ground_friction: DEFAULT_GROUND_FRICTION,
+            linear_damping: DEFAULT_LINEAR_DAMPING,
+            restitution: DEFAULT_RESTITUTION,
+            solver_iterations: DEFAULT_SOLVER_ITERATIONS,
+            sleep_speed_threshold: DEFAULT_SLEEP_SPEED,
+            sleep_time_threshold: DEFAULT_SLEEP_TIME,
+            total_time: 0.0,
+        })
+    }
+
+    fn len(&self): usize {
+        self.defs.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.defs.is_empty()
+    }
+
+    fn bone_def(&self, index: usize): Option<&RagdollBoneDef> {
+        self.defs.get(index)
+    }
+
+    fn particle(&self, index: usize): Option<&RagdollParticle> {
+        self.particles.get(index)
+    }
+
+    fn position(&self, index: usize): Option<Vec3f> {
+        match self.particles.get(index) {
+            Option.Some(p) => Option.Some(p.position),
+            Option.None => Option.None,
+        }
+    }
+
+    fn velocity(&self, index: usize): Option<Vec3f> {
+        match self.particles.get(index) {
+            Option.Some(p) => Option.Some(p.velocity),
+            Option.None => Option.None,
+        }
+    }
+
+    fn orientation(&self, index: usize): Option<[f32; 4]> {
+        match self.particles.get(index) {
+            Option.Some(p) => Option.Some(p.orientation),
+            Option.None => Option.None,
+        }
+    }
+
+    fn find_ragdoll_bone(&self, skeleton_bone_index: usize): Option<usize> {
+        for i in 0..self.defs.len() {
+            if self.defs[i].bone_index == skeleton_bone_index {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn is_sleeping(&self): bool {
+        for p in self.particles.iter() {
+            if !p.sleeping {
+                return false
+            }
+        }
+        !self.particles.is_empty()
+    }
+
+    fn is_finite(&self): bool {
+        for p in self.particles.iter() {
+            if !(
+                v3_finite(p.position)
+                    && v3_finite(p.prev_position)
+                    && v3_finite(p.velocity)
+                    && q4_finite(p.orientation)
+                    && v3_finite(p.rest_local_dir)
+                    && q4_finite(p.rest_local_rot)
+                    && p.inv_mass.is_finite()
+                    && p.sleep_timer.is_finite()
+            ) {
+                return false
+            }
+        }
+        true
+    }
+
+    fn max_speed(&self): f32 {
+        let mut best: f32 = 0.0
+        for p in self.particles.iter() {
+            let s = v3_len(p.velocity)
+            if s.is_finite() && s > best {
+                best = s
+            }
+        }
+        best
+    }
+
+    fn wake(&mut self) {
+        for i in 0..self.particles.len() {
+            self.particles[i].sleeping = false
+            self.particles[i].sleep_timer = 0.0
+        }
+    }
+
+    fn set_solver_iterations(&mut self, iterations: usize) {
+        self.solver_iterations = iterations.max(1).min(64)
+    }
+
+    fn set_gravity(&mut self, gravity: Vec3f): Result<(), RagdollError> {
+        if !v3_finite(gravity) {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        self.gravity = gravity
+        Result.Ok(())
+    }
+
+    /// Synchronize particle positions, orientations, and finite-difference
+    /// velocities from an animated `SkeletonPose`.
+    fn sync_from_pose(&mut self, pose: &SkeletonPose, skeleton: &Skeleton, dt: f32): Result<(), RagdollError> {
+        let (world_pos, world_rot) = evaluate_skeleton_world_pr(pose, skeleton)?
+        let compute_vel = dt.is_finite() && dt > 1e-6
+        for i in 0..self.defs.len() {
+            let skel_idx = self.defs[i].bone_index
+            let new_pos = world_pos[skel_idx]
+            let new_rot = world_rot[skel_idx]
+            if compute_vel {
+                let raw_vel = v3_scale(v3_sub(new_pos, self.particles[i].position), 1.0 / dt)
+                self.particles[i].velocity = v3_clamp_len(raw_vel, MAX_LINEAR_SPEED)
+            } else {
+                self.particles[i].velocity = Vec3f.new(0.0, 0.0, 0.0)
+            }
+            self.particles[i].prev_position = self.particles[i].position
+            self.particles[i].position = new_pos
+            self.particles[i].orientation = new_rot
+        }
+        Result.Ok(())
+    }
+
+    /// Apply a linear impulse (N·s) uniformly across the whole body (mass-weighted).
+    fn apply_impulse(&mut self, impulse: Vec3f): Result<(), RagdollError> {
+        if !v3_finite(impulse) {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        let mut total_mass: f64 = 0.0
+        for def in self.defs.iter() {
+            total_mass = total_mass + (def.mass as f64)
+        }
+        if total_mass <= EPS_F64 {
+            return Result.Err(RagdollError.InvalidMass)
+        }
+        let dv = Vec3f.new(
+            ((impulse.x as f64) / total_mass) as f32,
+            ((impulse.y as f64) / total_mass) as f32,
+            ((impulse.z as f64) / total_mass) as f32,
+        )
+        for i in 0..self.particles.len() {
+            self.particles[i].velocity = v3_clamp_len(v3_add(self.particles[i].velocity, dv), MAX_LINEAR_SPEED)
+            self.particles[i].sleeping = false
+            self.particles[i].sleep_timer = 0.0
+        }
+        Result.Ok(())
+    }
+
+    /// Apply a linear impulse (N·s) to a single ragdoll bone index.
+    fn apply_bone_impulse(&mut self, ragdoll_bone_idx: usize, impulse: Vec3f): Result<(), RagdollError> {
+        if ragdoll_bone_idx >= self.particles.len() {
+            return Result.Err(RagdollError.BoneMismatch)
+        }
+        if !v3_finite(impulse) {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        let inv_m = self.particles[ragdoll_bone_idx].inv_mass
+        let dv = v3_scale(impulse, inv_m)
+        self.particles[ragdoll_bone_idx].velocity = v3_clamp_len(
+            v3_add(self.particles[ragdoll_bone_idx].velocity, dv),
+            MAX_LINEAR_SPEED,
+        )
+        self.wake()
+        Result.Ok(())
+    }
+
+    /// Apply a linear impulse (N·s) to the ragdoll bone mapped to `skeleton_bone_idx`.
+    fn apply_impulse_at_skeleton_bone(&mut self, skeleton_bone_idx: usize, impulse: Vec3f): Result<(), RagdollError> {
+        match self.find_ragdoll_bone(skeleton_bone_idx) {
+            Option.Some(idx) => self.apply_bone_impulse(idx, impulse),
+            Option.None => Result.Err(RagdollError.BoneMismatch),
+        }
+    }
+
+    /// Apply PD spring-damper acceleration toward target animated world positions
+    /// and velocities (used for hit reactions and active ragdolls).
+    fn apply_pd_targets(&mut self, target_positions: [Vec3f], stiffness: f32, damping: f32, dt: f32) {
+        if !(stiffness.is_finite() && damping.is_finite() && dt.is_finite() && dt > 0.0) {
+            return
+        }
+        let k = stiffness.max(0.0)
+        let d = damping.max(0.0)
+        let sub_dt = dt.min(MAX_DT)
+        for i in 0..self.particles.len() {
+            if i >= target_positions.len() {
+                break
+            }
+            let target = target_positions[i]
+            if !v3_finite(target) {
+                continue
+            }
+            let err = v3_sub(target, self.particles[i].position)
+            let accel = v3_sub(v3_scale(err, k), v3_scale(self.particles[i].velocity, d))
+            let dv = v3_scale(accel, sub_dt)
+            self.particles[i].velocity = v3_clamp_len(v3_add(self.particles[i].velocity, dv), MAX_LINEAR_SPEED)
+            if v3_len(err) > 1e-4 {
+                self.particles[i].sleeping = false
+                self.particles[i].sleep_timer = 0.0
+            }
+        }
+    }
+
+    /// Advance the ragdoll simulation deterministically using substepped PBD.
+    fn step(&mut self, ground_y: f32, dt: f32): Result<(), RagdollError> {
+        if !(ground_y.is_finite() && dt.is_finite()) {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        if dt < 0.0 {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        if dt == 0.0 || self.is_sleeping() {
+            return Result.Ok(())
+        }
+
+        let clamped_dt = dt.min(MAX_DT)
+        let raw_substeps = (clamped_dt / MAX_SUBSTEP_DT).ceil() as usize
+        let substeps = raw_substeps.max(1).min(MAX_SUBSTEPS)
+        let h = clamped_dt / (substeps as f32)
+
+        for _ in 0..substeps {
+            self.step_substep(ground_y, h)
+        }
+        self.total_time = self.total_time + clamped_dt
+        Result.Ok(())
+    }
+
+    priv fn step_substep(&mut self, ground_y: f32, dt: f32) {
+        let count = self.particles.len()
+        let damp_factor = (1.0 - self.linear_damping * dt).clamp(0.0, 1.0)
+
+        // 1. Semi-implicit Euler prediction.
+        for i in 0..count {
+            let v_next = v3_clamp_len(
+                v3_scale(v3_add(self.particles[i].velocity, v3_scale(self.gravity, dt)), damp_factor),
+                MAX_LINEAR_SPEED,
+            )
+            self.particles[i].velocity = v_next
+            self.particles[i].prev_position = self.particles[i].position
+            self.particles[i].position = v3_add(self.particles[i].position, v3_scale(v_next, dt))
+        }
+
+        // 2. Iterative PBD constraint solving (distance + swing cone + ground plane).
+        let topo_len = self.topo_order.len()
+        for _ in 0..self.solver_iterations {
+            for ti in 0..topo_len {
+                let idx = self.topo_order[ti]
+                if let Option.Some(p_idx) = self.defs[idx].parent_ragdoll_bone {
+                    self.solve_distance_constraint(p_idx, idx)
+                    self.solve_swing_cone_constraint(p_idx, idx)
+                    self.solve_distance_constraint(p_idx, idx)
+                }
+            }
+            for i in 0..count {
+                let min_y = ground_y + self.defs[i].radius
+                if self.particles[i].position.y < min_y {
+                    self.particles[i].position.y = min_y
+                }
+            }
+        }
+
+        // 3. Reconstruct linear velocities, apply ground friction & restitution.
+        let inv_dt = if dt > 1e-6 { 1.0 / dt } else { 0.0 }
+        let friction_mu = self.ground_friction.clamp(0.0, 2.0)
+        for i in 0..count {
+            let mut vel = v3_scale(v3_sub(self.particles[i].position, self.particles[i].prev_position), inv_dt)
+            let min_y = ground_y + self.defs[i].radius
+            let on_ground = self.particles[i].position.y <= min_y + 1e-4
+            if on_ground {
+                let vn = vel.y
+                if vn < 0.0 {
+                    vel.y = -vn * self.restitution.clamp(0.0, 1.0)
+                    if vel.y < 0.05 {
+                        vel.y = 0.0
+                    }
+                }
+                // Coulomb-like tangential friction proportional to gravity & ground grip.
+                let damp = (1.0 - friction_mu * GRAVITY * dt).clamp(0.0, 1.0)
+                vel.x = vel.x * damp
+                vel.z = vel.z * damp
+                if (vel.x * vel.x + vel.z * vel.z) < 1e-5 {
+                    vel.x = 0.0
+                    vel.z = 0.0
+                }
+            }
+            self.particles[i].velocity = v3_clamp_len(vel, MAX_LINEAR_SPEED)
+        }
+
+        // 4. Relative velocity damping across joints to suppress high-frequency jitter.
+        for idx in self.topo_order.iter() {
+            if let Option.Some(p_idx) = self.defs[idx].parent_ragdoll_bone {
+                let joint_damp = (self.defs[idx].limit.damping * dt).clamp(0.0, 0.5)
+                if joint_damp > 0.0 {
+                    let wp = self.particles[p_idx].inv_mass
+                    let wc = self.particles[idx].inv_mass
+                    let w_sum = wp + wc
+                    if w_sum > 1e-9 {
+                        let dv = v3_sub(self.particles[idx].velocity, self.particles[p_idx].velocity)
+                        let impulse_v = v3_scale(dv, joint_damp / w_sum)
+                        self.particles[p_idx].velocity = v3_add(self.particles[p_idx].velocity, v3_scale(impulse_v, wp))
+                        self.particles[idx].velocity = v3_sub(self.particles[idx].velocity, v3_scale(impulse_v, wc))
+                    }
+                }
+            }
+        }
+
+        // 5. Update bone orientations from solved segments with swing-twist clamping.
+        let root_align_rate = (1.0 - (-12.0 * dt).exp()).clamp(0.05, 1.0)
+        for idx in self.topo_order.iter() {
+            match self.defs[idx].parent_ragdoll_bone {
+                Option.None => {
+                    if let Option.Some(c_idx) = self.primary_child[idx] {
+                        let seg = v3_sub(self.particles[c_idx].position, self.particles[idx].position)
+                        if v3_len_f64(seg) > 1e-5 {
+                            let cur_dir = v3_normalize_or(seg, Vec3f.new(0.0, 1.0, 0.0))
+                            let cur_ori = self.particles[idx].orientation
+                            let exp_dir = v3_normalize_or(
+                                quat_rotate_vec3(cur_ori, self.particles[c_idx].rest_local_dir),
+                                cur_dir,
+                            )
+                            let delta = quat_from_two_unit_vecs(exp_dir, cur_dir)
+                            let target_ori = quat_norm_safe(quat_mul(delta, cur_ori))
+                            self.particles[idx].orientation = quat_slerp(cur_ori, target_ori, root_align_rate)
+                        }
+                    }
+                }
+                Option.Some(p_idx) => {
+                    let parent_ori = self.particles[p_idx].orientation
+                    let seg = v3_sub(self.particles[idx].position, self.particles[p_idx].position)
+                    let base_rel = self.particles[idx].rest_local_rot
+                    let exp_dir = v3_normalize_or(
+                        quat_rotate_vec3(parent_ori, self.particles[idx].rest_local_dir),
+                        Vec3f.new(0.0, 1.0, 0.0),
+                    )
+                    let cur_dir = if v3_len_f64(seg) > 1e-5 { v3_normalize_or(seg, exp_dir) } else { exp_dir }
+                    let swing_world = quat_from_two_unit_vecs(exp_dir, cur_dir)
+                    let desired_world = quat_norm_safe(quat_mul(swing_world, quat_mul(parent_ori, base_rel)))
+                    let q_rel = quat_norm_safe(quat_mul(quat_conjugate(parent_ori), desired_world))
+                    let clamped_rel = clamp_relative_orientation(
+                        q_rel,
+                        base_rel,
+                        self.particles[idx].rest_local_dir,
+                        self.defs[idx].limit,
+                    )
+                    self.particles[idx].orientation = quat_norm_safe(quat_mul(parent_ori, clamped_rel))
+                }
+            }
+        }
+
+        // 6. Sanitize any unexpected non-finite state defensively.
+        for i in 0..count {
+            if !v3_finite(self.particles[i].position) {
+                self.particles[i].position = self.particles[i].prev_position
+            }
+            if !v3_finite(self.particles[i].velocity) {
+                self.particles[i].velocity = Vec3f.new(0.0, 0.0, 0.0)
+            }
+            if !q4_finite(self.particles[i].orientation) {
+                self.particles[i].orientation = [0.0, 0.0, 0.0, 1.0]
+            }
+        }
+
+        // 7. Whole-body sleep detection.
+        let max_v = self.max_speed()
+        if max_v <= self.sleep_speed_threshold {
+            let mut all_ready = true
+            for i in 0..count {
+                self.particles[i].sleep_timer = self.particles[i].sleep_timer + dt
+                if self.particles[i].sleep_timer < self.sleep_time_threshold {
+                    all_ready = false
+                }
+            }
+            if all_ready {
+                for i in 0..count {
+                    self.particles[i].sleeping = true
+                    self.particles[i].velocity = Vec3f.new(0.0, 0.0, 0.0)
+                }
+            }
+        } else {
+            for i in 0..count {
+                self.particles[i].sleep_timer = 0.0
+                self.particles[i].sleeping = false
+            }
+        }
+    }
+
+    priv fn solve_distance_constraint(&mut self, p_idx: usize, c_idx: usize) {
+        let rest_len = self.defs[c_idx].rest_length as f64
+        let wp = self.particles[p_idx].inv_mass as f64
+        let wc = self.particles[c_idx].inv_mass as f64
+        let w_sum = wp + wc
+        if w_sum <= EPS_F64 {
+            return
+        }
+        let delta = v3_sub(self.particles[c_idx].position, self.particles[p_idx].position)
+        let dist = v3_len_f64(delta)
+        if !dist.is_finite() {
+            return
+        }
+        if dist <= EPS_F64 {
+            if rest_len > EPS_F64 {
+                let fallback = quat_rotate_vec3(
+                    self.particles[p_idx].orientation,
+                    self.particles[c_idx].rest_local_dir,
+                )
+                let corr = v3_scale(fallback, (rest_len / w_sum) as f32)
+                self.particles[p_idx].position = v3_sub(self.particles[p_idx].position, v3_scale(corr, wp as f32))
+                self.particles[c_idx].position = v3_add(self.particles[c_idx].position, v3_scale(corr, wc as f32))
+            }
+            return
+        }
+        let diff = (dist - rest_len) / dist
+        let factor = diff / w_sum
+        let cx = (delta.x as f64) * factor
+        let cy = (delta.y as f64) * factor
+        let cz = (delta.z as f64) * factor
+        self.particles[p_idx].position = v3_add(
+            self.particles[p_idx].position,
+            Vec3f.new((cx * wp) as f32, (cy * wp) as f32, (cz * wp) as f32),
+        )
+        self.particles[c_idx].position = v3_sub(
+            self.particles[c_idx].position,
+            Vec3f.new((cx * wc) as f32, (cy * wc) as f32, (cz * wc) as f32),
+        )
+    }
+
+    priv fn solve_swing_cone_constraint(&mut self, p_idx: usize, c_idx: usize) {
+        let limit = self.defs[c_idx].limit
+        if limit.swing_limit_rad >= PI - 1e-5 || limit.stiffness <= 0.0 {
+            return
+        }
+        let wp = self.particles[p_idx].inv_mass as f64
+        let wc = self.particles[c_idx].inv_mass as f64
+        let w_sum = wp + wc
+        if w_sum <= EPS_F64 {
+            return
+        }
+        let delta = v3_sub(self.particles[c_idx].position, self.particles[p_idx].position)
+        let dist = v3_len_f64(delta)
+        if !dist.is_finite() || dist <= 1e-6 {
+            return
+        }
+        let cur_dir = v3_normalize_or(delta, Vec3f.new(0.0, 1.0, 0.0))
+        let ref_dir = v3_normalize_or(
+            quat_rotate_vec3(self.particles[p_idx].orientation, self.particles[c_idx].rest_local_dir),
+            cur_dir,
+        )
+        let dot = v3_dot_f64(ref_dir, cur_dir).clamp(-1.0, 1.0)
+        let angle = dot.acos()
+        let max_angle = limit.swing_limit_rad as f64
+        if angle <= max_angle {
+            return
+        }
+
+        // Rotate `ref_dir` toward `cur_dir` by exactly `max_angle` to project onto the cone boundary.
+        let cross = v3_cross_f64(ref_dir, cur_dir)
+        let cross_len = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
+        let rot_axis = if cross_len > 1e-8 {
+            Vec3f.new((cross[0] / cross_len) as f32, (cross[1] / cross_len) as f32, (cross[2] / cross_len) as f32)
+        } else {
+            let fallback = if ref_dir.y.abs() < 0.9 { Vec3f.new(0.0, 1.0, 0.0) } else { Vec3f.new(1.0, 0.0, 0.0) }
+            let raw = v3_cross_f64(ref_dir, fallback)
+            v3_normalize_or(Vec3f.new(raw[0] as f32, raw[1] as f32, raw[2] as f32), Vec3f.new(1.0, 0.0, 0.0))
+        }
+        let cone_q = quat_axis_angle_safe(rot_axis, max_angle as f32)
+        let clamped_dir = v3_normalize_or(quat_rotate_vec3(cone_q, ref_dir), ref_dir)
+        let target_offset = v3_scale(clamped_dir, dist as f32)
+        let err = v3_sub(target_offset, delta)
+        let stiffness = limit.stiffness as f64
+        let scale = stiffness / w_sum
+        let cx = (err.x as f64) * scale
+        let cy = (err.y as f64) * scale
+        let cz = (err.z as f64) * scale
+        self.particles[p_idx].position = v3_sub(
+            self.particles[p_idx].position,
+            Vec3f.new((cx * wp) as f32, (cy * wp) as f32, (cz * wp) as f32),
+        )
+        self.particles[c_idx].position = v3_add(
+            self.particles[c_idx].position,
+            Vec3f.new((cx * wc) as f32, (cy * wc) as f32, (cz * wc) as f32),
+        )
+    }
+
+    /// Reconstruct a local-space `SkeletonPose` by blending `base_pose` toward
+    /// the current simulated ragdoll state by `blend_weight` in `[0, 1]`.
+    fn write_to_pose(&self, base_pose: &SkeletonPose, skeleton: &Skeleton, blend_weight: f32): Result<
+        SkeletonPose,
+        RagdollError,
+    > {
+        let w = if blend_weight.is_finite() { blend_weight.clamp(0.0, 1.0) } else { 0.0 }
+        let skel_count = skeleton.len()
+        if base_pose.len() != skel_count {
+            return Result.Err(RagdollError.BoneMismatch)
+        }
+        if w <= 0.0 {
+            return Result.Ok((*base_pose).clone())
+        }
+
+        let (base_pos, base_rot) = evaluate_skeleton_world_pr(base_pose, skeleton)?
+
+        // Map skeleton bone index -> Option<ragdoll bone index>.
+        let mut skel_to_rag: List<Option<usize>> = .new()
+        for _ in 0..skel_count {
+            skel_to_rag.push(Option.None)
+        }
+        for i in 0..self.defs.len() {
+            skel_to_rag[self.defs[i].bone_index] = Option.Some(i)
+        }
+
+        let mut out_world_pos: List<Vec3f> = .new()
+        let mut out_world_rot: List<[f32; 4]> = .new()
+        let mut out_locals: List<BonePose> = .new()
+        for i in 0..skel_count {
+            out_world_pos.push(base_pos[i])
+            out_world_rot.push(base_rot[i])
+            out_locals.push(base_pose.locals[i])
+        }
+
+        for idx in skeleton.topo_order() {
+            let base_local = base_pose.locals[idx]
+            let parent_opt = match skeleton.bone(idx) {
+                Option.Some(desc) => desc.parent,
+                Option.None => return Result.Err(RagdollError.BoneMismatch),
+            }
+            match skel_to_rag[idx] {
+                Option.Some(rag_idx) => {
+                    let rag_pos = self.particles[rag_idx].position
+                    let rag_rot = self.particles[rag_idx].orientation
+                    let target_pos = Vec3f.new(
+                        base_pos[idx].x + (rag_pos.x - base_pos[idx].x) * w,
+                        base_pos[idx].y + (rag_pos.y - base_pos[idx].y) * w,
+                        base_pos[idx].z + (rag_pos.z - base_pos[idx].z) * w,
+                    )
+                    let target_rot = quat_slerp(base_rot[idx], rag_rot, w)
+                    out_world_pos[idx] = target_pos
+                    out_world_rot[idx] = target_rot
+
+                    match parent_opt {
+                        Option.Some(p) => {
+                            let inv_parent_rot = quat_conjugate(out_world_rot[p])
+                            let local_rot = quat_norm_safe(quat_mul(inv_parent_rot, target_rot))
+                            let rel_world = v3_sub(target_pos, out_world_pos[p])
+                            let unscaled = quat_rotate_vec3(inv_parent_rot, rel_world)
+                            let inv_s = safe_inv_scale(out_locals[p].scale)
+                            let local_pos = Vec3f.new(unscaled.x * inv_s.x, unscaled.y * inv_s.y, unscaled.z * inv_s.z)
+                            out_locals[idx] = BonePose.new(local_pos, local_rot, base_local.scale)
+                        }
+                        Option.None => { out_locals[idx] = BonePose.new(target_pos, target_rot, base_local.scale) }
+                    }
+                }
+                Option.None => {
+                    // Non-ragdoll child bones inherit their blended parent transform cleanly.
+                    match parent_opt {
+                        Option.Some(p) => {
+                            let p_scale = out_locals[p].scale
+                            let scaled_t = Vec3f.new(
+                                base_local.translation.x * p_scale.x,
+                                base_local.translation.y * p_scale.y,
+                                base_local.translation.z * p_scale.z,
+                            )
+                            out_world_pos[idx] = v3_add(out_world_pos[p], quat_rotate_vec3(out_world_rot[p], scaled_t))
+                            out_world_rot[idx] = quat_norm_safe(quat_mul(out_world_rot[p], base_local.rotation))
+                        }
+                        Option.None => {
+                            out_world_pos[idx] = base_local.translation
+                            out_world_rot[idx] = quat_norm_safe(base_local.rotation)
+                        }
+                    }
+                }
+            }
+        }
+
+        Result.Ok(SkeletonPose.new(out_locals))
+    }
+
+    /// Measure the current angular swing error (radians) of ragdoll bone `ragdoll_bone_idx`
+    /// relative to its parent's rest bone direction.
+    fn joint_swing_angle(&self, ragdoll_bone_idx: usize): Option<f32> {
+        if ragdoll_bone_idx >= self.defs.len() {
+            return Option.None
+        }
+        match self.defs[ragdoll_bone_idx].parent_ragdoll_bone {
+            Option.Some(p_idx) => {
+                let delta = v3_sub(self.particles[ragdoll_bone_idx].position, self.particles[p_idx].position)
+                if v3_len_f64(delta) <= EPS_F64 {
+                    return Option.Some(0.0)
+                }
+                let cur_dir = v3_normalize_or(delta, Vec3f.new(0.0, 1.0, 0.0))
+                let ref_dir = v3_normalize_or(
+                    quat_rotate_vec3(
+                        self.particles[p_idx].orientation,
+                        self.particles[ragdoll_bone_idx].rest_local_dir,
+                    ),
+                    cur_dir,
+                )
+                let dot = v3_dot_f64(ref_dir, cur_dir).clamp(-1.0, 1.0)
+                Option.Some(dot.acos() as f32)
+            }
+            Option.None => Option.None,
+        }
+    }
+
+    /// Measure the current axial twist angle (radians) of ragdoll bone `ragdoll_bone_idx`
+    /// relative to its parent's rest local orientation.
+    fn joint_twist_angle(&self, ragdoll_bone_idx: usize): Option<f32> {
+        if ragdoll_bone_idx >= self.defs.len() {
+            return Option.None
+        }
+        match self.defs[ragdoll_bone_idx].parent_ragdoll_bone {
+            Option.Some(p_idx) => {
+                let q_rel = quat_norm_safe(
+                    quat_mul(
+                        quat_conjugate(self.particles[p_idx].orientation),
+                        self.particles[ragdoll_bone_idx].orientation,
+                    ),
+                )
+                let delta = quat_norm_safe(
+                    quat_mul(q_rel, quat_conjugate(self.particles[ragdoll_bone_idx].rest_local_rot)),
+                )
+                let (_swing, twist) = swing_twist_decompose(delta, self.particles[ragdoll_bone_idx].rest_local_dir)
+                Option.Some(quat_angle_from_identity(twist))
+            }
+            Option.None => Option.None,
+        }
+    }
+
+    /// Helper used by tests and external inspection: geodesic distance between two
+    /// particle orientations.
+    fn orientation_angle_to(&self, ragdoll_bone_idx: usize, other: [f32; 4]): Option<f32> {
+        match self.particles.get(ragdoll_bone_idx) {
+            Option.Some(p) => Option.Some(quat_angle_between(p.orientation, other)),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Check the dot product of a bone's rotated local direction with a world axis.
+    fn bone_axis_dot(&self, ragdoll_bone_idx: usize, local_axis: Vec3f, world_axis: Vec3f): Option<f32> {
+        match self.particles.get(ragdoll_bone_idx) {
+            Option.Some(p) => {
+                let world_dir = quat_rotate_vec3(p.orientation, v3_normalize_or(local_axis, Vec3f.new(0.0, 0.0, -1.0)))
+                let ref_w = v3_normalize_or(world_axis, Vec3f.new(0.0, 1.0, 0.0))
+                Option.Some(v3_dot_f64(world_dir, ref_w) as f32)
+            }
+            Option.None => Option.None,
+        }
+    }
+
+    /// Helper to confirm particle dot product stays finite.
+    fn orient_dot_self(&self, ragdoll_bone_idx: usize): Option<f64> {
+        match self.particles.get(ragdoll_bone_idx) {
+            Option.Some(p) => Option.Some(quat_dot(p.orientation, p.orientation)),
+            Option.None => Option.None,
+        }
+    }
+}

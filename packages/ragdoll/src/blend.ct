@@ -1,0 +1,433 @@
+//! Seamless animation-to-ragdoll blending state machine, partial physics hit
+//! reactions, deterministic supine/prone get-up orientation detection, and
+//! pop-free recovery back into animated playback.
+
+priv use sprout_animation.{Skeleton, SkeletonPose, blend_poses, quat_rotate_vec3}
+priv use sprout_math.Vec3f
+
+priv use body.{
+    RagdollBody,
+    RagdollError,
+    evaluate_skeleton_world_pr,
+    v3_dot_f64,
+    v3_finite,
+    v3_len_f64,
+    v3_normalize_or,
+}
+
+const DEFAULT_HIT_REACTION_DURATION: f32 = 0.35
+
+/// High-level playback state of a `RagdollController`.
+enum RagdollMode : Copy, Clone, Eq, Debug {
+    Animated,
+    HitReaction,
+    FullRagdoll,
+    Recovering,
+}
+
+/// Detected lying orientation of a settled ragdoll for choosing the matching
+/// get-up animation clip.
+enum GetUpOrientation : Copy, Clone, Eq, Debug {
+    FaceUp,
+    FaceDown,
+}
+
+/// Tuning parameters controlling hit-reaction blending, settling, PD tracking,
+/// and recovery duration.
+struct RagdollBlendConfig : Copy, Clone, Debug {
+    hit_reaction_blend: f32,
+    recovery_duration_sec: f32,
+    settle_speed_threshold: f32,
+    settle_time_sec: f32,
+    pd_stiffness: f32,
+    pd_damping: f32,
+}
+
+RagdollBlendConfig {
+    /// Production defaults matching a human-scale right-handed character.
+    fn default(): RagdollBlendConfig {
+        RagdollBlendConfig {
+            hit_reaction_blend: 0.55,
+            recovery_duration_sec: 0.75,
+            settle_speed_threshold: 0.15,
+            settle_time_sec: 0.5,
+            pd_stiffness: 90.0,
+            pd_damping: 14.0,
+        }
+    }
+
+    fn validate(&self): Result<(), RagdollError> {
+        if !(
+            self.hit_reaction_blend.is_finite()
+                && self.recovery_duration_sec.is_finite()
+                && self.settle_speed_threshold.is_finite()
+                && self.settle_time_sec.is_finite()
+                && self.pd_stiffness.is_finite()
+                && self.pd_damping.is_finite()
+        ) {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        if self.hit_reaction_blend < 0.0 || self.hit_reaction_blend > 1.0 {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        if self.recovery_duration_sec <= 0.0 {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        if self.settle_speed_threshold < 0.0 || self.settle_time_sec < 0.0 {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        if self.pd_stiffness < 0.0 || self.pd_damping < 0.0 {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        Result.Ok(())
+    }
+}
+
+priv fn smoothstep(u: f32): f32 {
+    let t = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 }
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Stateful controller bridging `sprout_animation.SkeletonPose` and
+/// `RagdollBody` across `Animated`, `HitReaction`, `FullRagdoll`, and
+/// `Recovering` modes without popping or snapping.
+struct RagdollController : Clone {
+    body: RagdollBody,
+    config: RagdollBlendConfig,
+    priv mode: RagdollMode,
+    priv blend_weight: f32,
+    priv mode_timer: f32,
+    priv settle_timer: f32,
+    priv settled: bool,
+    priv get_up_orientation: GetUpOrientation,
+    priv hit_reaction_duration_sec: f32,
+    priv hit_peak_weight: f32,
+    priv local_forward: Vec3f,
+    priv pelvis_ragdoll_bone: usize,
+    priv chest_ragdoll_bone: Option<usize>,
+    priv recovery_start_pose: Option<SkeletonPose>,
+    priv get_up_pose: Option<SkeletonPose>,
+    priv last_output_pose: Option<SkeletonPose>,
+    priv initialized: bool,
+}
+
+RagdollController {
+    /// Construct a validated controller starting in `RagdollMode.Animated`.
+    fn new(body: RagdollBody, config: RagdollBlendConfig): Result<RagdollController, RagdollError> {
+        config.validate()?
+        let chest_default: Option<usize> = if body.len() > 1 { Option.Some(1) } else { Option.None }
+        Result.Ok(RagdollController {
+            body,
+            config,
+            mode: RagdollMode.Animated,
+            blend_weight: 0.0,
+            mode_timer: 0.0,
+            settle_timer: 0.0,
+            settled: false,
+            get_up_orientation: GetUpOrientation.FaceUp,
+            hit_reaction_duration_sec: DEFAULT_HIT_REACTION_DURATION,
+            hit_peak_weight: config.hit_reaction_blend,
+            local_forward: Vec3f.new(0.0, 0.0, -1.0),
+            pelvis_ragdoll_bone: 0,
+            chest_ragdoll_bone: chest_default,
+            recovery_start_pose: Option.None,
+            get_up_pose: Option.None,
+            last_output_pose: Option.None,
+            initialized: false,
+        })
+    }
+
+    fn mode(&self): RagdollMode {
+        self.mode
+    }
+
+    fn blend_weight(&self): f32 {
+        self.blend_weight
+    }
+
+    fn is_settled(&self): bool {
+        self.settled
+    }
+
+    fn get_up_orientation(&self): GetUpOrientation {
+        self.get_up_orientation
+    }
+
+    fn body(&self): &RagdollBody {
+        &self.body
+    }
+
+    fn body_mut(&mut self): &mut RagdollBody {
+        &mut self.body
+    }
+
+    fn set_hit_reaction_duration(&mut self, seconds: f32): Result<(), RagdollError> {
+        if !(seconds.is_finite() && seconds > 0.0) {
+            return Result.Err(RagdollError.InvalidLimit)
+        }
+        self.hit_reaction_duration_sec = seconds
+        Result.Ok(())
+    }
+
+    /// Override the character's local facing forward direction (defaults to `-Z`).
+    fn set_forward_axis(&mut self, forward: Vec3f): Result<(), RagdollError> {
+        if !v3_finite(forward) || v3_len_f64(forward) <= 1e-6 {
+            return Result.Err(RagdollError.NonFinite)
+        }
+        self.local_forward = v3_normalize_or(forward, Vec3f.new(0.0, 0.0, -1.0))
+        Result.Ok(())
+    }
+
+    /// Specify which ragdoll bone indices represent the pelvis and optional chest
+    /// used for deterministic `GetUpOrientation` detection.
+    fn set_orientation_bones(
+        &mut self,
+        pelvis_ragdoll_bone: usize,
+        chest_ragdoll_bone: Option<usize>,
+    ): Result<(), RagdollError> {
+        if pelvis_ragdoll_bone >= self.body.len() {
+            return Result.Err(RagdollError.BoneMismatch)
+        }
+        if let Option.Some(c) = chest_ragdoll_bone {
+            if c >= self.body.len() {
+                return Result.Err(RagdollError.BoneMismatch)
+            }
+        }
+        self.pelvis_ragdoll_bone = pelvis_ragdoll_bone
+        self.chest_ragdoll_bone = chest_ragdoll_bone
+        Result.Ok(())
+    }
+
+    /// Deterministically classify the settled ragdoll as `FaceUp` (supine) or
+    /// `FaceDown` (prone) from the pelvis/chest world-space facing normal dot `+Y`.
+    fn detect_get_up_orientation(&self): GetUpOrientation {
+        let up = Vec3f.new(0.0, 1.0, 0.0)
+        let mut sum: f64 = 0.0
+        let mut samples: usize = 0
+        if let Option.Some(pelvis) = self.body.particle(self.pelvis_ragdoll_bone) {
+            let fwd = quat_rotate_vec3(pelvis.orientation, self.local_forward)
+            sum = sum + v3_dot_f64(fwd, up)
+            samples = samples + 1
+        }
+        if let Option.Some(chest_idx) = self.chest_ragdoll_bone {
+            if let Option.Some(chest) = self.body.particle(chest_idx) {
+                let fwd = quat_rotate_vec3(chest.orientation, self.local_forward)
+                sum = sum + v3_dot_f64(fwd, up)
+                samples = samples + 1
+            }
+        }
+        if samples == 0 || sum >= 0.0 {
+            GetUpOrientation.FaceUp
+        } else {
+            GetUpOrientation.FaceDown
+        }
+    }
+
+    /// Apply a partial physics impulse (N·s) to `bone_idx` (ragdoll bone index)
+    /// and blend the resulting motion smoothly with the animated pose.
+    fn trigger_hit_reaction(&mut self, bone_idx: usize, impulse: Vec3f): Result<(), RagdollError> {
+        self.body.apply_bone_impulse(bone_idx, impulse)?
+        self.settled = false
+        self.settle_timer = 0.0
+        match self.mode {
+            RagdollMode.FullRagdoll => {}
+            RagdollMode.Animated => {
+                self.mode = RagdollMode.HitReaction
+                self.mode_timer = 0.0
+                self.hit_peak_weight = self.config.hit_reaction_blend
+            }
+            RagdollMode.HitReaction => {
+                self.mode_timer = 0.0
+                self.hit_peak_weight = self.config.hit_reaction_blend.max(self.blend_weight)
+            }
+            RagdollMode.Recovering => {
+                self.mode = RagdollMode.HitReaction
+                self.mode_timer = 0.0
+                self.hit_peak_weight = self.config.hit_reaction_blend.max(self.blend_weight)
+                self.recovery_start_pose = Option.None
+                self.get_up_pose = Option.None
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Apply a partial physics impulse (N·s) using a `Skeleton` bone index.
+    fn trigger_hit_reaction_skeleton_bone(&mut self, skeleton_bone_idx: usize, impulse: Vec3f): Result<
+        (),
+        RagdollError,
+    > {
+        match self.body.find_ragdoll_bone(skeleton_bone_idx) {
+            Option.Some(rag_idx) => self.trigger_hit_reaction(rag_idx, impulse),
+            Option.None => Result.Err(RagdollError.BoneMismatch),
+        }
+    }
+
+    /// Transition seamlessly into `FullRagdoll`, preserving current particle
+    /// positions and animated velocities before applying `initial_impulse`.
+    fn go_ragdoll(&mut self, initial_impulse: Vec3f): Result<(), RagdollError> {
+        self.body.apply_impulse(initial_impulse)?
+        self.mode = RagdollMode.FullRagdoll
+        self.mode_timer = 0.0
+        self.settle_timer = 0.0
+        self.settled = false
+        self.blend_weight = 1.0
+        self.recovery_start_pose = Option.None
+        self.get_up_pose = Option.None
+        Result.Ok(())
+    }
+
+    /// Begin smoothly blending the current pose through `get_up_pose` and back
+    /// to live animation over `config.recovery_duration_sec` without snapping.
+    fn begin_recovery(&mut self, get_up_pose: &SkeletonPose): Result<(), RagdollError> {
+        if let Option.Some(last) = self.last_output_pose {
+            if get_up_pose.len() != last.len() {
+                return Result.Err(RagdollError.BoneMismatch)
+            }
+        }
+        self.get_up_orientation = self.detect_get_up_orientation()
+        let snapshot = match self.last_output_pose {
+            Option.Some(p) => p.clone(),
+            Option.None => (*get_up_pose).clone(),
+        }
+        self.recovery_start_pose = Option.Some(snapshot)
+        self.get_up_pose = Option.Some((*get_up_pose).clone())
+        self.mode = RagdollMode.Recovering
+        self.mode_timer = 0.0
+        self.settle_timer = 0.0
+        self.settled = false
+        self.body.wake()
+        Result.Ok(())
+    }
+
+    /// Advance the ragdoll controller by `dt` seconds and return the final
+    /// blended `SkeletonPose` for rendering/skinning.
+    fn step(&mut self, anim_pose: &SkeletonPose, skeleton: &Skeleton, ground_y: f32, dt: f32): SkeletonPose {
+        if !dt.is_finite() || !ground_y.is_finite() || dt < 0.0 || anim_pose.len() != skeleton.len() {
+            return match self.last_output_pose {
+                Option.Some(p) => p.clone(),
+                Option.None => (*anim_pose).clone(),
+            }
+        }
+
+        // First call initializes particle state cleanly with zero synthetic velocity spike.
+        if !self.initialized {
+            let _ = self.body.sync_from_pose(anim_pose, skeleton, 0.0)
+            self.initialized = true
+        }
+
+        let output = match self.mode {
+            RagdollMode.Animated => {
+                let _ = self.body.sync_from_pose(anim_pose, skeleton, dt)
+                self.blend_weight = 0.0
+                self.settled = false
+                self.settle_timer = 0.0
+                (*anim_pose).clone()
+            }
+            RagdollMode.HitReaction => {
+                if dt > 0.0 {
+                    if let Result.Ok((anim_pos, _anim_rot)) = evaluate_skeleton_world_pr(anim_pose, skeleton) {
+                        let mut targets: List<Vec3f> = .new()
+                        for i in 0..self.body.len() {
+                            let skel_idx = self.body.defs[i].bone_index
+                            targets.push(anim_pos[skel_idx])
+                        }
+                        self.body.apply_pd_targets(
+                            targets.as_slice(),
+                            self.config.pd_stiffness,
+                            self.config.pd_damping,
+                            dt,
+                        )
+                    }
+                    let _ = self.body.step(ground_y, dt)
+                    self.mode_timer = self.mode_timer + dt
+                }
+                let dur = self.hit_reaction_duration_sec
+                let u = (self.mode_timer / dur).clamp(0.0, 1.0)
+                let envelope = if u < 0.15 { smoothstep(u / 0.15) } else { 1.0 - smoothstep((u - 0.15) / 0.85) }
+                self.blend_weight = (self.hit_peak_weight * envelope).clamp(0.0, 1.0)
+                let blended = match self.body.write_to_pose(anim_pose, skeleton, self.blend_weight) {
+                    Result.Ok(p) => p,
+                    Result.Err(_) => (*anim_pose).clone(),
+                }
+                if self.mode_timer >= dur {
+                    self.mode = RagdollMode.Animated
+                    self.mode_timer = 0.0
+                    self.blend_weight = 0.0
+                    let _ = self.body.sync_from_pose(anim_pose, skeleton, dt)
+                    (*anim_pose).clone()
+                } else {
+                    blended
+                }
+            }
+            RagdollMode.FullRagdoll => {
+                if dt > 0.0 {
+                    let _ = self.body.step(ground_y, dt)
+                    self.mode_timer = self.mode_timer + dt
+                    if self.body.max_speed() <= self.config.settle_speed_threshold {
+                        self.settle_timer = self.settle_timer + dt
+                    } else {
+                        self.settle_timer = 0.0
+                    }
+                    if self.body.is_sleeping() || self.settle_timer >= self.config.settle_time_sec {
+                        self.settled = true
+                    }
+                }
+                self.get_up_orientation = self.detect_get_up_orientation()
+                self.blend_weight = 1.0
+                match self.body.write_to_pose(anim_pose, skeleton, 1.0) {
+                    Result.Ok(p) => p,
+                    Result.Err(_) => (*anim_pose).clone(),
+                }
+            }
+            RagdollMode.Recovering => {
+                if dt > 0.0 {
+                    self.mode_timer = self.mode_timer + dt
+                }
+                let u = (self.mode_timer / self.config.recovery_duration_sec).clamp(0.0, 1.0)
+                let e = smoothstep(u)
+                self.blend_weight = 1.0 - e
+
+                let start_pose = match self.recovery_start_pose {
+                    Option.Some(p) => p.clone(),
+                    Option.None => (*anim_pose).clone(),
+                }
+                let mid_pose = match self.get_up_pose {
+                    Option.Some(p) => p.clone(),
+                    Option.None => (*anim_pose).clone(),
+                }
+
+                // Quadratic Bezier blend (de Casteljau): exact `start_pose` at u=0,
+                // guided through `get_up_pose` mid-recovery, exact `anim_pose` at u=1.
+                let out = match blend_poses(&start_pose, &mid_pose, e, Option.None) {
+                    Result.Ok(a) => {
+                        match blend_poses(&mid_pose, anim_pose, e, Option.None) {
+                            Result.Ok(b) => {
+                                match blend_poses(&a, &b, e, Option.None) {
+                                    Result.Ok(res) => res,
+                                    Result.Err(_) => (*anim_pose).clone(),
+                                }
+                            }
+                            Result.Err(_) => (*anim_pose).clone(),
+                        }
+                    }
+                    Result.Err(_) => (*anim_pose).clone(),
+                }
+
+                let _ = self.body.sync_from_pose(&out, skeleton, dt)
+                if u >= 1.0 {
+                    self.mode = RagdollMode.Animated
+                    self.mode_timer = 0.0
+                    self.blend_weight = 0.0
+                    self.recovery_start_pose = Option.None
+                    self.get_up_pose = Option.None
+                    (*anim_pose).clone()
+                } else {
+                    out
+                }
+            }
+        }
+
+        self.last_output_pose = Option.Some(output.clone())
+        output
+    }
+}
