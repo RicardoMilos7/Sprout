@@ -1,0 +1,328 @@
+//! Local CLI. Scene operations use the same headless command API as the editor
+//! and future transport. Explicit local scaffold/build/run/test operations use
+//! the trusted compiler on PATH; no scene payload opens a file or starts it.
+priv use args.{Arg, Args, Command, ErrorKind, Positional, Subcommand}
+priv use json
+priv use sprout_commands.{CommandError, MAX_SCENE_BYTES, Session, command_names, command_schema}
+
+priv use scaffold.create_project
+
+#[Command(
+    name: "sprout",
+    version: "0.1.0",
+    about: "Sprout headless tools; scene JSON uses stdin/stdout, never implicit file writes",
+)]
+priv struct Cli : Args, Deserialize {
+    #[Arg(help: "Machine-readable errors and compiler status; scene output is always JSON")] json: bool,
+    #[Subcommand] action: Action,
+}
+
+priv enum Action : Args, Deserialize {
+    Create(CreateArgs),
+    Edit(EditArgs),
+    Query(QueryArgs),
+    Build(CompileArgs),
+    Run(CompileArgs),
+    Test(CompileArgs),
+    Import(UnsupportedArgs),
+    Export(UnsupportedArgs),
+}
+
+priv struct CreateArgs : Args, Deserialize {
+    #[Positional(help: "Nonzero durable world ID (16 lowercase hex digits)")] world: String,
+    #[Arg(help: "Also scaffold a fresh project directory in the current directory")] project: Option<String>,
+    #[Arg(help: "Trusted Sprout source root for a local project dependency")] engine: Option<String>,
+    #[Arg(help: "Machine-readable diagnostics")] json: bool,
+}
+
+priv struct EditArgs : Args, Deserialize {
+    #[Positional(help: "Method and JSON parameter pairs; read the input scene from stdin")] edits: List<String>,
+    #[Arg(help: "Machine-readable diagnostics")] json: bool,
+}
+
+priv enum QueryKind : Deserialize {
+    Scene,
+    Commands,
+    Schema,
+}
+
+priv struct QueryArgs : Args, Deserialize {
+    #[Positional(help: "scene (stdin), commands, or schema METHOD")] kind: QueryKind,
+    #[Positional(help: "Required only for schema")] method: Option<String>,
+    #[Arg(help: "Machine-readable diagnostics")] json: bool,
+}
+
+priv struct CompileArgs : Args, Deserialize {
+    #[Arg(help: "Use the release profile")] release: bool,
+    #[Arg(help: "Print JSON status only; child stdout is discarded")] json: bool,
+}
+
+priv struct UnsupportedArgs : Args, Deserialize {
+    #[Positional(help: "Asset or export target (not implemented yet)")] target: Option<String>,
+    #[Arg(help: "Machine-readable diagnostics")] json: bool,
+}
+
+priv fn fault(code: str, location: str, message: str, suggestion: str): CommandError {
+    CommandError {
+        code: code.to_string(),
+        location: location.to_string(),
+        message: message.to_string(),
+        suggestion: suggestion.to_string(),
+    }
+}
+
+priv fn usage(message: str): CommandError {
+    fault("usage", "/", message, "run sprout --help or the subcommand's --help")
+}
+
+/// All command results use checked output. An apparent success with an unwritten
+/// result would corrupt a scripted pipeline.
+priv fn output(text: str, status: i32): i32 {
+    let mut out = io.stdout()
+    if out.write_all(text.as_bytes()).is_err() || out.write_all("\n".as_bytes()).is_err() || out.flush().is_err() {
+        eprintln("sprout: failed writing response")
+        return 1
+    }
+    status
+}
+
+priv fn report(f: &CommandError, machine: bool, status: i32): i32 {
+    if machine {
+        let payload = json.to_string(f).unwrap()
+        output(payload.as_str(), status)
+    } else {
+        eprintln("{f.code} at {f.location}: {f.message}\nSuggested fix: {f.suggestion}")
+        status
+    }
+}
+
+priv fn write_result(result: Result<String, CommandError>, machine: bool): i32 {
+    match result {
+        Result.Ok(content) => output(content.as_str(), 0),
+        Result.Err(f) => report(&f, machine, if f.code.as_str() == "usage" { 2 } else { 1 }),
+    }
+}
+
+priv fn read_scene<R: Read>(src: &mut R): Result<Session, CommandError> {
+    let mut bytes = List<u8>.new()
+    loop {
+        // Read at most one byte beyond the limit; never slurp unbounded stdin.
+        let remaining = MAX_SCENE_BYTES + 1 - bytes.len()
+        let n = src
+            .read(&mut bytes, remaining.min(16384))
+            .map_err(|e| fault("read_scene", "/", format("{}", e).as_str(), "supply scene JSON on stdin"))?
+        if n == 0 {
+            break
+        }
+        if bytes.len() > MAX_SCENE_BYTES {
+            return Result.Err(fault("scene_limit", "/", "scene input exceeds 8 MiB", "split the authoring scene"))
+        }
+    }
+    let text = encoding
+        .from_utf8(bytes.as_slice())
+        .map_err(|_| fault("invalid_utf8", "/", "scene is not UTF-8", "use a UTF-8 JSON file"))?
+    Session.from_snapshot(text.as_str())
+}
+
+priv fn edit_session(scene: Session, edits: &List<String>): Result<String, CommandError> {
+    let mut scene = scene
+    if edits.is_empty() || edits.len() % 2 != 0 || edits.len() > 512 {
+        return Result.Err(usage("edit expects 1–256 alternating METHOD JSON pairs"))
+    }
+    // A failed batch emits no partial updated snapshot. All mutations are to
+    // this private working session and all journal entries die with it.
+    let mut i: usize = 0
+    while i < edits.len() {
+        scene.dispatch(edits[i].as_str(), edits[i + 1].as_str())?
+        i += 2
+    }
+    scene.snapshot()
+}
+
+priv fn query(q: &QueryArgs): Result<String, CommandError> {
+    match q.kind {
+        QueryKind.Scene => {
+            if q.method.is_some() {
+                return Result.Err(usage("query scene takes no method"))
+            }
+            let mut reader = io.stdin()
+            read_scene(&mut reader)?.snapshot()
+        }
+        QueryKind.Commands => {
+            if q.method.is_some() {
+                return Result.Err(usage("query commands takes no method"))
+            }
+            let names = command_names()
+            let mut owned = List<String>.new()
+            for name in names {
+                owned.push(name.to_string())
+            }
+            json.to_string(&owned).map_err(|e| fault("encode_schema", "/", format("{}", e).as_str(), "report a bug"))
+        }
+        QueryKind.Schema => {
+            let name = q.method.clone() orelse return Result.Err(usage("query schema requires METHOD"))
+            let schema = command_schema(name.as_str())?
+            schema.schema_json().map_err(|e| fault("encode_schema", "/", format("{}", e).as_str(), "report a bug"))
+        }
+    }
+}
+
+priv struct CompileStatus : Serialize {
+    command: String,
+    success: bool,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+}
+
+priv fn compile(cmd: str, args: CompileArgs, global_json: bool): i32 {
+    let machine = args.json || global_json
+    // This is an explicit trusted *local* compiler invocation, not a remote
+    // scene command. No shell, path, arbitrary flags, or command interpolation.
+    let mut child = process.Command.new("carrot")
+    child.arg(cmd)
+    child.arg(".")
+    child.arg("--locked")
+    if args.release {
+        child.arg("--release")
+    }
+    if machine {
+        child.stdout(process.Stdio.Null)
+    }
+    match child.status() {
+        Result.Ok(s) => {
+            if machine {
+                let info = CompileStatus {
+                    command: cmd.to_string(),
+                    success: s.success(),
+                    exit_code: s.code(),
+                    signal: s.signal(),
+                }
+                let text = json.to_string(&info).unwrap()
+                output(text.as_str(), if s.success() { 0 } else { 1 })
+            } else {
+                if s.success() {
+                    0
+                } else {
+                    1
+                }
+            }
+        }
+        Result.Err(e) => report(
+            &fault(
+                "compiler_start",
+                "/",
+                format("{}", e).as_str(),
+                "install the pinned Carrot compiler and place it on PATH",
+            ),
+            machine,
+            1,
+        ),
+    }
+}
+
+priv fn unsupported(feature: str, machine: bool): i32 {
+    report(
+        &fault(
+            "unsupported",
+            "/command",
+            format("{} is not implemented in the M1 CLI", feature).as_str(),
+            "see ENGINE.md and the roadmap for the corresponding milestone",
+        ),
+        machine,
+        3,
+    )
+}
+
+priv fn dispatch(cli: Cli): i32 {
+    let machine = cli.json
+    match cli.action {
+        Action.Create(a) => {
+            let wants_json = machine || a.json
+            let snapshot = Session.new(a.world.as_str()).and_then(|s| s.snapshot())
+            match (a.project, a.engine) {
+                (Option.None, Option.None) => write_result(snapshot, wants_json),
+                (Option.Some(name), Option.Some(engine)) => {
+                    let result = snapshot.and_then(|s| create_project(name.as_str(), engine.as_str(), s.as_str()))
+                    write_result(result, wants_json)
+                }
+                _ => report(
+                    &usage("create requires both --project and --engine for project scaffolding"),
+                    wants_json,
+                    2,
+                ),
+            }
+        }
+        Action.Edit(e) => {
+            let requested_json = e.json
+            let mut reader = io.stdin()
+            let result = read_scene(&mut reader).and_then(|s| edit_session(s, &e.edits))
+            write_result(result, machine || requested_json)
+        }
+        Action.Query(q) => write_result(query(&q), machine || q.json),
+        Action.Build(a) => compile("build", a, machine),
+        Action.Run(a) => compile("run", a, machine),
+        Action.Test(a) => compile("test", a, machine),
+        Action.Import(a) => unsupported("asset import", machine || a.json),
+        Action.Export(a) => unsupported("export", machine || a.json),
+    }
+}
+
+priv fn run_cli(): i32 {
+    let mut argv = env.args()
+    if !argv.is_empty() {
+        let _ = argv.remove(0)
+    }
+    let mut machine = false
+    for arg in argv.iter() {
+        if arg.as_str() == "--" {
+            break
+        }
+        if arg.as_str() == "--json" {
+            machine = true
+        }
+    }
+    match Cli.try_parse(&argv) {
+        Result.Ok(cli) => dispatch(cli),
+        Result.Err(e) => {
+            if e.kind == ErrorKind.Help || e.kind == ErrorKind.Version {
+                output(e.message.as_str(), 0)
+            } else {
+                report(&usage(e.message.as_str()), machine, 2)
+            }
+        }
+    }
+}
+
+fn main() {
+    // Drop all command/scene/file locals before exiting.
+    let status = run_cli()
+    if status != 0 {
+        process.exit(status)
+    }
+}
+
+test "args help and supported command options" {
+    let cli = Cli.try_parse(&args.split_args("create 0000000000000001 --json")).unwrap()
+    match cli.action {
+        Action.Create(a) => {
+            assert(a.json)?
+            assert_eq(a.world.as_str(), "0000000000000001")?
+        }
+        _ => assert(false)?,
+    }
+    assert(Cli.try_parse(&args.split_args(r#"edit --json create_entity '{}' undo '{}'"#)).is_ok())?
+    assert(Cli.try_parse(&args.split_args("query schema rename_entity --json")).is_ok())?
+    assert(Cli.try_parse(&args.split_args("build --release --json")).is_ok())?
+    assert(Cli.try_parse(&args.split_args("export web --json")).is_ok())?
+    assert(Cli.try_parse(&args.split_args("build --invalid")).is_err())?
+}
+
+test "bounded parser accepts exact UTF-8 scene, rejects oversized and malformed inputs" {
+    let mut c = rw.Cursor.from_text(r#"{"version":1,"world":"0000000000000001","entities":[]}"#)
+    assert_eq(read_scene(&mut c).unwrap().count(), 0)?
+    let mut c = rw.Cursor.from_text(r#"{"version":0}"#)
+    assert(read_scene(&mut c).is_err())?
+    let huge = " ".repeat(MAX_SCENE_BYTES + 1)
+    let mut c = rw.Cursor.from_text(huge.as_str())
+    assert_eq(read_scene(&mut c).unwrap_err().code.as_str(), "scene_limit")?
+}

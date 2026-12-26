@@ -1,0 +1,83 @@
+---
+name: sprout
+description: Use Sprout's pinned Carrot toolchain and local CLI to scaffold a headless game, inspect a reflected command schema, edit and replay an authoring scene, and run tests.
+---
+
+# Sprout: agent quickstart
+
+Read [ENGINE.md](../../ENGINE.md) and [docs/roadmap.md](../../docs/roadmap.md)
+before promising features. This checkout has a headless authoring CLI and
+runtime foundation, not a feature-complete game editor. Only use APIs
+demonstrated by the source and tests at the current revision.
+
+1. Set up the exact compiler per [docs/development.md](../../docs/development.md).
+   Confirm its version, commit, and official package source.
+2. Install the CLI from the repository root:
+
+   ```sh
+   carrot install --path cli --locked --no-modify-path
+   # Use the installed bin from CARROT_HOME/bin on PATH.
+   sprout --help
+   ```
+
+3. In a separate writable working directory, create a starter project; set
+   `SPROUT_ROOT` to the absolute path of this trusted Sprout checkout.
+
+   ```sh
+   sprout create 0000000000000001 --project my_game --engine "$SPROUT_ROOT" --json
+   cd my_game
+   sprout build --json
+   sprout run
+   # Sprout: 2 fixed steps
+   sprout test --json
+   ```
+
+   The scaffold creates a new single-name directory, a Carrot project with a
+   public core example/test, and a separate empty authoring scene. It refuses
+   an existing directory and never overwrites existing files. The generated
+   runtime does not yet load/render the scene. The explicit local build,
+   run, and test commands invoke the trusted Carrot on PATH in that directory.
+
+4. Discover available scene edit methods and the exact reflected parameters:
+
+   ```sh
+   sprout query commands --json
+   sprout query schema create_entity --json
+   sprout query scene --json < scene.json
+   ```
+
+5. Edit through the same shared commands the future editor will call. In a
+   POSIX shell, submit method and JSON parameter pairs; write to a **different**
+   output file so your shell doesn't truncate the input.
+
+   ```sh
+   sprout edit --json \
+     create_entity '{"id":"0000000000000001","name":"Root","parent":null,"position":{"x":0,"y":0,"z":0}}' \
+     create_entity '{"id":"0000000000000002","name":"Player","parent":"0000000000000001","position":{"x":3,"y":2,"z":0}}' \
+     rename_entity '{"id":"0000000000000002","name":"Fern"}' \
+     undo '{}' redo '{}' \
+     < scene.json > edited.json
+   sprout query scene --json < edited.json
+   ```
+
+   A successful batch outputs the complete canonical snapshot. A failed
+   batch outputs no partial scene. With `--json`, errors use `code`,
+   `location`, `message`, and `suggestion`; always check the exit code
+   before accepting an output file. Journal history lives within a session
+   or batch; it is not saved with the scene. IDs are nonzero lowercase hex
+   strings of 16 digits (one world namespace and an object ID), not floats
+   or runtime slots.
+
+   For portability, pass arguments as an array to a subprocess runner rather
+   than assembling a shell command string. For JSON compiler responses use
+   `--json`: the child retains stderr and suppresses stdout, returning a
+   status object. Without it, child output is inherited.
+
+6. Current exits: 0 success, 1 scene/IO/compiler failure, 2 usage error,
+   3 unimplemented import/export. Do not retry an unsupported feature as
+   though it were available. Respect scene input limits listed in
+   [sprout_commands](../../packages/commands/README.md).
+
+The command workflow above is exercised by `scripts/check_cli.py`. GUI,
+asset import, export, the remote API and game scene playback are later gates;
+a CLI scaffold or state-edit test is not a proof of those systems.

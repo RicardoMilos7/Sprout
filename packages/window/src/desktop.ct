@@ -1,0 +1,229 @@
+priv use gpu.{Backend, Device, FrameStatus, GpuError, Surface, SurfaceConfig, Texture}
+priv use window.{
+    BackendKind,
+    NativeEventLoop,
+    NativeMetrics,
+    PhysicalSize,
+    TargetedEvent,
+    WindowConfig,
+    WindowEvent,
+    WindowId,
+}
+
+priv use lifecycle.{DrawableState, FrameOutcome, FramePlan}
+
+error enum WindowFailure {
+    Window(String) "window: {0}",
+    Gpu(String) "GPU: {0}",
+    Unknown(u64) "unknown or already closed window {0}",
+}
+
+priv struct Entry {
+    id: WindowId,
+    target: Option<Texture>,
+    surface: Surface,
+    state: DrawableState,
+}
+
+priv fn gpu_problem(e: GpuError): WindowFailure {
+    WindowFailure.Gpu(format("{}", e))
+}
+
+priv fn create_surface(host: &mut NativeEventLoop, id: WindowId, device: &Device): Result<Surface, WindowFailure> {
+    let config = SurfaceConfig.new(0, 0)
+    if host.backend() == BackendKind.Cocoa {
+        // SAFETY: this live AppKit window owns its retained CAMetalLayer until
+        // close. DesktopWindows drops all associated surfaces before closing.
+        let layer = unsafe { host.acquire_metal_layer(id) }.map_err(|e| WindowFailure.Window(format("{}", e)))?
+        // SAFETY: the retained layer was obtained from this window on the
+        // event-loop thread and is kept alive for the lifetime of the surface.
+        return unsafe { device.metal_surface_with(layer, &config) }.map_err(gpu_problem)
+    }
+    let raw = host.raw_window_handle(id).map_err(|e| WindowFailure.Window(format("{}", e)))?
+    // SAFETY: the OS handle came directly from this live native window; the
+    // entry owns the surface and is destroyed before the host's window.
+    unsafe { device.surface_with(&raw, &config) }.map_err(gpu_problem)
+}
+
+/// Own the whole lifetime chain on the event-loop thread. Carrot drops fields
+/// in declaration order: targets/surfaces first, GPU device, and host last.
+struct DesktopWindows {
+    priv entries: List<Entry>,
+    priv device: Device,
+    priv host: NativeEventLoop,
+}
+
+DesktopWindows {
+    fn open(): Result<DesktopWindows, WindowFailure> {
+        let host = NativeEventLoop.open_auto().map_err(|e| WindowFailure.Window(format("{}", e)))?
+        let device = Device.open(Backend.Auto).map_err(gpu_problem)?
+        Result.Ok(DesktopWindows { entries: .new(), device, host })
+    }
+
+    fn open_on(backend: BackendKind): Result<DesktopWindows, WindowFailure> {
+        let host = NativeEventLoop.open(backend).map_err(|e| WindowFailure.Window(format("{}", e)))?
+        let device = Device.open(Backend.Auto).map_err(gpu_problem)?
+        Result.Ok(DesktopWindows { entries: .new(), device, host })
+    }
+
+    fn backend(&self): BackendKind {
+        self.host.backend()
+    }
+
+    fn device(&self): &Device {
+        &self.device
+    }
+
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    priv fn locate(&self, id: WindowId): Option<usize> {
+        for i in 0..self.entries.len() {
+            if self.entries[i].id == id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn exists(&self, id: WindowId): bool {
+        self.locate(id).is_some()
+    }
+
+    fn create(&mut self, config: WindowConfig): Result<WindowId, WindowFailure> {
+        let id = self.host.create_window(config).map_err(|e| WindowFailure.Window(format("{}", e)))?
+        match create_surface(&mut self.host, id, &self.device) {
+            Result.Ok(surface) => {
+                self.entries.push(
+                    Entry {
+                        id,
+                        target: Option.None,
+                        surface,
+                        state: DrawableState.new(self.host.backend() == BackendKind.Wayland),
+                    },
+                )
+                Result.Ok(id)
+            }
+            Result.Err(problem) => {
+                let _ = self.host.close_window(id)
+                Result.Err(problem)
+            }
+        }
+    }
+
+    fn metrics(&self, id: WindowId): Result<NativeMetrics, WindowFailure> {
+        let _ = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
+        self.host.metrics(id).map_err(|e| WindowFailure.Window(format("{}", e)))
+    }
+
+    fn resize(&self, id: WindowId, size: PhysicalSize): Result<(), WindowFailure> {
+        let _ = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
+        self.host.set_inner_size(id, size).map_err(|e| WindowFailure.Window(format("{}", e)))
+    }
+
+    fn set_visible(&self, id: WindowId, visible: bool): Result<(), WindowFailure> {
+        let _ = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
+        self.host.set_visible(id, visible).map_err(|e| WindowFailure.Window(format("{}", e)))
+    }
+
+    /// The caller decides when to accept CloseRequested. Destroyed events
+    /// retire the associated surface immediately; original targeted input is
+    /// returned unmodified (including signed coordinates and device IDs).
+    fn poll(&mut self): Result<List<TargetedEvent>, WindowFailure> {
+        let events = self.host.poll_events().map_err(|e| WindowFailure.Window(format("{}", e)))?
+        for event in events.iter() {
+            if let Option.Some(i) = self.locate(event.window_id) {
+                match event.event {
+                    WindowEvent.Destroyed => { drop(self.entries.remove(i)) }
+                    WindowEvent.Resized(_)
+                        | WindowEvent.RedrawRequested
+                        | WindowEvent.ScaleFactorChanged { scale_factor: _, new_inner_size: _ } => self
+                        .entries[i]
+                        .state
+                        .observe_configure(),
+                    _ => (),
+                }
+            }
+        }
+        Result.Ok(events)
+    }
+
+    /// Never block indefinitely. Pair with poll; do not loop on a suspended,
+    /// occluded, timed-out or unconfigured drawable without waiting.
+    fn wait(&mut self, timeout_ms: i32): bool {
+        self.host.wait_events(if timeout_ms < 0 { 0 } else if timeout_ms > 250 { 250 } else { timeout_ms })
+    }
+
+    fn close(&mut self, id: WindowId): Result<(), WindowFailure> {
+        let i = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
+        drop(self.entries.remove(i))
+        self.host.close_window(id).map_err(|e| WindowFailure.Window(format("{}", e)))
+    }
+
+    /// Explicit, bounded recovery. Persistent failure returns to the caller
+    /// instead of recreating devices or spinning inside a frame. Other windows
+    /// keep their surface and target; device loss remains a host-wide error.
+    fn recover(&mut self, id: WindowId): Result<(), WindowFailure> {
+        let i = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
+        let replacement = create_surface(&mut self.host, id, &self.device)?
+        self.entries[i].target = Option.None
+        self.entries[i].surface = replacement
+        self.entries[i].state.recovered()
+        Result.Ok(())
+    }
+
+    /// Give rendering code the device and a color target for this live frame.
+    /// No CPU readback. try_present() retries an outdated/lost swapchain once
+    /// internally; timeout/occlusion are returned as states, not busy loops.
+    fn draw<F: FnOnce(&mut Device, &Texture): Result<(), GpuError>>(&mut self, id: WindowId, render: F): Result<
+        FrameOutcome,
+        WindowFailure,
+    > {
+        let i = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
+        let metrics = self.host.metrics(id).map_err(|e| WindowFailure.Window(format("{}", e)))?
+        let w = metrics.size.width
+        let h = metrics.size.height
+        let entry = &mut self.entries[i]
+        match entry.state.plan(metrics.visible, w, h) {
+            FramePlan.Recover => return Result.Ok(FrameOutcome.NeedsRecovery),
+            FramePlan.WaitForConfigure => return Result.Ok(FrameOutcome.WaitingForConfigure),
+            FramePlan.AlreadySuspended => return Result.Ok(FrameOutcome.Suspended),
+            FramePlan.Suspend => {
+                if let Result.Err(e) = entry.surface.resize(&mut self.device, 0, 0) {
+                    entry.state.mark_lost()
+                    return Result.Err(gpu_problem(e))
+                }
+                entry.target = Option.None
+                entry.state.resized(0, 0)
+                return Result.Ok(FrameOutcome.Suspended)
+            }
+            FramePlan.Resize => {
+                let candidate = self.device.render_target(w, h).map_err(gpu_problem)?
+                if let Result.Err(e) = entry.surface.resize(&mut self.device, w, h) {
+                    entry.state.mark_lost()
+                    return Result.Err(gpu_problem(e))
+                }
+                entry.target = Option.Some(candidate)
+                entry.state.resized(w, h)
+            }
+            FramePlan.Draw => (),
+        }
+        if let Option.Some(target) = entry.target {
+            render(&mut self.device, &target).map_err(gpu_problem)?
+            match entry.surface.try_present(&mut self.device, &target) {
+                Result.Ok(FrameStatus.Presented) => Result.Ok(FrameOutcome.Presented),
+                Result.Ok(FrameStatus.Suspended) => Result.Ok(FrameOutcome.Suspended),
+                Result.Ok(FrameStatus.Occluded) => Result.Ok(FrameOutcome.Occluded),
+                Result.Ok(FrameStatus.TimedOut) => Result.Ok(FrameOutcome.TimedOut),
+                Result.Err(e) => {
+                    entry.state.mark_lost()
+                    Result.Err(gpu_problem(e))
+                }
+            }
+        } else {
+            entry.state.mark_lost()
+            Result.Err(WindowFailure.Gpu("no render target after configuration".to_string()))
+        }
+    }
+}

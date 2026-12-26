@@ -57,8 +57,8 @@ bounds, not ECS runtime capacities.
 
 The layer accepts no file paths, callbacks, scripts or OS handles, and does not
 write anything outside its owned scene. Live ECS synchronization, a component
-registry beyond the initial position record, prefab/asset/project persistence,
-arbitrary command batching with atomic publication, editor and remote protocol
+registry beyond the initial position record, prefab/asset persistence,
+editor and remote protocol
 are later integration work; this package does not claim their functionality.
 
 ```sh
@@ -67,4 +67,5 @@ carrot check packages/commands --all-targets
 carrot lint packages/commands --deny-warnings
 carrot test packages/commands
 carrot test packages/commands --release
+carrot run games/commands-demo --locked
 ```
