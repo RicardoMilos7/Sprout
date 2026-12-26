@@ -37,3 +37,10 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   Triangle. [Exact reproduction](../spikes/gltf-materials/README.md) and
   [Sprout importer gate #96](https://github.com/RicardoMilos7/Sprout/issues/96).
   Preserve the legacy cook rather than silently dropping attributes.
+
+
+- [carrot#2130](https://github.com/RicardoMilos7/carrot/issues/2130): pinned
+  official GPU color formats lack RGBA16Float. Actual two-pass UNORM positive
+  control and exact negative compile probe in [gpu-hdr](../spikes/gpu-hdr/README.md).
+  [Sprout #97](https://github.com/RicardoMilos7/Sprout/issues/97) tracks true HDR;
+  inline tone-mapped RGBA8 remains an explicit display fallback.

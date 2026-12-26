@@ -141,7 +141,32 @@ def test(path):
         assert tool("preview-still", "preview.status") == advanced["status"]
         tool("preview-resume", "preview.control", {"action":"resume"})
         assert tool("preview-more", "preview.step", {"count":2})["status"]["frame"] == 62
+        bad_step = p.call("preview-invalid-step","tools/call",{"name":"preview.step","arguments":{"count":241}})
+        assert bad_step["result"]["isError"]
+        profile = tool("preview-profile", "preview.profiler")
+        assert profile["step_calls"] == 2 and profile["stepped_frames"] == 62
+        assert profile["rejected_commands"] == 1 and profile["total_step_ns"] >= profile["last_step_ns"]
+        logs = tool("preview-logs", "preview.logs")
+        assert logs["events"][-1]["frame_after"] == 62 and logs["failures"][-1]["code"] == "State"
+        recorded = tool("preview-receipt", "preview.receipt")["receipt"]
+        archive = json.loads(recorded)
+        assert not archive["dropped_events"] and archive["final_frame"] == 62
+        assert "step_elapsed_ns" not in recorded and "total_step_ns" not in recorded
+        live_recorded = tool("preview-recorded-snapshot","preview.snapshot")["snapshot"]
+        forged = json.loads(recorded)
+        forged["events"][2]["frame_after"] += 1
+        fail = p.call("preview-forged","tools/call",{"name":"preview.replay","arguments":{"receipt":json.dumps(forged)}})
+        assert fail["result"]["isError"]
+        assert tool("preview-replay-failure-intact","preview.snapshot")["snapshot"] == live_recorded
+        replayed = tool("preview-replay","preview.replay",{"receipt":recorded})
+        assert replayed["frame"] == 62
+        assert tool("preview-replay-snapshot","preview.snapshot")["snapshot"] == live_recorded
+        assert tool("preview-replay-receipt","preview.receipt")["receipt"] == recorded
+
         assert tool("preview-stop", "preview.stop")["mode"] == "Stopped"
+        stopped_receipt = json.loads(tool("preview-archived","preview.receipt")["receipt"])
+        assert stopped_receipt["final_mode"] == "Stopped" and stopped_receipt["events"][-1]["action"] == "Stop"
+        assert tool("preview-stopped-profile","preview.profiler")["stepped_frames"] == 62
         assert tool("preview-after", "scene.snapshot")["snapshot"] == authoring
         restarted = tool("preview-restart", "preview.start")
         assert restarted["frame"] == 0 and restarted["position"] == initial["position"]

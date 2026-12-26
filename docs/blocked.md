@@ -11,4 +11,6 @@ A confirmed compiler/library gap belongs in RicardoMilos7/carrot as an issue wit
 
 | [carrot#2129](https://github.com/RicardoMilos7/carrot/issues/2129) | [Sprout #96](https://github.com/RicardoMilos7/Sprout/issues/96), authored GLB normals, UVs and embedded material textures | On `857d02a`, [minimal fixture](../spikes/gltf-materials/README.md): position-only GLB loads; valid rich GLB rejected. Official Triangle has a,b,c,color only | After upstream merge update pin, positively check source index/normal/UV/material/image data, then implement richer versioned cook. Existing position/color import and engine-side authored rendering continue independently. |
 
+| [carrot#2130](https://github.com/RicardoMilos7/carrot/issues/2130) | [Sprout #97](https://github.com/RicardoMilos7/Sprout/issues/97), true float HDR color intermediate | [Actual GPU two-pass probe](../spikes/gpu-hdr/README.md): RGBA8 clamps super-white channels; pinned `TextureFormat.Rgba16Float` absent (E0002). | Update pin after upstream fix, verify expected 51,170,204,255 tone-mapped RGBA8 output, add separate exposure/bloom pipeline preserving LDR fallback. |
+
 Unknown hardware/SDK availability is not by itself a compiler defect.

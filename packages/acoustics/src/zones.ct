@@ -113,27 +113,33 @@ ReverbZone {
         priority: u8,
         preset: ReverbPreset,
     ): Result<ReverbZone, AcousticError> {
-        if id.is_empty() {
+        let zone = ReverbZone { id: String.from(id), center, inner_radius, outer_radius, priority, preset }
+        zone.validate()?
+        Result.Ok(zone)
+    }
+
+    priv fn validate(&self): Result<(), AcousticError> {
+        if self.id.is_empty() {
             return Result.Err(AcousticError.InvalidParameter)
         }
-        if !vec3_is_finite(center) || !inner_radius.is_finite() || !outer_radius.is_finite() {
+        if !vec3_is_finite(self.center) || !self.inner_radius.is_finite() || !self.outer_radius.is_finite() {
             return Result.Err(AcousticError.NonFinite)
         }
-        if inner_radius < 0.0 || outer_radius <= 0.0 || outer_radius < inner_radius {
+        if self.inner_radius < 0.0 || self.outer_radius <= 0.0 || self.outer_radius < self.inner_radius {
             return Result.Err(AcousticError.InvalidParameter)
         }
-        Result.Ok(ReverbZone {
-            id: String.from(id),
-            center,
-            inner_radius,
-            outer_radius,
-            priority,
-            preset,
-        })
+        Result.Ok(())
     }
 
     /// Evaluate the zone's smoothstep blend weight `[0, 1]` at `listener`.
     fn weight_at(&self, listener: Vec3f): f32 {
+        if !vec3_is_finite(listener) || self.validate().is_err() {
+            return 0.0
+        }
+        self.valid_weight(listener)
+    }
+
+    priv fn valid_weight(&self, listener: Vec3f): f32 {
         let d = distance_f64(self.center, listener)
         let inner = self.inner_radius as f64
         let outer = self.outer_radius as f64
@@ -167,6 +173,50 @@ priv struct ActiveZoneSample : Copy, Clone {
     weight: f32,
 }
 
+// A u8 priority has exactly 256 tiers. Accumulate in authoring order, then
+// walk tiers ascending. The arithmetic order within each tier is unchanged.
+priv struct Tier : Copy, Clone {
+    weight: f32,
+    wet: f32,
+    decay: f32,
+    damp: f32,
+    er: f32,
+    lp: f32,
+}
+Tier {
+    priv fn empty(): Tier {
+        Tier { weight: 0.0, wet: 0.0, decay: 0.0, damp: 0.0, er: 0.0, lp: 0.0 }
+    }
+    priv fn add(&mut self, p: ReverbParams, w: f32) {
+        self.wet += p.wet_gain * w
+        self.decay += p.decay_sec * w
+        self.damp += p.damping * w
+        self.er += p.early_reflections_ms * w
+        self.lp += p.lowpass_hz.max(1.0).ln() * w
+        self.weight += w
+    }
+    priv fn apply(&self, accum: ReverbParams): ReverbParams {
+        let w = self.weight
+        if w <= 0.0 {
+            return accum
+        }
+        let params = ReverbParams {
+            wet_gain: self.wet / w,
+            decay_sec: self.decay / w,
+            damping: self.damp / w,
+            early_reflections_ms: self.er / w,
+            lowpass_hz: (self.lp / w).exp(),
+        }
+        accum.lerp(&params, w.clamp(0.0, 1.0))
+    }
+}
+priv struct Evaluation {
+    params: ReverbParams,
+    best: Option<ActiveZoneSample>,
+    total: f32,
+    count: usize,
+}
+
 /// Spatial collection of overlapping `ReverbZone`s with priority-tiered blending.
 /// Outside all zones, the environment smoothly falls back to `default_preset` (`Outdoor`).
 struct AcousticEnvironment {
@@ -183,6 +233,8 @@ AcousticEnvironment {
     }
 
     fn add_zone(&mut self, zone: ReverbZone): Result<(), AcousticError> {
+        // Public value structs can be authored directly, bypassing new().
+        zone.validate()?
         for existing in self.zones.iter() {
             if existing.id == zone.id {
                 return Result.Err(AcousticError.DuplicateEntry)
@@ -208,111 +260,90 @@ AcousticEnvironment {
         self.zones.len()
     }
 
-    /// Evaluate blended reverb parameters at `listener`.
+    /// Evaluate blended reverb parameters at `listener`, without allocating
+    /// a diagnostic zone name or per-tier collections.
     fn sample_reverb(&self, listener: Vec3f): Result<ReverbParams, AcousticError> {
-        Result.Ok(self.evaluate(listener)?.params)
+        Result.Ok(self.blend(listener)?.params)
     }
 
     /// Evaluate blended reverb parameters plus dominant zone diagnostics at `listener`.
     fn evaluate(&self, listener: Vec3f): Result<ReverbBlendResult, AcousticError> {
+        let result = self.blend(listener)?
+        let (id, preset) = match result.best {
+            Option.Some(best) => (Option.Some(self.zones[best.zone_idx].id.clone()), self.zones[best.zone_idx].preset),
+            Option.None => (Option.None, self.default_preset),
+        }
+        Result.Ok(
+            ReverbBlendResult {
+                params: result.params,
+                dominant_zone_id: id,
+                dominant_preset: preset,
+                total_zone_weight: result.total,
+                active_zone_count: result.count,
+            },
+        )
+    }
+
+    priv fn blend(&self, listener: Vec3f): Result<Evaluation, AcousticError> {
         if !vec3_is_finite(listener) {
             return Result.Err(AcousticError.NonFinite)
         }
-        let mut active: List<ActiveZoneSample> = .new()
-        let mut total_weight: f32 = 0.0
-        let mut i: usize = 0
-        while i < self.zones.len() {
-            let w = self.zones[i].weight_at(listener)
-            if w > 0.0 {
-                active.push(ActiveZoneSample {
-                    zone_idx: i,
-                    priority: self.zones[i].priority,
-                    weight: w,
-                })
-                total_weight = total_weight + w
-            }
-            i = i + 1
-        }
-
-        if active.is_empty() {
-            return Result.Ok(ReverbBlendResult {
-                params: self.default_preset.params(),
-                dominant_zone_id: Option.None,
-                dominant_preset: self.default_preset,
-                total_zone_weight: 0.0,
-                active_zone_count: 0,
-            })
-        }
-
-        // Collect unique priorities in strictly ascending order so higher
-        // priority tiers smoothly override lower priority tiers.
-        let mut priorities: List<u8> = .new()
-        for sample in active.iter() {
-            let mut seen = false
-            for p in priorities.iter() {
-                if p == sample.priority {
-                    seen = true
-                    break
+        // A common one-zone room does not need the fixed 256-tier scratch.
+        if self.zones.len() <= 1 {
+            let mut params = self.default_preset.params()
+            if self.zones.len() == 1 {
+                let zone = &self.zones[0]
+                let w = zone.valid_weight(listener)
+                if w > 0.0 {
+                    let mut tier = Tier.empty()
+                    tier.add(zone.preset.params(), w)
+                    params = tier.apply(params)
+                    return Result.Ok(
+                        Evaluation {
+                            params,
+                            best: Option.Some(ActiveZoneSample { zone_idx: 0, priority: zone.priority, weight: w }),
+                            total: w,
+                            count: 1,
+                        },
+                    )
                 }
             }
-            if !seen {
-                priorities.push(sample.priority)
+            return Result.Ok(Evaluation { params, best: Option.None, total: 0.0, count: 0 })
+        }
+        let mut tiers = [Tier.empty(); 256]
+        let mut min_priority: usize = 256
+        let mut max_priority: usize = 0
+        let mut best: Option<ActiveZoneSample> = Option.None
+        let mut total: f32 = 0.0
+        let mut count: usize = 0
+        for i in 0..self.zones.len() {
+            let zone = &self.zones[i]
+            let w = zone.valid_weight(listener)
+            if w <= 0.0 {
+                continue
+            }
+            let p = zone.priority as usize
+            tiers[p].add(zone.preset.params(), w)
+            min_priority = min_priority.min(p)
+            max_priority = max_priority.max(p)
+            total += w
+            count += 1
+            let replace = match best {
+                Option.Some(previous) =>
+                    zone.priority > previous.priority || (zone.priority == previous.priority && w > previous.weight),
+                Option.None => true,
+            }
+            if replace {
+                best = Option.Some(ActiveZoneSample { zone_idx: i, priority: zone.priority, weight: w })
             }
         }
-        priorities.sort()
-
         let mut accum = self.default_preset.params()
-        for p in priorities.iter() {
-            let mut tier_weight: f32 = 0.0
-            let mut wet_sum: f32 = 0.0
-            let mut decay_sum: f32 = 0.0
-            let mut damp_sum: f32 = 0.0
-            let mut er_sum: f32 = 0.0
-            let mut lp_log_sum: f32 = 0.0
-            for sample in active.iter() {
-                if sample.priority == p {
-                    let zp = self.zones[sample.zone_idx].preset.params()
-                    let w = sample.weight
-                    wet_sum = wet_sum + zp.wet_gain * w
-                    decay_sum = decay_sum + zp.decay_sec * w
-                    damp_sum = damp_sum + zp.damping * w
-                    er_sum = er_sum + zp.early_reflections_ms * w
-                    lp_log_sum = lp_log_sum + zp.lowpass_hz.max(1.0).ln() * w
-                    tier_weight = tier_weight + w
-                }
-            }
-            if tier_weight > 0.0 {
-                let tier_params = ReverbParams {
-                    wet_gain: wet_sum / tier_weight,
-                    decay_sec: decay_sum / tier_weight,
-                    damping: damp_sum / tier_weight,
-                    early_reflections_ms: er_sum / tier_weight,
-                    lowpass_hz: (lp_log_sum / tier_weight).exp(),
-                }
-                let coverage = tier_weight.clamp(0.0, 1.0)
-                accum = accum.lerp(&tier_params, coverage)
+        if count != 0 {
+            for i in min_priority..=max_priority {
+                accum = tiers[i].apply(accum)
             }
         }
-
-        // Dominant zone is the highest-priority zone with greatest weight.
-        let mut best = active[0]
-        let mut k: usize = 1
-        while k < active.len() {
-            let s = active[k]
-            if s.priority > best.priority || (s.priority == best.priority && s.weight > best.weight) {
-                best = s
-            }
-            k = k + 1
-        }
-        let dom = &self.zones[best.zone_idx]
-
-        Result.Ok(ReverbBlendResult {
-            params: accum,
-            dominant_zone_id: Option.Some(dom.id.clone()),
-            dominant_preset: dom.preset,
-            total_zone_weight: total_weight,
-            active_zone_count: active.len(),
-        })
+        Result.Ok(Evaluation { params: accum, best, total, count })
     }
 }
 

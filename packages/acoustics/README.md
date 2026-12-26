@@ -34,3 +34,11 @@ carrot lint packages/acoustics --deny-warnings
 carrot test packages/acoustics
 python scripts/unsafe_inventory.py
 ```
+
+`sample_reverb` computes coefficients without heap allocation: it combines
+zone weights into a fixed set of priority tiers, retaining authoring order
+within each tier, and skips owned diagnostic names. `evaluate` returns the
+same coefficients plus the owned dominant zone ID. A single-zone environment
+uses no tier table, and `add_zone` validates directly authored radius/center
+values as well as zones built through the constructor. See [CPU blending
+measurements and limitations](bench/README.md).

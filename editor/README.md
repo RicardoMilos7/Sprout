@@ -23,7 +23,12 @@ files report their error instead of being silently replaced by the demo.
 - Use the **Hierarchy** to select an object. **Multi: on** adds to the
   selection; arrow buttons in **Inspector** nudge every selected object as a
   single undoable change. Object names and reflected components use the same
-  typed commands as the headless editor.
+  typed commands as the headless editor. Ctrl/Cmd-Z and Shift-Z undo/redo
+  scene changes outside a text field; while editing text they act on the
+  field’s own history. Ctrl/Cmd-S saves, Ctrl/Cmd-P opens the command palette.
+  Native text editing uses the focused field’s IME caret, system clipboard
+  on explicit copy/paste, and Radish’s accessibility actions when an OS
+  provider is listening.
 - Click a reflected property such as **health**, enter a JSON value, and choose
   **Apply to selection**. A rejected edit leaves all selected objects as they
   were. **Undo** and **Redo** travel through the shared command journal.
@@ -33,8 +38,11 @@ files report their error instead of being silently replaced by the demo.
 - **2D Scene** uses Sprout’s instanced 2D renderer; **3D Scene** uses its
   depth-tested mesh renderer. Click or drag a marquee to select; Shift extends,
   Ctrl/Command toggles. Scroll to zoom, middle-drag to pan, and right-drag to
-  orbit in perspective. A green marker is a root, blue is a child, and amber
-  marks selection. These are authoring meshes, not arbitrary game geometry.
+  orbit in perspective. Click **Perspective** to cycle top, front, right and
+  perspective views without losing the previous orbit. **Frame selected**
+  fits all selected objects to the dock pane; the optional unit grid and
+  colored world axes never enter the scene or catch picks. A green marker is
+  a root, blue is a child, and amber marks selection. These are authoring meshes, not arbitrary game geometry.
   Viewport attachments remain on the device; normal presentation never reads
   pixels back through the CPU.
 - **Assets** reads actual metadata in the project's `assets/` directory.
@@ -69,8 +77,9 @@ at independently projected screen coordinates (including the selected 2D
 rim). Eight chrome-only repaints per tab must produce **zero** changed scene
 pixels and no scene resubmissions. Moving the 2D or 3D camera must change
 both the submission count and the actual pixels in the clipped pane. On the
-Linux llvmpipe reference run, 512 pixels changed for a 2D pan and 1,588 for
-a 3D orbit; the threshold tolerates different GPU rasterizers. These are not
+Linux llvmpipe reference run, 512 pixels changed for a 2D pan and 14,190 for
+a 3D orbit with the grid enabled. Hiding the grid changed 6,588 pixels.
+The threshold tolerates different GPU rasterizers. These are not
 FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
 

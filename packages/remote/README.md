@@ -178,3 +178,26 @@ This subprocess regression decodes PNG pixels independently, checks exact
 background/marker colors and clipping, then measures movement through the
 actual ECS preview and verifies unchanged edit pixels. It also checks
 standard MCP image content and a deliberately unavailable provider.
+
+### Reproduce preview sessions with actual receipts and measurements
+
+`preview.logs` returns the last 1,024 accepted simulation commands and
+resulting frame/position records, plus the last 32 actual runtime rejection
+diagnostics (transport-level invalid parameters are separately reported
+as JSON-RPC errors). `preview.profiler` reports measured step call durations
+in monotonic-clock nanoseconds, stepped frames, accepted/rejected commands
+and dropped events. No timings are included in deterministic replay receipts.
+
+`preview.receipt` returns a canonical JSON string comprising the initial
+and final authored scene checksums, final mode/frame, and ordered action/
+result records. `preview.replay` accepts this exact string, materializes a
+fresh ECS world from the current edit scene and uses the same fixed-step
+command kernel. Every frame/mode/position transition and the final checksum
+must match before it replaces the previous isolated preview. Tampered
+events, wrong initial scenes and truncated journals reject without
+touching the current run. If a long preview wraps its bounded event ring,
+it continues simulating and logs remain useful, but `dropped_events > 0`
+explicitly means that receipt is not a complete replay from startup.
+Checksums are deterministic FNV-1a receipts, not cryptographic signatures.
+Stopping a preview drops its real world and retains just the bounded
+receipt, profile and diagnostics for later inspection.

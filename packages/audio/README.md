@@ -79,3 +79,9 @@ The test suite does not prove a physical speaker worked or a real device was unp
 | Browser | 10 portable tests passed in both profiles in actual browser-target Wasm/Node (3 native-only skips). Pinned headless Chrome 159 additionally rendered the release example's 1,024 stereo frames through Web Audio and confirmed the independent channel/rebound/silence oracle. |
 | Windows x64/ARM64; macOS ARM64 | The complete native example emitted x64/ARM64 COFF or ARM64 Mach-O objects respectively. SDK linking, physical speaker playback and real device removal were not exercised on this Linux host. |
 | Linux system sink | The explicit official Null backend ran real callback threads. A separate local PulseAudio monitor attempt stopped at an OS denial creating the isolated UNIX socket, before playback; it is **not** counted as a device pass. |
+
+For sparse voice occupancy, the mixer snapshots ascending occupied slots once
+per block into a fixed stack array rather than scanning dormant slots for each
+sample. It preserves exact summation order, processes finishing voices and
+stateful bus tails, and fully overwrites valid stereo buffers. See the [matched
+CPU measurements and full-occupancy caveat](bench/README.md).
