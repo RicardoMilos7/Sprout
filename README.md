@@ -21,7 +21,9 @@ carrot run packages/core --example fixed_clock
 
 ## Available packages
 
-- [Core](packages/core/README.md): fixed and variable updates, checked runtime
-  handles, persistent world IDs and bounded per-frame storage.
-- [Math](packages/math/README.md): right-handed 2D and 3D affine transforms,
-  checked inversion and the [runnable headless demo](games/math-demo/src/main.ct).
+- **Foundation & Runtime:** `sprout_core`, `sprout_math`, `sprout_jobs`, `sprout_ecs`, `sprout_schedule`, `sprout_app`, `sprout_reflect`, `sprout_commands`, `sprout_scene`, `sprout_input`, `sprout_window`
+- **Rendering & Media:** `sprout_render`, `sprout_render2d`, `sprout_render3d`, `sprout_render_advanced`, `sprout_shader_graph`, `sprout_vfx`, `sprout_audio`, `sprout_acoustics`, `sprout_ui`, `sprout_accessibility`
+- **Physics, Animation, AI & World:** `sprout_physics` (Jolt 2D), `sprout_physics3d`, `sprout_animation`, `sprout_ragdoll`, `sprout_nav`, `sprout_ai`, `sprout_vehicles`, `sprout_characters`, `sprout_world_sim`
+- **Assets, Streaming & Networking:** `sprout_assets`, `sprout_asset_import`, `sprout_asset_io`, `sprout_asset_watch`, `sprout_asset_stream`, `sprout_streaming`, `sprout_net`, `sprout_script_abi`
+- **Authoring, Editor, CLI & Live Ops:** `sprout_editor`, `sprout_editor3d`, `sprout_level2d`, `sprout_remote`, `sprout_sequencer`, `sprout_procgen`, `sprout_devtools`, `sprout_diagnostics`, `sprout_l10n`, `sprout_patching`, `sprout_build_cache`, `sprout_playtest`, `sprout_templates`, `cli` (`sprout`)
+- **Samples & E2E Verification:** `games/pong`, `games/pong-desktop`, `games/platformer`, `games/platformer-desktop`, `games/sprites-demo`, `games/agent-e2e` (headless agent & newcomer E2E verifier)
