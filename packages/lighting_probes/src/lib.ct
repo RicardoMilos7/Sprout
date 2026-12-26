@@ -1,0 +1,371 @@
+//! Bounded L2 diffuse radiance coefficients, cosine convolution, regular
+//! probe grids and a compact 7-vec4 GPU representation (no GPU dependency).
+priv use sprout_math.Vec3f
+
+// Orthonormal real SH basis constants.
+priv const Y0: f32 = 0.28209479 // 1 / (2 * sqrt(pi))
+priv const Y1: f32 = 0.48860251 // sqrt(3 / (4 * pi))
+priv const Y2_XY: f32 = 1.09254843 // sqrt(15 / (4 * pi))
+priv const Y2_ZZ: f32 = 0.31539157 // sqrt(5 / (16 * pi))
+priv const Y2_XXYY: f32 = 0.54627422 // sqrt(15 / (16 * pi))
+
+// Clamped cosine lobe convolution coefficients (Funk-Hecke).
+priv const A0: f32 = 3.14159265 // pi
+priv const A1: f32 = 2.09439510 // 2 * pi / 3
+priv const A2: f32 = 0.78539816 // pi / 4
+
+priv fn sh_basis(n: Vec3f): [f32; 9] {
+    let x = n.x
+    let y = n.y
+    let z = n.z
+    [
+        Y0,
+        Y1 * y,
+        Y1 * z,
+        Y1 * x,
+        Y2_XY * x * y,
+        Y2_XY * y * z,
+        Y2_ZZ * (3.0 * z * z - 1.0),
+        Y2_XY * x * z,
+        Y2_XXYY * (x * x - y * y),
+    ]
+}
+
+priv fn band_weight(i: usize): f32 {
+    if i == 0 {
+        A0
+    } else if i < 4 {
+        A1
+    } else {
+        A2
+    }
+}
+
+/// Nine-coefficient L2 RGB spherical harmonic radiance coefficients.
+struct ShCoeffs : Copy, Clone {
+    coeffs: [[f32; 3]; 9],
+}
+
+ShCoeffs {
+    fn zero(): ShCoeffs {
+        ShCoeffs { coeffs: [[0.0; 3]; 9] }
+    }
+
+    /// Project a directional light (where `dir` points from the shading point
+    /// toward the light) into the L2 SH basis.
+    fn add_directional_light(&mut self, dir: Vec3f, color: [f32; 3]) {
+        let unit = dir.normalized() orelse return
+        if !color[0].is_finite() || !color[1].is_finite() || !color[2].is_finite() {
+            return
+        }
+        let y = sh_basis(unit)
+        for i in 0..9 as usize {
+            let yi = y[i]
+            self.coeffs[i][0] += color[0] * yi
+            self.coeffs[i][1] += color[1] * yi
+            self.coeffs[i][2] += color[2] * yi
+        }
+    }
+
+    /// Add uniform omnidirectional radiance (L0 band).
+    fn add_ambient(&mut self, color: [f32; 3]) {
+        if !color[0].is_finite() || !color[1].is_finite() || !color[2].is_finite() {
+            return
+        }
+        let factor = 2.0 * A0.sqrt() // sqrt(4 * pi)
+        self.coeffs[0][0] += color[0] * factor
+        self.coeffs[0][1] += color[1] * factor
+        self.coeffs[0][2] += color[2] * factor
+    }
+
+    /// Evaluate diffuse cosine-convolved irradiance along `normal`.
+    /// Negative Gibbs ringing is clamped to zero per channel.
+    fn evaluate_irradiance(&self, normal: Vec3f): [f32; 3] {
+        let unit = normal.normalized() orelse return [0.0; 3]
+        let y = sh_basis(unit)
+        let mut r: f32 = 0.0
+        let mut g: f32 = 0.0
+        let mut b: f32 = 0.0
+        for i in 0..9 as usize {
+            let w = band_weight(i) * y[i]
+            r += self.coeffs[i][0] * w
+            g += self.coeffs[i][1] * w
+            b += self.coeffs[i][2] * w
+        }
+        [r.max(0.0), g.max(0.0), b.max(0.0)]
+    }
+
+    /// Cosine-convolved L2 polynomial: RGB linear/constant rows, RGB
+    /// quadratic rows, then RGB (x²-y²) coefficients and explicit zero pad.
+    /// Exactly 28 floats (112 bytes) for 7 aligned GPU vec4s, not 9.
+    fn packed_irradiance(&self): Option<[f32; 28]> {
+        let mut out: [f32; 28] = [0.0; 28]
+        for c in 0..3 as usize {
+            out[4 * c] = A1 * Y1 * self.coeffs[3][c]
+            out[4 * c + 1] = A1 * Y1 * self.coeffs[1][c]
+            out[4 * c + 2] = A1 * Y1 * self.coeffs[2][c]
+            out[4 * c + 3] = A0 * Y0 * self.coeffs[0][c] - A2 * Y2_ZZ * self.coeffs[6][c]
+            out[12 + 4 * c] = A2 * Y2_XY * self.coeffs[4][c]
+            out[13 + 4 * c] = A2 * Y2_XY * self.coeffs[5][c]
+            out[14 + 4 * c] = 3.0 * A2 * Y2_ZZ * self.coeffs[6][c]
+            out[15 + 4 * c] = A2 * Y2_XY * self.coeffs[7][c]
+            out[24 + c] = A2 * Y2_XXYY * self.coeffs[8][c]
+        }
+        for f in out {
+            if !f.is_finite() {
+                return Option.None
+            }
+        }
+        Option.Some(out)
+    }
+
+    fn lerp(a: ShCoeffs, b: ShCoeffs, t: f32): ShCoeffs {
+        let s = if t.is_finite() { t.max(0.0).min(1.0) } else { 0.0 }
+        let inv = 1.0 - s
+        let mut out = ShCoeffs.zero()
+        for i in 0..9 as usize {
+            for c in 0..3 as usize {
+                out.coeffs[i][c] = a.coeffs[i][c] * inv + b.coeffs[i][c] * s
+            }
+        }
+        out
+    }
+
+    fn scale(&self, s: f32): ShCoeffs {
+        let mut out = ShCoeffs.zero()
+        for i in 0..9 as usize {
+            for c in 0..3 as usize {
+                out.coeffs[i][c] = self.coeffs[i][c] * s
+            }
+        }
+        out
+    }
+
+    fn add(&self, other: &ShCoeffs): ShCoeffs {
+        let mut out = ShCoeffs.zero()
+        for i in 0..9 as usize {
+            for c in 0..3 as usize {
+                out.coeffs[i][c] = self.coeffs[i][c] + other.coeffs[i][c]
+            }
+        }
+        out
+    }
+}
+
+/// 3D regular grid of L2 SH irradiance probes with trilinear interpolation.
+struct ProbeGrid : Clone {
+    origin: Vec3f,
+    cell_size: Vec3f,
+    dims: [usize; 3],
+    probes: List<ShCoeffs>,
+}
+
+priv fn layout_count(origin: Vec3f, cell_size: Vec3f, dims: [usize; 3]): Option<usize> {
+    let n = dims[0].checked_mul(dims[1])?.checked_mul(dims[2])?
+    if n == 0 || n > 131072 {
+        return Option.None
+    }
+    let o = [origin.x, origin.y, origin.z]
+    let step = [cell_size.x, cell_size.y, cell_size.z]
+    for i in 0..3 as usize {
+        if !o[i].is_finite()
+            || !step[i].is_finite()
+            || step[i] <= 0.0
+            || !(1.0 / step[i]).is_finite()
+            || !(o[i] + step[i] * ((dims[i] - 1) as f32)).is_finite() {
+            return Option.None
+        }
+    }
+    Option.Some(n)
+}
+ProbeGrid {
+    /// Confirm axes, finite domain and actual backing length agree even after an authored edit.
+    fn valid_layout(&self): bool {
+        layout_count(self.origin, self.cell_size, self.dims) == Option.Some(self.probes.len())
+    }
+    fn new(origin: Vec3f, cell_size: Vec3f, dim_x: usize, dim_y: usize, dim_z: usize): Option<ProbeGrid> {
+        let total = layout_count(origin, cell_size, [dim_x, dim_y, dim_z])?
+        let mut probes = List<ShCoeffs>.try_with_capacity(total).ok()?
+        probes.resize(total, ShCoeffs.zero())
+        Option.Some(ProbeGrid { origin, cell_size, dims: [dim_x, dim_y, dim_z], probes })
+    }
+
+    priv fn flat_index(&self, x: usize, y: usize, z: usize): Option<usize> {
+        if !self.valid_layout() || x >= self.dims[0] || y >= self.dims[1] || z >= self.dims[2] {
+            return Option.None
+        }
+        Option.Some((z * self.dims[1] + y) * self.dims[0] + x)
+    }
+
+    fn probe_count(&self): usize {
+        self.probes.len()
+    }
+
+    fn probe_position(&self, x: usize, y: usize, z: usize): Option<Vec3f> {
+        let _ = self.flat_index(x, y, z)?
+        Option.Some(
+            Vec3f.new(
+                self.origin.x + x as f32 * self.cell_size.x,
+                self.origin.y + y as f32 * self.cell_size.y,
+                self.origin.z + z as f32 * self.cell_size.z,
+            ),
+        )
+    }
+
+    fn get_probe(&self, x: usize, y: usize, z: usize): Option<ShCoeffs> {
+        let idx = self.flat_index(x, y, z)?
+        Option.Some(self.probes[idx])
+    }
+
+    fn set_probe(&mut self, x: usize, y: usize, z: usize, coeffs: ShCoeffs): bool {
+        let Option.Some(idx) = self.flat_index(x, y, z) else {
+            return false
+        }
+        if coeffs.packed_irradiance().is_none() {
+            return false
+        }
+        self.probes[idx] = coeffs
+        true
+    }
+
+    /// Pack once for an upload; an invalid coefficient/grid never reaches the GPU.
+    fn packed_irradiance(&self): Option<List<f32>> {
+        if !self.valid_layout() {
+            return Option.None
+        }
+        let mut rows = List<f32>.try_with_capacity(self.probes.len() * 28).ok()?
+        for i in 0..self.probes.len() {
+            let one = self.probes[i].packed_irradiance()?
+            rows.extend_from_slice(one[0..28])
+        }
+        Option.Some(rows)
+    }
+
+    /// Trilinearly interpolate surrounding probe SH coefficients and evaluate
+    /// irradiance along `normal`. Positions outside the grid clamp to the
+    /// boundary face.
+    fn sample_irradiance(&self, world_pos: Vec3f, normal: Vec3f): [f32; 3] {
+        if !self.valid_layout() || !world_pos.x.is_finite() || !world_pos.y.is_finite() || !world_pos.z.is_finite() {
+            return [0.0; 3]
+        }
+        let max_x = (self.dims[0] - 1) as f32
+        let max_y = (self.dims[1] - 1) as f32
+        let max_z = (self.dims[2] - 1) as f32
+
+        let gx = ((world_pos.x - self.origin.x) / self.cell_size.x).max(0.0).min(max_x)
+        let gy = ((world_pos.y - self.origin.y) / self.cell_size.y).max(0.0).min(max_y)
+        let gz = ((world_pos.z - self.origin.z) / self.cell_size.z).max(0.0).min(max_z)
+
+        let x0 = gx.floor() as usize
+        let y0 = gy.floor() as usize
+        let z0 = gz.floor() as usize
+        let x1 = (x0 + 1).min(self.dims[0] - 1)
+        let y1 = (y0 + 1).min(self.dims[1] - 1)
+        let z1 = (z0 + 1).min(self.dims[2] - 1)
+
+        let tx = gx - x0 as f32
+        let ty = gy - y0 as f32
+        let tz = gz - z0 as f32
+
+        let c000 = self.probes[(z0 * self.dims[1] + y0) * self.dims[0] + x0]
+        let c100 = self.probes[(z0 * self.dims[1] + y0) * self.dims[0] + x1]
+        let c010 = self.probes[(z0 * self.dims[1] + y1) * self.dims[0] + x0]
+        let c110 = self.probes[(z0 * self.dims[1] + y1) * self.dims[0] + x1]
+        let c001 = self.probes[(z1 * self.dims[1] + y0) * self.dims[0] + x0]
+        let c101 = self.probes[(z1 * self.dims[1] + y0) * self.dims[0] + x1]
+        let c011 = self.probes[(z1 * self.dims[1] + y1) * self.dims[0] + x0]
+        let c111 = self.probes[(z1 * self.dims[1] + y1) * self.dims[0] + x1]
+
+        let c00 = ShCoeffs.lerp(c000, c100, tx)
+        let c10 = ShCoeffs.lerp(c010, c110, tx)
+        let c01 = ShCoeffs.lerp(c001, c101, tx)
+        let c11 = ShCoeffs.lerp(c011, c111, tx)
+
+        let c0 = ShCoeffs.lerp(c00, c10, ty)
+        let c1 = ShCoeffs.lerp(c01, c11, ty)
+
+        ShCoeffs.lerp(c0, c1, tz).evaluate_irradiance(normal)
+    }
+
+    /// Blend a new bounce target into a single probe with temporal smoothing.
+    fn update_probe_bounce(
+        &mut self,
+        x: usize,
+        y: usize,
+        z: usize,
+        target: ShCoeffs,
+        temporal_blend: f32 = 0.25,
+    ): bool {
+        let Option.Some(idx) = self.flat_index(x, y, z) else {
+            return false
+        }
+        let mixed = ShCoeffs.lerp(self.probes[idx], target, temporal_blend)
+        if mixed.packed_irradiance().is_none() {
+            return false
+        }
+        self.probes[idx] = mixed
+        true
+    }
+
+    /// Blend a uniform directional indirect bounce update across all probes.
+    fn update_bounce(&mut self, bounced_light_dir: Vec3f, bounce_color: [f32; 3], temporal_blend: f32 = 0.25) {
+        let mut target = ShCoeffs.zero()
+        target.add_directional_light(bounced_light_dir, bounce_color)
+        for i in 0..self.probes.len() {
+            self.probes[i] = ShCoeffs.lerp(self.probes[i], target, temporal_blend)
+        }
+    }
+}
+
+test "polynomial matches original SH convolution over 257 sphere directions; non-finite rows and huge dimensions are refused" {
+    let mut sh = ShCoeffs.zero()
+    sh.add_ambient([0.1, 0.2, 0.3])
+    sh.add_directional_light(Vec3f.new(0.8, -0.5, 0.9), [0.1, 0.7, 0.25])
+    sh.add_directional_light(Vec3f.new(-0.2, 0.9, 0.45), [0.3, 0.1, 0.4])
+    let row = sh.packed_irradiance().unwrap()
+    for i in 0..257 as usize {
+        let a = i as f32 * 2.3999632
+        let z = 1.0 - 2.0 * (i as f32 + 0.5) / 257.0
+        let r = (1.0 - z * z).sqrt()
+        let n = Vec3f.new(r * a.cos(), r * a.sin(), z).normalized().unwrap()
+        let e = sh.evaluate_irradiance(n)
+        for c in 0..3 as usize {
+            let k = c * 4
+            let v =
+                row[k] * n.x +
+                row[k + 1] * n.y +
+                row[k + 2] * n.z +
+                row[k + 3] +
+                row[12 + k] * n.x * n.y +
+                row[13 + k] * n.y * n.z +
+                row[14 + k] * n.z * n.z +
+                row[15 + k] * n.x * n.z +
+                row[24 + c] * (n.x * n.x - n.y * n.y)
+            assert((v.max(0.0) - e[c]).abs() < 0.000002)?
+        }
+    }
+    sh.coeffs[8][2] = f32.NAN
+    assert(sh.packed_irradiance().is_none())?
+    let o = Vec3f.new(0.0, 0.0, 0.0)
+    let one = Vec3f.new(1.0, 1.0, 1.0)
+    assert(ProbeGrid.new(o, one, usize.MAX, 2, 2).is_none())?
+    assert(ProbeGrid.new(o, one, 131073, 1, 1).is_none())?
+}
+
+test "malformed public grids and edits fail before sampling, indexing, allocation or packing" {
+    let o = Vec3f.new(0.0, 0.0, 0.0)
+    let step = Vec3f.new(1.0, 1.0, 1.0)
+    assert(ProbeGrid.new(o, Vec3f.new(1e-40, 1.0, 1.0), 2, 2, 2).is_none())?
+    let mut g = ProbeGrid.new(o, step, 2, 2, 2).unwrap()
+    let mut c = ShCoeffs.zero()
+    c.coeffs[2][1] = f32.NAN
+    assert(!g.set_probe(1, 1, 1, c))?
+    assert(!g.update_probe_bounce(1, 1, 1, c))?
+    assert(g.packed_irradiance().unwrap().len() == 224)?
+    g.dims = [usize.MAX, 2, 1]
+    assert(!g.valid_layout())?
+    assert(g.get_probe(1, 1, 0).is_none())?
+    assert(g.packed_irradiance().is_none())?
+    let black = g.sample_irradiance(o, step)
+    assert(black[0] == 0.0 && black[1] == 0.0 && black[2] == 0.0)?
+}
