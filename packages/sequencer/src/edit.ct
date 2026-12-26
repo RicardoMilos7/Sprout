@@ -1,0 +1,264 @@
+//! Undoable authoring command layer shared by editor UI and headless tools.
+//! Every failed command leaves the sequence asset, revision, and history stacks
+//! completely unchanged, and undo/redo restores exact byte-for-byte JSON output.
+
+use timeline.{Clip, MAX_CLIPS_PER_TRACK, MAX_TRACKS, SequenceAsset, SequencerError, TIME_EPSILON, Track}
+
+priv const DEFAULT_MAX_HISTORY: usize = 256
+
+/// High-level authoring commands applied through `SequencerEditor`.
+enum SequencerCommand : Clone, Debug {
+    AddTrack { track: Track },
+    RemoveTrack { track_id: u64 },
+    AddClip { track_id: u64, clip: Clip },
+    MoveClip { clip_id: u64, new_start: f64 },
+    ResizeClip { clip_id: u64, new_duration: f64 },
+    RemoveClip { clip_id: u64 },
+}
+
+priv enum HistoryOp : Clone, Debug {
+    InsertTrackAt { index: usize, track: Track },
+    RemoveTrack { track_id: u64 },
+    InsertClip { track_id: u64, clip: Clip },
+    RemoveClip { clip_id: u64 },
+    ReplaceClip { clip_id: u64, clip: Clip },
+}
+
+priv struct HistoryEntry : Clone, Debug {
+    forward: HistoryOp,
+    inverse: HistoryOp,
+}
+
+/// Stateful undo/redo editor over a `SequenceAsset` with monotonic revision tracking.
+struct SequencerEditor : Clone, Debug {
+    asset: SequenceAsset,
+    revision: u64,
+    max_history: usize,
+    priv undo_stack: List<HistoryEntry>,
+    priv redo_stack: List<HistoryEntry>,
+}
+
+priv fn apply_insert_track_at(asset: &mut SequenceAsset, index: usize, track: Track): Result<(), SequencerError> {
+    if asset.tracks.len() >= MAX_TRACKS {
+        return Result.Err(SequencerError.CapacityExceeded)
+    }
+    if asset.find_track_index(track.id).is_some() {
+        return Result.Err(SequencerError.DuplicateId)
+    }
+    let mut seen_clips: Set<u64> = .new()
+    for t in asset.tracks.iter() {
+        for c in t.clips.iter() {
+            seen_clips.insert(c.id())
+        }
+    }
+    for c in track.clips.iter() {
+        if !seen_clips.insert(c.id()) {
+            return Result.Err(SequencerError.DuplicateId)
+        }
+    }
+    track.validate_with_duration(asset.duration)?
+    let mut owned = track
+    owned.sort_clips()
+    let clamped_idx = if index > asset.tracks.len() { asset.tracks.len() } else { index }
+    asset.tracks.insert(clamped_idx, owned)
+    Result.Ok(())
+}
+
+priv fn check_clip_overlap_excluding(track: &Track, candidate: &Clip, exclude_id: u64): Result<(), SequencerError> {
+    if !track.kind.forbids_overlap() {
+        return Result.Ok(())
+    }
+    let new_start = candidate.start_time()
+    let new_end = candidate.end_time()
+    for existing in track.clips.iter() {
+        if existing.id() == exclude_id {
+            continue
+        }
+        if new_start < existing.end_time() - TIME_EPSILON && existing.start_time() < new_end - TIME_EPSILON {
+            return Result.Err(SequencerError.OverlapForbidden)
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn apply_replace_clip(asset: &mut SequenceAsset, clip_id: u64, replacement: Clip): Result<(), SequencerError> {
+    let (ti, ci) = asset.find_clip_location(clip_id) orelse return Result.Err(SequencerError.ClipNotFound)
+    if replacement.kind() != asset.tracks[ti].kind {
+        return Result.Err(SequencerError.TrackKindMismatch)
+    }
+    replacement.validate()?
+    if replacement.end_time() > asset.duration + TIME_EPSILON {
+        return Result.Err(SequencerError.InvalidRange)
+    }
+    check_clip_overlap_excluding(&asset.tracks[ti], &replacement, clip_id)?
+    asset.tracks[ti].clips[ci] = replacement
+    asset.tracks[ti].sort_clips()
+    Result.Ok(())
+}
+
+priv fn apply_op(asset: &mut SequenceAsset, op: &HistoryOp): Result<(), SequencerError> {
+    match (*op).clone() {
+        HistoryOp.InsertTrackAt { index, track } => apply_insert_track_at(asset, index, track),
+        HistoryOp.RemoveTrack { track_id } => {
+            let ti = asset.find_track_index(track_id) orelse return Result.Err(SequencerError.TrackNotFound)
+            let _ = asset.tracks.remove(ti)
+            Result.Ok(())
+        }
+        HistoryOp.InsertClip { track_id, clip } => {
+            let ti = asset.find_track_index(track_id) orelse return Result.Err(SequencerError.TrackNotFound)
+            if asset.find_clip_location(clip.id()).is_some() {
+                return Result.Err(SequencerError.DuplicateId)
+            }
+            if asset.tracks[ti].clips.len() >= MAX_CLIPS_PER_TRACK {
+                return Result.Err(SequencerError.CapacityExceeded)
+            }
+            if clip.kind() != asset.tracks[ti].kind {
+                return Result.Err(SequencerError.TrackKindMismatch)
+            }
+            clip.validate()?
+            if clip.end_time() > asset.duration + TIME_EPSILON {
+                return Result.Err(SequencerError.InvalidRange)
+            }
+            check_clip_overlap_excluding(&asset.tracks[ti], &clip, clip.id())?
+            asset.tracks[ti].clips.push(clip)
+            asset.tracks[ti].sort_clips()
+            Result.Ok(())
+        }
+        HistoryOp.RemoveClip { clip_id } => {
+            let (ti, ci) = asset.find_clip_location(clip_id) orelse return Result.Err(SequencerError.ClipNotFound)
+            let _ = asset.tracks[ti].clips.remove(ci)
+            Result.Ok(())
+        }
+        HistoryOp.ReplaceClip { clip_id, clip } => apply_replace_clip(asset, clip_id, clip),
+    }
+}
+
+SequencerEditor {
+    fn new(asset: SequenceAsset): Result<SequencerEditor, SequencerError> {
+        asset.validate()?
+        let mut owned = asset
+        owned.sort_clips()
+        Result.Ok(
+            SequencerEditor {
+                asset: owned,
+                revision: 0,
+                max_history: DEFAULT_MAX_HISTORY,
+                undo_stack: .new(),
+                redo_stack: .new(),
+            },
+        )
+    }
+
+    fn asset(&self): &SequenceAsset {
+        &self.asset
+    }
+
+    fn revision(&self): u64 {
+        self.revision
+    }
+
+    fn can_undo(&self): bool {
+        !self.undo_stack.is_empty()
+    }
+
+    fn can_redo(&self): bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn undo_len(&self): usize {
+        self.undo_stack.len()
+    }
+
+    fn redo_len(&self): usize {
+        self.redo_stack.len()
+    }
+
+    fn to_json(&self): Result<String, SequencerError> {
+        self.asset.to_json()
+    }
+
+    /// Executes `cmd` atomically, recording its exact inverse on the undo stack.
+    fn execute(&mut self, cmd: SequencerCommand): Result<(), SequencerError> {
+        let entry = match cmd {
+            SequencerCommand.AddTrack { track } => {
+                let index = self.asset.tracks.len()
+                let track_id = track.id
+                HistoryEntry {
+                    forward: HistoryOp.InsertTrackAt { index, track },
+                    inverse: HistoryOp.RemoveTrack { track_id },
+                }
+            }
+            SequencerCommand.RemoveTrack { track_id } => {
+                let ti = self.asset.find_track_index(track_id) orelse return Result.Err(SequencerError.TrackNotFound)
+                let saved = self.asset.tracks[ti].clone()
+                HistoryEntry {
+                    forward: HistoryOp.RemoveTrack { track_id },
+                    inverse: HistoryOp.InsertTrackAt { index: ti, track: saved },
+                }
+            }
+            SequencerCommand.AddClip { track_id, clip } => {
+                let clip_id = clip.id()
+                HistoryEntry {
+                    forward: HistoryOp.InsertClip { track_id, clip },
+                    inverse: HistoryOp.RemoveClip { clip_id },
+                }
+            }
+            SequencerCommand.MoveClip { clip_id, new_start } => {
+                let (ti, ci) =
+                    self.asset.find_clip_location(clip_id) orelse return Result.Err(SequencerError.ClipNotFound)
+                let original = self.asset.tracks[ti].clips[ci].clone()
+                let moved = original.with_start(new_start)?
+                HistoryEntry {
+                    forward: HistoryOp.ReplaceClip { clip_id, clip: moved },
+                    inverse: HistoryOp.ReplaceClip { clip_id, clip: original },
+                }
+            }
+            SequencerCommand.ResizeClip { clip_id, new_duration } => {
+                let (ti, ci) =
+                    self.asset.find_clip_location(clip_id) orelse return Result.Err(SequencerError.ClipNotFound)
+                let original = self.asset.tracks[ti].clips[ci].clone()
+                let resized = original.with_duration(new_duration)?
+                HistoryEntry {
+                    forward: HistoryOp.ReplaceClip { clip_id, clip: resized },
+                    inverse: HistoryOp.ReplaceClip { clip_id, clip: original },
+                }
+            }
+            SequencerCommand.RemoveClip { clip_id } => {
+                let (ti, ci) =
+                    self.asset.find_clip_location(clip_id) orelse return Result.Err(SequencerError.ClipNotFound)
+                let track_id = self.asset.tracks[ti].id
+                let saved = self.asset.tracks[ti].clips[ci].clone()
+                HistoryEntry {
+                    forward: HistoryOp.RemoveClip { clip_id },
+                    inverse: HistoryOp.InsertClip { track_id, clip: saved },
+                }
+            }
+        }
+        apply_op(&mut self.asset, &entry.forward)?
+        if self.undo_stack.len() >= self.max_history && self.max_history > 0 {
+            let _ = self.undo_stack.remove(0)
+        }
+        self.undo_stack.push(entry)
+        self.redo_stack.clear()
+        self.revision = self.revision + 1
+        Result.Ok(())
+    }
+
+    /// Reverts the most recent command, restoring exact prior state.
+    fn undo(&mut self): Result<(), SequencerError> {
+        let entry = self.undo_stack.pop() orelse return Result.Err(SequencerError.NothingToUndo)
+        apply_op(&mut self.asset, &entry.inverse)?
+        self.redo_stack.push(entry)
+        self.revision = self.revision + 1
+        Result.Ok(())
+    }
+
+    /// Re-applies the most recently undone command.
+    fn redo(&mut self): Result<(), SequencerError> {
+        let entry = self.redo_stack.pop() orelse return Result.Err(SequencerError.NothingToRedo)
+        apply_op(&mut self.asset, &entry.forward)?
+        self.undo_stack.push(entry)
+        self.revision = self.revision + 1
+        Result.Ok(())
+    }
+}

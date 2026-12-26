@@ -1,0 +1,1110 @@
+//! Timeline data model, strict validation, nested library hierarchy checks, and
+//! canonical deterministic versioned JSON serialization for `sprout_sequencer`.
+
+priv use json
+priv use json.Value
+
+/// Current schema version written and accepted by `SequenceAsset` JSON.
+const SEQUENCER_SCHEMA_VERSION: u32 = 1
+
+/// Maximum number of tracks allowed in a single sequence asset.
+const MAX_TRACKS: usize = 64
+
+/// Maximum number of clips allowed on a single track.
+const MAX_CLIPS_PER_TRACK: usize = 512
+
+/// Maximum allowed nesting depth for `SubSequenceClip` evaluation (root is 0).
+const MAX_NESTING_DEPTH: usize = 8
+
+/// Maximum number of frames allowed in a single frame export plan.
+const MAX_EXPORT_FRAMES: u64 = 360000
+
+/// Small floating-point tolerance used for deterministic timeline boundaries.
+const TIME_EPSILON: f64 = 1e-9
+
+priv const MAX_SEQUENCE_JSON_BYTES: usize = 4194304
+priv const MAX_SEQUENCE_JSON_DEPTH: usize = 32
+priv const MAX_SEQUENCE_JSON_NODES: usize = 65536
+priv const MIN_FOV_DEG: f64 = 1.0
+priv const MAX_FOV_DEG: f64 = 179.0
+priv const MAX_AUDIO_VOLUME: f64 = 4.0
+
+/// Typed errors returned by sequencer validation, serialization, playback,
+/// frame export planning, and authoring commands.
+error enum SequencerError : Copy, Clone, Eq, Debug {
+    InvalidTime "time must be finite and non-negative",
+    InvalidDuration "duration must be finite and strictly positive",
+    InvalidParameter "clip or sequence parameter is empty or out of range",
+    InvalidRange "time range bounds are invalid",
+    OverlapForbidden "overlapping clips are not allowed on this track kind",
+    CycleDetected "nested sub-sequence reference creates a cycle",
+    NestingDepthExceeded "nested sub-sequence exceeds MAX_NESTING_DEPTH",
+    CapacityExceeded "track or clip count exceeds configured maximum",
+    DuplicateId "an identifier already exists in the sequence",
+    TrackNotFound "requested track was not found",
+    ClipNotFound "requested clip was not found",
+    SequenceNotFound "referenced sub-sequence was not found in the library",
+    TrackKindMismatch "clip kind does not match the target track kind",
+    InvalidJson "sequence JSON is malformed or violates strict schema rules",
+    InvalidSchemaVersion "unsupported sequence schema version",
+    ExportBoundsExceeded "frame export specification exceeds allowed bounds",
+    NothingToUndo "undo stack is empty",
+    NothingToRedo "redo stack is empty",
+}
+
+/// Kind of track lane in a cutscene sequence.
+enum TrackKind : Copy, Clone, Eq, Hash, Debug {
+    Camera,
+    Animation,
+    Subtitle,
+    Audio,
+    Effect,
+    Event,
+    SubSequence,
+}
+
+TrackKind {
+    fn as_str(&self): str {
+        match *self {
+            TrackKind.Camera => "Camera",
+            TrackKind.Animation => "Animation",
+            TrackKind.Subtitle => "Subtitle",
+            TrackKind.Audio => "Audio",
+            TrackKind.Effect => "Effect",
+            TrackKind.Event => "Event",
+            TrackKind.SubSequence => "SubSequence",
+        }
+    }
+
+    fn from_str(name: str): Option<TrackKind> {
+        match name {
+            "Camera" => Option.Some(TrackKind.Camera),
+            "Animation" => Option.Some(TrackKind.Animation),
+            "Subtitle" => Option.Some(TrackKind.Subtitle),
+            "Audio" => Option.Some(TrackKind.Audio),
+            "Effect" => Option.Some(TrackKind.Effect),
+            "Event" => Option.Some(TrackKind.Event),
+            "SubSequence" => Option.Some(TrackKind.SubSequence),
+            _ => Option.None,
+        }
+    }
+
+    /// Returns whether clips on the same track of this kind are forbidden from overlapping.
+    fn forbids_overlap(&self): bool {
+        match *self {
+            TrackKind.Camera | TrackKind.SubSequence => true,
+            _ => false,
+        }
+    }
+}
+
+/// Camera cut clip defining an active camera, field of view, and blend-in time.
+struct CameraCutClip : Clone, Debug {
+    id: u64,
+    start: f64,
+    duration: f64,
+    camera_id: String,
+    fov_deg: f64,
+    blend_in: f64,
+}
+
+/// Skeletal or property animation clip reference on an entity.
+struct AnimClipRef : Clone, Debug {
+    id: u64,
+    start: f64,
+    duration: f64,
+    entity_id: String,
+    clip_name: String,
+    speed: f64,
+    looping: bool,
+}
+
+/// Localized subtitle clip displayed over a time range.
+struct SubtitleClip : Clone, Debug {
+    id: u64,
+    start: f64,
+    duration: f64,
+    loc_key: String,
+    speaker: String,
+    text: String,
+}
+
+/// Audio cue clip routed to a mixer bus with optional fade-in.
+struct AudioCueClip : Clone, Debug {
+    id: u64,
+    start: f64,
+    duration: f64,
+    cue_id: String,
+    bus: String,
+    volume: f64,
+    fade_in: f64,
+}
+
+/// Visual effect clip attached to an optional target entity.
+struct EffectClip : Clone, Debug {
+    id: u64,
+    start: f64,
+    duration: f64,
+    effect_id: String,
+    target_entity: String,
+}
+
+/// Instantaneous gameplay event clip fired at a specific timestamp.
+struct GameEventClip : Clone, Debug {
+    id: u64,
+    time: f64,
+    name: String,
+    payload: String,
+    essential_on_skip: bool,
+}
+
+/// Reference to a nested `SequenceAsset` with an optional playback time scale.
+struct SubSequenceClip : Clone, Debug {
+    id: u64,
+    start: f64,
+    duration: f64,
+    sequence_id: String,
+    time_scale: f64,
+}
+
+/// Tagged union of all supported timeline clip types.
+enum Clip : Clone, Debug {
+    CameraCut(CameraCutClip),
+    Animation(AnimClipRef),
+    Subtitle(SubtitleClip),
+    AudioCue(AudioCueClip),
+    Effect(EffectClip),
+    GameEvent(GameEventClip),
+    SubSequence(SubSequenceClip),
+}
+
+priv fn validate_text_non_empty(text: str): Result<(), SequencerError> {
+    if text.is_empty() || contains_null(text) {
+        return Result.Err(SequencerError.InvalidParameter)
+    }
+    Result.Ok(())
+}
+
+priv fn validate_text_no_null(text: str): Result<(), SequencerError> {
+    if contains_null(text) {
+        return Result.Err(SequencerError.InvalidParameter)
+    }
+    Result.Ok(())
+}
+
+priv fn contains_null(text: str): bool {
+    for b in text.as_bytes().iter() {
+        if b == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_time(t: f64): Result<(), SequencerError> {
+    if !t.is_finite() || t < 0.0 {
+        return Result.Err(SequencerError.InvalidTime)
+    }
+    Result.Ok(())
+}
+
+priv fn validate_duration(d: f64): Result<(), SequencerError> {
+    if !d.is_finite() || d <= 0.0 {
+        return Result.Err(SequencerError.InvalidDuration)
+    }
+    Result.Ok(())
+}
+
+priv fn normalize_zero(v: f64): f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+priv fn quote_json(text: str): Result<String, SequencerError> {
+    json.to_string(&text.to_string()).map_err(|_| SequencerError.InvalidJson)
+}
+
+priv fn fmt_f64(v: f64): Result<String, SequencerError> {
+    if !v.is_finite() {
+        return Result.Err(SequencerError.InvalidParameter)
+    }
+    let clean = normalize_zero(v)
+    json.to_string(&clean).map_err(|_| SequencerError.InvalidJson)
+}
+
+Clip {
+    fn id(&self): u64 {
+        match *self {
+            Clip.CameraCut(c) => c.id,
+            Clip.Animation(c) => c.id,
+            Clip.Subtitle(c) => c.id,
+            Clip.AudioCue(c) => c.id,
+            Clip.Effect(c) => c.id,
+            Clip.GameEvent(c) => c.id,
+            Clip.SubSequence(c) => c.id,
+        }
+    }
+
+    fn kind(&self): TrackKind {
+        match *self {
+            Clip.CameraCut(_) => TrackKind.Camera,
+            Clip.Animation(_) => TrackKind.Animation,
+            Clip.Subtitle(_) => TrackKind.Subtitle,
+            Clip.AudioCue(_) => TrackKind.Audio,
+            Clip.Effect(_) => TrackKind.Effect,
+            Clip.GameEvent(_) => TrackKind.Event,
+            Clip.SubSequence(_) => TrackKind.SubSequence,
+        }
+    }
+
+    fn start_time(&self): f64 {
+        match *self {
+            Clip.CameraCut(c) => c.start,
+            Clip.Animation(c) => c.start,
+            Clip.Subtitle(c) => c.start,
+            Clip.AudioCue(c) => c.start,
+            Clip.Effect(c) => c.start,
+            Clip.GameEvent(c) => c.time,
+            Clip.SubSequence(c) => c.start,
+        }
+    }
+
+    fn duration(&self): f64 {
+        match *self {
+            Clip.CameraCut(c) => c.duration,
+            Clip.Animation(c) => c.duration,
+            Clip.Subtitle(c) => c.duration,
+            Clip.AudioCue(c) => c.duration,
+            Clip.Effect(c) => c.duration,
+            Clip.GameEvent(_) => 0.0,
+            Clip.SubSequence(c) => c.duration,
+        }
+    }
+
+    fn end_time(&self): f64 {
+        self.start_time() + self.duration()
+    }
+
+    fn is_point(&self): bool {
+        match *self {
+            Clip.GameEvent(_) => true,
+            _ => false,
+        }
+    }
+
+    fn with_start(&self, new_start: f64): Result<Clip, SequencerError> {
+        validate_time(new_start)?
+        let start = normalize_zero(new_start)
+        let cloned = (*self).clone()
+        Result.Ok(
+            match cloned {
+                Clip.CameraCut(mut c) => {
+                    c.start = start
+                    Clip.CameraCut(c)
+                }
+                Clip.Animation(mut c) => {
+                    c.start = start
+                    Clip.Animation(c)
+                }
+                Clip.Subtitle(mut c) => {
+                    c.start = start
+                    Clip.Subtitle(c)
+                }
+                Clip.AudioCue(mut c) => {
+                    c.start = start
+                    Clip.AudioCue(c)
+                }
+                Clip.Effect(mut c) => {
+                    c.start = start
+                    Clip.Effect(c)
+                }
+                Clip.GameEvent(mut c) => {
+                    c.time = start
+                    Clip.GameEvent(c)
+                }
+                Clip.SubSequence(mut c) => {
+                    c.start = start
+                    Clip.SubSequence(c)
+                }
+            },
+        )
+    }
+
+    fn with_duration(&self, new_duration: f64): Result<Clip, SequencerError> {
+        if self.is_point() {
+            return Result.Err(SequencerError.InvalidDuration)
+        }
+        validate_duration(new_duration)?
+        let duration = normalize_zero(new_duration)
+        let cloned = (*self).clone()
+        let updated = match cloned {
+            Clip.CameraCut(mut c) => {
+                c.duration = duration
+                Clip.CameraCut(c)
+            }
+            Clip.Animation(mut c) => {
+                c.duration = duration
+                Clip.Animation(c)
+            }
+            Clip.Subtitle(mut c) => {
+                c.duration = duration
+                Clip.Subtitle(c)
+            }
+            Clip.AudioCue(mut c) => {
+                c.duration = duration
+                Clip.AudioCue(c)
+            }
+            Clip.Effect(mut c) => {
+                c.duration = duration
+                Clip.Effect(c)
+            }
+            Clip.GameEvent(c) => Clip.GameEvent(c),
+            Clip.SubSequence(mut c) => {
+                c.duration = duration
+                Clip.SubSequence(c)
+            }
+        }
+        updated.validate()?
+        Result.Ok(updated)
+    }
+
+    fn validate(&self): Result<(), SequencerError> {
+        match *self {
+            Clip.CameraCut(c) => {
+                validate_time(c.start)?
+                validate_duration(c.duration)?
+                validate_text_non_empty(c.camera_id.as_str())?
+                if !c.fov_deg.is_finite() || c.fov_deg < MIN_FOV_DEG || c.fov_deg > MAX_FOV_DEG {
+                    return Result.Err(SequencerError.InvalidParameter)
+                }
+                if !c.blend_in.is_finite() || c.blend_in < 0.0 || c.blend_in > c.duration + TIME_EPSILON {
+                    return Result.Err(SequencerError.InvalidParameter)
+                }
+                Result.Ok(())
+            }
+            Clip.Animation(c) => {
+                validate_time(c.start)?
+                validate_duration(c.duration)?
+                validate_text_non_empty(c.entity_id.as_str())?
+                validate_text_non_empty(c.clip_name.as_str())?
+                if !c.speed.is_finite() || c.speed <= 0.0 {
+                    return Result.Err(SequencerError.InvalidParameter)
+                }
+                Result.Ok(())
+            }
+            Clip.Subtitle(c) => {
+                validate_time(c.start)?
+                validate_duration(c.duration)?
+                validate_text_non_empty(c.loc_key.as_str())?
+                validate_text_no_null(c.speaker.as_str())?
+                validate_text_no_null(c.text.as_str())?
+                Result.Ok(())
+            }
+            Clip.AudioCue(c) => {
+                validate_time(c.start)?
+                validate_duration(c.duration)?
+                validate_text_non_empty(c.cue_id.as_str())?
+                validate_text_non_empty(c.bus.as_str())?
+                if !c.volume.is_finite() || c.volume < 0.0 || c.volume > MAX_AUDIO_VOLUME {
+                    return Result.Err(SequencerError.InvalidParameter)
+                }
+                if !c.fade_in.is_finite() || c.fade_in < 0.0 || c.fade_in > c.duration + TIME_EPSILON {
+                    return Result.Err(SequencerError.InvalidParameter)
+                }
+                Result.Ok(())
+            }
+            Clip.Effect(c) => {
+                validate_time(c.start)?
+                validate_duration(c.duration)?
+                validate_text_non_empty(c.effect_id.as_str())?
+                validate_text_no_null(c.target_entity.as_str())?
+                Result.Ok(())
+            }
+            Clip.GameEvent(c) => {
+                validate_time(c.time)?
+                validate_text_non_empty(c.name.as_str())?
+                validate_text_no_null(c.payload.as_str())?
+                Result.Ok(())
+            }
+            Clip.SubSequence(c) => {
+                validate_time(c.start)?
+                validate_duration(c.duration)?
+                validate_text_non_empty(c.sequence_id.as_str())?
+                if !c.time_scale.is_finite() || c.time_scale <= 0.0 {
+                    return Result.Err(SequencerError.InvalidParameter)
+                }
+                Result.Ok(())
+            }
+        }
+    }
+}
+
+priv fn cmp_clips(a: &Clip, b: &Clip): Ordering {
+    let time_ord = a.start_time().total_cmp(b.start_time())
+    if time_ord != Ordering.Equal {
+        return time_ord
+    }
+    a.id().cmp(&b.id())
+}
+
+/// A single typed lane of clips within a `SequenceAsset`.
+struct Track : Clone, Debug {
+    id: u64,
+    name: String,
+    kind: TrackKind,
+    muted: bool,
+    clips: List<Clip>,
+}
+
+Track {
+    fn new(id: u64, name: str, kind: TrackKind): Result<Track, SequencerError> {
+        validate_text_non_empty(name)?
+        Result.Ok(Track { id, name: name.to_string(), kind, muted: false, clips: .new() })
+    }
+
+    fn sort_clips(&mut self) {
+        self.clips.sort_by(|a: &Clip, b: &Clip|: Ordering { cmp_clips(a, b) })
+    }
+
+    fn validate_with_duration(&self, sequence_duration: f64): Result<(), SequencerError> {
+        validate_text_non_empty(self.name.as_str())?
+        if self.clips.len() > MAX_CLIPS_PER_TRACK {
+            return Result.Err(SequencerError.CapacityExceeded)
+        }
+        let mut order: List<usize> = .with_capacity(self.clips.len())
+        for i in 0..self.clips.len() {
+            let clip = &self.clips[i]
+            if clip.kind() != self.kind {
+                return Result.Err(SequencerError.TrackKindMismatch)
+            }
+            clip.validate()?
+            if clip.end_time() > sequence_duration + TIME_EPSILON {
+                return Result.Err(SequencerError.InvalidRange)
+            }
+            order.push(i)
+        }
+        if self.kind.forbids_overlap() && order.len() > 1 {
+            order.sort_by(
+                |ia: &usize, ib: &usize|: Ordering { cmp_clips(&self.clips[*ia], &self.clips[*ib]) },
+            )
+            let mut prev_end = self.clips[order[0]].end_time()
+            for idx in 1..order.len() {
+                let cur = &self.clips[order[idx]]
+                if cur.start_time() < prev_end - TIME_EPSILON {
+                    return Result.Err(SequencerError.OverlapForbidden)
+                }
+                let cur_end = cur.end_time()
+                if cur_end > prev_end {
+                    prev_end = cur_end
+                }
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+/// Complete, versioned cutscene timeline asset.
+struct SequenceAsset : Clone, Debug {
+    schema_version: u32,
+    id: String,
+    name: String,
+    duration: f64,
+    tracks: List<Track>,
+}
+
+SequenceAsset {
+    fn new(id: str, name: str, duration: f64): Result<SequenceAsset, SequencerError> {
+        validate_text_non_empty(id)?
+        validate_text_non_empty(name)?
+        validate_duration(duration)?
+        Result.Ok(
+            SequenceAsset {
+                schema_version: SEQUENCER_SCHEMA_VERSION,
+                id: id.to_string(),
+                name: name.to_string(),
+                duration: normalize_zero(duration),
+                tracks: .new(),
+            },
+        )
+    }
+
+    fn sort_clips(&mut self) {
+        for track in mut self.tracks {
+            track.sort_clips()
+        }
+    }
+
+    fn find_track_index(&self, track_id: u64): Option<usize> {
+        for (i, track) in self.tracks.iter().enumerate() {
+            if track.id == track_id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn find_clip_location(&self, clip_id: u64): Option<(usize, usize)> {
+        for (ti, track) in self.tracks.iter().enumerate() {
+            for (ci, clip) in track.clips.iter().enumerate() {
+                if clip.id() == clip_id {
+                    return Option.Some((ti, ci))
+                }
+            }
+        }
+        Option.None
+    }
+
+    fn add_track(&mut self, track: Track): Result<(), SequencerError> {
+        if self.tracks.len() >= MAX_TRACKS {
+            return Result.Err(SequencerError.CapacityExceeded)
+        }
+        if self.find_track_index(track.id).is_some() {
+            return Result.Err(SequencerError.DuplicateId)
+        }
+        let mut seen_clips: Set<u64> = .new()
+        for existing_track in self.tracks.iter() {
+            for clip in existing_track.clips.iter() {
+                seen_clips.insert(clip.id())
+            }
+        }
+        for clip in track.clips.iter() {
+            if !seen_clips.insert(clip.id()) {
+                return Result.Err(SequencerError.DuplicateId)
+            }
+        }
+        track.validate_with_duration(self.duration)?
+        let mut owned = track
+        owned.sort_clips()
+        self.tracks.push(owned)
+        Result.Ok(())
+    }
+
+    fn add_clip(&mut self, track_id: u64, clip: Clip): Result<(), SequencerError> {
+        let ti = self.find_track_index(track_id) orelse return Result.Err(SequencerError.TrackNotFound)
+        if self.find_clip_location(clip.id()).is_some() {
+            return Result.Err(SequencerError.DuplicateId)
+        }
+        let track = &self.tracks[ti]
+        if track.clips.len() >= MAX_CLIPS_PER_TRACK {
+            return Result.Err(SequencerError.CapacityExceeded)
+        }
+        if clip.kind() != track.kind {
+            return Result.Err(SequencerError.TrackKindMismatch)
+        }
+        clip.validate()?
+        if clip.end_time() > self.duration + TIME_EPSILON {
+            return Result.Err(SequencerError.InvalidRange)
+        }
+        if track.kind.forbids_overlap() {
+            let new_start = clip.start_time()
+            let new_end = clip.end_time()
+            for existing in track.clips.iter() {
+                if new_start < existing.end_time() - TIME_EPSILON && existing.start_time() < new_end - TIME_EPSILON {
+                    return Result.Err(SequencerError.OverlapForbidden)
+                }
+            }
+        }
+        self.tracks[ti].clips.push(clip)
+        self.tracks[ti].sort_clips()
+        Result.Ok(())
+    }
+
+    fn validate(&self): Result<(), SequencerError> {
+        if self.schema_version != SEQUENCER_SCHEMA_VERSION {
+            return Result.Err(SequencerError.InvalidSchemaVersion)
+        }
+        validate_text_non_empty(self.id.as_str())?
+        validate_text_non_empty(self.name.as_str())?
+        validate_duration(self.duration)?
+        if self.tracks.len() > MAX_TRACKS {
+            return Result.Err(SequencerError.CapacityExceeded)
+        }
+        let mut seen_tracks: Set<u64> = .new()
+        let mut seen_clips: Set<u64> = .new()
+        for track in self.tracks.iter() {
+            if !seen_tracks.insert(track.id) {
+                return Result.Err(SequencerError.DuplicateId)
+            }
+            track.validate_with_duration(self.duration)?
+            for clip in track.clips.iter() {
+                if !seen_clips.insert(clip.id()) {
+                    return Result.Err(SequencerError.DuplicateId)
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Serializes the sequence to canonical deterministic JSON after validation.
+    fn to_json(&self): Result<String, SequencerError> {
+        self.validate()?
+        let mut out = String.new()
+        out.push_str("{{\"schema_version\":")
+        out.push_str(format("{}", self.schema_version).as_str())
+        out.push_str(",\"id\":")
+        out.push_str(quote_json(self.id.as_str())?.as_str())
+        out.push_str(",\"name\":")
+        out.push_str(quote_json(self.name.as_str())?.as_str())
+        out.push_str(",\"duration\":")
+        out.push_str(fmt_f64(self.duration)?.as_str())
+        out.push_str(",\"tracks\":[")
+        for (ti, track) in self.tracks.iter().enumerate() {
+            if ti > 0 {
+                out.push(',')
+            }
+            write_track_json(track, &mut out)?
+        }
+        out.push_str("]}}")
+        if out.len() > MAX_SEQUENCE_JSON_BYTES {
+            return Result.Err(SequencerError.ExportBoundsExceeded)
+        }
+        Result.Ok(out)
+    }
+
+    /// Parses and strictly validates a canonical or user-authored sequence JSON document.
+    fn from_json(text: str): Result<SequenceAsset, SequencerError> {
+        let limits = json.Limits.new(
+            MAX_SEQUENCE_JSON_BYTES,
+            MAX_SEQUENCE_JSON_DEPTH,
+            MAX_SEQUENCE_JSON_NODES,
+        )
+        let doc = json.Document.parse_with_limits(text, limits).map_err(|_| SequencerError.InvalidJson)?
+        let root = doc.root()
+        check_only_keys(root, "schema_version,id,name,duration,tracks")?
+        let version_u64 = require_u64(root, "schema_version")?
+        if version_u64 != SEQUENCER_SCHEMA_VERSION as u64 {
+            return Result.Err(SequencerError.InvalidSchemaVersion)
+        }
+        let id = require_string(root, "id")?
+        let name = require_string(root, "name")?
+        let duration = require_f64(root, "duration")?
+        let tracks_val = require_array(root, "tracks")?
+        if tracks_val.len() > MAX_TRACKS {
+            return Result.Err(SequencerError.CapacityExceeded)
+        }
+        let mut tracks: List<Track> = .with_capacity(tracks_val.len())
+        for tv in tracks_val.iter() {
+            tracks.push(parse_track_json(&tv)?)
+        }
+        let mut asset = SequenceAsset {
+            schema_version: SEQUENCER_SCHEMA_VERSION,
+            id,
+            name,
+            duration: normalize_zero(duration),
+            tracks,
+        }
+        asset.validate()?
+        asset.sort_clips()
+        Result.Ok(asset)
+    }
+}
+
+priv fn write_track_json(track: &Track, out: &mut String): Result<(), SequencerError> {
+    out.push_str("{{\"id\":")
+    out.push_str(format("{}", track.id).as_str())
+    out.push_str(",\"name\":")
+    out.push_str(quote_json(track.name.as_str())?.as_str())
+    out.push_str(",\"kind\":")
+    out.push_str(quote_json(track.kind.as_str())?.as_str())
+    out.push_str(",\"muted\":")
+    out.push_str(if track.muted { "true" } else { "false" })
+    out.push_str(",\"clips\":[")
+    let mut order: List<usize> = .with_capacity(track.clips.len())
+    for i in 0..track.clips.len() {
+        order.push(i)
+    }
+    order.sort_by(
+        |ia: &usize, ib: &usize|: Ordering { cmp_clips(&track.clips[*ia], &track.clips[*ib]) },
+    )
+    for (i, ci) in order.iter().enumerate() {
+        if i > 0 {
+            out.push(',')
+        }
+        write_clip_json(&track.clips[ci], out)?
+    }
+    out.push_str("]}}")
+    Result.Ok(())
+}
+
+priv fn write_clip_json(clip: &Clip, out: &mut String): Result<(), SequencerError> {
+    match *clip {
+        Clip.CameraCut(c) => {
+            out.push_str("{{\"type\":\"CameraCut\",\"id\":")
+            out.push_str(format("{}", c.id).as_str())
+            out.push_str(",\"start\":")
+            out.push_str(fmt_f64(c.start)?.as_str())
+            out.push_str(",\"duration\":")
+            out.push_str(fmt_f64(c.duration)?.as_str())
+            out.push_str(",\"camera_id\":")
+            out.push_str(quote_json(c.camera_id.as_str())?.as_str())
+            out.push_str(",\"fov_deg\":")
+            out.push_str(fmt_f64(c.fov_deg)?.as_str())
+            out.push_str(",\"blend_in\":")
+            out.push_str(fmt_f64(c.blend_in)?.as_str())
+            out.push_str("}}")
+        }
+        Clip.Animation(c) => {
+            out.push_str("{{\"type\":\"Animation\",\"id\":")
+            out.push_str(format("{}", c.id).as_str())
+            out.push_str(",\"start\":")
+            out.push_str(fmt_f64(c.start)?.as_str())
+            out.push_str(",\"duration\":")
+            out.push_str(fmt_f64(c.duration)?.as_str())
+            out.push_str(",\"entity_id\":")
+            out.push_str(quote_json(c.entity_id.as_str())?.as_str())
+            out.push_str(",\"clip_name\":")
+            out.push_str(quote_json(c.clip_name.as_str())?.as_str())
+            out.push_str(",\"speed\":")
+            out.push_str(fmt_f64(c.speed)?.as_str())
+            out.push_str(",\"looping\":")
+            out.push_str(if c.looping { "true" } else { "false" })
+            out.push_str("}}")
+        }
+        Clip.Subtitle(c) => {
+            out.push_str("{{\"type\":\"Subtitle\",\"id\":")
+            out.push_str(format("{}", c.id).as_str())
+            out.push_str(",\"start\":")
+            out.push_str(fmt_f64(c.start)?.as_str())
+            out.push_str(",\"duration\":")
+            out.push_str(fmt_f64(c.duration)?.as_str())
+            out.push_str(",\"loc_key\":")
+            out.push_str(quote_json(c.loc_key.as_str())?.as_str())
+            out.push_str(",\"speaker\":")
+            out.push_str(quote_json(c.speaker.as_str())?.as_str())
+            out.push_str(",\"text\":")
+            out.push_str(quote_json(c.text.as_str())?.as_str())
+            out.push_str("}}")
+        }
+        Clip.AudioCue(c) => {
+            out.push_str("{{\"type\":\"AudioCue\",\"id\":")
+            out.push_str(format("{}", c.id).as_str())
+            out.push_str(",\"start\":")
+            out.push_str(fmt_f64(c.start)?.as_str())
+            out.push_str(",\"duration\":")
+            out.push_str(fmt_f64(c.duration)?.as_str())
+            out.push_str(",\"cue_id\":")
+            out.push_str(quote_json(c.cue_id.as_str())?.as_str())
+            out.push_str(",\"bus\":")
+            out.push_str(quote_json(c.bus.as_str())?.as_str())
+            out.push_str(",\"volume\":")
+            out.push_str(fmt_f64(c.volume)?.as_str())
+            out.push_str(",\"fade_in\":")
+            out.push_str(fmt_f64(c.fade_in)?.as_str())
+            out.push_str("}}")
+        }
+        Clip.Effect(c) => {
+            out.push_str("{{\"type\":\"Effect\",\"id\":")
+            out.push_str(format("{}", c.id).as_str())
+            out.push_str(",\"start\":")
+            out.push_str(fmt_f64(c.start)?.as_str())
+            out.push_str(",\"duration\":")
+            out.push_str(fmt_f64(c.duration)?.as_str())
+            out.push_str(",\"effect_id\":")
+            out.push_str(quote_json(c.effect_id.as_str())?.as_str())
+            out.push_str(",\"target_entity\":")
+            out.push_str(quote_json(c.target_entity.as_str())?.as_str())
+            out.push_str("}}")
+        }
+        Clip.GameEvent(c) => {
+            out.push_str("{{\"type\":\"GameEvent\",\"id\":")
+            out.push_str(format("{}", c.id).as_str())
+            out.push_str(",\"time\":")
+            out.push_str(fmt_f64(c.time)?.as_str())
+            out.push_str(",\"name\":")
+            out.push_str(quote_json(c.name.as_str())?.as_str())
+            out.push_str(",\"payload\":")
+            out.push_str(quote_json(c.payload.as_str())?.as_str())
+            out.push_str(",\"essential_on_skip\":")
+            out.push_str(if c.essential_on_skip { "true" } else { "false" })
+            out.push_str("}}")
+        }
+        Clip.SubSequence(c) => {
+            out.push_str("{{\"type\":\"SubSequence\",\"id\":")
+            out.push_str(format("{}", c.id).as_str())
+            out.push_str(",\"start\":")
+            out.push_str(fmt_f64(c.start)?.as_str())
+            out.push_str(",\"duration\":")
+            out.push_str(fmt_f64(c.duration)?.as_str())
+            out.push_str(",\"sequence_id\":")
+            out.push_str(quote_json(c.sequence_id.as_str())?.as_str())
+            out.push_str(",\"time_scale\":")
+            out.push_str(fmt_f64(c.time_scale)?.as_str())
+            out.push_str("}}")
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn check_only_keys(obj: &Value, allowed: str): Result<(), SequencerError> {
+    if let Value.Object(entries) = *obj {
+        for pair in entries.iter() {
+            let mut found = false
+            for key in allowed.split(",") {
+                if pair.0.as_str() == key {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return Result.Err(SequencerError.InvalidJson)
+            }
+        }
+        return Result.Ok(())
+    }
+    Result.Err(SequencerError.InvalidJson)
+}
+
+priv fn require_string(obj: &Value, key: str): Result<String, SequencerError> {
+    match obj.get(key) {
+        Option.Some(Value.String(s)) => Result.Ok(s),
+        _ => Result.Err(SequencerError.InvalidJson),
+    }
+}
+
+priv fn require_bool(obj: &Value, key: str): Result<bool, SequencerError> {
+    match obj.get(key) {
+        Option.Some(Value.Bool(b)) => Result.Ok(b),
+        _ => Result.Err(SequencerError.InvalidJson),
+    }
+}
+
+priv fn require_u64(obj: &Value, key: str): Result<u64, SequencerError> {
+    match obj.get(key) {
+        Option.Some(Value.Number(n)) => n.as_u64().ok_or(SequencerError.InvalidJson),
+        _ => Result.Err(SequencerError.InvalidJson),
+    }
+}
+
+priv fn require_f64(obj: &Value, key: str): Result<f64, SequencerError> {
+    match obj.get(key) {
+        Option.Some(Value.Number(n)) => {
+            let v = n.as_f64() orelse return Result.Err(SequencerError.InvalidJson)
+            if !v.is_finite() {
+                return Result.Err(SequencerError.InvalidParameter)
+            }
+            Result.Ok(normalize_zero(v))
+        }
+        _ => Result.Err(SequencerError.InvalidJson),
+    }
+}
+
+priv fn require_array(obj: &Value, key: str): Result<List<Value>, SequencerError> {
+    match obj.get(key) {
+        Option.Some(Value.Array(items)) => Result.Ok(items),
+        _ => Result.Err(SequencerError.InvalidJson),
+    }
+}
+
+priv fn parse_track_json(val: &Value): Result<Track, SequencerError> {
+    check_only_keys(val, "id,name,kind,muted,clips")?
+    let id = require_u64(val, "id")?
+    let name = require_string(val, "name")?
+    let kind_str = require_string(val, "kind")?
+    let kind = TrackKind.from_str(kind_str.as_str()) orelse return Result.Err(SequencerError.InvalidJson)
+    let muted = require_bool(val, "muted")?
+    let clips_val = require_array(val, "clips")?
+    if clips_val.len() > MAX_CLIPS_PER_TRACK {
+        return Result.Err(SequencerError.CapacityExceeded)
+    }
+    let mut clips: List<Clip> = .with_capacity(clips_val.len())
+    for cv in clips_val.iter() {
+        clips.push(parse_clip_json(&cv)?)
+    }
+    Result.Ok(Track { id, name, kind, muted, clips })
+}
+
+priv fn parse_clip_json(val: &Value): Result<Clip, SequencerError> {
+    let clip_type = require_string(val, "type")?
+    match clip_type.as_str() {
+        "CameraCut" => {
+            check_only_keys(val, "type,id,start,duration,camera_id,fov_deg,blend_in")?
+            Result.Ok(
+                Clip.CameraCut(
+                    CameraCutClip {
+                        id: require_u64(val, "id")?,
+                        start: require_f64(val, "start")?,
+                        duration: require_f64(val, "duration")?,
+                        camera_id: require_string(val, "camera_id")?,
+                        fov_deg: require_f64(val, "fov_deg")?,
+                        blend_in: require_f64(val, "blend_in")?,
+                    },
+                ),
+            )
+        }
+        "Animation" => {
+            check_only_keys(val, "type,id,start,duration,entity_id,clip_name,speed,looping")?
+            Result.Ok(
+                Clip.Animation(
+                    AnimClipRef {
+                        id: require_u64(val, "id")?,
+                        start: require_f64(val, "start")?,
+                        duration: require_f64(val, "duration")?,
+                        entity_id: require_string(val, "entity_id")?,
+                        clip_name: require_string(val, "clip_name")?,
+                        speed: require_f64(val, "speed")?,
+                        looping: require_bool(val, "looping")?,
+                    },
+                ),
+            )
+        }
+        "Subtitle" => {
+            check_only_keys(val, "type,id,start,duration,loc_key,speaker,text")?
+            Result.Ok(
+                Clip.Subtitle(
+                    SubtitleClip {
+                        id: require_u64(val, "id")?,
+                        start: require_f64(val, "start")?,
+                        duration: require_f64(val, "duration")?,
+                        loc_key: require_string(val, "loc_key")?,
+                        speaker: require_string(val, "speaker")?,
+                        text: require_string(val, "text")?,
+                    },
+                ),
+            )
+        }
+        "AudioCue" => {
+            check_only_keys(val, "type,id,start,duration,cue_id,bus,volume,fade_in")?
+            Result.Ok(
+                Clip.AudioCue(
+                    AudioCueClip {
+                        id: require_u64(val, "id")?,
+                        start: require_f64(val, "start")?,
+                        duration: require_f64(val, "duration")?,
+                        cue_id: require_string(val, "cue_id")?,
+                        bus: require_string(val, "bus")?,
+                        volume: require_f64(val, "volume")?,
+                        fade_in: require_f64(val, "fade_in")?,
+                    },
+                ),
+            )
+        }
+        "Effect" => {
+            check_only_keys(val, "type,id,start,duration,effect_id,target_entity")?
+            Result.Ok(
+                Clip.Effect(
+                    EffectClip {
+                        id: require_u64(val, "id")?,
+                        start: require_f64(val, "start")?,
+                        duration: require_f64(val, "duration")?,
+                        effect_id: require_string(val, "effect_id")?,
+                        target_entity: require_string(val, "target_entity")?,
+                    },
+                ),
+            )
+        }
+        "GameEvent" => {
+            check_only_keys(val, "type,id,time,name,payload,essential_on_skip")?
+            Result.Ok(
+                Clip.GameEvent(
+                    GameEventClip {
+                        id: require_u64(val, "id")?,
+                        time: require_f64(val, "time")?,
+                        name: require_string(val, "name")?,
+                        payload: require_string(val, "payload")?,
+                        essential_on_skip: require_bool(val, "essential_on_skip")?,
+                    },
+                ),
+            )
+        }
+        "SubSequence" => {
+            check_only_keys(val, "type,id,start,duration,sequence_id,time_scale")?
+            Result.Ok(
+                Clip.SubSequence(
+                    SubSequenceClip {
+                        id: require_u64(val, "id")?,
+                        start: require_f64(val, "start")?,
+                        duration: require_f64(val, "duration")?,
+                        sequence_id: require_string(val, "sequence_id")?,
+                        time_scale: require_f64(val, "time_scale")?,
+                    },
+                ),
+            )
+        }
+        _ => Result.Err(SequencerError.InvalidJson),
+    }
+}
+
+/// Collection of named `SequenceAsset` entries used to resolve nested `SubSequenceClip`s.
+struct SequenceLibrary : Clone, Debug {
+    sequences: Map<String, SequenceAsset>,
+}
+
+SequenceLibrary {
+    fn new(): SequenceLibrary {
+        SequenceLibrary { sequences: .new() }
+    }
+
+    fn insert(&mut self, asset: SequenceAsset): Result<(), SequencerError> {
+        asset.validate()?
+        let mut owned = asset
+        owned.sort_clips()
+        self.sequences.insert(owned.id.clone(), owned)
+        Result.Ok(())
+    }
+
+    fn get(&self, id: str): Option<&SequenceAsset> {
+        self.sequences.get(&id.to_string())
+    }
+
+    fn remove(&mut self, id: str): Option<SequenceAsset> {
+        self.sequences.remove(&id.to_string())
+    }
+
+    fn contains(&self, id: str): bool {
+        self.sequences.contains_key(&id.to_string())
+    }
+
+    fn len(&self): usize {
+        self.sequences.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.sequences.is_empty()
+    }
+
+    /// Validates that `root` and all nested `SubSequenceClip` references exist,
+    /// are acyclic, and stay within `MAX_NESTING_DEPTH`.
+    fn validate_asset_hierarchy(&self, root: &SequenceAsset): Result<(), SequencerError> {
+        root.validate()?
+        let mut visiting: Set<String> = .new()
+        visiting.insert(root.id.clone())
+        self.validate_node(root, 0, &mut visiting)
+    }
+
+    /// Validates a sequence stored in this library by ID.
+    fn validate_hierarchy(&self, root_id: str): Result<(), SequencerError> {
+        let root = self.get(root_id) orelse return Result.Err(SequencerError.SequenceNotFound)
+        self.validate_asset_hierarchy(root)
+    }
+
+    priv fn validate_node(
+        &self,
+        node: &SequenceAsset,
+        depth: usize,
+        visiting: &mut Set<String>,
+    ): Result<(), SequencerError> {
+        for track in node.tracks.iter() {
+            for clip in track.clips.iter() {
+                if let Clip.SubSequence(sub) = clip {
+                    if depth + 1 > MAX_NESTING_DEPTH {
+                        return Result.Err(SequencerError.NestingDepthExceeded)
+                    }
+                    if visiting.contains(&sub.sequence_id) {
+                        return Result.Err(SequencerError.CycleDetected)
+                    }
+                    let child =
+                        self.sequences.get(&sub.sequence_id) orelse return Result.Err(SequencerError.SequenceNotFound)
+                    child.validate()?
+                    visiting.insert(sub.sequence_id.clone())
+                    let res = self.validate_node(child, depth + 1, visiting)
+                    visiting.remove(&sub.sequence_id)
+                    res?
+                }
+            }
+        }
+        Result.Ok(())
+    }
+}

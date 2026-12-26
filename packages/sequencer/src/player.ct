@@ -1,0 +1,856 @@
+//! Deterministic cutscene playback engine, nested sequence flattening,
+//! forward/backward scrubbing, essential-event skipping, and headless frame
+//! export planning/evaluation.
+
+use timeline.{
+    AnimClipRef,
+    AudioCueClip,
+    CameraCutClip,
+    Clip,
+    EffectClip,
+    GameEventClip,
+    MAX_EXPORT_FRAMES,
+    MAX_NESTING_DEPTH,
+    SequenceAsset,
+    SequenceLibrary,
+    SequencerError,
+    SubtitleClip,
+    TIME_EPSILON,
+}
+
+priv const MIN_EXPORT_FPS: u32 = 1
+priv const MAX_EXPORT_FPS: u32 = 240
+priv const MIN_EXPORT_DIM: u32 = 16
+priv const MAX_EXPORT_DIM: u32 = 16384
+
+/// Evaluated active camera state at a specific frame timestamp.
+struct ActiveCamera : Clone, Debug {
+    clip_id: u64,
+    camera_id: String,
+    fov_deg: f64,
+    blend_in: f64,
+    local_time: f64,
+    progress: f64,
+    blend_weight: f64,
+    track_order: usize,
+    sequence_path: String,
+}
+
+/// Evaluated active animation clip state at a specific frame timestamp.
+struct ActiveAnimation : Clone, Debug {
+    clip_id: u64,
+    entity_id: String,
+    clip_name: String,
+    local_time: f64,
+    normalized_time: f64,
+    speed: f64,
+    looping: bool,
+    sequence_path: String,
+}
+
+/// Evaluated active subtitle state at a specific frame timestamp.
+struct ActiveSubtitle : Clone, Debug {
+    clip_id: u64,
+    loc_key: String,
+    speaker: String,
+    text: String,
+    local_time: f64,
+    progress: f64,
+    sequence_path: String,
+}
+
+/// Evaluated active audio cue state at a specific frame timestamp.
+struct ActiveAudioCue : Clone, Debug {
+    clip_id: u64,
+    cue_id: String,
+    bus: String,
+    volume: f64,
+    effective_volume: f64,
+    local_time: f64,
+    sequence_path: String,
+}
+
+/// Evaluated active visual effect state at a specific frame timestamp.
+struct ActiveEffect : Clone, Debug {
+    clip_id: u64,
+    effect_id: String,
+    target_entity: String,
+    local_time: f64,
+    progress: f64,
+    sequence_path: String,
+}
+
+/// Game event fired during playback or skipping in exact chronological order.
+struct FiredEvent : Clone, Debug {
+    clip_id: u64,
+    time: f64,
+    name: String,
+    payload: String,
+    essential_on_skip: bool,
+    sequence_path: String,
+    order_index: usize,
+}
+
+/// Deterministic snapshot of all active tracks and newly fired events for a step.
+struct EvaluatedFrame : Clone, Debug {
+    time: f64,
+    completed: bool,
+    active_camera: Option<ActiveCamera>,
+    active_animations: List<ActiveAnimation>,
+    active_subtitles: List<ActiveSubtitle>,
+    active_audio: List<ActiveAudioCue>,
+    active_effects: List<ActiveEffect>,
+    fired_events: List<FiredEvent>,
+}
+
+priv struct FlatCamera : Clone {
+    clip_id: u64,
+    global_start: f64,
+    global_end: f64,
+    raw_start: f64,
+    clip_duration: f64,
+    time_scale: f64,
+    camera_id: String,
+    fov_deg: f64,
+    blend_in: f64,
+    track_order: usize,
+    depth: usize,
+    sequence_path: String,
+}
+
+priv struct FlatAnimation : Clone {
+    clip_id: u64,
+    global_start: f64,
+    global_end: f64,
+    raw_start: f64,
+    clip_duration: f64,
+    time_scale: f64,
+    entity_id: String,
+    clip_name: String,
+    speed: f64,
+    looping: bool,
+    sequence_path: String,
+}
+
+priv struct FlatSubtitle : Clone {
+    clip_id: u64,
+    global_start: f64,
+    global_end: f64,
+    raw_start: f64,
+    clip_duration: f64,
+    time_scale: f64,
+    loc_key: String,
+    speaker: String,
+    text: String,
+    sequence_path: String,
+}
+
+priv struct FlatAudio : Clone {
+    clip_id: u64,
+    global_start: f64,
+    global_end: f64,
+    raw_start: f64,
+    clip_duration: f64,
+    time_scale: f64,
+    cue_id: String,
+    bus: String,
+    volume: f64,
+    fade_in: f64,
+    sequence_path: String,
+}
+
+priv struct FlatEffect : Clone {
+    clip_id: u64,
+    global_start: f64,
+    global_end: f64,
+    raw_start: f64,
+    clip_duration: f64,
+    time_scale: f64,
+    effect_id: String,
+    target_entity: String,
+    sequence_path: String,
+}
+
+priv struct FlattenCtx {
+    parent_global_start: f64,
+    window_start: f64,
+    window_end: f64,
+    time_scale: f64,
+    depth: usize,
+    path: String,
+}
+
+priv struct FlattenedTimeline {
+    cameras: List<FlatCamera>,
+    animations: List<FlatAnimation>,
+    subtitles: List<FlatSubtitle>,
+    audio: List<FlatAudio>,
+    effects: List<FlatEffect>,
+    events: List<FiredEvent>,
+    next_order: usize,
+}
+
+FlattenedTimeline {
+    fn new(): FlattenedTimeline {
+        FlattenedTimeline {
+            cameras: .new(),
+            animations: .new(),
+            subtitles: .new(),
+            audio: .new(),
+            effects: .new(),
+            events: .new(),
+            next_order: 0,
+        }
+    }
+
+    fn push_clip(&mut self, clip: &Clip, ctx: &FlattenCtx) {
+        let order = self.next_order
+        match *clip {
+            Clip.CameraCut(c) => self.push_camera(&c, ctx, order),
+            Clip.Animation(c) => self.push_animation(&c, ctx),
+            Clip.Subtitle(c) => self.push_subtitle(&c, ctx),
+            Clip.AudioCue(c) => self.push_audio(&c, ctx),
+            Clip.Effect(c) => self.push_effect(&c, ctx),
+            Clip.GameEvent(c) => self.push_event(&c, ctx, order),
+            Clip.SubSequence(_) => {}
+        }
+    }
+
+    priv fn push_camera(&mut self, c: &CameraCutClip, ctx: &FlattenCtx, order: usize) {
+        let raw_start = ctx.parent_global_start + c.start / ctx.time_scale
+        let raw_end = raw_start + c.duration / ctx.time_scale
+        let g_start = raw_start.max(ctx.window_start)
+        let g_end = raw_end.min(ctx.window_end)
+        if g_end <= g_start + TIME_EPSILON {
+            return
+        }
+        self.cameras.push(
+            FlatCamera {
+                clip_id: c.id,
+                global_start: g_start,
+                global_end: g_end,
+                raw_start,
+                clip_duration: c.duration,
+                time_scale: ctx.time_scale,
+                camera_id: c.camera_id.clone(),
+                fov_deg: c.fov_deg,
+                blend_in: c.blend_in,
+                track_order: order,
+                depth: ctx.depth,
+                sequence_path: ctx.path.clone(),
+            },
+        )
+    }
+
+    priv fn push_animation(&mut self, c: &AnimClipRef, ctx: &FlattenCtx) {
+        let raw_start = ctx.parent_global_start + c.start / ctx.time_scale
+        let raw_end = raw_start + c.duration / ctx.time_scale
+        let g_start = raw_start.max(ctx.window_start)
+        let g_end = raw_end.min(ctx.window_end)
+        if g_end <= g_start + TIME_EPSILON {
+            return
+        }
+        self.animations.push(
+            FlatAnimation {
+                clip_id: c.id,
+                global_start: g_start,
+                global_end: g_end,
+                raw_start,
+                clip_duration: c.duration,
+                time_scale: ctx.time_scale,
+                entity_id: c.entity_id.clone(),
+                clip_name: c.clip_name.clone(),
+                speed: c.speed,
+                looping: c.looping,
+                sequence_path: ctx.path.clone(),
+            },
+        )
+    }
+
+    priv fn push_subtitle(&mut self, c: &SubtitleClip, ctx: &FlattenCtx) {
+        let raw_start = ctx.parent_global_start + c.start / ctx.time_scale
+        let raw_end = raw_start + c.duration / ctx.time_scale
+        let g_start = raw_start.max(ctx.window_start)
+        let g_end = raw_end.min(ctx.window_end)
+        if g_end <= g_start + TIME_EPSILON {
+            return
+        }
+        self.subtitles.push(
+            FlatSubtitle {
+                clip_id: c.id,
+                global_start: g_start,
+                global_end: g_end,
+                raw_start,
+                clip_duration: c.duration,
+                time_scale: ctx.time_scale,
+                loc_key: c.loc_key.clone(),
+                speaker: c.speaker.clone(),
+                text: c.text.clone(),
+                sequence_path: ctx.path.clone(),
+            },
+        )
+    }
+
+    priv fn push_audio(&mut self, c: &AudioCueClip, ctx: &FlattenCtx) {
+        let raw_start = ctx.parent_global_start + c.start / ctx.time_scale
+        let raw_end = raw_start + c.duration / ctx.time_scale
+        let g_start = raw_start.max(ctx.window_start)
+        let g_end = raw_end.min(ctx.window_end)
+        if g_end <= g_start + TIME_EPSILON {
+            return
+        }
+        self.audio.push(
+            FlatAudio {
+                clip_id: c.id,
+                global_start: g_start,
+                global_end: g_end,
+                raw_start,
+                clip_duration: c.duration,
+                time_scale: ctx.time_scale,
+                cue_id: c.cue_id.clone(),
+                bus: c.bus.clone(),
+                volume: c.volume,
+                fade_in: c.fade_in,
+                sequence_path: ctx.path.clone(),
+            },
+        )
+    }
+
+    priv fn push_effect(&mut self, c: &EffectClip, ctx: &FlattenCtx) {
+        let raw_start = ctx.parent_global_start + c.start / ctx.time_scale
+        let raw_end = raw_start + c.duration / ctx.time_scale
+        let g_start = raw_start.max(ctx.window_start)
+        let g_end = raw_end.min(ctx.window_end)
+        if g_end <= g_start + TIME_EPSILON {
+            return
+        }
+        self.effects.push(
+            FlatEffect {
+                clip_id: c.id,
+                global_start: g_start,
+                global_end: g_end,
+                raw_start,
+                clip_duration: c.duration,
+                time_scale: ctx.time_scale,
+                effect_id: c.effect_id.clone(),
+                target_entity: c.target_entity.clone(),
+                sequence_path: ctx.path.clone(),
+            },
+        )
+    }
+
+    priv fn push_event(&mut self, c: &GameEventClip, ctx: &FlattenCtx, order: usize) {
+        let g_time = ctx.parent_global_start + c.time / ctx.time_scale
+        if g_time < ctx.window_start - TIME_EPSILON || g_time > ctx.window_end + TIME_EPSILON {
+            return
+        }
+        self.events.push(
+            FiredEvent {
+                clip_id: c.id,
+                time: g_time,
+                name: c.name.clone(),
+                payload: c.payload.clone(),
+                essential_on_skip: c.essential_on_skip,
+                sequence_path: ctx.path.clone(),
+                order_index: order,
+            },
+        )
+    }
+}
+
+priv fn flatten_sequence(
+    asset: &SequenceAsset,
+    library: &SequenceLibrary,
+    ctx: &FlattenCtx,
+    visiting: &mut Set<String>,
+    out: &mut FlattenedTimeline,
+): Result<(), SequencerError> {
+    for track in asset.tracks.iter() {
+        if track.muted {
+            continue
+        }
+        out.next_order = out.next_order + 1
+        for clip in track.clips.iter() {
+            if let Clip.SubSequence(sub) = clip {
+                if ctx.depth + 1 > MAX_NESTING_DEPTH {
+                    return Result.Err(SequencerError.NestingDepthExceeded)
+                }
+                if visiting.contains(&sub.sequence_id) {
+                    return Result.Err(SequencerError.CycleDetected)
+                }
+                let child =
+                    library.get(sub.sequence_id.as_str()) orelse return Result.Err(SequencerError.SequenceNotFound)
+                let child_global_start = ctx.parent_global_start + sub.start / ctx.time_scale
+                let child_raw_end = child_global_start + sub.duration / ctx.time_scale
+                let child_win_start = child_global_start.max(ctx.window_start)
+                let child_win_end = child_raw_end.min(ctx.window_end)
+                if child_win_end <= child_win_start + TIME_EPSILON {
+                    continue
+                }
+                let child_ctx = FlattenCtx {
+                    parent_global_start: child_global_start,
+                    window_start: child_win_start,
+                    window_end: child_win_end,
+                    time_scale: ctx.time_scale * sub.time_scale,
+                    depth: ctx.depth + 1,
+                    path: format("{}/{}", ctx.path, sub.sequence_id),
+                }
+                visiting.insert(sub.sequence_id.clone())
+                let res = flatten_sequence(child, library, &child_ctx, visiting, out)
+                visiting.remove(&sub.sequence_id)
+                res?
+            } else {
+                out.push_clip(&clip, ctx)
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn clamp_unit(v: f64): f64 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+priv fn is_clip_active(t: f64, g_start: f64, g_end: f64, seq_duration: f64): bool {
+    if t < g_start - TIME_EPSILON {
+        return false
+    }
+    if t < g_end - TIME_EPSILON {
+        return true
+    }
+    t >= seq_duration - TIME_EPSILON && g_end >= seq_duration - TIME_EPSILON
+}
+
+priv fn cmp_fired_events(a: &FiredEvent, b: &FiredEvent): Ordering {
+    let time_ord = a.time.total_cmp(b.time)
+    if time_ord != Ordering.Equal {
+        return time_ord
+    }
+    let ord = a.order_index.cmp(&b.order_index)
+    if ord != Ordering.Equal {
+        return ord
+    }
+    let path_ord = a.sequence_path.cmp(&b.sequence_path)
+    if path_ord != Ordering.Equal {
+        return path_ord
+    }
+    a.clip_id.cmp(&b.clip_id)
+}
+
+/// Deterministic cutscene playback runtime over a validated, flattened sequence.
+struct SequencerPlayer {
+    priv duration: f64,
+    priv current_time: f64,
+    priv completed: bool,
+    priv next_event_index: usize,
+    priv cameras: List<FlatCamera>,
+    priv animations: List<FlatAnimation>,
+    priv subtitles: List<FlatSubtitle>,
+    priv audio: List<FlatAudio>,
+    priv effects: List<FlatEffect>,
+    priv events: List<FiredEvent>,
+}
+
+SequencerPlayer {
+    /// Validates `root` and all nested sub-sequences in `library`, then flattens
+    /// the timeline into a deterministic playback schedule starting at `t = 0.0`.
+    fn new(root: &SequenceAsset, library: &SequenceLibrary): Result<SequencerPlayer, SequencerError> {
+        library.validate_asset_hierarchy(root)?
+        let mut flat = FlattenedTimeline.new()
+        let mut visiting: Set<String> = .new()
+        visiting.insert(root.id.clone())
+        let root_ctx = FlattenCtx {
+            parent_global_start: 0.0,
+            window_start: 0.0,
+            window_end: root.duration,
+            time_scale: 1.0,
+            depth: 0,
+            path: root.id.clone(),
+        }
+        flatten_sequence(root, library, &root_ctx, &mut visiting, &mut flat)?
+        flat.events.sort_by(|a: &FiredEvent, b: &FiredEvent|: Ordering { cmp_fired_events(a, b) })
+        Result.Ok(
+            SequencerPlayer {
+                duration: root.duration,
+                current_time: 0.0,
+                completed: false,
+                next_event_index: 0,
+                cameras: flat.cameras,
+                animations: flat.animations,
+                subtitles: flat.subtitles,
+                audio: flat.audio,
+                effects: flat.effects,
+                events: flat.events,
+            },
+        )
+    }
+
+    fn current_time(&self): f64 {
+        self.current_time
+    }
+
+    fn duration(&self): f64 {
+        self.duration
+    }
+
+    fn is_completed(&self): bool {
+        self.completed
+    }
+
+    fn total_events(&self): usize {
+        self.events.len()
+    }
+
+    /// Resets playback cleanly back to `t = 0.0` so all events can fire again.
+    fn reset(&mut self) {
+        self.current_time = 0.0
+        self.completed = false
+        self.next_event_index = 0
+    }
+
+    /// Advances playback by `dt` seconds (>= 0), firing every event in the
+    /// elapsed window exactly once in exact chronological order.
+    fn advance(&mut self, dt: f64): Result<EvaluatedFrame, SequencerError> {
+        if !dt.is_finite() || dt < 0.0 {
+            return Result.Err(SequencerError.InvalidTime)
+        }
+        let mut next_time = self.current_time + dt
+        if next_time >= self.duration - TIME_EPSILON {
+            next_time = self.duration
+            self.completed = true
+        }
+        let mut fired: List<FiredEvent> = .new()
+        while self.next_event_index < self.events.len() {
+            let ev = &self.events[self.next_event_index]
+            if ev.time <= next_time + TIME_EPSILON {
+                fired.push((*ev).clone())
+                self.next_event_index = self.next_event_index + 1
+            } else {
+                break
+            }
+        }
+        self.current_time = next_time
+        Result.Ok(self.build_frame(self.current_time, self.completed, fired))
+    }
+
+    /// Jumps forward or backward to `target_time` (clamped to `[0, duration]`),
+    /// recomputing active state cleanly without firing skipped transient events.
+    fn scrub(&mut self, target_time: f64): Result<EvaluatedFrame, SequencerError> {
+        if !target_time.is_finite() || target_time < 0.0 {
+            return Result.Err(SequencerError.InvalidTime)
+        }
+        let clamped = if target_time >= self.duration - TIME_EPSILON { self.duration } else { target_time }
+        self.current_time = clamped
+        self.completed = clamped >= self.duration - TIME_EPSILON
+        if clamped <= TIME_EPSILON {
+            self.next_event_index = 0
+        } else {
+            let mut idx: usize = 0
+            while idx < self.events.len() && self.events[idx].time <= clamped + TIME_EPSILON {
+                idx = idx + 1
+            }
+            self.next_event_index = idx
+        }
+        Result.Ok(self.build_frame(self.current_time, self.completed, .new()))
+    }
+
+    /// Skips to `duration`, firing all remaining `essential_on_skip == true`
+    /// game events in exact chronological order and returning the exact final frame.
+    fn skip_to_end(&mut self): EvaluatedFrame {
+        let mut essential: List<FiredEvent> = .new()
+        while self.next_event_index < self.events.len() {
+            let ev = &self.events[self.next_event_index]
+            if ev.essential_on_skip {
+                essential.push((*ev).clone())
+            }
+            self.next_event_index = self.next_event_index + 1
+        }
+        self.current_time = self.duration
+        self.completed = true
+        self.build_frame(self.duration, true, essential)
+    }
+
+    /// Pure read-only evaluation of active timeline state at `time` without
+    /// mutating player cursor state.
+    fn evaluate_at(&self, time: f64): Result<EvaluatedFrame, SequencerError> {
+        if !time.is_finite() || time < 0.0 {
+            return Result.Err(SequencerError.InvalidTime)
+        }
+        let clamped = if time >= self.duration - TIME_EPSILON { self.duration } else { time }
+        let done = clamped >= self.duration - TIME_EPSILON
+        Result.Ok(self.build_frame(clamped, done, .new()))
+    }
+
+    priv fn build_frame(&self, t: f64, completed: bool, fired_events: List<FiredEvent>): EvaluatedFrame {
+        // Active camera: deterministic priority by (depth, track_order, global_start, clip_id).
+        let mut active_camera: Option<ActiveCamera> = Option.None
+        let mut best_depth: usize = 0
+        let mut best_order: usize = 0
+        let mut best_start: f64 = -1.0
+        let mut best_id: u64 = 0
+        for cam in self.cameras.iter() {
+            if !is_clip_active(t, cam.global_start, cam.global_end, self.duration) {
+                continue
+            }
+            let take = match active_camera {
+                Option.None => true,
+                Option.Some(_) => {
+                    if cam.depth != best_depth {
+                        cam.depth > best_depth
+                    } else if cam.track_order != best_order {
+                        cam.track_order > best_order
+                    } else {
+                        let s_ord = cam.global_start.total_cmp(best_start)
+                        if s_ord != Ordering.Equal {
+                            s_ord == Ordering.Greater
+                        } else {
+                            cam.clip_id > best_id
+                        }
+                    }
+                }
+            }
+            if take {
+                let raw_local = (t - cam.raw_start) * cam.time_scale
+                let local_time = raw_local.max(0.0).min(cam.clip_duration)
+                let progress = clamp_unit(local_time / cam.clip_duration)
+                let blend_weight = if cam.blend_in <= TIME_EPSILON {
+                    1.0
+                } else {
+                    clamp_unit(local_time / cam.blend_in)
+                }
+                best_depth = cam.depth
+                best_order = cam.track_order
+                best_start = cam.global_start
+                best_id = cam.clip_id
+                active_camera = Option.Some(
+                    ActiveCamera {
+                        clip_id: cam.clip_id,
+                        camera_id: cam.camera_id.clone(),
+                        fov_deg: cam.fov_deg,
+                        blend_in: cam.blend_in,
+                        local_time,
+                        progress,
+                        blend_weight,
+                        track_order: cam.track_order,
+                        sequence_path: cam.sequence_path.clone(),
+                    },
+                )
+            }
+        }
+
+        let mut active_animations: List<ActiveAnimation> = .new()
+        for anim in self.animations.iter() {
+            if !is_clip_active(t, anim.global_start, anim.global_end, self.duration) {
+                continue
+            }
+            let raw_elapsed = ((t - anim.raw_start) * anim.time_scale).max(0.0)
+            let scaled = raw_elapsed * anim.speed
+            let local_time = if anim.looping {
+                let rem = scaled % anim.clip_duration
+                if rem == 0.0 {
+                    0.0
+                } else {
+                    rem
+                }
+            } else {
+                scaled.min(anim.clip_duration)
+            }
+            let normalized_time = clamp_unit(local_time / anim.clip_duration)
+            active_animations.push(
+                ActiveAnimation {
+                    clip_id: anim.clip_id,
+                    entity_id: anim.entity_id.clone(),
+                    clip_name: anim.clip_name.clone(),
+                    local_time,
+                    normalized_time,
+                    speed: anim.speed,
+                    looping: anim.looping,
+                    sequence_path: anim.sequence_path.clone(),
+                },
+            )
+        }
+        active_animations.sort_by(
+            |a: &ActiveAnimation, b: &ActiveAnimation|: Ordering {
+                a.entity_id
+                    .cmp(&b.entity_id)
+                    .then(a.sequence_path.cmp(&b.sequence_path))
+                    .then(a.clip_id.cmp(&b.clip_id))
+            },
+        )
+
+        let mut active_subtitles: List<ActiveSubtitle> = .new()
+        for sub in self.subtitles.iter() {
+            if !is_clip_active(t, sub.global_start, sub.global_end, self.duration) {
+                continue
+            }
+            let raw_local = (t - sub.raw_start) * sub.time_scale
+            let local_time = raw_local.max(0.0).min(sub.clip_duration)
+            let progress = clamp_unit(local_time / sub.clip_duration)
+            active_subtitles.push(
+                ActiveSubtitle {
+                    clip_id: sub.clip_id,
+                    loc_key: sub.loc_key.clone(),
+                    speaker: sub.speaker.clone(),
+                    text: sub.text.clone(),
+                    local_time,
+                    progress,
+                    sequence_path: sub.sequence_path.clone(),
+                },
+            )
+        }
+        active_subtitles.sort_by(
+            |a: &ActiveSubtitle, b: &ActiveSubtitle|: Ordering {
+                a.sequence_path.cmp(&b.sequence_path).then(a.clip_id.cmp(&b.clip_id))
+            },
+        )
+
+        let mut active_audio: List<ActiveAudioCue> = .new()
+        for cue in self.audio.iter() {
+            if !is_clip_active(t, cue.global_start, cue.global_end, self.duration) {
+                continue
+            }
+            let raw_local = (t - cue.raw_start) * cue.time_scale
+            let local_time = raw_local.max(0.0).min(cue.clip_duration)
+            let fade_weight = if cue.fade_in <= TIME_EPSILON { 1.0 } else { clamp_unit(local_time / cue.fade_in) }
+            active_audio.push(
+                ActiveAudioCue {
+                    clip_id: cue.clip_id,
+                    cue_id: cue.cue_id.clone(),
+                    bus: cue.bus.clone(),
+                    volume: cue.volume,
+                    effective_volume: cue.volume * fade_weight,
+                    local_time,
+                    sequence_path: cue.sequence_path.clone(),
+                },
+            )
+        }
+        active_audio.sort_by(
+            |a: &ActiveAudioCue, b: &ActiveAudioCue|: Ordering {
+                a.bus.cmp(&b.bus).then(a.sequence_path.cmp(&b.sequence_path)).then(a.clip_id.cmp(&b.clip_id))
+            },
+        )
+
+        let mut active_effects: List<ActiveEffect> = .new()
+        for fx in self.effects.iter() {
+            if !is_clip_active(t, fx.global_start, fx.global_end, self.duration) {
+                continue
+            }
+            let raw_local = (t - fx.raw_start) * fx.time_scale
+            let local_time = raw_local.max(0.0).min(fx.clip_duration)
+            let progress = clamp_unit(local_time / fx.clip_duration)
+            active_effects.push(
+                ActiveEffect {
+                    clip_id: fx.clip_id,
+                    effect_id: fx.effect_id.clone(),
+                    target_entity: fx.target_entity.clone(),
+                    local_time,
+                    progress,
+                    sequence_path: fx.sequence_path.clone(),
+                },
+            )
+        }
+        active_effects.sort_by(
+            |a: &ActiveEffect, b: &ActiveEffect|: Ordering {
+                a.effect_id
+                    .cmp(&b.effect_id)
+                    .then(a.target_entity.cmp(&b.target_entity))
+                    .then(a.sequence_path.cmp(&b.sequence_path))
+                    .then(a.clip_id.cmp(&b.clip_id))
+            },
+        )
+
+        EvaluatedFrame {
+            time: t,
+            completed,
+            active_camera,
+            active_animations,
+            active_subtitles,
+            active_audio,
+            active_effects,
+            fired_events,
+        }
+    }
+}
+
+/// Deterministic offline frame export specification.
+struct FrameExportSpec : Clone, Debug {
+    fps: u32,
+    width: u32,
+    height: u32,
+    start_time: f64,
+    end_time: f64,
+}
+
+/// Validated export plan with exact per-frame timestamps.
+struct FrameExportPlan : Clone, Debug {
+    spec: FrameExportSpec,
+    frame_count: usize,
+    timestamps: List<f64>,
+}
+
+/// Validates `spec` against export bounds and computes exact deterministic frame timestamps.
+fn plan_frame_export(spec: &FrameExportSpec): Result<FrameExportPlan, SequencerError> {
+    if spec.fps < MIN_EXPORT_FPS || spec.fps > MAX_EXPORT_FPS {
+        return Result.Err(SequencerError.ExportBoundsExceeded)
+    }
+    if spec.width < MIN_EXPORT_DIM
+        || spec.width > MAX_EXPORT_DIM
+        || spec.height < MIN_EXPORT_DIM
+        || spec.height > MAX_EXPORT_DIM {
+        return Result.Err(SequencerError.ExportBoundsExceeded)
+    }
+    if !spec.start_time.is_finite()
+        || spec.start_time < 0.0
+        || !spec.end_time.is_finite()
+        || spec.end_time <= spec.start_time {
+        return Result.Err(SequencerError.InvalidRange)
+    }
+    let span = spec.end_time - spec.start_time
+    let exact_frames = span * (spec.fps as f64)
+    if !exact_frames.is_finite() || exact_frames <= 0.0 {
+        return Result.Err(SequencerError.ExportBoundsExceeded)
+    }
+    let ceil_frames = (exact_frames - TIME_EPSILON).ceil()
+    let count_f64 = if ceil_frames < 1.0 { 1.0 } else { ceil_frames }
+    if count_f64 > (MAX_EXPORT_FRAMES as f64) {
+        return Result.Err(SequencerError.ExportBoundsExceeded)
+    }
+    let frame_count = count_f64 as usize
+    let mut timestamps: List<f64> = .with_capacity(frame_count)
+    let inv_fps = spec.fps as f64
+    for i in 0..frame_count {
+        let raw_t = spec.start_time + (i as f64) / inv_fps
+        let t = if raw_t > spec.end_time { spec.end_time } else { raw_t }
+        timestamps.push(t)
+    }
+    Result.Ok(FrameExportPlan { spec: (*spec).clone(), frame_count, timestamps })
+}
+
+/// Evaluates all planned export frames headlessly with exact chronological event
+/// delivery inside `[spec.start_time, spec.end_time]`.
+fn evaluate_export_frames(
+    root: &SequenceAsset,
+    library: &SequenceLibrary,
+    spec: &FrameExportSpec,
+): Result<List<EvaluatedFrame>, SequencerError> {
+    if !spec.end_time.is_finite() || spec.end_time > root.duration + TIME_EPSILON {
+        return Result.Err(SequencerError.InvalidRange)
+    }
+    let plan = plan_frame_export(spec)?
+    let mut player = SequencerPlayer.new(root, library)?
+    let mut frames: List<EvaluatedFrame> = .with_capacity(plan.frame_count)
+    if spec.start_time > TIME_EPSILON {
+        let _ = player.scrub(spec.start_time)?
+    }
+    for ts in plan.timestamps.iter() {
+        let dt = (ts - player.current_time()).max(0.0)
+        frames.push(player.advance(dt)?)
+    }
+    Result.Ok(frames)
+}
