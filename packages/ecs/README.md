@@ -44,3 +44,25 @@ reused on later transitions.
 carrot test packages/ecs
 carrot test packages/ecs --release
 ```
+
+## Systems and resources
+
+A system such as `fn integrate(pos: &mut Position, vel: &Velocity)` runs with
+`world.each_write_read<Position,Velocity,_>(integrate)`. Entities missing either
+component are skipped. The call rejects an aliased mutable/read pair before
+visiting a row. The same code joins dense/dense, sparse/dense, dense/sparse,
+or sparse/sparse storage. `set_resource<T>`, `read_resource<T>` and
+`write_resource<T>` operate on a separate singleton namespace.
+
+At registration time, `access_for<MyParams>()` reflects a named struct of
+`Read<T>`, `Write<T>`, `Res<T>`, `ResMut<T>`, `EventRead<T>`, `EventWrite<T>`
+and `Commands`. Inspect `valid()` before admitting a system; an invalid set
+conflicts even with the empty set. Unknown structural commands conservatively
+conflict with every declared access. This describes what can run together; it
+does not by itself execute work in parallel.
+
+Carrot's safe `any` downcast currently consumes the box. Until
+[carrot#2121](https://github.com/RicardoMilos7/carrot/issues/2121) adds
+borrowed downcasts, Sprout's private registry validates the *exact*
+monomorphized Store type before using its stable address. No user component
+is cast by its name, size, layout, or a hash.

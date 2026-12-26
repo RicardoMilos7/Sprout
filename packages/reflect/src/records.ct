@@ -1,0 +1,186 @@
+//! Strict versioned component records. The inspector, loader and command layer
+//! all operate on the exact same schema derived from the component declaration.
+priv use std.serialize.deny_unknown_fields
+
+priv use json
+priv use json.{Value, ValueKind}
+
+priv use schema.{ComponentSchema, SchemaError, Shape, component_schema}
+
+struct Rename : Clone, Serialize {
+    old_path: String,
+    new_path: String,
+}
+
+struct Loaded<T> {
+    value: T,
+    source_version: u32,
+    renamed: List<Rename>,
+}
+
+#[deny_unknown_fields]
+priv struct Wire<T> : Deserialize {
+    type_id: String,
+    component: String,
+    version: u32,
+    value: T,
+}
+
+priv fn child_path(base: str, key: str): String {
+    let esc = key.replace("~", "~0").replace("/", "~1")
+    format("{}/{}", base, esc)
+}
+
+priv fn invalid_at(path: str, why: str): SchemaError {
+    SchemaError.Record(format("{}: {}", if path.is_empty() { "/" } else { path }, why))
+}
+
+priv fn visit(shape: &Shape, node: &Value, path: str, renamed: &mut List<Rename>): Result<(), SchemaError> {
+    if shape.kind == "optional" {
+        if node.is_null() {
+            return Result.Ok(())
+        }
+        return visit(&shape.elements[0], node, path, &mut *renamed)
+    }
+    if shape.kind == "record" {
+        match *node {
+            Value.Object(entries) => {
+                let mut seen = Set<String>.new()
+                for entry in entries.iter() {
+                    let key = entry.0.as_str()
+                    let mut found = false
+                    for field in shape.fields.iter() {
+                        let same = key == field.wire.as_str()
+                        if same || field.aliases.contains(&entry.0) {
+                            let canonical = child_path(path, field.wire.as_str())
+                            if seen.contains(&field.wire) {
+                                return Result.Err(SchemaError.Ambiguous(canonical))
+                            }
+                            seen.insert(field.wire.clone())
+                            if !same {
+                                renamed.push(Rename { old_path: child_path(path, key), new_path: canonical.clone() })
+                            }
+                            visit(&field.shape, &entry.1, canonical.as_str(), &mut *renamed)?
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        return Result.Err(SchemaError.Unknown(child_path(path, key)))
+                    }
+                }
+                for field in shape.fields.iter() {
+                    if !field.has_default && !seen.contains(&field.wire) {
+                        return Result.Err(
+                            invalid_at(child_path(path, field.wire.as_str()).as_str(), "missing required field"),
+                        )
+                    }
+                }
+                return Result.Ok(())
+            }
+            _ => return Result.Err(invalid_at(path, "expected a record")),
+        }
+    }
+    if shape.kind == "list" || shape.kind == "array" {
+        match *node {
+            Value.Array(items) => {
+                if let Option.Some(n) = shape.length {
+                    if items.len() != n {
+                        return Result.Err(invalid_at(path, "wrong fixed-array length"))
+                    }
+                }
+                for (i, item) in items.iter().enumerate() {
+                    visit(&shape.elements[0], item, format("{}/{}", path, i).as_str(), &mut *renamed)?
+                }
+                return Result.Ok(())
+            }
+            _ => return Result.Err(invalid_at(path, "expected an array")),
+        }
+    }
+    let kind = node.kind()
+    if (shape.kind == "integer" || shape.kind == "number") && kind == ValueKind.Number
+        || shape.kind == "string" && kind == ValueKind.String
+        || shape.kind == "boolean" && kind == ValueKind.Bool
+        || shape.kind == "null" && node.is_null() {
+        return Result.Ok(())
+    }
+    Result.Err(invalid_at(path, format("expected {}", shape.kind).as_str()))
+}
+
+priv fn bounded(text: str): Result<json.Document, SchemaError> {
+    json.Document
+        .parse_with_limits(text, json.Limits.new(262144, 32, 8192))
+        .map_err(|e| SchemaError.Record(format("{}", e)))
+}
+
+priv fn identity(root: &Value, schema: &ComponentSchema): Result<u32, SchemaError> {
+    let tag = root.get("type_id") orelse return Result.Err(invalid_at("/type_id", "missing"))
+    let name = root.get("component") orelse return Result.Err(invalid_at("/component", "missing"))
+    if (tag.as_str() orelse "") != schema.id.as_str() || (name.as_str() orelse "") != schema.name.as_str() {
+        return Result.Err(invalid_at("/component", "component name and type ID must both match"))
+    }
+    let version = root.get("version") orelse return Result.Err(invalid_at("/version", "missing"))
+    let n = version.as_number() orelse return Result.Err(invalid_at("/version", "expected a positive integer"))
+    let source = n.as_u64() orelse return Result.Err(invalid_at("/version", "expected a positive integer"))
+    if source == 0 || source > schema.version as u64 {
+        return Result.Err(invalid_at("/version", "zero or newer schema version"))
+    }
+    Result.Ok(source as u32)
+}
+
+/// Serialize a typed value under its declared logical identity. Validate the
+/// emitted shape too: a custom serializer cannot silently disagree with the
+/// inspector schema. Quoting is always delegated to the JSON package.
+fn encode_component<T: Serialize>(value: &T): Result<String, SchemaError> {
+    let schema = component_schema<T>()?
+    let body = json.to_string(value).map_err(|e| SchemaError.Record(format("{}", e)))?
+    let data = bounded(body.as_str())?
+    let mut renamed = List<Rename>.new()
+    visit(&schema.shape, data.root(), "/value", &mut renamed)?
+    if !renamed.is_empty() {
+        return Result.Err(invalid_at("/value", "serializer emitted a historical field name"))
+    }
+    let quoted = json.to_string(&schema.name).map_err(|e| SchemaError.Record(format("{}", e)))?
+    let text = format(
+        "{{\"type_id\":\"{}\",\"component\":{},\"version\":{},\"value\":{}}}",
+        schema.id,
+        quoted,
+        schema.version,
+        body,
+    )
+    // The full envelope, not just its payload, must fit the decoder's limits.
+    let _ = bounded(text.as_str())?
+    Result.Ok(text)
+}
+
+/// Load only the requested component, returning the old version and every
+/// migrated alias with an RFC 6901 location. A second spelling of one field,
+/// an unknown/lost field, or a future schema version is an error, never a
+/// silent data loss. Deserialize performs numeric width, char and enum checks.
+fn decode_component<T: Deserialize>(text: str): Result<Loaded<T>, SchemaError> {
+    let schema = component_schema<T>()?
+    let document = bounded(text)?
+    let source_version = identity(document.root(), &schema)?
+    let mut renamed = List<Rename>.new()
+    let mut found = false
+    let root = document.root()
+    match *root {
+        Value.Object(entries) => {
+            for pair in entries.iter() {
+                let key = pair.0.as_str()
+                if key == "value" {
+                    visit(&schema.shape, &pair.1, "/value", &mut renamed)?
+                    found = true
+                } else if key != "type_id" && key != "component" && key != "version" {
+                    return Result.Err(SchemaError.Unknown(child_path("", key)))
+                }
+            }
+        }
+        _ => return Result.Err(invalid_at("/", "expected a component envelope")),
+    }
+    if !found {
+        return Result.Err(invalid_at("/value", "missing"))
+    }
+    let wire = json.from_str_strict_integers<Wire<T>>(text).map_err(|e| SchemaError.Record(format("{}", e)))?
+    Result.Ok(Loaded { value: wire.value, source_version, renamed })
+}
