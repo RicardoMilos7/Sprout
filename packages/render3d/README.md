@@ -1,0 +1,40 @@
+# sprout_render3d
+
+Stage-A forward 3D rendering building blocks for Sprout. Uses right-handed world space (`+Y` up, camera looks along `-Z`) and WebGPU clip-space depth `[0, 1]`.
+
+## Modules
+
+- `camera.ct`: `Bounds3`, `Frustum` (conservative 6-plane culling against full `projection * view * model`), `Camera3d` (motion history, explicit cuts, non-accumulating pixel jitter), and `OrbitRig`.
+- `mesh.ct`: `MeshData` / `GpuMesh` conversion from `sprout_assets` triangles into a bounded 12-float WGSL vertex stream (`position vec4`, `normal vec4`, `color vec4`).
+- `material.ct`: `AlphaMode` (`Opaque`, `Mask`, `Blend`), checked `PbrMaterial` validation, and `pack_f32()` std430-aligned 48-byte GPU packing (`MATERIAL_STRIDE_F32 = 12`, `MATERIAL_STRIDE_BYTES = 48`).
+- `lighting.ct`:
+  - `DirectionalLight`, `PointLight`, `SpotLight` with validation and std430 packing.
+  - `SkyEnvironment` hemispherical sky gradient + sun glow with CPU reference `sample_sky(&self, dir)`.
+  - `CascadeConfig` PSSM practical split scheme (`compute_cascade_splits()`) returning `cascade_count + 1` strictly increasing depths from `near` to `far`.
+  - `LightRig` enforcing bounded budgets (`MAX_DIRECTIONAL_LIGHTS = 4`, `MAX_POINT_LIGHTS = 1024`, `MAX_SPOT_LIGHTS = 256`, `MAX_SHADOW_CASTERS = 8`) and producing `PackedLightUniforms`.
+- `scene.ct`: `DrawInstance` (with `previous_world` for temporal motion vectors), `RenderQueue.build(&camera, instances)` frustum culling, `(mesh_id, material_id)` instanced `OpaqueBatch` grouping, back-to-front `TransparentDraw` sorting, `CullStats`, and 144-byte (`INSTANCE_STRIDE_F32 = 36`) instance packing.
+- `pipeline.ct`: `ToneMapMode` (`AcesFilmic`, `Reinhard`, `Neutral`), `ExposureSettings` (EV100 -> linear scale), CPU reference `apply_tonemap`, `Render3dConfig`, and `STAGE_A_WGSL` (Cook-Torrance GGX PBR shader with HDR/tone-mapped color output and 2D screen-space motion vectors).
+
+## WGSL Bindings (`STAGE_A_WGSL`, `@group(0)`)
+
+| Binding | Kind | Struct |
+| --- | --- | --- |
+| `0` | `uniform` | `CameraUniform` |
+| `1` | `storage, read` | `array<InstanceData>` (144 bytes/instance) |
+| `2` | `storage, read` | `array<PbrMaterial>` (48 bytes/material) |
+| `3` | `uniform` | `LightEnvironment` (header + sky) |
+| `4` | `storage, read` | `array<DirectionalLight>` (32 bytes/light) |
+| `5` | `storage, read` | `array<PointLight>` (48 bytes/light) |
+| `6` | `storage, read` | `array<SpotLight>` (64 bytes/light) |
+
+Fragment outputs: `@location(0) color: vec4<f32>` (HDR or tone-mapped) and `@location(1) motion: vec2<f32>`.
+
+## Verification
+
+```powershell
+carrot fmt packages/render3d
+carrot check packages/render3d
+carrot lint packages/render3d --deny-warnings
+carrot test packages/render3d
+python scripts/unsafe_inventory.py
+```

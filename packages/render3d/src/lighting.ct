@@ -1,0 +1,606 @@
+//! Physical light definitions, sky ambient evaluator, PSSM cascaded shadow
+//! split calculation, and bounded GPU light-rig packing.
+//!
+//! All directional vectors are stored normalized in right-handed world space
+//! (+Y up). For `DirectionalLight` and `SpotLight`, `direction` points in the
+//! direction light travels (from light toward the scene). For `SkyEnvironment`,
+//! `sun_direction` points from the scene toward the sun disk.
+priv use sprout_math.Vec3f
+
+const MAX_DIRECTIONAL_LIGHTS: usize = 4
+const MAX_POINT_LIGHTS: usize = 1024
+const MAX_SPOT_LIGHTS: usize = 256
+const MAX_SHADOW_CASTERS: usize = 8
+const MAX_CASCADES: usize = 4
+
+const DIRECTIONAL_LIGHT_STRIDE_F32: usize = 8
+const POINT_LIGHT_STRIDE_F32: usize = 12
+const SPOT_LIGHT_STRIDE_F32: usize = 16
+const SKY_UNIFORM_STRIDE_F32: usize = 16
+
+error enum LightError : Copy, Clone, Eq, Debug {
+    NonFinite "light parameter must be finite",
+    DegenerateDirection "light direction vector must be non-zero and finite",
+    NegativeIntensity "light intensity must be non-negative",
+    InvalidColor "light color channels must be finite and in 0..=1",
+    InvalidRange "light range must be finite and positive",
+    InvalidCone "spot light cone angles must satisfy 0 <= inner <= outer < pi/2",
+    InvalidCascade "cascade config must have 1..=4 cascades, 0 < near < far, lambda in 0..=1, and power-of-two size in 64..=8192",
+    BudgetExceeded "light rig exceeds configured light budget",
+    ShadowBudgetExceeded "light rig exceeds configured shadow caster budget",
+}
+
+priv fn finite3(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn check_unit(v: Vec3f): Result<(), LightError> {
+    if !finite3(v) {
+        return Result.Err(LightError.NonFinite)
+    }
+    let len_sq = v.x as f64 * v.x as f64 + v.y as f64 * v.y as f64 + v.z as f64 * v.z as f64
+    if !len_sq.is_finite() || (len_sq - 1.0).abs() > 0.002 {
+        return Result.Err(LightError.DegenerateDirection)
+    }
+    Result.Ok(())
+}
+
+priv fn check_color(c: [f32; 3]): Result<(), LightError> {
+    for ch in c {
+        if !ch.is_finite() {
+            return Result.Err(LightError.NonFinite)
+        }
+        if ch < 0.0 || ch > 1.0 {
+            return Result.Err(LightError.InvalidColor)
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn check_intensity(v: f32): Result<(), LightError> {
+    if !v.is_finite() {
+        return Result.Err(LightError.NonFinite)
+    }
+    if v < 0.0 {
+        return Result.Err(LightError.NegativeIntensity)
+    }
+    Result.Ok(())
+}
+
+priv fn check_range(r: f32): Result<(), LightError> {
+    if !r.is_finite() {
+        return Result.Err(LightError.NonFinite)
+    }
+    if r <= 0.0 {
+        return Result.Err(LightError.InvalidRange)
+    }
+    Result.Ok(())
+}
+
+struct DirectionalLight : Copy, Clone {
+    direction: Vec3f,
+    color: [f32; 3],
+    illuminance_lux: f32,
+    casts_shadow: bool,
+}
+
+DirectionalLight {
+    /// Constructs a directional light, normalizing `direction`.
+    fn new(direction: Vec3f, color: [f32; 3], illuminance_lux: f32, casts_shadow: bool = false): Result<
+        DirectionalLight,
+        LightError,
+    > {
+        if !finite3(direction) {
+            return Result.Err(LightError.NonFinite)
+        }
+        let unit = direction.normalized().ok_or(LightError.DegenerateDirection)?
+        let light = DirectionalLight { direction: unit, color, illuminance_lux, casts_shadow }
+        light.validate()?
+        Result.Ok(light)
+    }
+
+    fn validate(&self): Result<(), LightError> {
+        check_unit(self.direction)?
+        check_color(self.color)?
+        check_intensity(self.illuminance_lux)
+    }
+
+    /// Pack into std430-aligned 32-byte (2 x vec4<f32>) GPU record:
+    ///   vec4(dir.xyz, illuminance_lux)
+    ///   vec4(color.rgb, casts_shadow)
+    fn pack_f32(&self): [f32; 8] {
+        [
+            self.direction.x,
+            self.direction.y,
+            self.direction.z,
+            self.illuminance_lux,
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            if self.casts_shadow { 1.0 } else { 0.0 },
+        ]
+    }
+}
+
+struct PointLight : Copy, Clone {
+    position: Vec3f,
+    color: [f32; 3],
+    luminous_intensity: f32,
+    range: f32,
+    casts_shadow: bool,
+}
+
+PointLight {
+    fn new(
+        position: Vec3f,
+        color: [f32; 3],
+        luminous_intensity: f32,
+        range: f32,
+        casts_shadow: bool = false,
+    ): Result<PointLight, LightError> {
+        let light = PointLight { position, color, luminous_intensity, range, casts_shadow }
+        light.validate()?
+        Result.Ok(light)
+    }
+
+    fn validate(&self): Result<(), LightError> {
+        if !finite3(self.position) {
+            return Result.Err(LightError.NonFinite)
+        }
+        check_color(self.color)?
+        check_intensity(self.luminous_intensity)?
+        check_range(self.range)
+    }
+
+    /// Pack into std430-aligned 48-byte (3 x vec4<f32>) GPU record:
+    ///   vec4(pos.xyz, range)
+    ///   vec4(color.rgb, luminous_intensity)
+    ///   vec4(casts_shadow, 0.0, 0.0, 0.0)
+    fn pack_f32(&self): [f32; 12] {
+        [
+            self.position.x,
+            self.position.y,
+            self.position.z,
+            self.range,
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.luminous_intensity,
+            if self.casts_shadow { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+            0.0,
+        ]
+    }
+}
+
+struct SpotLight : Copy, Clone {
+    position: Vec3f,
+    direction: Vec3f,
+    color: [f32; 3],
+    luminous_intensity: f32,
+    range: f32,
+    inner_cone_rad: f32,
+    outer_cone_rad: f32,
+    casts_shadow: bool,
+}
+
+SpotLight {
+    /// Constructs a spot light, normalizing `direction`.
+    fn new(
+        position: Vec3f,
+        direction: Vec3f,
+        color: [f32; 3],
+        luminous_intensity: f32,
+        range: f32,
+        inner_cone_rad: f32,
+        outer_cone_rad: f32,
+        casts_shadow: bool = false,
+    ): Result<SpotLight, LightError> {
+        if !finite3(direction) {
+            return Result.Err(LightError.NonFinite)
+        }
+        let unit = direction.normalized().ok_or(LightError.DegenerateDirection)?
+        let light = SpotLight {
+            position,
+            direction: unit,
+            color,
+            luminous_intensity,
+            range,
+            inner_cone_rad,
+            outer_cone_rad,
+            casts_shadow,
+        }
+        light.validate()?
+        Result.Ok(light)
+    }
+
+    fn validate(&self): Result<(), LightError> {
+        if !finite3(self.position) {
+            return Result.Err(LightError.NonFinite)
+        }
+        check_unit(self.direction)?
+        check_color(self.color)?
+        check_intensity(self.luminous_intensity)?
+        check_range(self.range)?
+        if !self.inner_cone_rad.is_finite() || !self.outer_cone_rad.is_finite() {
+            return Result.Err(LightError.NonFinite)
+        }
+        if self.inner_cone_rad < 0.0
+            || self.outer_cone_rad < self.inner_cone_rad
+            || self.outer_cone_rad >= (f64.PI * 0.5) as f32 {
+            return Result.Err(LightError.InvalidCone)
+        }
+        Result.Ok(())
+    }
+
+    /// Pack into std430-aligned 64-byte (4 x vec4<f32>) GPU record:
+    ///   vec4(pos.xyz, range)
+    ///   vec4(dir.xyz, cos(inner_cone_rad))
+    ///   vec4(color.rgb, cos(outer_cone_rad))
+    ///   vec4(luminous_intensity, casts_shadow, 0.0, 0.0)
+    fn pack_f32(&self): [f32; 16] {
+        [
+            self.position.x,
+            self.position.y,
+            self.position.z,
+            self.range,
+            self.direction.x,
+            self.direction.y,
+            self.direction.z,
+            self.inner_cone_rad.cos(),
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.outer_cone_rad.cos(),
+            self.luminous_intensity,
+            if self.casts_shadow { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+        ]
+    }
+}
+
+struct SkyEnvironment : Copy, Clone {
+    zenith_color: [f32; 3],
+    horizon_color: [f32; 3],
+    ground_color: [f32; 3],
+    ambient_intensity: f32,
+    sun_direction: Vec3f,
+    sun_intensity: f32,
+}
+
+SkyEnvironment {
+    fn default(): SkyEnvironment {
+        let sun = Vec3f.new(0.4, 0.85, 0.34).normalized().unwrap()
+        SkyEnvironment {
+            zenith_color: [0.16, 0.34, 0.72],
+            horizon_color: [0.68, 0.76, 0.88],
+            ground_color: [0.18, 0.16, 0.14],
+            ambient_intensity: 0.35,
+            sun_direction: sun,
+            sun_intensity: 1.0,
+        }
+    }
+
+    fn validate(&self): Result<(), LightError> {
+        check_color(self.zenith_color)?
+        check_color(self.horizon_color)?
+        check_color(self.ground_color)?
+        check_intensity(self.ambient_intensity)?
+        check_unit(self.sun_direction)?
+        check_intensity(self.sun_intensity)
+    }
+
+    /// CPU reference evaluator matching the hemispherical gradient + sun glow
+    /// in the Stage-A WGSL shader.
+    fn sample_sky(&self, dir: Vec3f): [f32; 3] {
+        let unit = match dir.normalized() {
+            Option.Some(u) => u,
+            Option.None => {
+                return [
+                    self.horizon_color[0] * self.ambient_intensity,
+                    self.horizon_color[1] * self.ambient_intensity,
+                    self.horizon_color[2] * self.ambient_intensity,
+                ]
+            }
+        }
+        let mut out: [f32; 3] = [0.0; 3]
+        if unit.y >= 0.0 {
+            let t = unit.y.clamp(0.0, 1.0)
+            let blend = t.sqrt()
+            for i in 0..3 as usize {
+                out[i] = self.horizon_color[i] + (self.zenith_color[i] - self.horizon_color[i]) * blend
+            }
+        } else {
+            let t = (-unit.y).clamp(0.0, 1.0)
+            let blend = t.sqrt()
+            for i in 0..3 as usize {
+                out[i] = self.horizon_color[i] + (self.ground_color[i] - self.horizon_color[i]) * blend
+            }
+        }
+        let sun_dot = unit.dot(&self.sun_direction).max(0.0)
+        let sun_glow = sun_dot.powf(64.0) * self.sun_intensity
+        for i in 0..3 as usize {
+            out[i] = (out[i] * self.ambient_intensity + sun_glow).max(0.0)
+        }
+        out
+    }
+
+    /// Pack into std430-aligned 64-byte (4 x vec4<f32>) GPU uniform block.
+    fn pack_f32(&self): [f32; 16] {
+        [
+            self.zenith_color[0],
+            self.zenith_color[1],
+            self.zenith_color[2],
+            self.ambient_intensity,
+            self.horizon_color[0],
+            self.horizon_color[1],
+            self.horizon_color[2],
+            self.sun_intensity,
+            self.ground_color[0],
+            self.ground_color[1],
+            self.ground_color[2],
+            0.0,
+            self.sun_direction.x,
+            self.sun_direction.y,
+            self.sun_direction.z,
+            0.0,
+        ]
+    }
+}
+
+struct CascadeConfig : Copy, Clone, Debug {
+    cascade_count: usize,
+    near: f32,
+    far: f32,
+    split_lambda: f32,
+    shadow_map_size: u32,
+}
+
+CascadeConfig {
+    fn default(near: f32 = 0.1, far: f32 = 100.0): CascadeConfig {
+        CascadeConfig { cascade_count: 4, near, far, split_lambda: 0.75, shadow_map_size: 2048 }
+    }
+
+    fn validate(&self): Result<(), LightError> {
+        if self.cascade_count == 0 || self.cascade_count > MAX_CASCADES {
+            return Result.Err(LightError.InvalidCascade)
+        }
+        if !self.near.is_finite() || !self.far.is_finite() || !self.split_lambda.is_finite() {
+            return Result.Err(LightError.NonFinite)
+        }
+        if self.near <= 0.0 || self.far <= self.near {
+            return Result.Err(LightError.InvalidCascade)
+        }
+        if self.split_lambda < 0.0 || self.split_lambda > 1.0 {
+            return Result.Err(LightError.InvalidCascade)
+        }
+        if self.shadow_map_size < 64
+            || self.shadow_map_size > 8192
+            || (self.shadow_map_size & (self.shadow_map_size - 1)) != 0 {
+            return Result.Err(LightError.InvalidCascade)
+        }
+        Result.Ok(())
+    }
+
+    /// Computes practical split scheme (PSSM) cascade depth boundaries from
+    /// `near` to `far` inclusive, returning `cascade_count + 1` strictly
+    /// increasing f32 distances.
+    fn compute_cascade_splits(&self): Result<List<f32>, LightError> {
+        self.validate()?
+        let mut splits = List<f32>.with_capacity(self.cascade_count + 1)
+        splits.push(self.near)
+        let n = self.near as f64
+        let f = self.far as f64
+        let ratio = f / n
+        let lambda = self.split_lambda as f64
+        for i in 1..self.cascade_count {
+            let p = i as f64 / self.cascade_count as f64
+            let log_split = n * ratio.powf(p)
+            let lin_split = n + (f - n) * p
+            let val = (lambda * log_split + (1.0 - lambda) * lin_split) as f32
+            if !val.is_finite() || val <= splits[splits.len() - 1] {
+                return Result.Err(LightError.InvalidCascade)
+            }
+            splits.push(val)
+        }
+        if self.far <= splits[splits.len() - 1] {
+            return Result.Err(LightError.InvalidCascade)
+        }
+        splits.push(self.far)
+        Result.Ok(splits)
+    }
+}
+
+struct PackedLightUniforms : Clone {
+    header: [f32; 4],
+    sky: [f32; 16],
+    directional: List<f32>,
+    points: List<f32>,
+    spots: List<f32>,
+}
+
+PackedLightUniforms {
+    fn total_bytes(&self): usize {
+        (self.header.len() + self.sky.len() + self.directional.len() + self.points.len() + self.spots.len()) * 4
+    }
+}
+
+struct LightRig : Clone {
+    priv dir_lights: List<DirectionalLight>,
+    priv point_lights: List<PointLight>,
+    priv spot_lights: List<SpotLight>,
+    priv env: SkyEnvironment,
+    priv shadow_casters: usize,
+    priv max_dir: usize,
+    priv max_point: usize,
+    priv max_spot: usize,
+    priv max_shadows: usize,
+}
+
+LightRig {
+    fn new(): LightRig {
+        LightRig {
+            dir_lights: List<DirectionalLight>.new(),
+            point_lights: List<PointLight>.new(),
+            spot_lights: List<SpotLight>.new(),
+            env: SkyEnvironment.default(),
+            shadow_casters: 0,
+            max_dir: MAX_DIRECTIONAL_LIGHTS,
+            max_point: MAX_POINT_LIGHTS,
+            max_spot: MAX_SPOT_LIGHTS,
+            max_shadows: MAX_SHADOW_CASTERS,
+        }
+    }
+
+    fn with_budgets(max_directional: usize, max_point: usize, max_spot: usize, max_shadow_casters: usize): Result<
+        LightRig,
+        LightError,
+    > {
+        if max_directional > MAX_DIRECTIONAL_LIGHTS
+            || max_point > MAX_POINT_LIGHTS
+            || max_spot > MAX_SPOT_LIGHTS
+            || max_shadow_casters > MAX_SHADOW_CASTERS {
+            return Result.Err(LightError.BudgetExceeded)
+        }
+        Result.Ok(
+            LightRig {
+                dir_lights: List<DirectionalLight>.new(),
+                point_lights: List<PointLight>.new(),
+                spot_lights: List<SpotLight>.new(),
+                env: SkyEnvironment.default(),
+                shadow_casters: 0,
+                max_dir: max_directional,
+                max_point,
+                max_spot,
+                max_shadows: max_shadow_casters,
+            },
+        )
+    }
+
+    fn clear(&mut self) {
+        self.dir_lights.clear()
+        self.point_lights.clear()
+        self.spot_lights.clear()
+        self.shadow_casters = 0
+    }
+
+    fn set_sky(&mut self, sky: SkyEnvironment): Result<(), LightError> {
+        sky.validate()?
+        self.env = sky
+        Result.Ok(())
+    }
+
+    fn sky(&self): SkyEnvironment {
+        self.env
+    }
+
+    fn add_directional(&mut self, light: DirectionalLight): Result<usize, LightError> {
+        light.validate()?
+        if self.dir_lights.len() >= self.max_dir {
+            return Result.Err(LightError.BudgetExceeded)
+        }
+        if light.casts_shadow && self.shadow_casters >= self.max_shadows {
+            return Result.Err(LightError.ShadowBudgetExceeded)
+        }
+        let idx = self.dir_lights.len()
+        self.dir_lights.push(light)
+        if light.casts_shadow {
+            self.shadow_casters += 1
+        }
+        Result.Ok(idx)
+    }
+
+    fn add_point(&mut self, light: PointLight): Result<usize, LightError> {
+        light.validate()?
+        if self.point_lights.len() >= self.max_point {
+            return Result.Err(LightError.BudgetExceeded)
+        }
+        if light.casts_shadow && self.shadow_casters >= self.max_shadows {
+            return Result.Err(LightError.ShadowBudgetExceeded)
+        }
+        let idx = self.point_lights.len()
+        self.point_lights.push(light)
+        if light.casts_shadow {
+            self.shadow_casters += 1
+        }
+        Result.Ok(idx)
+    }
+
+    fn add_spot(&mut self, light: SpotLight): Result<usize, LightError> {
+        light.validate()?
+        if self.spot_lights.len() >= self.max_spot {
+            return Result.Err(LightError.BudgetExceeded)
+        }
+        if light.casts_shadow && self.shadow_casters >= self.max_shadows {
+            return Result.Err(LightError.ShadowBudgetExceeded)
+        }
+        let idx = self.spot_lights.len()
+        self.spot_lights.push(light)
+        if light.casts_shadow {
+            self.shadow_casters += 1
+        }
+        Result.Ok(idx)
+    }
+
+    fn directional_count(&self): usize {
+        self.dir_lights.len()
+    }
+
+    fn point_count(&self): usize {
+        self.point_lights.len()
+    }
+
+    fn spot_count(&self): usize {
+        self.spot_lights.len()
+    }
+
+    fn shadow_caster_count(&self): usize {
+        self.shadow_casters
+    }
+
+    fn directional_lights(&self): [DirectionalLight] {
+        self.dir_lights.as_slice()
+    }
+
+    fn point_lights(&self): [PointLight] {
+        self.point_lights.as_slice()
+    }
+
+    fn spot_lights(&self): [SpotLight] {
+        self.spot_lights.as_slice()
+    }
+
+    fn pack_uniforms(&self): Result<PackedLightUniforms, LightError> {
+        self.env.validate()?
+        let mut directional = List<f32>.with_capacity(self.dir_lights.len() * DIRECTIONAL_LIGHT_STRIDE_F32)
+        for l in self.dir_lights.iter() {
+            l.validate()?
+            for f in l.pack_f32() {
+                directional.push(f)
+            }
+        }
+        let mut points = List<f32>.with_capacity(self.point_lights.len() * POINT_LIGHT_STRIDE_F32)
+        for l in self.point_lights.iter() {
+            l.validate()?
+            for f in l.pack_f32() {
+                points.push(f)
+            }
+        }
+        let mut spots = List<f32>.with_capacity(self.spot_lights.len() * SPOT_LIGHT_STRIDE_F32)
+        for l in self.spot_lights.iter() {
+            l.validate()?
+            for f in l.pack_f32() {
+                spots.push(f)
+            }
+        }
+        let header: [f32; 4] = [
+            self.dir_lights.len() as f32,
+            self.point_lights.len() as f32,
+            self.spot_lights.len() as f32,
+            self.shadow_casters as f32,
+        ]
+        Result.Ok(PackedLightUniforms { header, sky: self.env.pack_f32(), directional, points, spots })
+    }
+}

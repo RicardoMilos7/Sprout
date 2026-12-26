@@ -1,0 +1,246 @@
+//! Scene submission, conservative frustum culling, instanced batching,
+//! back-to-front transparency sorting, and temporal motion-vector matrix packing.
+//!
+//! Each visible instance occupies 36 floats (144 bytes, 16-byte aligned) in the
+//! packed instance buffer:
+//!   - offset   0 (mat4x4<f32>): current world model matrix (column-major)
+//!   - offset  64 (mat4x4<f32>): previous world model matrix (column-major)
+//!   - offset 128 (vec4<f32>):   material_id, mesh_id, alpha_mode, 0.0
+priv use sprout_math.{Transform3, Vec3f}
+
+priv use camera.{Bounds3, Camera3d}
+priv use material.AlphaMode
+
+const INSTANCE_STRIDE_F32: usize = 36
+const INSTANCE_STRIDE_BYTES: usize = 144
+
+struct DrawInstance : Copy, Clone {
+    mesh_id: u32,
+    material_id: u32,
+    world: Transform3,
+    previous_world: Transform3,
+    bounds: Bounds3,
+    alpha_mode: AlphaMode,
+}
+
+DrawInstance {
+    fn new(
+        mesh_id: u32,
+        material_id: u32,
+        world: Transform3,
+        bounds: Bounds3,
+        alpha_mode: AlphaMode = AlphaMode.Opaque,
+    ): DrawInstance {
+        DrawInstance { mesh_id, material_id, world, previous_world: world, bounds, alpha_mode }
+    }
+
+    fn with_previous(
+        mesh_id: u32,
+        material_id: u32,
+        world: Transform3,
+        previous_world: Transform3,
+        bounds: Bounds3,
+        alpha_mode: AlphaMode = AlphaMode.Opaque,
+    ): DrawInstance {
+        DrawInstance { mesh_id, material_id, world, previous_world, bounds, alpha_mode }
+    }
+}
+
+struct OpaqueBatch : Copy, Clone, Eq, Debug {
+    mesh_id: u32,
+    material_id: u32,
+    first_instance: u32,
+    instance_count: u32,
+}
+
+struct TransparentDraw : Copy, Clone, Debug {
+    mesh_id: u32,
+    material_id: u32,
+    instance_index: u32,
+    distance_sq: f32,
+}
+
+struct CullStats : Copy, Clone, Eq, Debug {
+    submitted: usize,
+    culled: usize,
+    opaque_draws: usize,
+    opaque_batches: usize,
+    transparent_draws: usize,
+}
+
+priv struct SortEntry : Copy, Clone {
+    mesh_id: u32,
+    material_id: u32,
+    submitted_index: usize,
+    distance_sq: f32,
+}
+
+priv fn world_center_distance_sq(eye: Vec3f, bounds: Bounds3, world: &Transform3): f32 {
+    let lo = bounds.min()
+    let hi = bounds.max()
+    let center = Vec3f.new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5)
+    let p = match world.transform_point(center) {
+        Option.Some(v) => v,
+        Option.None => {
+            let mat = world.matrix()
+            let m = mat.column_major()
+            Vec3f.new(m[12], m[13], m[14])
+        }
+    }
+    let dx = p.x as f64 - eye.x as f64
+    let dy = p.y as f64 - eye.y as f64
+    let dz = p.z as f64 - eye.z as f64
+    let d2 = dx * dx + dy * dy + dz * dz
+    if !d2.is_finite() || d2 > f32.MAX as f64 {
+        return f32.MAX
+    }
+    d2 as f32
+}
+
+priv fn pack_instance(dst: &mut List<f32>, inst: &DrawInstance) {
+    let curr = inst.world.matrix()
+    for f in curr.column_major() {
+        dst.push(f)
+    }
+    let prev = inst.previous_world.matrix()
+    for f in prev.column_major() {
+        dst.push(f)
+    }
+    dst.push(inst.material_id as f32)
+    dst.push(inst.mesh_id as f32)
+    dst.push(inst.alpha_mode.as_u32() as f32)
+    dst.push(0.0)
+}
+
+struct RenderQueue : Clone {
+    priv opaque_batches: List<OpaqueBatch>,
+    priv transparent_draws: List<TransparentDraw>,
+    priv instance_data: List<f32>,
+    priv cull_stats: CullStats,
+}
+
+RenderQueue {
+    /// Frustum-culls submitted instances against `camera`, groups opaque and
+    /// alpha-masked draws by `(mesh_id, material_id)` for GPU instancing, sorts
+    /// blended draws back-to-front from `camera.eye()`, and packs current and
+    /// previous world matrices for temporal motion vectors.
+    fn build(camera: &Camera3d, instances: [DrawInstance]): RenderQueue {
+        let frustum = camera.frustum()
+        let eye = camera.eye()
+        let mut opaque = List<SortEntry>.new()
+        let mut transparent = List<SortEntry>.new()
+        let mut culled: usize = 0
+
+        for i in 0..instances.len() {
+            let inst = &instances[i]
+            if !frustum.visible(inst.bounds, &inst.world) {
+                culled += 1
+                continue
+            }
+            if inst.alpha_mode.is_transparent() {
+                let d2 = world_center_distance_sq(eye, inst.bounds, &inst.world)
+                transparent.push(
+                    SortEntry {
+                        mesh_id: inst.mesh_id,
+                        material_id: inst.material_id,
+                        submitted_index: i,
+                        distance_sq: d2,
+                    },
+                )
+            } else {
+                opaque.push(
+                    SortEntry {
+                        mesh_id: inst.mesh_id,
+                        material_id: inst.material_id,
+                        submitted_index: i,
+                        distance_sq: 0.0,
+                    },
+                )
+            }
+        }
+
+        opaque.sort_by(
+            |a: &SortEntry, b: &SortEntry|: Ordering {
+                a.mesh_id
+                    .cmp(&b.mesh_id)
+                    .then(a.material_id.cmp(&b.material_id))
+                    .then(a.submitted_index.cmp(&b.submitted_index))
+            },
+        )
+        transparent.sort_by(
+            |a: &SortEntry, b: &SortEntry|: Ordering {
+                b.distance_sq.total_cmp(a.distance_sq).then(a.submitted_index.cmp(&b.submitted_index))
+            },
+        )
+
+        let total_visible = opaque.len() + transparent.len()
+        let mut instance_data = List<f32>.with_capacity(total_visible * INSTANCE_STRIDE_F32)
+        let mut opaque_batches = List<OpaqueBatch>.new()
+
+        let mut i: usize = 0
+        while i < opaque.len() {
+            let mesh_id = opaque[i].mesh_id
+            let material_id = opaque[i].material_id
+            let first = (instance_data.len() / INSTANCE_STRIDE_F32) as u32
+            let mut count: u32 = 0
+            while i < opaque.len() && opaque[i].mesh_id == mesh_id && opaque[i].material_id == material_id {
+                pack_instance(&mut instance_data, &instances[opaque[i].submitted_index])
+                count += 1
+                i += 1
+            }
+            opaque_batches.push(OpaqueBatch { mesh_id, material_id, first_instance: first, instance_count: count })
+        }
+
+        let mut transparent_draws = List<TransparentDraw>.with_capacity(transparent.len())
+        for entry in transparent.iter() {
+            let idx = (instance_data.len() / INSTANCE_STRIDE_F32) as u32
+            pack_instance(&mut instance_data, &instances[entry.submitted_index])
+            transparent_draws.push(
+                TransparentDraw {
+                    mesh_id: entry.mesh_id,
+                    material_id: entry.material_id,
+                    instance_index: idx,
+                    distance_sq: entry.distance_sq,
+                },
+            )
+        }
+
+        let cull_stats = CullStats {
+            submitted: instances.len(),
+            culled,
+            opaque_draws: opaque.len(),
+            opaque_batches: opaque_batches.len(),
+            transparent_draws: transparent_draws.len(),
+        }
+        RenderQueue { opaque_batches, transparent_draws, instance_data, cull_stats }
+    }
+
+    fn batches(&self): [OpaqueBatch] {
+        self.opaque_batches.as_slice()
+    }
+
+    fn transparent(&self): [TransparentDraw] {
+        self.transparent_draws.as_slice()
+    }
+
+    fn instance_f32(&self): [f32] {
+        self.instance_data.as_slice()
+    }
+
+    fn instance_count(&self): usize {
+        self.instance_data.len() / INSTANCE_STRIDE_F32
+    }
+
+    fn instance_slice(&self, index: usize): Option<[f32]> {
+        let start = index * INSTANCE_STRIDE_F32
+        let end = start + INSTANCE_STRIDE_F32
+        if end > self.instance_data.len() {
+            return Option.None
+        }
+        Option.Some(self.instance_data.as_slice()[start..end])
+    }
+
+    fn stats(&self): CullStats {
+        self.cull_stats
+    }
+}
