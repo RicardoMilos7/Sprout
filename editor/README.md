@@ -6,7 +6,7 @@
 
 ![The same garden in the 2D view](studio.png)
 
-![The Settings tab: theme, accent, lighting, shadows, grid and editing steps](studio-settings.png)
+![Settings open from the top bar: theme, accent, lighting, shadows, grid and editing steps](studio-settings.png)
 
 ![The Daylight theme with outdoor lighting](studio-light.png)
 
@@ -45,8 +45,8 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
 - The **Scene** tree shows parents and children with an icon for each kind of
   object. Filter it by name, fold branches, and duplicate, group, frame or
   delete from its toolbar. The layers button keeps adding to the selection.
-- **Add** places a cube, sphere, cylinder, cone, plane, actor or empty group in
-  front of the camera. Shapes carry an optional *appearance* (mesh, colour,
+- **Add**, above each scene view beside the select, move and snap tools, places a
+  cube, sphere, cylinder, cone, plane, actor or empty group in front of the camera. Shapes carry an optional *appearance* (mesh, colour,
   rotation, scale) saved in the scene. Scenes without one still load.
 - **2D Scene** and **3D Scene** show the same objects. Click or drag a box to
   select; Shift extends and Ctrl/Command toggles. Drag an object, or one of the
@@ -57,7 +57,7 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
   component of everything selected. Type a value and press Enter, or click
   elsewhere, to apply it. A rejected value changes nothing. Fields show a dash
   where the selected objects differ.
-- **Settings** has the theme (Midnight, Graphite, Daylight), accent, scene
+- **Settings**, at the right end of the top bar, has the theme (Midnight, Graphite, Daylight), accent, scene
   lighting, shadows, edge smoothing, grid, snapping and step sizes, and lists
   the shortcuts. Changes apply at once. They are stored for your user account,
   not in the project. If that file cannot be read, Studio says so and starts
@@ -113,7 +113,7 @@ This 1180×760 reference is the native binary’s Radish software capture. The
 garden's swatches, layer name, dimensions and cursor value all come from the
 same level document the painting controls edit.
 
-Open **View → Tile map**, then **Open level**. The sample project includes an
+Open the **Tile map** tab below the scene, then **Open level**. The sample project includes an
 original garden in `editor/demo/level.sprout.json`. In an empty project,
 **New level** creates a 24×16 document with four tile IDs; nothing is written
 until **Save level**. It never replaces a project file that already exists.
@@ -144,7 +144,7 @@ carrot run editor/desktop --locked -- --project editor/demo --gpu-capture studio
 carrot run editor/desktop --locked -- --project editor/demo --gpu-capture-3d studio-3d.png
 carrot run editor/desktop --locked -- --project editor/demo --gpu-smoke
 # GPU captures take a size, a scale and a few actions, applied in order.
-carrot run editor/desktop --locked -- --project editor/demo --gpu-capture out.png --size 1440x900 --open settings --set theme=daylight
+carrot run editor/desktop --locked -- --project editor/demo --gpu-capture out.png --size 1440x900 --menu Settings --set theme=daylight
 # Write the app icon as PNG, ICO and SVG.
 carrot run editor/desktop --locked -- --export-icon editor/icon
 

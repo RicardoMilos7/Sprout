@@ -6,16 +6,19 @@ The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each se
 
 - Studio has a new interface with an original icon set and app icon, a scene
   tree, an inspector for transform, mesh, colour and Actor fields, menus,
-  a command palette with shortcuts, and a Settings tab with three themes.
+  a command palette with shortcuts, and Settings with three themes.
   Settings are stored per user, outside the project.
 - Scenes can carry an optional appearance per entity through the new
   `SetVisual` command. Older scenes load unchanged.
 - 3D and 2D views draw the authored shapes with shadows, contact shading and
   smooth edges. Objects can be dragged directly or by move arrows, with
   snapping and one undo step per drag.
+- The top bar holds the File and View menus on the left, the play controls at the
+  exact centre of the window, and Save, search and Settings on the right. Add
+  and the pointer tools sit above the scene, and the tile map is a tab below it.
 - Physics packages on Windows link the static MSVC runtime that Carrot uses;
   their tests failed to link before.
-- Checked on Windows 11 with a Radeon RX 7800 XT: 67 desktop tests in release
+- Checked on Windows 11 with a Radeon RX 7800 XT: 69 desktop tests in release
   mode, the GPU, window and play smoke tests, and 76 of 77 workspace packages
   in debug mode. The remaining one, `sprout_editor_desktop`, overflows the 1 MB
   Windows stack in 5 debug tests (23 before this change). Linux and macOS were
