@@ -19,11 +19,28 @@ carrot run packages/core --example fixed_clock
 
 [Core source](packages/core/src/clock.ct) · [Runnable example](packages/core/examples/fixed_clock.ct) · [Development setup](docs/development.md)
 
+## Try Sprout Studio
+
+The native Radish editor supports scene hierarchy, reflected inspection,
+multi-object edits, undo/redo, a dockable layout, asset metadata, and isolated
+fixed-step preview. See the [editor guide](editor/README.md).
+
+```sh
+carrot run editor/desktop --locked -- --project editor/demo
+# Or capture the actual UI without a desktop display:
+carrot run editor/desktop --locked -- --project editor/demo --capture studio.png
+```
+
+[![Actual native editor offscreen capture](editor/studio.png)](editor/README.md)
+
+Real GPU rendering, native Jolt simulation, and CPU hot-path timing are
+tracked separately from physical device and hosted CI validation.
+
 ## Available packages
 
 - **Foundation & Runtime:** `sprout_core`, `sprout_math`, `sprout_jobs`, `sprout_ecs`, `sprout_schedule`, `sprout_app`, `sprout_reflect`, `sprout_commands`, `sprout_scene`, `sprout_input`, `sprout_window`
 - **Rendering & Media:** `sprout_render`, `sprout_render2d`, `sprout_render3d`, `sprout_render_advanced`, `sprout_shader_graph`, `sprout_vfx`, `sprout_audio`, `sprout_acoustics`, `sprout_ui`, `sprout_accessibility`
-- **Physics, Animation, AI & World:** `sprout_physics` (Jolt 2D), `sprout_physics3d`, `sprout_animation`, `sprout_ragdoll`, `sprout_nav`, `sprout_ai`, `sprout_vehicles`, `sprout_characters`, `sprout_world_sim`
+- **Physics, Animation, AI & World:** `sprout_physics` (native Jolt 2D and 3D), `sprout_physics3d` (portable preview), `sprout_animation`, `sprout_ragdoll`, `sprout_nav`, `sprout_ai`, `sprout_vehicles`, `sprout_characters`, `sprout_world_sim`
 - **Assets, Streaming & Networking:** `sprout_assets`, `sprout_asset_import`, `sprout_asset_io`, `sprout_asset_watch`, `sprout_asset_stream`, `sprout_streaming`, `sprout_net`, `sprout_script_abi`
-- **Authoring, Editor, CLI & Live Ops:** `sprout_editor`, `sprout_editor3d`, `sprout_level2d`, `sprout_remote`, `sprout_sequencer`, `sprout_procgen`, `sprout_devtools`, `sprout_diagnostics`, `sprout_l10n`, `sprout_patching`, `sprout_build_cache`, `sprout_playtest`, `sprout_templates`, `cli` (`sprout`)
-- **Samples & E2E Verification:** `games/pong`, `games/pong-desktop`, `games/platformer`, `games/platformer-desktop`, `games/sprites-demo`, `games/agent-e2e` (headless agent & newcomer E2E verifier)
+- **Authoring, Editor, CLI & Live Ops:** `sprout_editor`, `sprout_editor3d`, `sprout_editor_play`, `sprout_editor_desktop`, `sprout_level2d`, `sprout_remote`, `sprout_sequencer`, `sprout_procgen`, `sprout_devtools`, `sprout_diagnostics`, `sprout_l10n`, `sprout_patching`, `sprout_build_cache`, `sprout_playtest`, `sprout_templates`, `cli` (`sprout`)
+- **Samples & E2E Verification:** `games/pong`, `games/pong-desktop`, `games/platformer`, `games/platformer-desktop`, `games/sprites-demo`, `games/mesh-demo`, `games/physics3d-demo`, `games/animation-bench`, `games/agent-e2e` (headless agent & newcomer E2E verifier)

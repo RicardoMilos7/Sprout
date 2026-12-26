@@ -1,5 +1,10 @@
 # Sprout Studio
 
+![Actual Radish studio showing a selected Sapling, reflected properties and the project asset catalog](studio.png)
+
+This 1180×760 PNG was captured from the native Linux executable with Radish’s
+software renderer using the command below; it is not a mockup or a window-system test.
+
 Launch the native Radish editor from the repository root:
 
 ```sh
@@ -41,3 +46,9 @@ carrot test editor/desktop
 The `editor` library remains window-independent, with `EditorModel`, the shared
 command palette, prefab overrides, task queue and recovery model. Shipped game
 packages do not depend on the editor.
+
+**Play** launches an isolated copy of the current executable and passes it the
+canonical scene over private pipes. It materializes the ECS snapshot and
+advances a fixed-step sample simulation. **Pause**, **Step**, **Resume** and
+**Stop** operate on that child, not on the edit scene. This preview does not
+execute arbitrary project scripts or a shell.

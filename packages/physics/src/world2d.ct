@@ -1990,3 +1990,277 @@ test "native 3D invalid orientation, stale excluded query and full contact queue
     let mut empty = List<ContactEvent3D>.new()
     assert(world.read_contacts(2, &mut empty).is_err())?
 }
+
+/// Unique identity for a virtual native Jolt capsule character, never a body.
+struct CharacterHandle3D : C, Copy, Clone, Eq, Debug {
+    priv world: u64,
+    priv slot: u32,
+    priv generation: u32,
+}
+
+/// Native capsule controller configuration. Feet are the world-space origin,
+/// half_cylinder excludes caps, slope is in radians, step/stick distances are m.
+struct CharacterDesc3D : C, Copy, Clone, Debug {
+    feet: PhysicsVec3,
+    radius: f32,
+    half_cylinder: f32,
+    max_slope_radians: f32,
+    step_up: f32,
+    stick_down: f32,
+    mass: f32,
+    max_strength: f32,
+}
+
+CharacterDesc3D {
+    fn capsule_at(feet: PhysicsVec3, radius: f32, half_cylinder: f32): CharacterDesc3D {
+        CharacterDesc3D {
+            feet: feet,
+            radius: radius,
+            half_cylinder: half_cylinder,
+            max_slope_radians: 0.7853982,
+            step_up: 0.4,
+            stick_down: 0.4,
+            mass: 70.0,
+            max_strength: 100.0,
+        }
+    }
+}
+
+/// Jolt's actual support classification; steep ground does not allow jumps.
+enum CharacterGround3D : Copy, Clone, Eq, Debug {
+    Grounded,
+    Steep,
+    Unsupported,
+    InAir,
+}
+
+/// A copied character state for gameplay/render synchronization. Effective
+/// velocity measures actual displacement over the most recent movement tick;
+/// requested velocity can differ when a wall stops the character.
+struct CharacterState3D : C, Copy, Clone, Debug {
+    priv ground_body_raw: BodyHandle3D,
+    feet: PhysicsVec3,
+    velocity: PhysicsVec3,
+    effective_velocity: PhysicsVec3,
+    ground_normal: PhysicsVec3,
+    priv ground_state_raw: u32,
+    priv overflow_raw: u32,
+}
+
+CharacterState3D {
+    priv fn empty(): CharacterState3D {
+        CharacterState3D {
+            ground_body_raw: invalid_body3d(),
+            feet: PhysicsVec3.zero(),
+            velocity: PhysicsVec3.zero(),
+            effective_velocity: PhysicsVec3.zero(),
+            ground_normal: PhysicsVec3.zero(),
+            ground_state_raw: 3,
+            overflow_raw: 0,
+        }
+    }
+    fn ground(&self): CharacterGround3D {
+        match self.ground_state_raw {
+            0 => CharacterGround3D.Grounded,
+            1 => CharacterGround3D.Steep,
+            2 => CharacterGround3D.Unsupported,
+            _ => CharacterGround3D.InAir,
+        }
+    }
+    fn ground_body(&self): Option<BodyHandle3D> {
+        if self.ground_body_raw.world == 0 {
+            Option.None
+        } else {
+            Option.Some(self.ground_body_raw)
+        }
+    }
+    fn complete(&self): bool {
+        self.overflow_raw == 0
+    }
+}
+
+c {
+    priv fn sp3_character_create(world: CPtr<CVoid>, desc: CPtr<CharacterDesc3D>, out: CPtr<CharacterHandle3D>): i32
+    priv fn sp3_character_remove(world: CPtr<CVoid>, handle: CPtr<CharacterHandle3D>): i32
+    priv fn sp3_character_state_read(
+        world: CPtr<CVoid>,
+        handle: CPtr<CharacterHandle3D>,
+        out: CPtr<CharacterState3D>,
+    ): i32
+    priv fn sp3_character_move(
+        world: CPtr<CVoid>,
+        handle: CPtr<CharacterHandle3D>,
+        horizontal: CPtr<PhysicsVec3>,
+        jump_speed: f32,
+        out: CPtr<CharacterState3D>,
+    ): i32
+    priv fn sp3_character_teleport(world: CPtr<CVoid>, handle: CPtr<CharacterHandle3D>, feet: CPtr<PhysicsVec3>): i32
+}
+
+World3D {
+    /// Adds a real Jolt CharacterVirtual controller to this world. Up to
+    /// min(body capacity, 256) may coexist; characters are moved serially by
+    /// the world owner, with no arbitrary callback or extra OS threads.
+    fn spawn_character(&mut self, desc: CharacterDesc3D): Result<CharacterHandle3D, PhysicsError> {
+        let mut out = CharacterHandle3D { world: 0, slot: 0, generation: 0 }
+        status(
+            unsafe {
+                // SAFETY: unique live world; C config and disjoint output live synchronously and never escape.
+                sp3_character_create(self.native, &desc as CPtr<CharacterDesc3D>, &mut out as CPtr<CharacterHandle3D>)
+            },
+        )?
+        Result.Ok(out)
+    }
+    fn remove_character(&mut self, character: CharacterHandle3D): Result<(), PhysicsError> {
+        // SAFETY: the unique world validates the typed stack handle; it removes the virtual character from the native collision list before destruction.
+        status(unsafe { sp3_character_remove(self.native, &character as CPtr<CharacterHandle3D>) })
+    }
+    fn character_state(&self, character: CharacterHandle3D): Result<CharacterState3D, PhysicsError> {
+        let mut out = CharacterState3D.empty()
+        status(
+            unsafe {
+                // SAFETY: immutable world and synchronous input/output C records; the state contains no native pointers.
+                sp3_character_state_read(
+                    self.native,
+                    &character as CPtr<CharacterHandle3D>,
+                    &mut out as CPtr<CharacterState3D>,
+                )
+            },
+        )?
+        Result.Ok(out)
+    }
+    /// Moves a capsule for one 60-Hz tick, integrating gravity, platform
+    /// velocity and a grounded jump. Input Y must be zero; pass jump_speed=0
+    /// except on jump input. Move characters in stable order before world.step.
+    /// A false complete() flags Jolt's internal contact-hit bound.
+    fn move_character(&mut self, character: CharacterHandle3D, horizontal: PhysicsVec3, jump_speed: f32): Result<
+        CharacterState3D,
+        PhysicsError,
+    > {
+        let mut out = CharacterState3D.empty()
+        // SAFETY: unique live world and stack identity/wish velocity; Jolt moves the character synchronously and copies output only after its queries finish.
+        let rc = unsafe {
+            sp3_character_move(
+                self.native,
+                &character as CPtr<CharacterHandle3D>,
+                &horizontal as CPtr<PhysicsVec3>,
+                jump_speed,
+                &mut out as CPtr<CharacterState3D>,
+            )
+        }
+        status(rc)?
+        Result.Ok(out)
+    }
+    fn teleport_character(&mut self, character: CharacterHandle3D, feet: PhysicsVec3): Result<(), PhysicsError> {
+        status(
+            unsafe {
+                // SAFETY: unique live world, checked finite position and scoped identity; native resets velocity and refreshes contacts synchronously.
+                sp3_character_teleport(self.native, &character as CPtr<CharacterHandle3D>, &feet as CPtr<PhysicsVec3>)
+            },
+        )
+    }
+}
+
+priv fn drive_character3d(
+    world: &mut World3D,
+    handle: CharacterHandle3D,
+    wish: PhysicsVec3,
+    jump: f32,
+    ticks: usize,
+): Result<CharacterState3D, PhysicsError> {
+    let mut state = CharacterState3D.empty()
+    for i in 0..ticks {
+        state = world.move_character(handle, wish, if i == 0 { jump } else { 0.0 })?
+        if !state.complete() || !world.step(1)?.complete() {
+            return Result.Err(PhysicsError.NativeFailure)
+        }
+    }
+    Result.Ok(state)
+}
+
+test "real Jolt virtual capsule climbs a step, ignores sensors, cannot climb wall and jumps only from support" {
+    let mut world = test_world3d()
+    let floor = add_ground3d(&mut world)
+    world
+        .spawn(
+            BodyDesc3D.static_body(
+                PhysicsVec3.new(2.0, 0.125, 0.0),
+                BodyShape3D.Box(PhysicsVec3.new(0.75, 0.125, 2.0)),
+            ),
+        )
+        .unwrap()
+    world
+        .spawn(BodyDesc3D.static_body(PhysicsVec3.new(5.0, 1.5, 0.0), BodyShape3D.Box(PhysicsVec3.new(0.15, 1.5, 3.0))))
+        .unwrap()
+    let mut sensor = BodyDesc3D.static_body(
+        PhysicsVec3.new(0.75, 1.0, 0.0),
+        BodyShape3D.Box(PhysicsVec3.new(0.1, 1.0, 2.0)),
+    )
+    sensor.sensor = true
+    world.spawn(sensor).unwrap()
+    let desc = CharacterDesc3D.capsule_at(PhysicsVec3.new(0.0, 0.05, 0.0), 0.3, 0.5)
+    let player = world.spawn_character(desc).unwrap()
+    let landed = drive_character3d(&mut world, player, PhysicsVec3.zero(), 0.0, 10).unwrap()
+    assert_eq(landed.ground(), CharacterGround3D.Grounded)?
+    assert_eq(landed.ground_body().unwrap(), floor)?
+    let stair = drive_character3d(&mut world, player, PhysicsVec3.new(2.0, 0.0, 0.0), 0.0, 65).unwrap()
+    assert(stair.feet.x > 1.8 && stair.feet.x < 2.6 && stair.feet.y > 0.18 && stair.feet.y < 0.35)?
+    assert_eq(stair.ground(), CharacterGround3D.Grounded)?
+    let blocked = drive_character3d(&mut world, player, PhysicsVec3.new(2.0, 0.0, 0.0), 0.0, 180).unwrap()
+    assert(blocked.feet.x > 4.0 && blocked.feet.x < 4.7 && blocked.feet.y < 0.1)?
+    assert(blocked.effective_velocity.x.abs() < 0.1)?
+    let jumped = drive_character3d(&mut world, player, PhysicsVec3.zero(), 5.0, 8).unwrap()
+    assert(jumped.feet.y > 0.35 && jumped.ground() != CharacterGround3D.Grounded)?
+    let landed = drive_character3d(&mut world, player, PhysicsVec3.zero(), 0.0, 80).unwrap()
+    assert_eq(landed.ground(), CharacterGround3D.Grounded)?
+    world.teleport_character(player, PhysicsVec3.new(-2.0, 0.01, 3.0)).unwrap()
+    let reset = world.character_state(player).unwrap()
+    assert((reset.feet.x + 2.0).abs() < 0.01 && (reset.feet.z - 3.0).abs() < 0.01)?
+    assert_eq(reset.velocity.y, 0.0)?
+    world.remove(floor).unwrap()
+    let falling = drive_character3d(&mut world, player, PhysicsVec3.zero(), 5.0, 1).unwrap()
+    assert(falling.velocity.y <= 0.0 && falling.ground() != CharacterGround3D.Grounded)?
+}
+
+test "3D virtual characters collide with one another; retired character handles remain stale" {
+    let mut world = test_world3d()
+    let mut other = test_world3d()
+    add_ground3d(&mut world)
+    let d = CharacterDesc3D.capsule_at(PhysicsVec3.new(0.0, 0.01, 0.0), 0.3, 0.5)
+    let player = world.spawn_character(d).unwrap()
+    let foreign = other.spawn_character(d).unwrap()
+    assert_eq(world.character_state(foreign).unwrap_err(), PhysicsError.StaleHandle)?
+    let stationary = world
+        .spawn_character(CharacterDesc3D.capsule_at(PhysicsVec3.new(2.0, 0.01, 0.0), 0.3, 0.5))
+        .unwrap()
+    for _ in 0..120 {
+        let first = match world.move_character(player, PhysicsVec3.new(2.0, 0.0, 0.0), 0.0) {
+            .Ok(state) => state,
+            .Err(_) => { panic("moving character failed") }
+        }
+        let second = match world.move_character(stationary, PhysicsVec3.zero(), 0.0) {
+            .Ok(state) => state,
+            .Err(_) => { panic("stationary character failed") }
+        }
+        assert(first.complete() && second.complete())?
+        assert(world.step(1).unwrap().complete())?
+    }
+    let stopped = world.character_state(player).unwrap()
+    let other_now = world.character_state(stationary).unwrap()
+    // The Jolt virtual pair can push the second character, but must not overlap or pass through it.
+    assert(stopped.feet.x > 1.0 && stopped.feet.x < 3.0)?
+    assert(other_now.feet.x - stopped.feet.x >= 0.6)?
+    world.remove_character(stationary).unwrap()
+    assert_eq(world.character_state(stationary).unwrap_err(), PhysicsError.StaleHandle)?
+    let released = drive_character3d(&mut world, player, PhysicsVec3.new(2.0, 0.0, 0.0), 0.0, 60).unwrap()
+    assert(released.feet.x > 3.0)?
+    let replacement = world
+        .spawn_character(CharacterDesc3D.capsule_at(PhysicsVec3.new(-2.0, 0.01, 0.0), 0.3, 0.5))
+        .unwrap()
+    assert(replacement != stationary)?
+    assert_eq(world.remove_character(stationary).unwrap_err(), PhysicsError.StaleHandle)?
+    assert_eq(
+        world.move_character(player, PhysicsVec3.new(0.0, 1.0, 0.0), 0.0).unwrap_err(),
+        PhysicsError.InvalidArgument,
+    )?
+}

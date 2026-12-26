@@ -4,7 +4,7 @@
 // worlds. Every callback stores only copied POD data; no Jolt body or game
 // reference escapes into another worker. Batch/set-tick/finish are called by
 // the coordinator outside PhysicsSystem::Update, after all jobs join.
-namespace {
+namespace sprout_jolt_detail {
 template<class Event, class Geometry>
 class ContactQueue final : public JPH::ContactListener {
     struct Entry {
@@ -139,4 +139,4 @@ struct Geometry2D {
         e.x = float(p.GetX()); e.y = float(p.GetY()); e.nx = n.GetX(); e.ny = n.GetY();
     }
 };
-} // namespace
+} // namespace sprout_jolt_detail

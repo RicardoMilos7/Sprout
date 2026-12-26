@@ -70,6 +70,26 @@ int32_t sp3_joint_remove(sp3_world *world, const sp2_handle *joint);
    must be a live handle. No hit writes found=0 without modifying hit. */
 int32_t sp3_cast(sp3_world *world, const sp3_vec *origin, const sp3_vec *delta,
                  float radius, uint32_t include_sensors, const sp2_handle *exclude, sp3_hit *out, uint32_t *found);
+/* Virtual Jolt capsule character, feet-position origin and +Y up, distinct
+   from rigid body identities. Call move once per fixed tick before step.
+   Horizontal desired velocity controls X/Z; nonnegative jump speed is used
+   only from walkable ground. The report flags Jolt contact-limit overflow. */
+typedef struct sp3_character_desc {
+    sp3_vec feet;
+    float radius, half_cylinder, max_slope_radians, step_up, stick_down;
+    float mass, max_strength;
+} sp3_character_desc;
+typedef struct sp3_character_state {
+    sp2_handle ground_body; /* zero world means no current live rigid body */
+    sp3_vec feet, velocity, effective_velocity, ground_normal;
+    uint32_t ground_state, overflow;
+} sp3_character_state;
+enum sp3_ground_state { SP3_ON_GROUND=0, SP3_STEEP=1, SP3_UNSUPPORTED=2, SP3_IN_AIR=3 };
+int32_t sp3_character_create(sp3_world *world, const sp3_character_desc *desc, sp2_handle *out);
+int32_t sp3_character_remove(sp3_world *world, const sp2_handle *character);
+int32_t sp3_character_state_read(sp3_world *world, const sp2_handle *character, sp3_character_state *out);
+int32_t sp3_character_move(sp3_world *world, const sp2_handle *character, const sp3_vec *desired_horizontal, float jump_speed, sp3_character_state *out);
+int32_t sp3_character_teleport(sp3_world *world, const sp2_handle *character, const sp3_vec *feet);
 #ifdef __cplusplus
 }
 #endif

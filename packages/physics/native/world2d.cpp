@@ -10,6 +10,7 @@
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
 #include <Jolt/Physics/Collision/CastResult.h>
@@ -39,7 +40,12 @@
 #include <tuple>
 #include <vector>
 
-namespace {
+// Named private implementation namespace prevents opaque C wrapper classes
+// from acquiring TU-local base/member types; library visibility stays hidden.
+namespace sprout_jolt_detail {}
+using namespace sprout_jolt_detail;
+
+namespace sprout_jolt_detail {
 constexpr JPH::ObjectLayer fixed_layer = 0, moving_layer = 1;
 constexpr float tick_seconds = 1.0f / 60.0f;
 constexpr float pi = 3.14159265358979323846f;
@@ -132,11 +138,11 @@ size_t next_power(size_t n) {
     return result;
 }
 
-} // namespace
+} // namespace sprout_jolt_detail
 
 #include "contact_queue.h"
 
-namespace {
+namespace sprout_jolt_detail {
 using Contacts = ContactQueue<sp2_contact, Geometry2D>;
 
 // Jolt allocates its configured contact constraints as one large temporary
@@ -305,7 +311,7 @@ struct JointSlot {
     sp2_handle a{}, b{};
     uint32_t generation = 0;
 };
-} // namespace
+} // namespace sprout_jolt_detail
 
 template<class Queue>
 struct NativeWorld {
@@ -380,7 +386,7 @@ struct sp2_world final : NativeWorld<Contacts> {
     using NativeWorld<Contacts>::NativeWorld;
 };
 
-namespace {
+namespace sprout_jolt_detail {
 bool valid_config(const sp2_config &c) {
     return c.bodies >= 1 && c.bodies <= max_bodies && c.joints <= max_joints
         && c.events >= 1 && c.events <= max_events
@@ -395,7 +401,7 @@ bool valid_body(const sp2_body_desc &d) {
         && bit(d.sensor) && bit(d.ccd) && bit(d.allow_sleep) && bit(d.lock_rotation)
         && (!d.ccd || d.motion == SP2_DYNAMIC);
 }
-} // namespace
+} // namespace sprout_jolt_detail
 
 int32_t sp2_create(const sp2_config *config, sp2_world **out) {
     if (!config || !out || !valid_config(*config)) return SP2_ARGUMENT;
@@ -466,7 +472,7 @@ int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out) 
     } catch (...) { return SP2_NATIVE; }
 }
 
-namespace {
+namespace sprout_jolt_detail {
 template<class World>
 int32_t native_remove(World *world, const sp2_handle *body) {
     if (!world || !body) return SP2_ARGUMENT;
@@ -489,7 +495,7 @@ int32_t native_remove(World *world, const sp2_handle *body) {
     return SP2_OK;
 }
 
-} // namespace
+} // namespace sprout_jolt_detail
 
 int32_t sp2_remove(sp2_world *world, const sp2_handle *body) { return native_remove(world, body); }
 
@@ -532,7 +538,7 @@ int32_t sp2_impulse(sp2_world *world, const sp2_handle *body, float x, float y) 
     return SP2_OK;
 }
 
-namespace {
+namespace sprout_jolt_detail {
 template<class World>
 int32_t native_awake(World *world, const sp2_handle *body, uint32_t awake) {
     if (!world || !body || !bit(awake)) return SP2_ARGUMENT;
@@ -545,11 +551,11 @@ int32_t native_awake(World *world, const sp2_handle *body, uint32_t awake) {
     return SP2_OK;
 }
 
-} // namespace
+} // namespace sprout_jolt_detail
 
 int32_t sp2_awake(sp2_world *world, const sp2_handle *body, uint32_t awake) { return native_awake(world, body, awake); }
 
-namespace {
+namespace sprout_jolt_detail {
 template<class World>
 sp2_step_report update_world(World *world, uint32_t ticks, JPH::JobSystem &scheduler) {
     world->contacts.begin_batch();
@@ -579,7 +585,7 @@ template<class World>
 bool valid_ticks(World *world, uint32_t ticks) {
     return world && ticks > 0 && ticks <= 16 && world->tick <= UINT64_MAX - ticks;
 }
-} // namespace
+} // namespace sprout_jolt_detail
 
 int32_t sp2_step(sp2_world *world, uint32_t ticks, sp2_step_report *out) {
     if (!out || !valid_ticks(world, ticks) || world->parallel_workers) return SP2_ARGUMENT;
@@ -587,7 +593,7 @@ int32_t sp2_step(sp2_world *world, uint32_t ticks, sp2_step_report *out) {
     return SP2_OK;
 }
 
-namespace {
+namespace sprout_jolt_detail {
 template<class World>
 int32_t parallel_begin(World *world, uint32_t ticks, uint32_t workers, uint32_t trace_workers) {
     if (!valid_ticks(world, ticks) || workers < 2 || workers > 16 || !bit(trace_workers) || world->parallel_workers)
@@ -633,7 +639,7 @@ int32_t parallel_end(World *world, sp2_step_report *out, uint32_t *worker_jobs) 
     return SP2_OK;
 }
 
-} // namespace
+} // namespace sprout_jolt_detail
 
 int32_t sp2_parallel_begin(sp2_world *world, uint32_t ticks, uint32_t workers, uint32_t trace) {
     return parallel_begin(world, ticks, workers, trace);
@@ -709,7 +715,7 @@ int32_t sp2_joint_create(sp2_world *world, const sp2_joint_desc *desc, sp2_handl
     } catch (...) { return SP2_NATIVE; }
 }
 
-namespace {
+namespace sprout_jolt_detail {
 template<class World>
 int32_t native_joint_remove(World *world, const sp2_handle *joint) {
     if (!world || !joint) return SP2_ARGUMENT;
@@ -720,18 +726,18 @@ int32_t native_joint_remove(World *world, const sp2_handle *joint) {
     return SP2_OK;
 }
 
-} // namespace
+} // namespace sprout_jolt_detail
 
 int32_t sp2_joint_remove(sp2_world *world, const sp2_handle *joint) { return native_joint_remove(world, joint); }
 
-namespace {
+namespace sprout_jolt_detail {
 class SensorFilter final : public JPH::BodyFilter {
     bool include;
 public:
     explicit SensorFilter(bool sensors) : include(sensors) {}
     bool ShouldCollideLocked(const JPH::Body &body) const override { return include || !body.IsSensor(); }
 };
-} // namespace
+} // namespace sprout_jolt_detail
 
 int32_t sp2_cast(sp2_world *world, float x, float y, float dx, float dy,
                  float radius, uint32_t include_sensors, sp2_hit *out, uint32_t *found) {

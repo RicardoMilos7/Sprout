@@ -160,8 +160,39 @@ fn main() {
   body exclusion, with copied hit fraction/point/outward normal. The
   borrowed executor joins before any world mutation/readback/destruction.
 
-This is a native rigid-body foundation, not full completion of ENGINE §5:
-Jolt character controllers, mesh/compound terrain, vehicles, ragdolls, soft
+### Native virtual capsule characters
+
+`World3D.spawn_character(CharacterDesc3D.capsule_at(feet, radius,
+half_cylinder))` creates an actual Jolt `CharacterVirtual` in the same
+world. Its origin is the capsule's feet; local +Y is up. Game code calls
+`move_character(handle, horizontal, jump_speed)` once per 60-Hz fixed tick,
+then steps the world. The horizontal wish vector must have Y=0, and a
+nonzero jump speed is applied only from current walkable ground. The native
+controller integrates gravity, moving-platform velocity, walkable/steep
+slopes, step-up, stick-to-floor, wall/ceiling collision and sensors (ignored
+by the virtual collision checker). Controller contacts are refreshed before
+using support, so a body removed this tick cannot grant a stale jump.
+`CharacterState3D` exposes feet, requested/effective velocity, support
+classification/normal and optional current rigid support handle. Its
+`complete()` must be checked: false reports Jolt's contact-hit bound.
+
+Virtual character handles are distinct from rigid-body and joint handles.
+At most min(body capacity, 256) coexist; the native character-versus-character
+checker is a bounded brute-force list updated strictly by the coordinator,
+not in parallel. Characters can push one another; update them in a stable
+order for replay. They have no inner rigid body: ordinary world ray casts
+and rigid-contact events do not enumerate virtual characters. Teleport
+resets velocity and refreshes contacts; native overlap recovery is not a
+safe placement oracle. Character query allocation traffic is not zero-guaranteed.
+
+The `games/physics3d-demo` headless workspace consumer demonstrates this
+public API and serial/parallel native replay, independently of the portable
+editor preview. Native C tests cross a 0.25 m ledge (feet x=2.085, y=0.250),
+walk a 20° ramp (x=3.436, y=1.227), reject a 60° ramp (x=1.192, y=0),
+check wall/jump/sensor behavior and reject stale/foreign virtual identities.
+
+This is a native rigid-body and virtual-character foundation, not full
+completion of ENGINE §5: mesh/compound terrain, vehicles, ragdolls, soft
 bodies and full native debug drawing remain separate gaps. Browser linking
 is still blocked by Carrot #2117. The C ABI suite verifies the native 3D
 archive, mixed 2D/3D registration lifetime, true gravity at nonzero Z,
