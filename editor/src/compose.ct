@@ -1,0 +1,389 @@
+//! Whole-object edits behind the Studio's toolbar, tree and inspector. Each
+//! call is one validated batch, so it is one undo step or no change at all.
+priv use sprout_commands.{
+    ACTOR_COMPONENT,
+    Actor,
+    AddComponent,
+    Command,
+    CommandError,
+    ComponentAddress,
+    Entity,
+    Id,
+    Position,
+    Reparent,
+    SetPosition,
+    SetVisual,
+    Visual,
+    builtin_schema,
+}
+
+priv use model.{EditorModel, fail}
+
+/// The three editable vectors of an object.
+enum TransformPart : Copy, Clone, Eq, Debug {
+    Position,
+    Rotation,
+    Scale,
+}
+
+/// Colour given to an appearance that is created implicitly, for example by
+/// rotating an object that had none.
+const DEFAULT_COLOR: str = "#87a9d8"
+
+priv fn everything(editor: &EditorModel): [Entity] {
+    editor.visible(0, editor.scene().count())
+}
+
+/// The lowest unused local IDs, in order.
+priv fn free_ids(editor: &EditorModel, wanted: usize): List<String> {
+    let mut used = Set<String>.new()
+    for item in everything(editor) {
+        let _ = used.insert(item.id.clone())
+    }
+    let mut out = List<String>.with_capacity(wanted)
+    let mut next: u64 = 1
+    while out.len() < wanted {
+        let id = format("{:016x}", next)
+        if !used.contains(&id) {
+            out.push(id)
+        }
+        next += 1
+    }
+    out
+}
+
+priv fn actor_address(id: str): Result<ComponentAddress, CommandError> {
+    let schema = builtin_schema(ACTOR_COMPONENT)?
+    Result.Ok(ComponentAddress { id: id.to_string(), component: schema.name, type_id: schema.id })
+}
+
+/// Selected objects and all their descendants, parents before children.
+priv fn subtree(editor: &EditorModel): List<Entity> {
+    let rows = everything(editor)
+    let mut children = Map<String, List<usize>>.new()
+    for (i, row) in rows.iter().enumerate() {
+        if let Option.Some(parent) = row.parent.clone() {
+            children.get_or_insert(parent, List<usize>.new()).push(i)
+        }
+    }
+    let mut chosen = Set<String>.new()
+    for id in editor.selection() {
+        let _ = chosen.insert(id.clone())
+    }
+    let mut out = List<Entity>.new()
+    let mut seen = Set<String>.new()
+    // Start only below unselected ancestors. A selected child of a selected
+    // parent is reached through that parent, never copied or deleted twice.
+    let mut queue = List<usize>.new()
+    for (i, row) in rows.iter().enumerate() {
+        if !chosen.contains(&row.id) {
+            continue
+        }
+        let mut above = row.parent.clone()
+        let mut nested = false
+        while let Option.Some(id) = above {
+            if chosen.contains(&id) {
+                nested = true
+                break
+            }
+            above = editor.scene().entity(id.as_str()).ok().and_then(|e| e.parent)
+        }
+        if !nested {
+            queue.push(i)
+        }
+    }
+    let mut at: usize = 0
+    while at < queue.len() {
+        let row = rows[queue[at]].clone()
+        at += 1
+        if !seen.insert(row.id.clone()) {
+            continue
+        }
+        if let Option.Some(below) = children.get(&row.id) {
+            for child in *below {
+                queue.push(child)
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn nothing_selected(): CommandError {
+    fail("selection", "/selection", "Select at least one object first.")
+}
+
+/// Delete the selection with its descendants, components and appearances.
+/// Returns how many objects were removed.
+fn delete_selected(editor: &mut EditorModel): Result<usize, CommandError> {
+    let doomed = subtree(&*editor)
+    if doomed.is_empty() {
+        return Result.Err(nothing_selected())
+    }
+    let mut commands = List<Command>.with_capacity(doomed.len() * 3)
+    for i in 0..doomed.len() {
+        let id = &doomed[doomed.len() - 1 - i].id
+        if editor.scene().actor_for_entity(id.as_str())?.is_some() {
+            commands.push(Command.RemoveComponent(actor_address(id.as_str())?))
+        }
+        if editor.scene().visual_for_entity(id.as_str())?.is_some() {
+            commands.push(Command.SetVisual(SetVisual { id: (*id).clone(), visual: Option.None }))
+        }
+        commands.push(Command.Delete(Id { id: (*id).clone() }))
+    }
+    editor.apply_batch(commands)?
+    Result.Ok(doomed.len())
+}
+
+/// Copy the selection with its descendants and select the copies, moved by
+/// `offset` so they do not hide the originals.
+fn duplicate_selected(editor: &mut EditorModel, offset: Position): Result<usize, CommandError> {
+    let source = subtree(&*editor)
+    if source.is_empty() {
+        return Result.Err(nothing_selected())
+    }
+    let ids = free_ids(&*editor, source.len())
+    let mut renamed = Map<String, String>.new()
+    for (i, item) in source.iter().enumerate() {
+        let _ = renamed.insert(item.id.clone(), ids[i].clone())
+    }
+    let mut commands = List<Command>.with_capacity(source.len() * 3)
+    let mut roots = List<String>.new()
+    for (i, item) in source.iter().enumerate() {
+        let id = ids[i].clone()
+        let mut parent = item.parent.clone()
+        let mut name = item.name.clone()
+        let mut root = true
+        if let Option.Some(old) = item.parent.clone() {
+            if let Option.Some(copy) = renamed.get(&old) {
+                parent = Option.Some((*copy).clone())
+                root = false
+            }
+        }
+        if root {
+            let copied = format("{} copy", item.name)
+            // The name limit is in bytes; keep the original at the limit.
+            if copied.len() <= 96 {
+                name = copied
+            }
+            roots.push(id.clone())
+        }
+        let p = item.position
+        commands.push(
+            Command.Create(
+                Entity {
+                    id: id.clone(),
+                    name,
+                    parent,
+                    position: Position { x: p.x + offset.x, y: p.y + offset.y, z: p.z + offset.z },
+                },
+            ),
+        )
+        if let Option.Some(value) = editor.scene().actor_for_entity(item.id.as_str())? {
+            commands.push(Command.AddComponent(AddComponent { address: actor_address(id.as_str())?, value }))
+        }
+        if let Option.Some(visual) = editor.scene().visual_for_entity(item.id.as_str())? {
+            commands.push(Command.SetVisual(SetVisual { id, visual: Option.Some(visual) }))
+        }
+    }
+    editor.apply_batch(commands)?
+    editor.clear_selection()
+    for id in roots {
+        editor.select(id.as_str(), true)?
+    }
+    Result.Ok(source.len())
+}
+
+/// Create a primitive, or an empty group when `visual` is absent, and select it.
+fn create_shape(editor: &mut EditorModel, name: str, visual: Option<Visual>, at: Position): Result<
+    String,
+    CommandError,
+> {
+    let id = free_ids(&*editor, 1).pop().unwrap()
+    let mut commands = List<Command>.from([
+        Command.Create(Entity { id: id.clone(), name: name.to_string(), parent: Option.None, position: at }),
+    ])
+    if visual.is_some() {
+        commands.push(Command.SetVisual(SetVisual { id: id.clone(), visual }))
+    }
+    editor.apply_batch(commands)?
+    editor.select(id.as_str(), false)?
+    Result.Ok(id)
+}
+
+priv fn with_axis(p: Position, axis: usize, value: f32): Position {
+    match axis {
+        0 => Position { x: value, y: p.y, z: p.z },
+        1 => Position { x: p.x, y: value, z: p.z },
+        _ => Position { x: p.x, y: p.y, z: value },
+    }
+}
+
+/// Set one coordinate on every selected object, leaving the others alone.
+fn set_axis(editor: &mut EditorModel, part: TransformPart, axis: usize, value: f32): Result<(), CommandError> {
+    let mut commands = List<Command>.new()
+    for id in editor.selection() {
+        if part == TransformPart.Position {
+            let old = editor.scene().entity(id.as_str())?.position
+            commands.push(Command.SetPosition(SetPosition { id: id.clone(), position: with_axis(old, axis, value) }))
+            continue
+        }
+        let mut visual = editor.scene().visual_for_entity(id.as_str())? orelse Visual.new("marker", DEFAULT_COLOR)
+        if part == TransformPart.Rotation {
+            visual.rotation = with_axis(visual.rotation, axis, value)
+        } else {
+            visual.scale = with_axis(visual.scale, axis, value)
+        }
+        commands.push(Command.SetVisual(SetVisual { id: id.clone(), visual: Option.Some(visual) }))
+    }
+    apply_selected(editor, commands)
+}
+
+priv fn apply_selected(editor: &mut EditorModel, commands: List<Command>): Result<(), CommandError> {
+    if commands.is_empty() {
+        return Result.Err(nothing_selected())
+    }
+    editor.apply_batch(commands)
+}
+
+/// Change the mesh of every selected object, keeping its colour and transform.
+fn set_mesh(editor: &mut EditorModel, mesh: str): Result<(), CommandError> {
+    let mut commands = List<Command>.new()
+    for id in editor.selection() {
+        let mut visual = editor.scene().visual_for_entity(id.as_str())? orelse Visual.new(mesh, DEFAULT_COLOR)
+        visual.mesh = mesh.to_string()
+        commands.push(Command.SetVisual(SetVisual { id: id.clone(), visual: Option.Some(visual) }))
+    }
+    apply_selected(editor, commands)
+}
+
+/// Colour every selected object with one `#rrggbb` value.
+fn set_color(editor: &mut EditorModel, color: str): Result<(), CommandError> {
+    let mut commands = List<Command>.new()
+    for id in editor.selection() {
+        let mut visual = editor.scene().visual_for_entity(id.as_str())? orelse Visual.new("marker", color)
+        visual.color = color.to_string()
+        commands.push(Command.SetVisual(SetVisual { id: id.clone(), visual: Option.Some(visual) }))
+    }
+    apply_selected(editor, commands)
+}
+
+/// Remove the appearance of the selected objects that have one.
+fn clear_visual(editor: &mut EditorModel): Result<(), CommandError> {
+    let mut commands = List<Command>.new()
+    for id in editor.selection() {
+        if editor.scene().visual_for_entity(id.as_str())?.is_some() {
+            commands.push(Command.SetVisual(SetVisual { id: id.clone(), visual: Option.None }))
+        }
+    }
+    apply_selected(editor, commands)
+}
+
+/// Attach the built-in Actor to the selected objects that lack it.
+fn attach_actor(editor: &mut EditorModel): Result<(), CommandError> {
+    let mut commands = List<Command>.new()
+    for id in editor.selection() {
+        if editor.scene().actor_for_entity(id.as_str())?.is_none() {
+            let label = editor.scene().entity(id.as_str())?.name
+            commands.push(
+                Command.AddComponent(
+                    AddComponent { address: actor_address(id.as_str())?, value: Actor.new(label.as_str()) },
+                ),
+            )
+        }
+    }
+    apply_selected(editor, commands)
+}
+
+/// Detach the Actor from the selected objects that have it.
+fn detach_actor(editor: &mut EditorModel): Result<(), CommandError> {
+    let mut commands = List<Command>.new()
+    for id in editor.selection() {
+        if editor.scene().actor_for_entity(id.as_str())?.is_some() {
+            commands.push(Command.RemoveComponent(actor_address(id.as_str())?))
+        }
+    }
+    apply_selected(editor, commands)
+}
+
+/// Move the selection under one parent, or to the top level. The scene layer
+/// refuses a parent that would make a cycle.
+fn reparent_selected(editor: &mut EditorModel, parent: Option<String>): Result<(), CommandError> {
+    let mut commands = List<Command>.new()
+    for id in editor.selection() {
+        if editor.scene().entity(id.as_str())?.parent != parent {
+            commands.push(Command.Reparent(Reparent { id: id.clone(), parent: parent.clone() }))
+        }
+    }
+    apply_selected(editor, commands)
+}
+
+priv use authoring.starter_scene
+
+test "deleting a parent removes its whole subtree in one undoable step" {
+    let mut editor = starter_scene().unwrap()
+    let before = editor.snapshot().unwrap()
+    editor.select("0000000000000001", false).unwrap()
+    editor.select("0000000000000002", true).unwrap()
+    set_mesh(&mut editor, "cube").unwrap()
+    let shaped = editor.snapshot().unwrap()
+    assert_eq(delete_selected(&mut editor).unwrap(), 3 as usize)?
+    assert_eq(editor.scene().count(), 0 as usize)?
+    assert(editor.selection().is_empty())?
+    assert(delete_selected(&mut editor).is_err())?
+    editor.dispatch("undo", r#"{}"#).unwrap()
+    assert_eq(editor.snapshot().unwrap(), shaped)?
+    editor.dispatch("undo", r#"{}"#).unwrap()
+    assert_eq(editor.snapshot().unwrap(), before)?
+    assert(!editor.dirty())?
+}
+
+test "duplicating copies the subtree, components and appearance under new identities" {
+    let mut editor = starter_scene().unwrap()
+    editor.select("0000000000000003", false).unwrap()
+    set_mesh(&mut editor, "sphere").unwrap()
+    set_color(&mut editor, "#ffcc00").unwrap()
+    set_axis(&mut editor, TransformPart.Scale, 1, 3.0).unwrap()
+    editor.select("0000000000000001", false).unwrap()
+    let steps = editor.scene().undo_count()
+    assert_eq(duplicate_selected(&mut editor, Position { x: 1.0, y: 0.0, z: 0.0 }).unwrap(), 3 as usize)?
+    assert_eq(editor.scene().undo_count(), steps + 1)?
+    assert_eq(editor.scene().count(), 6 as usize)?
+    assert_eq(editor.selection().len(), 1 as usize)?
+    let root = editor.scene().entity(editor.selection()[0].as_str()).unwrap()
+    assert_eq(root.name.as_str(), "Garden copy")?
+    let copy = editor.scene().entity("0000000000000006").unwrap()
+    assert_eq(copy.parent, Option.Some(root.id))?
+    assert_eq(copy.position.x, 3.0 as f32)?
+    let visual = editor.scene().visual_for_entity("0000000000000006").unwrap().unwrap()
+    assert_eq(visual.mesh.as_str(), "sphere")?
+    assert_eq(visual.color.as_str(), "#ffcc00")?
+    assert_eq(visual.scale.y, 3.0 as f32)?
+    assert(editor.scene().actor_for_entity("0000000000000006").unwrap().is_some())?
+}
+
+test "typed transform, component and parent edits apply to every selected object" {
+    let mut editor = starter_scene().unwrap()
+    editor.select("0000000000000003", true).unwrap()
+    set_axis(&mut editor, TransformPart.Position, 2, 4.0).unwrap()
+    for id in ["0000000000000002", "0000000000000003"] {
+        assert_eq(editor.scene().entity(id).unwrap().position.z, 4.0 as f32)?
+    }
+    assert_eq(editor.scene().entity("0000000000000002").unwrap().position.x, -1.5 as f32)?
+    let version = editor.version()
+    assert(set_axis(&mut editor, TransformPart.Scale, 0, 0.0).is_err())?
+    assert(set_axis(&mut editor, TransformPart.Position, 0, f32.NAN).is_err())?
+    assert(reparent_selected(&mut editor, Option.Some("0000000000000002".to_string())).is_err())?
+    assert_eq(editor.version(), version)?
+    reparent_selected(&mut editor, Option.None).unwrap()
+    assert(editor.scene().entity("0000000000000003").unwrap().parent.is_none())?
+    detach_actor(&mut editor).unwrap()
+    assert(editor.inspector("0000000000000002").unwrap().is_empty())?
+    assert(detach_actor(&mut editor).is_err())?
+    attach_actor(&mut editor).unwrap()
+    assert_eq(editor.scene().actor_for_entity("0000000000000003").unwrap().unwrap().label.as_str(), "Lantern")?
+    let id = create_shape(&mut editor, "Cube", Option.Some(Visual.new("cube", "#ffffff")), Position.origin()).unwrap()
+    assert_eq(editor.selection()[0], id)?
+    clear_visual(&mut editor).unwrap()
+    assert(editor.scene().visual_for_entity(id.as_str()).unwrap().is_none())?
+}
