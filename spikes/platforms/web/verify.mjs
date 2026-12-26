@@ -29,13 +29,24 @@ export async function verify() {
         canvas.dispatchEvent(new PointerEvent("pointerup", {pointerId:8}));
         check(app.presses === 1 && status.textContent.startsWith("Pressed"), "unrelated pointer released capture");
         await app.lastSound();
+        canvas.dispatchEvent(new KeyboardEvent("keydown", {code:"Space"}));
+        canvas.dispatchEvent(new KeyboardEvent("keydown", {code:"Space", repeat:true}));
+        canvas.dispatchEvent(new PointerEvent("pointercancel", {pointerId:7}));
+        colors([255,128,64,255]); // a held key still owns the press
+        check(app.presses === 1, "overlap/repeat retriggered the click");
+        canvas.dispatchEvent(new KeyboardEvent("keyup", {code:"Space"}));
+        colors([64,191,128,255]);
+        canvas.dispatchEvent(new KeyboardEvent("keydown", {code:"Enter"}));
+        colors([255,128,64,255]);
+        check(app.presses === 2, "fresh keyboard press ignored");
+        await app.lastSound();
+        canvas.dispatchEvent(new Event("blur"));
+        colors([64,191,128,255]);
         const pcm = (await audio.startRendering()).getChannelData(0);
         const peak = pcm.reduce((v,x) => Math.max(v, Math.abs(x)), 0);
         check(pcm.length === 960 && peak > 0.1 && peak < 0.26 && pcm[0] === 0 && Math.abs(pcm[959]) < 0.001,
             "Carrot click missing, over range, or not faded; peak=" + peak);
-        canvas.dispatchEvent(new PointerEvent("pointercancel", {pointerId:7}));
-        colors([64,191,128,255]);
-        check(status.textContent.startsWith("Ready"), "cancel did not release input");
-        return "WebGPU: actual triangle canvas pixels before/after/cancel; Web Audio: 960 real rendered PCM samples";
+        check(status.textContent.startsWith("Ready"), "blur did not release input");
+        return "WebGPU: triangle pixels, pointer/key overlaps, cancel and blur; Web Audio: 960 rendered PCM samples";
     } finally { app.dispose(); canvas.remove(); }
 }

@@ -17,7 +17,7 @@ def main():
     args = parser.parse_args()
     exe, receipt = compiler(args.compiler)
     print(receipt, flush=True)
-    env = dict(os.environ, CARROT_NO_VERDICT_CACHE="1")
+    env = dict(os.environ, CARROT_BIN=exe, CARROT_NO_VERDICT_CACHE="1")
 
     def run(*cmd):
         print("+", *map(str, cmd), flush=True)
@@ -38,8 +38,9 @@ def main():
     if args.profile == "release" and not args.sanitize:
         # A named integration suite cannot silently turn green due to a typo in
         # a substring filter, and does not constrain future unrelated core APIs.
-        run(exe, "test", ".", "-p", "sprout_core", "--test", "fixed_clock_alloc",
+        run(exe, "test", "packages/core", "--test", "fixed_clock_alloc",
             "--locked", "--release", "--max-heap-allocs", "0")
+        run(sys.executable, ROOT / "scripts/frame_allocations.py")
     # A downstream-style example catches regressions in public imports and linking.
     command = [exe, "run", "packages/core", "--example", "fixed_clock", "--locked", *release]
     actual = subprocess.check_output(command, cwd=ROOT, env=env, text=True).strip()

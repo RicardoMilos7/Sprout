@@ -30,6 +30,9 @@ python3 spikes/platforms/web/check.py --release --chromium /path/to/chrome-headl
 The check requires WebGPU and uses SwiftShader, an actual software WebGPU
 adapter. It snapshots the *presented canvas* after synthetic DOM input and
 compares inside and outside pixels with a two-level per-channel tolerance.
+It checks that overlapping pointer/key presses and keyboard repeats do not
+retrigger the cue, a different pointer cannot release capture, cancel
+does not release a still-held key, and blur resets the state.
 It also renders the preloaded clip with a real `OfflineAudioContext` and
 checks its length, peak and silence at each endpoint. No adapter, timed-out
 request, missing sound or failed GPU render is a failure, never a skip.
@@ -38,7 +41,8 @@ nested user namespaces, add `--isolated-container`. Do not use those test
 browser flags to configure your normal profile.
 
 `carrot check spikes/platforms/web --target wasm32-browser` checks the
-actual JS exports. At the pinned compiler, `carrot lint` has no target
+actual JS exports. [Carrot #2119](https://github.com/RicardoMilos7/carrot/issues/2119)
+tracks target-aware linting (`BLOCKED(carrot#2119)`). At the pin, `carrot lint` has no target
 argument: it defaults to native, where `js fn` is correctly rejected
 (E0162). Lint the portable `scene` library natively; use the browser checks
 above for the host, rather than pretending a native lint covered it.

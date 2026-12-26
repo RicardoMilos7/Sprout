@@ -43,7 +43,8 @@ export async function mount(canvas, status, makeAudio = () => new AudioContext()
         presses++;
         render();
         status.textContent = "Pressed · orange";
-        lastSound = sound();
+        try { lastSound = sound(); }
+        catch (error) { lastSound = Promise.reject(error); }
         lastSound.catch(error => { if (!disposed) status.textContent = "Audio unavailable: " + error.message; });
     }
     function release() {
@@ -64,7 +65,13 @@ export async function mount(canvas, status, makeAudio = () => new AudioContext()
         if (session.run() !== 0) throw Error("Carrot startup failed");
         let ticket = session.callExport("start");
         while (ticket > 0) {
-            if (await session.waitTask(ticket) !== 1) throw Error("WebGPU adapter/device request failed");
+            let timer;
+            try {
+                const state = await Promise.race([session.waitTask(ticket), new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(Error("WebGPU startup timed out")), 15000);
+                })]);
+                if (state !== 1) throw Error("WebGPU adapter/device request failed");
+            } finally { clearTimeout(timer); }
             ticket = session.callExport("advance");
         }
         if (ticket !== 0 || !wave) throw Error("Incomplete platform startup");
