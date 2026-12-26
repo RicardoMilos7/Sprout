@@ -1,0 +1,506 @@
+//! Logical-coordinate pointer routing for the mounted Radish scene panes.
+//! All selection changes become one Studio message. Scene objects retain
+//! their canonical shared command-layer IDs.
+priv use radish.{Input, Key, Modifiers, PointerButton, Program, Rect}
+priv use sprout_editor3d.{EditorCamera3d, PickRay, PickableBounds3d, SelectionMode, select_in_box}
+priv use sprout_level2d.{Pixel, View2D}
+
+priv use sprout_math.Vec3f
+priv use studio.{Msg, Studio}
+
+priv enum Pane : Copy, Clone, Eq {
+    Two,
+    Three,
+}
+priv enum Gesture : Copy, Clone, Eq {
+    Select,
+    Pan,
+    Orbit,
+}
+priv struct MountedPane : Copy, Clone {
+    pane: Pane,
+    id: usize,
+    bounds: Rect,
+    clip: Rect,
+}
+priv struct Capture : Copy, Clone {
+    node: MountedPane,
+    gesture: Gesture,
+    button: PointerButton,
+    mode: SelectionMode,
+    x: f64,
+    y: f64,
+    last: Option<(f64, f64)>,
+    plane: View2D,
+    dragged: bool,
+}
+/// Ephemeral native host state. Never persisted, never a separate edit model.
+struct ScenePointer {
+    priv active: Option<Capture>,
+}
+ScenePointer {
+    fn new(): ScenePointer {
+        ScenePointer { active: Option.None }
+    }
+    fn captured(&self): bool {
+        self.active.is_some()
+    }
+}
+
+priv fn same_rect(a: Rect, b: Rect): bool {
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+priv fn mounted(app: &Program<Studio, Msg>, pane: Pane): Option<MountedPane> {
+    let key = if pane == Pane.Two { "world-2d" } else { "world-3d" }
+    let i = app.tree.find_key(key)?
+    let n = &app.tree.nodes[i]
+    let r = n.bounds
+    let clip = r.intersection(n.clip)
+    if !(r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite())
+        || r.width <= 0.0
+        || r.height <= 0.0
+        || clip.width <= 0.0
+        || clip.height <= 0.0 {
+        return Option.None
+    }
+    Option.Some(MountedPane { pane, id: n.id, bounds: r, clip })
+}
+priv fn pane_at(app: &Program<Studio, Msg>, x: f64, y: f64): Option<MountedPane> {
+    if !x.is_finite() || !y.is_finite() {
+        return Option.None
+    }
+    let index = app.tree.hit_test(x, y)?
+    let id = app.tree.nodes[index].id
+    for p in [Pane.Two, Pane.Three] {
+        if let Option.Some(n) = mounted(app, p) {
+            if n.id == id && n.clip.contains(x, y) {
+                return Option.Some(n)
+            }
+        }
+    }
+    Option.None
+}
+priv fn still_mounted(app: &Program<Studio, Msg>, n: MountedPane): bool {
+    let current = mounted(app, n.pane) orelse return false
+    current.id == n.id && same_rect(current.bounds, n.bounds) && same_rect(current.clip, n.clip)
+}
+priv fn ndc(r: Rect, x: f64, y: f64): [f32; 2] {
+    [
+        (2.0 * ((x - r.x) / r.width).clamp(0.0, 1.0) - 1.0) as f32,
+        (1.0 - 2.0 * ((y - r.y) / r.height).clamp(0.0, 1.0)) as f32,
+    ]
+}
+priv fn project2(plane: View2D, r: Rect, p: Vec3f): Option<(f64, f64)> {
+    if !p.x.is_finite() || !p.y.is_finite() || p.x.abs() > 32768.0 || p.y.abs() > 32768.0 {
+        return Option.None
+    }
+    let px = plane.screen_pixel(Pixel.at((p.x * 64.0) as i32, (-p.y * 64.0) as i32)).ok()?
+    let unit = r.width.min(r.height) / 512.0
+    Option.Some((r.x + r.width * 0.5 + px.x as f64 * unit, r.y + r.height * 0.5 + px.y as f64 * unit))
+}
+priv fn fit_camera(app: &Program<Studio, Msg>, r: Rect): EditorCamera3d {
+    let mut cam = app.model.camera.spatial
+    cam.set_aspect((r.width / r.height) as f32)
+    cam
+}
+/// Exact intersection for the compositor's authored entity glyph: an original
+/// octahedron of radius .4, not the surrounding empty AABB corners. The
+/// camera's near/far segment is already clipped by editor3d.pick_segment.
+priv fn oct_hit(ray: PickRay, limit: f32, center: Vec3f): Option<f64> {
+    let o = ray.origin.to_f64() - center.to_f64()
+    let d = ray.direction.to_f64()
+    let mut start = -f64.MAX
+    let mut end = f64.MAX
+    for i in 0..8 as usize {
+        let sx = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let sy = if (i / 2) % 2 == 0 { -1.0 } else { 1.0 }
+        let sz = if i < 4 { -1.0 } else { 1.0 }
+        let room = 0.4 - sx * o[0] - sy * o[1] - sz * o[2]
+        let toward = sx * d[0] + sy * d[1] + sz * d[2]
+        if toward == 0.0 {
+            if room < 0.0 {
+                return Option.None
+            }
+        } else {
+            let t = room / toward
+            if toward > 0.0 {
+                end = end.min(t)
+            } else {
+                start = start.max(t)
+            }
+            if start > end {
+                return Option.None
+            }
+        }
+    }
+    let surface = if start >= 0.0 { start } else { end }
+    if surface.is_finite() && surface >= 0.0 && surface <= limit as f64 {
+        Option.Some(surface)
+    } else {
+        Option.None
+    }
+}
+priv fn click_ids(app: &Program<Studio, Msg>, pane: MountedPane, x: f64, y: f64): List<String> {
+    let mut out: List<String> = .new()
+    if !pane.clip.contains(x, y) {
+        return out
+    }
+    let mut best: Option<String> = Option.None
+    let mut distance = f64.MAX
+    let rows = app.model.editor.visible(0, app.model.editor.scene().count())
+    if pane.pane == Pane.Two {
+        for row in rows {
+            let p = row.position
+            let (px, py) = project2(app.model.camera.plane, pane.bounds, Vec3f.new(p.x, p.y, p.z)) orelse continue
+            let dx = px - x
+            let dy = py - y
+            if dx.abs() > 8.0 || dy.abs() > 8.0 {
+                continue
+            }
+            let dist = dx * dx + dy * dy
+            // Rows have canonical ID order. Strict comparison preserves tie.
+            if dist < distance {
+                distance = dist
+                best = Option.Some(row.id.clone())
+            }
+        }
+    } else {
+        let cam = fit_camera(app, pane.bounds)
+        let point = ndc(pane.bounds, x, y)
+        let (ray, limit) = cam.pick_segment(point[0], point[1]) orelse return out
+        for row in rows {
+            let p = row.position
+            let dist = oct_hit(ray, limit, Vec3f.new(p.x, p.y, p.z)) orelse continue
+            if dist < distance {
+                distance = dist
+                best = Option.Some(row.id.clone())
+            }
+        }
+    }
+    if let Option.Some(id) = best {
+        out.push(id)
+    }
+    out
+}
+priv fn marquee_ids(app: &Program<Studio, Msg>, pane: MountedPane, x: f64, y: f64, xx: f64, yy: f64): List<String> {
+    let mut out: List<String> = .new()
+    let lo_x = x.min(xx).max(pane.clip.x)
+    let hi_x = x.max(xx).min(pane.clip.x + pane.clip.width)
+    let lo_y = y.min(yy).max(pane.clip.y)
+    let hi_y = y.max(yy).min(pane.clip.y + pane.clip.height)
+    if lo_x > hi_x || lo_y > hi_y {
+        return out
+    }
+    let rows = app.model.editor.visible(0, app.model.editor.scene().count())
+    if pane.pane == Pane.Two {
+        for row in rows {
+            let p = row.position
+            let (px, py) = project2(app.model.camera.plane, pane.bounds, Vec3f.new(p.x, p.y, p.z)) orelse continue
+            if px + 5.0 >= lo_x && px - 5.0 <= hi_x && py + 5.0 >= lo_y && py - 5.0 <= hi_y {
+                out.push(row.id.clone())
+            }
+        }
+    } else {
+        let cam = fit_camera(app, pane.bounds).to_camera().ok() orelse return out
+        let mut candidates: List<PickableBounds3d> = .with_capacity(rows.len())
+        for row in rows {
+            let id = app.model.editor.scene().world_id(row.id.as_str()).ok() orelse continue
+            let p = row.position
+            candidates.push(
+                PickableBounds3d {
+                    id: id.object(),
+                    position: Vec3f.new(p.x, p.y, p.z),
+                    half_extents: Vec3f.new(0.4, 0.4, 0.4),
+                    yaw_deg: 0.0,
+                },
+            )
+        }
+        let ids = select_in_box(&cam, ndc(pane.bounds, lo_x, lo_y), ndc(pane.bounds, hi_x, hi_y), candidates.as_slice())
+        for id in ids {
+            out.push(format("{:016x}", id))
+        }
+    }
+    out
+}
+priv fn merge_selection(app: &Program<Studio, Msg>, picked: List<String>, mode: SelectionMode): List<String> {
+    if mode == SelectionMode.Replace {
+        return picked
+    }
+    let mut ids = app.model.editor.selection().to_list()
+    for id in picked.into_iter() {
+        let mut found: Option<usize> = Option.None
+        for i in 0..ids.len() {
+            if ids[i] == id {
+                found = Option.Some(i)
+                break
+            }
+        }
+        if let Option.Some(i) = found {
+            if mode == SelectionMode.Toggle {
+                let _ = ids.remove(i)
+            }
+        } else {
+            ids.push(id)
+        }
+    }
+    ids
+}
+priv fn mode(mods: Modifiers, sticky: bool): SelectionMode {
+    if mods.ctrl || mods.meta {
+        SelectionMode.Toggle
+    } else if mods.shift || sticky {
+        SelectionMode.Extend
+    } else {
+        SelectionMode.Replace
+    }
+}
+priv fn down(
+    pointer: &mut ScenePointer,
+    app: &Program<Studio, Msg>,
+    button: PointerButton,
+    x: f64,
+    y: f64,
+    mods: Modifiers,
+): bool {
+    if pointer.active.is_some() {
+        return true
+    }
+    let n = pane_at(app, x, y) orelse return false
+    let gesture = match button {
+        PointerButton.Primary => Gesture.Select,
+        PointerButton.Middle => Gesture.Pan,
+        PointerButton.Secondary => if n.pane == Pane.Three { Gesture.Orbit } else { Gesture.Pan }
+        _ => return false,
+    }
+    pointer.active = Option.Some(
+        Capture {
+            node: n,
+            gesture,
+            button,
+            mode: mode(mods, app.model.extend),
+            x,
+            y,
+            last: Option.Some((x, y)),
+            plane: app.model.camera.plane,
+            dragged: false,
+        },
+    )
+    true
+}
+priv fn moved(pointer: &mut ScenePointer, app: &mut Program<Studio, Msg>, x: f64, y: f64): bool {
+    let mut cap = pointer.active orelse return false
+    if !x.is_finite() || !y.is_finite() || !still_mounted(&*app, cap.node) {
+        pointer.active = Option.None
+        return true
+    }
+    let dx = x - cap.x
+    let dy = y - cap.y
+    if dx * dx + dy * dy >= 16.0 {
+        cap.dragged = true
+    }
+    let last = cap.last
+    cap.last = Option.Some((x, y))
+    pointer.active = Option.Some(cap)
+    let (lx, ly) =
+        last
+        orelse {
+            if cap.node.pane == Pane.Two && cap.gesture == Gesture.Pan {
+                cap.x = x
+                cap.y = y
+                cap.plane = app.model.camera.plane
+                pointer.active = Option.Some(cap)
+            }
+            return true
+        }
+    if cap.gesture == Gesture.Select {
+        return true
+    }
+    if cap.node.pane == Pane.Two {
+        let s =
+            512.0 /
+            cap.node.bounds.width.min(cap.node.bounds.height) *
+            cap.plane.zoom_den as f64 /
+            cap.plane.zoom_num as f64
+        let px = cap.plane.pan.x as f64 - dx * s
+        let py = cap.plane.pan.y as f64 - dy * s
+        if px.is_finite() && py.is_finite() && px.abs() < i32.MAX as f64 && py.abs() < i32.MAX as f64 {
+            let next = View2D {
+                pan: Pixel.at(px.round() as i32, py.round() as i32),
+                zoom_num: cap.plane.zoom_num,
+                zoom_den: cap.plane.zoom_den,
+            }
+            if next.valid() {
+                app.model.camera.plane = next
+                app.view_dirty = true
+            }
+        }
+    } else {
+        let rx = x - lx
+        let ry = y - ly
+        if cap.gesture == Gesture.Orbit {
+            app.model.camera.spatial.orbit((-rx * 0.005) as f32, (-ry * 0.005) as f32)
+        } else {
+            let c = app.model.camera.spatial
+            let height = if c.preset.is_ortho() {
+                2.0 * c.ortho_half_height as f64
+            } else {
+                2.0 * c.distance as f64 * (c.fov_y as f64 * 0.5).tan()
+            }
+            let per = height / cap.node.bounds.height
+            app.model.camera.spatial.pan((-rx * per) as f32, (ry * per) as f32)
+        }
+        app.view_dirty = true
+    }
+    true
+}
+priv fn up(pointer: &mut ScenePointer, app: &mut Program<Studio, Msg>, button: PointerButton, x: f64, y: f64): bool {
+    let cap = pointer.active orelse return false
+    if cap.button != button {
+        return true
+    }
+    pointer.active = Option.None
+    if cap.gesture != Gesture.Select || !x.is_finite() || !y.is_finite() || !still_mounted(&*app, cap.node) {
+        return true
+    }
+    let dx = x - cap.x
+    let dy = y - cap.y
+    let dragged = cap.dragged || dx * dx + dy * dy >= 16.0
+    if !dragged && !cap.node.clip.contains(x, y) {
+        return true
+    }
+    let picked = if dragged {
+        marquee_ids(&*app, cap.node, cap.x, cap.y, x, y)
+    } else {
+        click_ids(&*app, cap.node, x, y)
+    }
+    let ids = merge_selection(&*app, picked, cap.mode)
+    app.send(Msg.ViewportSelect(ids))
+    true
+}
+priv fn scroll(app: &mut Program<Studio, Msg>, x: f64, y: f64, dy: f64): bool {
+    let n = pane_at(&*app, x, y) orelse return false
+    if !dy.is_finite() || dy == 0.0 {
+        return true
+    }
+    if n.pane == Pane.Two {
+        let p = app.model.camera.plane
+        let unit = 512.0 / n.bounds.width.min(n.bounds.height)
+        let a = (x - n.bounds.x - n.bounds.width * 0.5) * unit
+        let b = (y - n.bounds.y - n.bounds.height * 0.5) * unit
+        if a.abs() < i32.MAX as f64 && b.abs() < i32.MAX as f64 {
+            let num = (p.zoom_num + (if dy < 0.0 { 1 } else { -1 })).max(1).min(32)
+            let _ = app.model.camera.plane.zoom_at(Pixel.at(a.round() as i32, b.round() as i32), num, p.zoom_den)
+        }
+    } else {
+        let c = app.model.camera.spatial
+        app.model.camera.spatial.zoom((-dy / 120.0).clamp(-4.0, 4.0) as f32 * c.distance * 0.1)
+    }
+    app.view_dirty = true
+    true
+}
+/// Consume only scene events, letting the actual mounted Radish tree handle
+/// all other widgets. The native host redraws via Program.view_dirty.
+fn scene_pointer(pointer: &mut ScenePointer, app: &mut Program<Studio, Msg>, input: &Input): bool {
+    match *input {
+        Input.Down(x, y) => down(pointer, &*app, PointerButton.Primary, x, y, Modifiers.none()),
+        Input.ShiftDown(x, y) => down(
+            pointer,
+            &*app,
+            PointerButton.Primary,
+            x,
+            y,
+            Modifiers { shift: true, ctrl: false, alt: false, meta: false },
+        ),
+        Input.ContextMenu(x, y) => down(pointer, &*app, PointerButton.Secondary, x, y, Modifiers.none()),
+        Input.PointerDown(button, x, y, mods) => down(pointer, &*app, button, x, y, mods),
+        Input.Up(x, y) => up(pointer, app, PointerButton.Primary, x, y),
+        Input.PointerUp(button, x, y, _) => up(pointer, app, button, x, y),
+        Input.Move(x, y) | Input.Drag(x, y) => moved(pointer, app, x, y),
+        Input.Scroll(x, y, _, dy) => {
+            if pointer.captured() {
+                true
+            } else {
+                scroll(app, x, y, dy)
+            }
+        }
+        Input.Blur => {
+            pointer.active = Option.None
+            false
+        }
+        Input.Leave => {
+            if let Option.Some(c) = pointer.active {
+                let mut next = c
+                next.last = Option.None
+                pointer.active = Option.Some(next)
+            }
+            false
+        }
+        Input.KeyDown(key, _) => {
+            if key == Key.Escape && pointer.captured() {
+                pointer.active = Option.None
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+priv use radish.Driver
+priv use tempfile.TempDir
+
+priv use project.Project
+priv use studio.studio_theme
+
+priv fn pointer_driver(dir: &TempDir): Driver<Studio, Msg> {
+    let model = Studio.new(Project.open(dir.path()).unwrap()).unwrap()
+    let mut ui = Driver<Studio, Msg>.new(model, 1180.0, 760.0)
+    ui.set_theme(studio_theme())
+    ui
+}
+
+test "real mounted 2D viewport click and modifier toggle update canonical scene selection" {
+    let dir = TempDir.new().unwrap()
+    let mut ui = pointer_driver(&dir)
+    let n = mounted(&ui.program, Pane.Two).unwrap()
+    let row = ui.program.model.editor.scene().entity("0000000000000003").unwrap()
+    let p = row.position
+    let (x, y) = project2(ui.program.model.camera.plane, n.bounds, Vec3f.new(p.x, p.y, p.z)).unwrap()
+    assert(n.clip.contains(x, y))?
+    let mut pointer = ScenePointer.new()
+    assert(scene_pointer(&mut pointer, &mut ui.program, &Input.Down(x, y)))?
+    assert(scene_pointer(&mut pointer, &mut ui.program, &Input.Up(x, y)))?
+    assert_eq(ui.program.model.editor.selection().len(), 1)?
+    assert_eq(ui.program.model.editor.selection()[0].as_str(), "0000000000000003")?
+    let _ = ui.program.frame()
+    let mods = Modifiers { shift: false, ctrl: true, alt: false, meta: false }
+    assert(scene_pointer(&mut pointer, &mut ui.program, &Input.PointerDown(PointerButton.Primary, x, y, mods)))?
+    assert(scene_pointer(&mut pointer, &mut ui.program, &Input.Up(x, y)))?
+    assert(ui.program.model.editor.selection().is_empty())?
+    assert(!ui.program.model.editor.dirty())?
+    // Normal toolbar/menu interaction remains delegated to Radish.
+    let _ = ui.program.frame()
+    let menu = ui.point(ui.find_key("view-menu").unwrap()).unwrap()
+    assert(!scene_pointer(&mut pointer, &mut ui.program, &Input.Down(menu.0, menu.1)))?
+}
+
+test "editing pointer focus cancellation and octahedron surface picking" {
+    let dir = TempDir.new().unwrap()
+    let mut ui = pointer_driver(&dir)
+    let n = mounted(&ui.program, Pane.Two).unwrap()
+    let x = n.clip.x + n.clip.width * 0.5
+    let y = n.clip.y + n.clip.height * 0.5
+    let mut pointer = ScenePointer.new()
+    assert(scene_pointer(&mut pointer, &mut ui.program, &Input.Down(x, y)))?
+    assert(pointer.captured())?
+    assert(!scene_pointer(&mut pointer, &mut ui.program, &Input.Blur))?
+    assert(!pointer.captured())?
+    assert(!scene_pointer(&mut pointer, &mut ui.program, &Input.Up(x, y)))?
+    assert_eq(ui.program.model.editor.selection()[0].as_str(), "0000000000000002")?
+    let straight = PickRay { origin: Vec3f.new(0.0, 0.0, 1.0), direction: Vec3f.new(0.0, 0.0, -1.0) }
+    let corner = PickRay { origin: Vec3f.new(0.35, 0.35, 1.0), direction: Vec3f.new(0.0, 0.0, -1.0) }
+    assert((oct_hit(straight, 2.0, Vec3f.new(0.0, 0.0, 0.0)).unwrap() - 0.6).abs() < 0.0001)?
+    assert(oct_hit(straight, 0.5, Vec3f.new(0.0, 0.0, 0.0)).is_none())?
+    assert(oct_hit(corner, 2.0, Vec3f.new(0.0, 0.0, 0.0)).is_none())?
+}

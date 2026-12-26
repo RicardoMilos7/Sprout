@@ -1,0 +1,213 @@
+//! Native surface lifetime and event loop. Device, window, presentation and
+//! editor state stay on the owner thread; only the explicit capture reads pixels.
+priv use gpu.{Device, FrameStatus}
+priv use images
+priv use images.{ColorType, Image}
+priv use radish
+priv use radish.{Desktop, DesktopAction, Input, Key, NativeSurface, Program}
+
+priv use editor_gpu.EditorGpu
+priv use pointer.{ScenePointer, scene_pointer}
+priv use studio.{Msg, Studio}
+priv const W: u32 = 1180
+priv const H: u32 = 760
+priv fn description(device: &Device) {
+    let a = device.info()
+    println("Sprout Studio GPU: {} ({:?}, software={})", a.name, a.backend, a.software)
+}
+fn capture_gpu(model: Studio, path: str, spatial: bool): Result<()> {
+    let mut device = Device.open()?
+    description(&device)
+    let mut state = model
+    state.engine_view = true
+    let mut app = Program<Studio, Msg>.new(state, W as f64, H as f64)
+    if spatial {
+        app.send(Msg.Open("spatial".to_string()))
+    }
+    let start = time.Instant.now()
+    while app.model.scanning && start.elapsed().as_millis() < 5000 {
+        app.advance(5)
+        let _ = app.frame()
+        time.sleep(time.Duration.from_millis(5))
+    }
+    if app.model.scanning {
+        eprintln("Asset scan did not finish in time.")
+        process.exit(1)
+    }
+    let _ = app.frame()
+    let mut gpu = EditorGpu.new(&device, W, H)?
+    gpu.paint(&mut device, &app, 1.0)?
+    let picture = Image.from_raw(W, H, ColorType.Rgba8, device.read_rgba(&gpu.output)?)?
+    images.save(&picture, path)?
+    Result.Ok(())
+}
+/// Real GPU operation oracle. Repaint independent chrome eight times in each
+/// pane, then exercise the specific projection input that invalidates it.
+fn probe_gpu(model: Studio): Result<()> {
+    let mut device = Device.open()?
+    description(&device)
+    let mut state = model
+    state.engine_view = true
+    let mut app = Program<Studio, Msg>.new(state, W as f64, H as f64)
+    let mut gpu = EditorGpu.new(&device, W, H)?
+    for spatial in [false, true] {
+        app.send(Msg.Open(if spatial { "spatial".to_string() } else { "scene".to_string() }))
+        let _ = app.frame()
+        let before = gpu.scene_passes
+        gpu.paint(&mut device, &app, 1.0)?
+        assert(gpu.scene_passes == before + 1)
+        for i in 0..8 {
+            app.send(Msg.Name(format("unsaved property text {}", i)))
+            let _ = app.frame()
+            gpu.paint(&mut device, &app, 1.0)?
+        }
+        assert(gpu.scene_passes == before + 1)
+        // Direct pointer-style changes must invalidate without sending a
+        // toolbar message, changing selection or incrementing scene_epoch.
+        if spatial {
+            app.model.camera.spatial.orbit(0.25, 0.05)
+        } else {
+            app.model.camera.plane.pan.x += 8
+        }
+        app.view_dirty = true
+        let _ = app.frame()
+        gpu.paint(&mut device, &app, 1.0)?
+        assert(gpu.scene_passes == before + 2)
+    }
+    println(
+        "GPU oracle: 2D and 3D each rendered once, reused 8 chrome-only frames, then redrew for direct camera navigation.",
+    )
+    Result.Ok(())
+}
+priv fn shortcut(app: &mut Program<Studio, Msg>, input: &Input): bool {
+    if let Input.KeyDown(key, mods) = *input {
+        if (mods.ctrl || mods.meta) && !mods.alt {
+            match key {
+                Key.Letter('s') => {
+                    app.send(Msg.Exec("file.save".to_string()))
+                    return true
+                }
+                Key.Letter('p') => {
+                    app.send(Msg.Menu("Commands".to_string()))
+                    return true
+                }
+                _ => {}
+            }
+        }
+        // Give the focused Radish text editor first refusal of undo/redo.
+    }
+    false
+}
+fn native(model: Studio, smoke: bool): Result<()> {
+    let mut device = Device.open()?
+    description(&device)
+    let window = Desktop.open("Sprout Studio", W as i32, H as i32)?
+    let first = window.metrics()?
+    let mut surface = match window.native_surface()? {
+        NativeSurface.Window(raw) => {
+            // SAFETY: window owns the native handle/display until after the local surface drops.
+            unsafe { device.surface(&raw, first.width.max(1) as u32, first.height.max(1) as u32) }?
+        }
+        NativeSurface.Metal(layer) => {
+            // SAFETY: the live caller-owned Desktop retains its CAMetalLayer beyond this local surface.
+            unsafe { device.metal_surface(layer, first.width.max(1) as u32, first.height.max(1) as u32) }?
+        }
+    }
+    let mut state = model
+    state.engine_view = true
+    state.w = first.logical_width()
+    state.h = first.logical_height()
+    let mut app = Program<Studio, Msg>.new(state, first.logical_width(), first.logical_height())
+    let mut renderer = EditorGpu.new(&device, first.width.max(1) as u32, first.height.max(1) as u32)?
+    let mut pointer = ScenePointer.new()
+    let mut last_size = (first.width, first.height)
+    let mut metrics = first
+    let clock = time.Instant.now()
+    let mut then: u64 = 0
+    let mut wait: i32 = 0
+    let mut presented = false
+    let mut retry = true
+    loop {
+        if smoke && clock.elapsed().as_millis() > 20000 {
+            eprintln("Timed out waiting for a real presented editor frame.")
+            process.exit(1)
+        }
+        let mut exposed = false
+        for _ in 0..128 {
+            let next = radish.next_event(wait)
+            wait = 0
+            let e = match next {
+                Option.Some(v) => v,
+                Option.None => break,
+            }
+            if let DesktopAction.Quit = e.action {
+                app.send(Msg.RequestClose)
+                continue
+            }
+            if e.window_id != window.id() {
+                continue
+            }
+            match e.action {
+                DesktopAction.Close => app.send(Msg.RequestClose),
+                DesktopAction.Input(input) => {
+                    if !scene_pointer(&mut pointer, &mut app, &input) && !shortcut(&mut app, &input) {
+                        let _ = app.dispatch(input)
+                    }
+                }
+                DesktopAction.Resize | DesktopAction.Redraw | DesktopAction.Moved => {
+                    metrics = window.metrics()?
+                    exposed = true
+                }
+                _ => {}
+            }
+        }
+        if app.model.closing {
+            return Result.Ok(())
+        }
+        let w = metrics.width
+        let h = metrics.height
+        let now = clock.elapsed().as_millis()
+        let delta = now.saturating_sub(then)
+        then = now
+        app.advance(delta)
+        if w <= 0 || h <= 0 {
+            wait = 120
+            continue
+        }
+        if last_size != (w, h) {
+            surface.resize(&mut device, w as u32, h as u32)?
+            renderer.resize(&device, w as u32, h as u32)?
+            app.send(Msg.Resize(metrics.logical_width(), metrics.logical_height()))
+            last_size = (w, h)
+            exposed = true
+        }
+        app.tree.set_scale(metrics.scale)
+        app.tree.resize(metrics.logical_width(), metrics.logical_height())
+        if !app.frame() && !exposed && !retry {
+            wait = if app.model.saving || app.model.scanning || !app.model.play.is_empty() || app.model.play_opening {
+                25
+            } else {
+                250
+            }
+            continue
+        }
+        renderer.paint(&mut device, &app, metrics.scale)?
+        match surface.try_present(&mut device, &renderer.output)? {
+            FrameStatus.Presented => {
+                retry = false
+                if smoke {
+                    if presented {
+                        println("Native 2D and 3D editor frames presented.")
+                        return Result.Ok(())
+                    }
+                    presented = true
+                    app.send(Msg.Open("spatial".to_string()))
+                }
+            }
+            FrameStatus.TimedOut | FrameStatus.Suspended | FrameStatus.Occluded => {
+                retry = true
+                wait = 60
+            }
+        }
+    }
+}

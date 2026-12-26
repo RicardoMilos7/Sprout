@@ -1,0 +1,329 @@
+//! Direct GPU composition: Radish writes the chrome, then Sprout's runtime
+//! renderers draw to their own sampled color attachments. Only diagnostic
+//! captures read pixels; a presented frame never takes a trip through the CPU.
+priv use gpu.{Device, GpuError, QuadBatch, Texture}
+priv use radish.{Program, Renderer}
+priv use sprout_assets.MeshTriangle
+priv use sprout_math.{Mat4f, Transform3, Vec3f}
+priv use sprout_render2d.{Box2, Camera2d, SolidLayer}
+priv use sprout_render3d.{
+    AlphaMode,
+    Bounds3,
+    DirectionalLight,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    MeshData,
+    PbrMaterial,
+    Render3dConfig,
+    RenderQueue,
+}
+
+priv use pane.{Pane, visible_pane}
+priv use studio.{Msg, Studio, studio_theme}
+priv use world_view.{ACTOR, AXIS, BACKDROP, GRID, GROUP, PICKED, ViewState, glyphs}
+
+priv fn problem(why: str): GpuError {
+    GpuError { operation: "Sprout Studio viewport".to_string(), message: why.to_string() }
+}
+priv fn slot(app: &Program<Studio, Msg>, id: str, scale: f64, w: u32, h: u32): Option<Pane> {
+    let i = app.tree.find_key(id)?
+    let node = &app.tree.nodes[i]
+    visible_pane(node.bounds, node.clip, scale, w as i32, h as i32)
+}
+priv fn box2(x: f32, y: f32, w: f32, h: f32): Box2 {
+    Box2 { x, y, width: w, height: h }
+}
+priv struct Flat {
+    target: Texture,
+    scene: SolidLayer,
+    w: u32,
+    h: u32,
+}
+Flat {
+    fn new(device: &Device, w: u32, h: u32): Result<Flat, GpuError> {
+        let camera = Camera2d.fit(w as f32, h as f32, w, h, false).ok_or(problem("empty 2D camera"))?
+        Result.Ok(
+            Flat { target: device.render_target(w, h)?, scene: SolidLayer.new(device, camera, w, h, 35000)?, w, h },
+        )
+    }
+    fn paint(&mut self, device: &Device, model: &Studio, scale: f64): Result<(), GpuError> {
+        self.scene.clear()
+        let w = self.w as f32
+        let h = self.h as f32
+        let size = w.min(h)
+        let step = (size / 16.0).max(8.0 * scale as f32)
+        // Each grid line and authored glyph is a geometry instance in Sprout's
+        // reusable engine buffer, not a CPU image or a Radish canvas snapshot.
+        let mut x = (w * 0.5) % step
+        while x < w {
+            let _ = self.scene.add(box2(x, 0.0, scale as f32, h), GRID)
+            x += step
+        }
+        let mut y = (h * 0.5) % step
+        while y < h {
+            let _ = self.scene.add(box2(0.0, y, w, scale as f32), GRID)
+            y += step
+        }
+        let _ = self.scene.add(box2(w * 0.5, 0.0, scale as f32, h), AXIS)
+        let _ = self.scene.add(box2(0.0, h * 0.5, w, scale as f32), AXIS)
+        let q = scale as f32
+        for g in glyphs(&model.editor, &model.camera, false) {
+            let px = w * 0.5 + g.x * size
+            let py = h * 0.5 + g.y * size
+            if g.chosen {
+                let _ = self.scene.add(box2(px - 8.0 * q, py - 8.0 * q, 16.0 * q, 16.0 * q), PICKED)
+            }
+            let _ = self.scene.add(
+                box2(px - 5.0 * q, py - 5.0 * q, 10.0 * q, 10.0 * q),
+                if g.root { GROUP } else { ACTOR },
+            )
+        }
+        let _ = self.scene.draw(device, &self.target, BACKDROP)?
+        Result.Ok(())
+    }
+}
+priv fn triangle(a: [f32; 3], b: [f32; 3], c: [f32; 3]): MeshTriangle {
+    MeshTriangle { a, b, c, color: [1.0; 4] }
+}
+/// An original, shared eight-face authoring mesh, rather than importing a
+/// character asset or assigning game geometry to an entity that has none.
+priv fn marker_mesh(): Result<MeshData, GpuError> {
+    let r: f32 = 0.4
+    let tips: [[f32; 3]; 4] = [[r, 0.0, 0.0], [0.0, 0.0, -r], [-r, 0.0, 0.0], [0.0, 0.0, r]]
+    let top: [f32; 3] = [0.0, r, 0.0]
+    let base: [f32; 3] = [0.0, -r, 0.0]
+    let mut faces = List<MeshTriangle>.with_capacity(8)
+    for i in 0..4 as usize {
+        let j = (i + 1) % 4
+        faces.push(triangle(top, tips[i], tips[j]))
+        faces.push(triangle(base, tips[j], tips[i]))
+    }
+    MeshData.from_triangles(faces.as_slice()).map_err(|e| problem(format("marker mesh: {}", e).as_str()))
+}
+priv struct Spatial {
+    renderer: ForwardRenderer,
+    mesh: u32,
+    bounds: Bounds3,
+    materials: [u32; 3],
+    instances: List<DrawInstance>,
+    instance_revision: Option<(u64, u64)>,
+    w: u32,
+    h: u32,
+}
+Spatial {
+    fn new(device: &Device, w: u32, h: u32): Result<Spatial, GpuError> {
+        let mut renderer = ForwardRenderer.new(device, Render3dConfig.portable(w, h), 16384, 3)?
+        let geometry = marker_mesh()?
+        let bounds = geometry.bounds()
+        let mesh = renderer.add_mesh(geometry.upload(device).map_err(|e| problem(format("upload: {}", e).as_str()))?)?
+        let base: [[f32; 3]; 3] = [[0.35, 0.62, 0.94], [0.30, 0.75, 0.41], [1.0, 0.52, 0.15]]
+        let mut materials: [u32; 3] = [0; 3]
+        for i in 0..3 as usize {
+            let c = base[i]
+            let mat = PbrMaterial
+                .new(
+                    [c[0], c[1], c[2], 1.0],
+                    0.05,
+                    0.52,
+                    [c[0] * 0.1, c[1] * 0.1, c[2] * 0.1],
+                    0.5,
+                    AlphaMode.Opaque,
+                    true,
+                )
+                .map_err(|_| problem("invalid editor material"))?
+            materials[i] = renderer.add_material(mat)?
+        }
+        let mut lights = LightRig.new()
+        let light = DirectionalLight
+            .new(Vec3f.new(-0.5, -1.0, -0.65), [0.94, 1.0, 0.93], 1.8)
+            .map_err(|_| problem("invalid key light"))?
+        let _ = lights.add_directional(light).map_err(|_| problem("cannot add key light"))?
+        renderer.set_lights(&lights)?
+        Result.Ok(
+            Spatial { renderer, mesh, bounds, materials, w, h, instances: .new(), instance_revision: Option.None },
+        )
+    }
+    fn paint(&mut self, device: &Device, model: &Studio, w: u32, h: u32): Result<(), GpuError> {
+        if self.w != w || self.h != h {
+            self.renderer.resize(device, w, h)?
+            self.w = w
+            self.h = h
+        }
+        let mut orbit = model.camera.spatial
+        orbit.set_aspect(w as f32 / h as f32)
+        let cam = orbit.to_camera().map_err(|_| problem("invalid orbit camera"))?
+        let version = (model.editor.version(), model.scene_epoch)
+        if self.instance_revision != Option.Some(version) {
+            let mut selected = Set<String>.new()
+            for id in model.editor.selection() {
+                let _ = selected.insert(id.clone())
+            }
+            let n = model.editor.scene().count()
+            if self.instances.len() != n {
+                let seed = DrawInstance.new(
+                    self.mesh,
+                    self.materials[0],
+                    Transform3.identity(),
+                    self.bounds,
+                    AlphaMode.Opaque,
+                )
+                self.instances.resize(n, seed)
+            }
+            // Update the retained array in place. Camera-only navigation does
+            // not reconstruct or copy large DrawInstance records.
+            for (i, obj) in model.editor.visible(0, n).iter().enumerate() {
+                let p = obj.position
+                let t =
+                    Transform3.from_matrix(Mat4f.translation(Vec3f.new(p.x, p.y, p.z)))
+                    orelse return Result.Err(problem("invalid authored position"))
+                let m: usize = if selected.contains(&obj.id) { 2 } else if obj.parent.is_none() { 1 } else { 0 }
+                self.instances[i].world = t
+                self.instances[i].previous_world = t
+                self.instances[i].material_id = self.materials[m]
+            }
+            self.instance_revision = Option.Some(version)
+        }
+        let q = RenderQueue.build(&cam, self.instances.as_slice())
+        let _ = self.renderer.draw(device, &cam, &q, BACKDROP)?
+        Result.Ok(())
+    }
+}
+/// Reuse engine attachments when only the Radish chrome changed (editing a
+/// text field, scrolling the inspector or polling a preview child). A viewport
+/// can move in the dock without invalidating its content; dimensions and
+/// display scale affect rasterization and are always part of the key.
+priv struct SceneStamp : Copy, Clone {
+    version: u64,
+    selection: u64,
+    view: ViewState,
+    w: u32,
+    h: u32,
+    scale: f64,
+}
+SceneStamp {
+    fn new(model: &Studio, p: Pane, scale: f64): SceneStamp {
+        SceneStamp {
+            version: model.editor.version(),
+            selection: model.scene_epoch,
+            view: model.camera,
+            w: p.source_w,
+            h: p.source_h,
+            scale,
+        }
+    }
+    fn matches(self, old: Option<SceneStamp>, spatial: bool): bool {
+        let o = old orelse return false
+        if self.version != o.version
+            || self.selection != o.selection
+            || self.w != o.w
+            || self.h != o.h
+            || self.scale != o.scale {
+            return false
+        }
+        if !spatial {
+            return self.view.plane == o.view.plane
+        }
+        // Pointer navigation can mutate the camera directly. Compare every
+        // camera input, not just the toolbar gesture counter.
+        let a = self.view.spatial
+        let b = o.view.spatial
+        a.preset == b.preset
+            && a.target.x == b.target.x
+            && a.target.y == b.target.y
+            && a.target.z == b.target.z
+            && a.distance == b.distance
+            && a.yaw == b.yaw
+            && a.pitch == b.pitch
+            && a.fov_y == b.fov_y
+            && a.aspect == b.aspect
+            && a.near == b.near
+            && a.far == b.far
+            && a.ortho_half_height == b.ortho_half_height
+    }
+}
+struct EditorGpu {
+    output: Texture,
+    chrome: Renderer,
+    batch: QuadBatch,
+    priv flat: List<Flat>,
+    priv spatial: List<Spatial>,
+    priv flat_stamp: Option<SceneStamp>,
+    priv depth_stamp: Option<SceneStamp>,
+    /// Number of real scene render passes, excluding Radish chrome and composites.
+    scene_passes: u64,
+}
+EditorGpu {
+    fn new(device: &Device, w: u32, h: u32): Result<EditorGpu, GpuError> {
+        let mut chrome = Renderer.new()
+        chrome.theme = studio_theme()
+        Result.Ok(
+            EditorGpu {
+                output: device.render_target(w, h)?,
+                chrome,
+                batch: QuadBatch.new(),
+                flat: List<Flat>.with_capacity(1),
+                spatial: List<Spatial>.with_capacity(1),
+                flat_stamp: Option.None,
+                depth_stamp: Option.None,
+                scene_passes: 0,
+            },
+        )
+    }
+    fn resize(&mut self, device: &Device, w: u32, h: u32): Result<(), GpuError> {
+        if self.output.width() != w || self.output.height() != h {
+            self.output = device.render_target(w, h)?
+            self.chrome.release_gpu()
+        }
+        Result.Ok(())
+    }
+    fn paint(&mut self, device: &mut Device, app: &Program<Studio, Msg>, scale: f64): Result<(), GpuError> {
+        let w = self.output.width()
+        let h = self.output.height()
+        self.chrome.draw_gpu(&app.tree, w as i32, h as i32, scale, device, &self.output)?
+        if let Option.Some(p) = slot(app, "world-2d", scale, w, h) {
+            if self.flat.is_empty() || self.flat[0].w != p.source_w || self.flat[0].h != p.source_h {
+                self.flat.clear()
+                self.flat.push(Flat.new(&*device, p.source_w, p.source_h)?)
+            }
+            let stamp = SceneStamp.new(&app.model, p, scale)
+            if !stamp.matches(self.flat_stamp, false) {
+                self.flat[0].paint(&*device, &app.model, scale)?
+                self.flat_stamp = Option.Some(stamp)
+                self.scene_passes = self.scene_passes.wrapping_add(1)
+            }
+            prepare(&mut self.batch, p)
+            device.append_batch(&self.output, &self.batch, &self.flat[0].target)?
+        }
+        if let Option.Some(p) = slot(app, "world-3d", scale, w, h) {
+            if self.spatial.is_empty() {
+                self.spatial.push(Spatial.new(&*device, p.source_w, p.source_h)?)
+            }
+            let stamp = SceneStamp.new(&app.model, p, scale)
+            if !stamp.matches(self.depth_stamp, true) {
+                self.spatial[0].paint(&*device, &app.model, p.source_w, p.source_h)?
+                self.depth_stamp = Option.Some(stamp)
+                self.scene_passes = self.scene_passes.wrapping_add(1)
+            }
+            prepare(&mut self.batch, p)
+            device.append_batch(&self.output, &self.batch, self.spatial[0].renderer.output())?
+        }
+        Result.Ok(())
+    }
+}
+priv fn prepare(batch: &mut QuadBatch, p: Pane) {
+    batch.clear()
+    batch.bind(0)
+    batch.clip(p.left as f32, p.top as f32, (p.right - p.left) as f32, (p.bottom - p.top) as f32)
+    batch.image(
+        p.left as f32,
+        p.top as f32,
+        (p.right - p.left) as f32,
+        (p.bottom - p.top) as f32,
+        p.u0,
+        p.v0,
+        p.u1,
+        p.v1,
+        0xffffffff,
+    )
+}

@@ -2,8 +2,12 @@
 
 ![Actual Radish studio showing a selected Sapling, reflected properties and the project asset catalog](studio.png)
 
-This 1180×760 PNG was captured from the native Linux executable with Radish’s
-software renderer using the command below; it is not a mockup or a window-system test.
+These are actual 1180×760 frames from the Linux executable using Vulkan's
+llvmpipe software adapter. The editor composites Sprout’s attachments and
+Radish’s widgets on one GPU device. They are offscreen captures, not a physical
+GPU benchmark or a window-system test.
+
+![The 3D tab renders three lit authoring meshes through Sprout's depth-tested PBR renderer](studio-3d.png)
 
 Launch the native Radish editor from the repository root:
 
@@ -26,22 +30,45 @@ files report their error instead of being silently replaced by the demo.
 - Drag Radish tabs to dock them, drag dividers to resize, and reopen closed
   panes from **View**. **File → Save layout** persists `.sprout-dock` separately
   from the scene. The **Commands** palette searches actions by name.
-- **2D Scene** projects real authored coordinates; **3D Scene** orbits the
-  same objects using the editor camera. Blue markers represent authored objects,
-  green markers are roots, and the amber ring identifies the selection. These
-  authoring markers are not a claim that arbitrary game meshes or scripts run.
+- **2D Scene** uses Sprout’s instanced 2D renderer; **3D Scene** uses its
+  depth-tested mesh renderer. Click or drag a marquee to select; Shift extends,
+  Ctrl/Command toggles. Scroll to zoom, middle-drag to pan, and right-drag to
+  orbit in perspective. A green marker is a root, blue is a child, and amber
+  marks selection. These are authoring meshes, not arbitrary game geometry.
+  Viewport attachments remain on the device; normal presentation never reads
+  pixels back through the CPU.
 - **Assets** reads actual metadata in the project's `assets/` directory.
   Select a row for its stable UUID, source, and license. No game code or import
   scripts run when browsing. **Refresh** and file writes run off the UI thread.
+  The list mounts at most 12 asset rows per page and keeps the selected UUID
+  when a refresh reorders the catalog.
 - **Profiler** shows the last user edit's elapsed wall time, not an estimated
   framerate. Errors from imports and editing appear in **Console**.
 
-For a reproducible PNG of the actual Radish widget tree (no display required):
+From the repo root, these diagnostics exercise distinct paths:
 
 ```sh
-carrot run editor/desktop -- --project editor/demo --capture studio.png
+# Real engine viewports + Radish chrome, no window required; fails if GPU is unavailable.
+carrot run editor/desktop -- --project editor/demo --gpu-capture studio-2d.png
+carrot run editor/desktop -- --project editor/demo --gpu-capture-3d studio-3d.png
+carrot run editor/desktop -- --project editor/demo --gpu-smoke
+
+# Software Radish-only reference. It does NOT prove GPU scene submission.
+carrot run editor/desktop -- --project editor/demo --capture studio-cpu.png
+
+# Spawn and control the actual isolated preview, then verify the edit scene stayed unchanged.
+carrot run editor/desktop -- --project editor/demo --play-smoke
 carrot test editor/desktop
+
+# Requires a real window system (or a CI display). Succeeds only after both tabs present.
+carrot run editor/desktop -- --project editor/demo --window-smoke
 ```
+
+The GPU smoke test checks that eight chrome-only repaints per tab reuse the
+existing engine attachment and that direct camera navigation invalidates it.
+The test records engine submissions, not estimated FPS. On Linux this was run
+with Vulkan llvmpipe; desktop presentation and native input still need a working
+display (for example Xvfb on CI) or an actual desktop session.
 
 The `editor` library remains window-independent, with `EditorModel`, the shared
 command palette, prefab overrides, task queue and recovery model. Shipped game
