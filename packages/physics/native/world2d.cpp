@@ -21,6 +21,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Constraints/DistanceConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
@@ -32,7 +33,11 @@
 #include <condition_variable>
 #include <thread>
 #include <cmath>
+#if defined(SPROUT_JOLT_ALLOC_SITES)
+#include <cstdio>
+#endif
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -69,6 +74,35 @@ std::atomic<uint64_t> alloc_requests{0}, alloc_bytes{0};
 JPH::AllocateFunction default_alloc = nullptr;
 JPH::ReallocateFunction default_realloc = nullptr;
 JPH::AlignedAllocateFunction default_aligned_alloc = nullptr;
+#if defined(SPROUT_JOLT_ALLOC_SITES)
+// Opt-in Linux development instrumentation. Fixed storage only; output never
+// enters timed samples. Do not compare latency with this mutex/PC probe enabled.
+struct AllocationSite { uintptr_t address=0;uint64_t calls=0,bytes=0;unsigned kind=0; };
+std::array<AllocationSite,256> sites{};
+std::mutex site_mutex;
+uint64_t untracked_calls=0,untracked_bytes=0;
+void profile_site(void *pc,size_t size,unsigned kind) {
+    std::lock_guard<std::mutex> lock(site_mutex);
+    const auto address=reinterpret_cast<uintptr_t>(pc);
+    for (auto &site : sites) if (!site.address || (site.address==address && site.kind==kind)) {
+        site.address=address;site.kind=kind;++site.calls;site.bytes+=size;return;
+    }
+    ++untracked_calls;untracked_bytes+=size;
+}
+void profile_dump() {
+    std::lock_guard<std::mutex> lock(site_mutex);
+    std::fprintf(stderr,"ALLOC_SITE_INTERVAL address calls bytes kind(0=allocate,1=reallocate,2=aligned)\n");
+    for (auto &site : sites) if (site.address) {
+        std::fprintf(stderr,"0x%llx %llu %llu %u\n",(unsigned long long)site.address,(unsigned long long)site.calls,(unsigned long long)site.bytes,site.kind);
+        site={};
+    }
+    std::fprintf(stderr,"untracked %llu %llu\n",(unsigned long long)untracked_calls,(unsigned long long)untracked_bytes);
+    untracked_calls=untracked_bytes=0;
+}
+#define SPROUT_ALLOC_SITE(result,size,kind) if (result) profile_site(__builtin_extract_return_addr(__builtin_return_address(0)),size,kind)
+#else
+#define SPROUT_ALLOC_SITE(result,size,kind) ((void)0)
+#endif
 void record_alloc(void *result, size_t size) {
     if (result) {
         alloc_requests.fetch_add(1, std::memory_order_relaxed);
@@ -78,16 +112,19 @@ void record_alloc(void *result, size_t size) {
 void *count_alloc(size_t size) {
     void *result = default_alloc(size);
     record_alloc(result, size);
+    SPROUT_ALLOC_SITE(result,size,0);
     return result;
 }
 void *count_realloc(void *old, size_t previous, size_t size) {
     void *result = default_realloc(old, previous, size);
     record_alloc(result, size);
+    SPROUT_ALLOC_SITE(result,size,1);
     return result;
 }
 void *count_aligned_alloc(size_t size, size_t alignment) {
     void *result = default_aligned_alloc(size, alignment);
     record_alloc(result, size);
+    SPROUT_ALLOC_SITE(result,size,2);
     return result;
 }
 std::mutex registry_mutex;
@@ -305,6 +342,7 @@ struct BodySlot {
     bool alive = false;
     bool retired = false;  // hold native ID until ContactRemoved is delivered
     uint32_t motion = SP2_STATIC, shape = SP2_BOX, sensor = 0;
+    uint32_t mesh_triangles = 0;
     float half_x = 0, half_y = 0;
 };
 struct JointSlot {
@@ -346,6 +384,7 @@ struct NativeWorld {
     std::vector<JointSlot> joints;
     std::vector<uint32_t> retired_slots;
     uint64_t tick = 0;
+    uint32_t mesh_triangles = 0;
 
     explicit NativeWorld(const sp2_config &c, float gravity_z = 0)
         : NativeWorld(c, default_limits(c.bodies), gravity_z) {}
@@ -597,6 +636,8 @@ sp2_step_report update_world(World *world, uint32_t ticks, JPH::JobSystem &sched
         for (const auto retired : world->retired_slots) {
             auto &slot = world->bodies[retired];
             api.DestroyBody(slot.id);
+            world->mesh_triangles -= slot.mesh_triangles;
+            slot.mesh_triangles = 0;
             slot.retired = false;
         }
         world->retired_slots.clear();
@@ -875,6 +916,9 @@ int32_t sp2_teleport(sp2_world *world, const sp2_handle *body, float x, float y,
 int32_t sp2_allocation_stats(sp2_world *world, sp2_alloc_stats *out) {
     if (!world || !out) return SP2_ARGUMENT;
     *out = {alloc_requests.load(std::memory_order_relaxed), alloc_bytes.load(std::memory_order_relaxed)};
+    #if defined(SPROUT_JOLT_ALLOC_SITES)
+    profile_dump();
+#endif
     return SP2_OK;
 }
 

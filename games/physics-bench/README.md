@@ -135,3 +135,41 @@ run: step + readback p50 **17.183 ms**, p99 **48.977 ms**, worst 150.123 ms;
 113/201 misses, RSS 43,248 KiB, same 5,000 active / 11,911 peak contacts /
 zero Z / 403 requests and 20,132,768 bytes. This is closer to the frame
 target, but still does not satisfy it.
+
+### Why allocation requests remain: actual Jolt call sites
+
+An opt-in Linux-only GCC/Clang diagnostic records allocation return PCs in
+fixed storage. Never use its latency for A/B timing: the trace adds a mutex
+and address recording on each Jolt allocation. The default CMake build has
+no callsite recording. To reproduce using the pinned archive:
+
+```sh
+cmake -S packages/physics -B build/jolt-sites -DCMAKE_BUILD_TYPE=Release \
+  -DSPROUT_JOLT_ALLOC_SITES=ON
+cmake --build build/jolt-sites --target sprout_physics2d_bench --parallel 2
+build/jolt-sites/sprout_physics2d_bench 4 tuned > alloc-sites.log 2>&1
+# Resolve each 0x... address in the final ALLOC_SITE_INTERVAL block:
+addr2line -Cfe build/jolt-sites/sprout_physics2d_bench <address>
+```
+
+The native benchmark is linked non-PIE only in this diagnostic build so the
+addresses resolve against that executable. An `untracked` nonzero count
+means the fixed trace table exhausted its capacity; do not claim complete
+attribution in that case. The first interval contains setup/warmup; the
+second covers exactly the 201 sampled frames.
+
+A return-PC instrumentation run on the same tuned 5,000-body scene resolved
+all 403 / 20,132,768 B successful requests to pinned Jolt's broadphase tree:
+
+| Actual native allocation site | Requests | Requested bytes |
+| --- | ---: | ---: |
+| `JPH::QuadTree::UpdatePrepare` | 201 | 4,020,000 |
+| `JPH::QuadTree::BuildTree` | 201 | 16,080,000 |
+| `JPH::QuadTree::BuildTree` (growth) | 1 | 32,768 |
+
+The pinned [QuadTree.cpp](https://github.com/jrouwe/JoltPhysics/blob/0373ec0dd762e4bc2f6acdb08371ee84fa23c6db/Jolt/Physics/Collision/BroadPhase/QuadTree.cpp)
+allocates temporary node-ID and center arrays per tree rebuild. These are
+upstream allocations, not Sprout's contact buffers or adaptive temp arena.
+Removing them would require a separately qualified Jolt allocator/reuse
+policy or upstream change, and must preserve Jolt's alignment/ownership
+contracts. Current stats correctly continue to count every request.

@@ -5,6 +5,11 @@
 // reference escapes into another worker. Batch/set-tick/finish are called by
 // the coordinator outside PhysicsSystem::Update, after all jobs join.
 namespace sprout_jolt_detail {
+// Bitwise tie-break for coincident body pairs with multiple subshapes.
+// This remains a strict total ordering even if native data contains NaNs.
+inline uint32_t float_key(float value) {
+    uint32_t bits;std::memcpy(&bits,&value,sizeof(bits));return bits;
+}
 template<class Event, class Geometry>
 class ContactQueue final : public JPH::ContactListener {
     struct Entry {
@@ -102,8 +107,9 @@ public:
     void set_tick(uint64_t tick) { current_tick = tick; }
     void finish_batch() {
         std::sort(events.begin(), events.begin() + size(), [](const Event &a, const Event &b) {
-            return std::make_tuple(a.tick, handle_key(a.a), handle_key(a.b), a.phase)
-                 < std::make_tuple(b.tick, handle_key(b.a), handle_key(b.b), b.phase);
+            const auto ak=std::make_tuple(a.tick,handle_key(a.a),handle_key(a.b),a.phase,a.sensor);
+            const auto bk=std::make_tuple(b.tick,handle_key(b.a),handle_key(b.b),b.phase,b.sensor);
+            return ak != bk ? ak < bk : Geometry::order(a) < Geometry::order(b);
         });
     }
     uint32_t size() const { return uint32_t(std::min(max_size, next.load(std::memory_order_relaxed))); }
@@ -142,6 +148,9 @@ public:
 struct Geometry2D {
     static void set(sp2_contact &e, JPH::RVec3 p, JPH::Vec3 n) {
         e.x = float(p.GetX()); e.y = float(p.GetY()); e.nx = n.GetX(); e.ny = n.GetY();
+    }
+    static auto order(const sp2_contact &e) {
+        return std::make_tuple(float_key(e.x),float_key(e.y),float_key(e.nx),float_key(e.ny));
     }
 };
 } // namespace sprout_jolt_detail

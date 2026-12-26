@@ -191,9 +191,31 @@ editor preview. Native C tests cross a 0.25 m ledge (feet x=2.085, y=0.250),
 walk a 20° ramp (x=3.436, y=1.227), reject a 60° ramp (x=1.192, y=0),
 check wall/jump/sensor behavior and reject stale/foreign virtual identities.
 
-This is a native rigid-body and virtual-character foundation, not full
-completion of ENGINE §5: mesh/compound terrain, vehicles, ragdolls, soft
-bodies and full native debug drawing remain separate gaps. Browser linking
+### Native static triangle terrain
+
+`World3D.spawn_static_mesh(MeshDesc3D.at(position), vertices, triangles)`
+creates a real accelerated Jolt `MeshShape` from indexed `PhysicsVec3` and
+`MeshTriangle3D` slices. The native bridge validates finite bounded vertices,
+indices and nondegenerate faces before copying geometry; it retains no game
+borrow. Triangle faces must be counterclockwise, since simulation uses
+single-sided triangles. Jolt can sanitize duplicates. Per mesh limits are
+262,144 vertices and source triangles; the world admits at most 1,048,576
+source triangles including retired shapes whose old contact events have not
+yet drained. This is static geometry, not a dynamic concave-body shortcut.
+
+Mesh bodies participate in real ray/sphere casts, rigid-body collision and
+virtual capsule ground/stair/slope queries. Contact events are canonical by
+tick, handles, phase and geometry. Multiple native subshape contacts can
+mention the same body pair, so an individual End is not automatically proof
+that all contact between those two bodies ended. Tests reject out-of-range
+and degenerate indexed triangles, mutate input buffers after spawn to prove
+native ownership, cast a ray, land a rigid sphere and walk a virtual capsule
+across a real triangle seam before retiring the mesh. The public 3D demo now
+uses this terrain path instead of a box floor.
+
+This is a native rigid-body, triangle-terrain and virtual-character
+foundation, not full completion of ENGINE §5: compound colliders, vehicles,
+ragdolls, soft bodies and full native debug drawing remain separate gaps. Browser linking
 is still blocked by Carrot #2117. The C ABI suite verifies the native 3D
 archive, mixed 2D/3D registration lifetime, true gravity at nonzero Z,
 rotational response to off-center impulses, stale identity/batch safety,

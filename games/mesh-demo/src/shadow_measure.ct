@@ -1,0 +1,155 @@
+//! 1080p reference-gate workload, not just 10,000 logical admissions.
+//! Raised cells cast visible shadows onto neighbors. Final readback is checked
+//! against an actual unshadowed render, outside all timing intervals.
+priv use std.time.Instant
+
+priv use gpu.Device
+priv use sprout_math.{Mat4f, Transform3, Vec3f}
+priv use sprout_render3d.{
+    Camera3d,
+    CascadeConfig,
+    DirectionalLight,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    MeshData,
+    PbrMaterial,
+    Render3dConfig,
+    RenderQueue,
+    SkyEnvironment,
+    ToneMapMode,
+}
+priv fn tint(v: [f32; 4]): PbrMaterial {
+    PbrMaterial.new(v, 0.0, 1.0, [0.0; 3], 0.5, .Opaque, false).unwrap()
+}
+priv fn pt(x: f32, y: f32): usize {
+    ((1080.0 - y * 10.8) as usize * 1920 + (x * 19.2) as usize) * 4
+}
+priv fn percentile(v: &List<u64>, p: usize): u64 {
+    v[(v.len() * p + 99) / 100 - 1]
+}
+fn run(device: &Device, src: &MeshData, n: usize, refresh: bool): Result<()> {
+    if n < 10 || n > 2000 {
+        panic("expected 10..2000 shadow benchmark frames")
+    }
+    let mut cfg = Render3dConfig.portable(1920, 1080)
+    cfg.tonemap = ToneMapMode.Reinhard
+    let mut r = ForwardRenderer.new(device, cfg, 10000, 2)?
+    let m = r.add_mesh(src.upload(device)?)?
+    let red = tint([1.0, 0.03, 0.03, 1.0])
+    let green = tint([0.03, 1.0, 0.03, 1.0])
+    let a = r.add_material(red)?
+    let b = r.add_material(green)?
+    let mut sky = SkyEnvironment.default()
+    sky.ambient_intensity = 0.0
+    sky.sun_intensity = 0.0
+    let mut rig = LightRig.new()
+    rig.set_sky(sky)?
+    let _ = rig.add_directional(DirectionalLight.new(Vec3f.new(1.0, 0.0, -1.0), [1.0; 3], 3.0, true)?)?
+    r.set_lights(&rig)?
+    let cam = Camera3d.look_at(
+        Vec3f.new(50.0, 50.0, 3.0),
+        Vec3f.new(50.0, 50.0, 0.0),
+        Vec3f.new(0.0, 1.0, 0.0),
+        Mat4f.orthographic_rh(-50.0, 50.0, -50.0, 50.0, 0.1, 10.0)?,
+    )?
+    let bnd = src.bounds()
+    let mut world = List<DrawInstance>.with_capacity(10000)
+    for y in 0..100 as usize {
+        for x in 0..100 as usize {
+            let z = if x % 10 == 0 { 1.0 as f32 } else { 0.0 as f32 }
+            let mat = Mat4f.translation(Vec3f.new(x as f32, y as f32, z))
+            let tf = match Transform3.from_matrix(mat) {
+                Option.Some(t) => t,
+                Option.None => panic("invalid mesh transform"),
+            }
+            // Each distinct element must own its transforms, once, outside timing.
+            // lint: allow(large_copy_in_loop)
+            world.push(DrawInstance.new(m, if (x + y) % 2 == 0 { a } else { b }, tf, bnd))
+        }
+    }
+    let q = RenderQueue.build(&cam, world.as_slice())
+    if q.instance_count() != 10000 || q.batches().len() != 2 {
+        panic("10k shadow mesh coverage")
+    }
+    let _ = r.prepare(device, q)?
+    let cascade = CascadeConfig { cascade_count: 4, near: 0.1, far: 10.0, split_lambda: 0.6, shadow_map_size: 2048 }
+    let start = r.update_sun_shadows(device, &cam, 0, world.as_slice(), cascade, 3.0, 0.00015)?
+    if start.cascades != 4
+        || start.draws != 8
+        || start.caster_instances != 10000
+        || start.atlas_width != 4096
+        || start.atlas_height != 4096 {
+        panic("expected four 2048² shadow tiles with two caster batches each")
+    }
+    let queue = device.queue()?
+    queue.on_submitted_work_done()?
+    let mut sub = List<u64>.with_capacity(n)
+    let mut full = List<u64>.with_capacity(n)
+    for frame in 0..n + 12 {
+        let t = Instant.now()
+        let odd = frame % 2 == 1
+        r.set_material(a, if odd { green } else { red })?
+        r.set_material(b, if odd { red } else { green })?
+        if refresh {
+            let _ = r.update_sun_shadows(device, &cam, 0, world.as_slice(), cascade, 3.0, 0.00015)?
+        }
+        let stats = r.draw_prepared(device, &cam, 0x030507ff)?
+        let submitted = t.elapsed().as_micros()
+        queue.on_submitted_work_done()?
+        let done = t.elapsed().as_micros()
+        if stats.instances != 10000 || stats.color_draws != 2 || stats.motion_draws != 2 {
+            panic("10k missing render geometry")
+        }
+        if frame >= 12 {
+            sub.push(submitted)
+            full.push(done)
+        }
+    }
+    let img = device.read_rgba(r.output())?
+    r.clear_sun_shadows()
+    let _ = r.draw_prepared(device, &cam, 0x030507ff)?
+    let lit = device.read_rgba(r.output())?
+    let mut shadows: usize = 0
+    let mut lights: usize = 0
+    for y in 0..100 as usize {
+        for x in 0..100 as usize {
+            let ix = pt(x as f32 + 0.24, y as f32 + 0.28)
+            let empty = pt(x as f32 + 0.79, y as f32 + 0.80)
+            let k: usize = if (x + y + n + 11) % 2 == 0 { 0 } else { 1 }
+            if lit[ix + k] < 100 || lit[ix + k] as i32 <= lit[ix + 1 - k] as i32 + 35 || lit[ix + 3] != 255 {
+                panic("shadow gate failed unshadowed material oracle at {x},{y}")
+            }
+            let s_color = img[ix + k]
+            let baseline = lit[ix + k]
+            if x % 10 == 1 {
+                if img[ix + k] as i32 + 60 > lit[ix + k] as i32 {
+                    panic("bad shadow receiver ({x},{y}): shadow {s_color} control {baseline}")
+                }
+                shadows += 1
+            } else {
+                if (img[ix + k] as i32 - lit[ix + k] as i32).abs() > 1 {
+                    panic("unexpected self-shadow in lit interior ({x},{y}): shadow {s_color} control {baseline}")
+                }
+                lights += 1
+            }
+            if img[empty] != 3 || img[empty + 1] != 5 || img[empty + 2] != 7 || img[empty + 3] != 255 {
+                panic("mesh shadow gate silhouette")
+            }
+        }
+    }
+    if shadows != 1000 || lights != 9000 {
+        panic("shadow population")
+    }
+    sub.sort()
+    full.sort()
+    let mode = if refresh { "refresh" } else { "cached" }
+    println(
+        "shadow10000 mode={mode} frames={n} screen=1920x1080 atlas=4096x4096 cascades=4 shaded={shadows} lit={lights} empty=10000 submit_us_p50={} submit_us_p99={} fenced_us_p50={} fenced_us_p99={}",
+        percentile(&sub, 50),
+        percentile(&sub, 99),
+        percentile(&full, 50),
+        percentile(&full, 99),
+    )
+    Result.Ok(())
+}

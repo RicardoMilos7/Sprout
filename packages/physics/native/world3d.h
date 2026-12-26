@@ -22,6 +22,15 @@ typedef struct sp3_body_desc {
     float mass, friction, restitution, gravity_scale;
     uint32_t shape, motion, sensor, ccd, allow_sleep, lock_rotation;
 } sp3_body_desc;
+/* Single-sided indexed static mesh, CCW triangle winding. Native Jolt
+   copies validated buffers into a bounded accelerated MeshShape. */
+typedef struct sp3_mesh_desc {
+    sp3_vec position;
+    sp3_quat rotation;
+    float friction,restitution;
+    uint32_t sensor;
+} sp3_mesh_desc;
+typedef struct sp3_triangle { uint32_t a,b,c; } sp3_triangle;
 typedef struct sp3_body_state {
     sp3_vec position, linear_velocity, angular_velocity;
     sp3_quat rotation;
@@ -53,6 +62,9 @@ int32_t sp3_create(const sp3_config *config, sp3_world **out);
 int32_t sp3_create_tuned(const sp3_config *config, const sp2_limits *limits, sp3_world **out);
 void sp3_destroy(sp3_world *world);
 int32_t sp3_spawn(sp3_world *world, const sp3_body_desc *desc, sp2_handle *out);
+int32_t sp3_spawn_mesh(sp3_world *world, const sp3_mesh_desc *desc,
+                       const sp3_vec *vertices,uint32_t vertex_count,
+                       const sp3_triangle *triangles,uint32_t triangle_count,sp2_handle *out);
 int32_t sp3_remove(sp3_world *world, const sp2_handle *body);
 int32_t sp3_states(sp3_world *world, const sp2_handle *bodies, sp3_body_state *out, uint32_t count);
 int32_t sp3_velocity(sp3_world *world, const sp2_handle *body, const sp3_vec *linear, const sp3_vec *angular);

@@ -32,3 +32,14 @@ Compare the same loaded mesh, orthographic camera, two materials, depth, and mot
 Six counterbalanced release trials (A/B/B/A/A/B), Mesa Vulkan llvmpipe with four workers, Carrot `857d02a0`: all 10,000 interiors and all 10,000 exterior samples checked correctly in **every** run. The same-frame camera and instance writes dropped from **1,440,176 to 176 bytes**; both paths separately wrote 96 material bytes to make the visible scene change. Median per-process submission p50/p99 was 14.240/58.769 ms versus 13.757/53.734 ms. Median completion-fenced p50/p99 was 24.361/115.918 ms versus 23.844/72.544 ms. The shared software adapter was highly variable and neither path meets the 60 FPS gate. Do not extrapolate a physical-GPU speedup; the byte saving is exact. [Raw runs, setup and protocol](benchmarks/lavapipe-retained-linux.json).
 
 The same gate also renders two directional shadow cascades into a 512×256 atlas. A caster entirely outside the main frustum darkens a visible receiver first in the near split, then the far split. Lit controls guard against self-shadow; alpha-masking the caster restores the original pixel. This catches replacing world casters with camera-visible objects, reversed depth/UV, stale histories, and sampling the wrong cascade tile.
+
+### Actual 1080p shadow gate
+
+```sh
+SPROUT_MESHES_SHADOW_BENCH=100 SPROUT_MESHES_SHADOW_POLICY=cached carrot run games/mesh-demo --release --locked
+SPROUT_MESHES_SHADOW_BENCH=100 SPROUT_MESHES_SHADOW_POLICY=refresh carrot run games/mesh-demo --release --locked
+```
+
+This separate workload fills a 1920×1080 camera with 10,000 imported triangle instances. Raised columns project shadows onto neighboring columns under a directional light. Four 2048² directional cascades occupy a 4096² atlas. Material colors change each frame; `cached` retains the static atlas, and `refresh` rebuilds all four from *all 10,000 casters* each frame. Both paths use the same camera, geometry, material changes, color/motion/depth passes, and queue fence. After timing, every column is checked against an actual unshadowed reference: 1,000 darkened receivers, 9,000 unaffected lit interiors with the expected tint, and 10,000 clear exterior samples. Software-adapter results do not qualify a GPU for the physical 60-FPS gate.
+
+[Software reference run](benchmarks/lavapipe-shadow1080p.json), release Carrot `857d02a0`, four llvmpipe workers: cached atlas p50/p99 completed frame **99.165/354.043 ms**, fully refreshed **121.334/267.711 ms**. Both completed 12 warmup + 100 measured frames and passed all 20,000 final visibility samples. These individual, noisy software trials **do not meet 60 FPS**; repeat on the named physical reference system.

@@ -6,6 +6,10 @@ struct Geometry3D {
         e.point = {float(p.GetX()), float(p.GetY()), float(p.GetZ())};
         e.normal = {n.GetX(), n.GetY(), n.GetZ()};
     }
+    static auto order(const sp3_contact &e) {
+        return std::make_tuple(float_key(e.point.x),float_key(e.point.y),float_key(e.point.z),
+            float_key(e.normal.x),float_key(e.normal.y),float_key(e.normal.z));
+    }
 };
 using Contacts3D = ContactQueue<sp3_contact, Geometry3D>;
 
@@ -136,6 +140,47 @@ int32_t sp3_spawn(sp3_world *world, const sp3_body_desc *desc, sp2_handle *out) 
         api.AddBody(id, motion == JPH::EMotionType::Static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
         *out = {world->registration.id,i,slot.generation};
         return SP2_OK;
+    } catch (...) { return SP2_NATIVE; }
+}
+static_assert(sizeof(sp3_mesh_desc)==40 && sizeof(sp3_triangle)==12);
+int32_t sp3_spawn_mesh(sp3_world *world,const sp3_mesh_desc *desc,
+    const sp3_vec *vertices,uint32_t vertex_count,const sp3_triangle *triangles,uint32_t triangle_count,sp2_handle *out) {
+    constexpr uint32_t max_mesh_items=262144,max_world_triangles=1048576;
+    if (!world || !desc || !vertices || !triangles || !out || world->parallel_workers
+        || vertex_count<3 || vertex_count>max_mesh_items || triangle_count==0 || triangle_count>max_mesh_items
+        || !valid_vec(desc->position,100000) || !valid_quat(desc->rotation) || !between(desc->friction,0,1)
+        || !between(desc->restitution,0,1) || !bit(desc->sensor)) return SP2_ARGUMENT;
+    if (triangle_count > max_world_triangles-world->mesh_triangles) return SP2_LIMIT;
+    // Validate before allocating or modifying the world. The caller supplies
+    // immutable arrays and the native shape owns its own copies thereafter.
+    for (uint32_t i=0;i<vertex_count;++i) if (!valid_vec(vertices[i],100000)) return SP2_ARGUMENT;
+    for (uint32_t i=0;i<triangle_count;++i) {
+        const auto &t=triangles[i];
+        if (t.a>=vertex_count || t.b>=vertex_count || t.c>=vertex_count || t.a==t.b || t.a==t.c || t.b==t.c) return SP2_ARGUMENT;
+        const auto a=vector3(vertices[t.a]), b=vector3(vertices[t.b]), c=vector3(vertices[t.c]);
+        if ((b-a).Cross(c-a).LengthSq()<1e-12f) return SP2_ARGUMENT;
+    }
+    try {
+        JPH::VertexList verts;JPH::IndexedTriangleList faces;
+        verts.reserve(vertex_count);faces.reserve(triangle_count);
+        for (uint32_t i=0;i<vertex_count;++i) verts.emplace_back(vertices[i].x,vertices[i].y,vertices[i].z);
+        for (uint32_t i=0;i<triangle_count;++i) faces.emplace_back(triangles[i].a,triangles[i].b,triangles[i].c,0);
+        const JPH::MeshShapeSettings mesh(std::move(verts),std::move(faces));
+        auto shape=mesh.Create();
+        if (shape.HasError()) return SP2_ARGUMENT;
+        JPH::BodyCreationSettings settings(shape.Get(),position3(desc->position),rotation3(desc->rotation),JPH::EMotionType::Static,fixed_layer);
+        settings.mFriction=desc->friction;settings.mRestitution=desc->restitution;settings.mIsSensor=desc->sensor!=0;
+        auto &api=world->system.GetBodyInterface();
+        auto *body=api.CreateBody(settings);if (!body) return SP2_LIMIT;
+        const auto id=body->GetID();const auto i=id.GetIndex();
+        if (i>=world->bodies.size()) { api.DestroyBody(id);return SP2_NATIVE; }
+        auto &slot=world->bodies[i];
+        if (slot.alive || slot.retired || slot.generation==UINT32_MAX) { api.DestroyBody(id);return SP2_LIMIT; }
+        ++slot.generation;slot.id=id;slot.alive=true;slot.motion=SP2_STATIC;slot.shape=3;slot.sensor=desc->sensor;
+        slot.mesh_triangles=triangle_count;world->mesh_triangles+=triangle_count;
+        body->SetUserData((uint64_t(slot.generation)<<32)|i);
+        api.AddBody(id,JPH::EActivation::DontActivate);
+        *out={world->registration.id,i,slot.generation};return SP2_OK;
     } catch (...) { return SP2_NATIVE; }
 }
 int32_t sp3_remove(sp3_world *world, const sp2_handle *body) { return native_remove(world,body); }

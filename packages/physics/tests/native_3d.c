@@ -15,6 +15,39 @@ static sp3_body_desc body(sp3_vec p,sp3_vec size,uint32_t shape,uint32_t motion)
     d.gravity_scale=1; d.allow_sleep=1;
     return d;
 }
+static int mesh_case(void) {
+    sp3_world *w=NULL;const sp3_config cfg={32,0,2048,{0,-9.81f,0}};
+    CHECK(sp3_create(&cfg,&w)==SP2_OK);
+    const sp3_mesh_desc d={{0,0,0},{0,0,0,1},.5f,0,0};
+    sp3_vec vertices[]={{-5,0,-5},{-5,0,5},{5,0,5},{5,0,-5}};
+    sp3_triangle triangles[]={{0,1,2},{0,2,3}};
+    sp2_handle mesh={0};
+    CHECK(sp3_spawn_mesh(w,&d,vertices,4,triangles,2,&mesh)==SP2_OK);
+    sp2_handle untouched=mesh;sp3_triangle invalid={0,1,4};
+    CHECK(sp3_spawn_mesh(w,&d,vertices,4,&invalid,1,&untouched)==SP2_ARGUMENT && memcmp(&untouched,&mesh,sizeof(mesh))==0);
+    invalid.c=1;
+    CHECK(sp3_spawn_mesh(w,&d,vertices,4,&invalid,1,&untouched)==SP2_ARGUMENT);
+    // Native geometry must own its copies, not reference these caller arrays.
+    for (unsigned i=0;i<4;++i) vertices[i].y=100;
+    const sp3_vec origin={0,3,0},delta={0,-6,0};sp3_hit hit={0};uint32_t found=0;
+    CHECK(sp3_cast(w,&origin,&delta,0,0,NULL,&hit,&found)==SP2_OK && found && hit.body.slot==mesh.slot);
+    CHECK(fabsf(hit.point.y)<.001f && hit.normal.y>.9f);
+    const sp3_body_desc dball=body((sp3_vec){-2,3,2},(sp3_vec){.4f,.4f,.4f},SP3_SPHERE,SP2_DYNAMIC);
+    sp2_handle ball;CHECK(sp3_spawn(w,&dball,&ball)==SP2_OK);
+    const sp3_character_desc dc={{-2,.01f,-2},.3f,.5f,.7853982f,.4f,.4f,70,100};
+    sp2_handle actor;CHECK(sp3_character_create(w,&dc,&actor)==SP2_OK);
+    const sp3_vec wish={1,0,1};sp3_character_state state={0};sp2_step_report report={0};
+    for (unsigned i=0;i<240;++i) {
+        CHECK(sp3_character_move(w,&actor,&wish,0,&state)==SP2_OK && !state.overflow);
+        CHECK(sp3_step(w,1,&report)==SP2_OK && !report.overflow && !report.update_errors);
+    }
+    CHECK(state.feet.x>1.8f && state.feet.z>1.8f && fabsf(state.feet.y)<.05f && state.ground_state==SP3_ON_GROUND);
+    sp3_body_state settled;CHECK(sp3_states(w,&ball,&settled,1)==SP2_OK && fabsf(settled.position.y-.4f)<.06f);
+    CHECK(sp3_remove(w,&mesh)==SP2_OK && sp3_states(w,&mesh,&settled,1)==SP2_STALE);
+    CHECK(sp3_character_move(w,&actor,&wish,5,&state)==SP2_OK && state.velocity.y<=0);
+    CHECK(sp3_step(w,1,&report)==SP2_OK && !report.update_errors);
+    sp3_destroy(w);return 0;
+}
 int main(void) {
     sp2_world *plane = NULL;
     const sp2_config plane_cfg={8,0,64,0,-9.81f};
@@ -75,5 +108,6 @@ int main(void) {
     // Global type/allocator registry remains alive for the other dimension and world.
     CHECK(sp2_step(plane,1,&report)==SP2_OK && sp3_step(other,1,&report)==SP2_OK);
     sp2_destroy(plane);sp3_destroy(other);
+    CHECK(mesh_case()==0);
     return 0;
 }
