@@ -1,0 +1,757 @@
+//! Reusable end-to-end verification workflows exercising headless remote MCP
+//! automation, 2D level authoring, 3D courtyard authoring & deterministic
+//! playthrough, automated playtest bug detection/replay/fix cycles, signed
+//! resumable delta patching, and signed Spanish (`es-ES`) DLC localization.
+
+priv use crypto.ed25519_generate
+priv use json
+priv use sprout_editor3d.{Editor3dSession, ThirdPersonDemo}
+priv use sprout_l10n.{
+    DlcManager,
+    DlcPackManifest,
+    LocaleCatalog,
+    PluralCategory,
+    StringEntry,
+    VoiceBank,
+    VoiceEntry,
+    sign_dlc_pack,
+}
+priv use sprout_level2d.{Atlas, Brush, Flood, Grid, GridKind, LevelData, LevelEdit, LevelSession, Pixel, Stamp, TileDef}
+priv use sprout_patching.{
+    InstallState,
+    PatchError,
+    TxPhase,
+    UpdateTransaction,
+    build_chunked_delta,
+    sha256_hex,
+    sign_manifest,
+}
+priv use sprout_playtest.{
+    BotConfig,
+    BotPolicy,
+    FailureArtifact,
+    FrameTelemetry,
+    PlaytestTarget,
+    replay_failure,
+    reproduces_exact_failure,
+    run_bot_scenario,
+}
+priv use sprout_remote.{RemoteConfig, RemoteServer}
+
+priv const AGENT_TOKEN: str = "sprout-agent-e2e-token-9876543210"
+priv const WORLD_ID: str = "0000000000000001"
+priv const PROJECT_ROOT: str = "F:/projects/Sprout/games/agent-e2e"
+priv const ROOT_ENTITY_ID: str = "0000000000000001"
+priv const PLAYER_ENTITY_ID: str = "0000000000000002"
+
+/// Receipt returned by Workflow 1 (Remote MCP + 2D level authoring).
+struct RemoteLevelReceipt : Clone, Eq, Debug {
+    tool_count: usize,
+    edit_entity_count: usize,
+    screenshot_frame: u64,
+    level_snapshot_bytes: usize,
+}
+
+/// Receipt returned by Workflow 2 (3D authoring + deterministic playthrough).
+struct Editor3dReceipt : Clone, Eq, Debug {
+    canonical_json_bytes: usize,
+    total_ticks: usize,
+    state_checksum: u64,
+}
+
+/// Receipt returned by Workflow 3 (Playtest bug detection, replay, and fix).
+struct PlaytestCycleReceipt : Clone, Eq, Debug {
+    scenario_name: String,
+    failing_frame: u64,
+    anomaly_kind: String,
+    artifact_json_bytes: usize,
+    fixed_frames_executed: u64,
+}
+
+/// Receipt returned by Workflow 4 (Signed delta patch + signed es-ES DLC pack).
+struct PatchDlcReceipt : Clone, Eq, Debug {
+    chunk_count: usize,
+    final_version: String,
+    final_sha256_hex: String,
+    dlc_pack_id: String,
+    dlc_locale: String,
+}
+
+priv fn rpc_req(id: u64, method: str, params_inner: str): String {
+    format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"{}\",\"params\":{{{}}}}}", id, method, params_inner)
+}
+
+priv fn parse_rpc(raw: str): Result<json.Document, String> {
+    json.Document.parse(raw).map_err(|e| format("invalid JSON-RPC response: {}", e))
+}
+
+priv fn pointer_string(doc: &json.Document, path: str): Option<String> {
+    match doc.pointer(path) {
+        Result.Ok(Option.Some(v)) => match v.as_str() {
+            Option.Some(s) => Option.Some(s.to_string()),
+            Option.None => Option.None,
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn mcp_call(server: &mut RemoteServer, id: u64, tool: str, args_json: str): Result<json.Document, String> {
+    let params = format("\"auth_token\":\"{}\",\"name\":\"{}\",\"arguments\":{}", AGENT_TOKEN, tool, args_json)
+    let raw = server.handle_request(rpc_req(id, "tools/call", params.as_str()).as_str())
+    let doc = parse_rpc(raw.as_str())?
+    if let Result.Ok(Option.Some(err)) = doc.pointer("/error") {
+        return Result.Err(format("MCP tools/call '{}' failed: {:?}", tool, err))
+    }
+    let is_err = doc.pointer("/result/isError").ok().flatten().and_then(|v| v.as_bool()).unwrap_or(true)
+    if is_err {
+        return Result.Err(format("MCP tools/call '{}' returned isError=true", tool))
+    }
+    let inner_text = pointer_string(&doc, "/result/content/0/text").ok_or_else(
+        || format("MCP tools/call '{}' missing content text", tool),
+    )?
+    json.Document.parse(inner_text.as_str()).map_err(|e| format("invalid inner tool JSON for '{}': {}", tool, e))
+}
+
+/// Workflow 1: Headless 2D + Remote MCP workflow.
+/// Exercises authenticated MCP `initialize`, `tools/list`, `tools/call` across
+/// scene construction, entity inspection, isolated play mode, input injection,
+/// frame stepping, screenshot capture receipt, edit scene isolation on
+/// `play.stop`, and a `sprout_level2d.LevelSession` edit/undo/redo/JSON cycle.
+fn verify_remote_and_level2d_workflow(): Result<RemoteLevelReceipt, String> {
+    let cfg = RemoteConfig {
+        enabled: true,
+        bind_host: "127.0.0.1".to_string(),
+        port: 7421,
+        token: AGENT_TOKEN.to_string(),
+        project_root: PROJECT_ROOT.to_string(),
+        max_request_bytes: 262144,
+    }
+    let mut server = RemoteServer.new(cfg, WORLD_ID).map_err(|e| format("RemoteServer.new: {}", e.message))?
+
+    // 1. Unauthenticated requests must be rejected (-32001).
+    let unauth_doc = parse_rpc(server.handle_request(rpc_req(1, "tools/list", "").as_str()).as_str())?
+    let unauth_code = unauth_doc
+        .pointer("/error/code")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_number())
+        .and_then(|n| n.as_i64())
+    if unauth_code != Option.Some(-32001 as i64) {
+        return Result.Err(format("expected -32001 for unauthenticated call, got {:?}", unauth_code))
+    }
+
+    // 2. MCP initialize & tools/list discovery.
+    let auth_only = format("\"auth_token\":\"{}\"", AGENT_TOKEN)
+    let init_doc = parse_rpc(server.handle_request(rpc_req(2, "initialize", auth_only.as_str()).as_str()).as_str())?
+    let proto = pointer_string(&init_doc, "/result/protocolVersion")
+    if proto != Option.Some("2024-11-05".to_string()) {
+        return Result.Err(format("unexpected MCP protocolVersion: {:?}", proto))
+    }
+
+    let list_doc = parse_rpc(server.handle_request(rpc_req(3, "tools/list", auth_only.as_str()).as_str()).as_str())?
+    let tool_count = list_doc
+        .pointer("/result/tools")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0)
+    if tool_count < 13 {
+        return Result.Err(format("expected >= 13 MCP tools, got {}", tool_count))
+    }
+
+    // 3. Build scene and inspect entity via MCP tools/call.
+    let _ = mcp_call(
+        &mut server,
+        10,
+        "scene.dispatch",
+        r#"{"method":"create_entity","params":{"id":"0000000000000001","name":"Root","parent":null,"position":{"x":0,"y":0,"z":0}}}"#,
+    )?
+    let _ = mcp_call(
+        &mut server,
+        11,
+        "scene.dispatch",
+        r#"{"method":"create_entity","params":{"id":"0000000000000002","name":"Player","parent":"0000000000000001","position":{"x":2,"y":3,"z":0}}}"#,
+    )?
+    let _ = mcp_call(
+        &mut server,
+        12,
+        "scene.dispatch",
+        r#"{"method":"rename_entity","params":{"id":"0000000000000002","name":"Sprout"}}"#,
+    )?
+    let pre_entity = mcp_call(
+        &mut server,
+        13,
+        "scene.entity",
+        format("{{\"id\":\"{}\"}}", PLAYER_ENTITY_ID).as_str(),
+    )?
+    let pre_name = pointer_string(&pre_entity, "/name")
+    if pre_name != Option.Some("Sprout".to_string()) {
+        return Result.Err(format("expected entity name 'Sprout', got {:?}", pre_name))
+    }
+
+    // 4. Enter play mode, inject inputs, mutate inside play mode, step frames, capture screenshot receipt.
+    let _ = mcp_call(&mut server, 20, "play.start", r#"{}"#)?
+    let _ = mcp_call(&mut server, 21, "input.inject", r#"{"action":"move_right","value":1.0}"#)?
+    let _ = mcp_call(
+        &mut server,
+        22,
+        "scene.dispatch",
+        r#"{"method":"set_position","params":{"id":"0000000000000002","position":{"x":99,"y":42,"z":-7}}}"#,
+    )?
+    let _ = mcp_call(
+        &mut server,
+        23,
+        "scene.dispatch",
+        r#"{"method":"create_entity","params":{"id":"0000000000000003","name":"PlayOnlyCoin","parent":"0000000000000001","position":{"x":5,"y":1,"z":0}}}"#,
+    )?
+    let step_doc = mcp_call(&mut server, 24, "play.step", r#"{"count":4}"#)?
+    let stepped_frame = step_doc
+        .pointer("/frame")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_number())
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0)
+    if stepped_frame != 4 {
+        return Result.Err(format("expected play frame 4 after play.step(4), got {}", stepped_frame))
+    }
+    let shot_doc = mcp_call(&mut server, 25, "screenshot.capture", r#"{"label":"agent-e2e-play"}"#)?
+    let shot_frame = shot_doc
+        .pointer("/frame")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_number())
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0)
+    let shot_label = pointer_string(&shot_doc, "/label")
+    if shot_frame != 4 || shot_label != Option.Some("agent-e2e-play".to_string()) {
+        return Result.Err(format("unexpected screenshot receipt: frame={} label={:?}", shot_frame, shot_label))
+    }
+
+    // Verify mutation is visible while playing.
+    let play_entity = mcp_call(
+        &mut server,
+        26,
+        "scene.entity",
+        format("{{\"id\":\"{}\"}}", PLAYER_ENTITY_ID).as_str(),
+    )?
+    let play_x = play_entity.pointer("/position/x").ok().flatten().and_then(|v| v.as_number()).and_then(|n| n.as_f64())
+    if play_x != Option.Some(99.0) {
+        return Result.Err(format("expected play position x=99.0, got {:?}", play_x))
+    }
+
+    // 5. Stop play mode and verify edit scene isolation.
+    let _ = mcp_call(&mut server, 30, "play.stop", r#"{}"#)?
+    let snap_doc = mcp_call(&mut server, 31, "scene.snapshot", r#"{}"#)?
+    let edit_count = snap_doc
+        .pointer("/entity_count")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_number())
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0) as usize
+    if edit_count != 2 {
+        return Result.Err(format("expected 2 entities after play.stop isolation, got {}", edit_count))
+    }
+    let post_entity = mcp_call(
+        &mut server,
+        32,
+        "scene.entity",
+        format("{{\"id\":\"{}\"}}", PLAYER_ENTITY_ID).as_str(),
+    )?
+    let post_x = post_entity.pointer("/position/x").ok().flatten().and_then(|v| v.as_number()).and_then(|n| n.as_f64())
+    let post_y = post_entity.pointer("/position/y").ok().flatten().and_then(|v| v.as_number()).and_then(|n| n.as_f64())
+    if post_x != Option.Some(2.0) || post_y != Option.Some(3.0) {
+        return Result.Err(format("edit scene leaked play-mode position: x={:?} y={:?}", post_x, post_y))
+    }
+
+    // Verify root entity also remained intact.
+    let root_entity = mcp_call(
+        &mut server,
+        33,
+        "scene.entity",
+        format("{{\"id\":\"{}\"}}", ROOT_ENTITY_ID).as_str(),
+    )?
+    if pointer_string(&root_entity, "/name") != Option.Some("Root".to_string()) {
+        return Result.Err("root entity corrupted after play.stop".to_string())
+    }
+
+    // 6. Build a 2D tile level via sprout_level2d.LevelSession with undo/redo & JSON round-trip.
+    let grid = Grid { kind: GridKind.Rect, width: 16, height: 16 }
+    let atlas = Atlas { width: 64, height: 64, tile_w: 16, tile_h: 16, margin: 0, gap: 0 }
+    let level_data = LevelData.empty(8, 8, grid, atlas, 42).map_err(|e| format("LevelData.empty: {}", e))?
+    let mut level = LevelSession.new(level_data).map_err(|e| format("LevelSession.new: {}", e))?
+
+    let _ = level.execute(LevelEdit.DefineTile(TileDef.sprite(1, 0))).map_err(|e| format("define tile 1: {}", e))?
+    let _ = level.execute(LevelEdit.DefineTile(TileDef.sprite(2, 1))).map_err(|e| format("define tile 2: {}", e))?
+    let _ = level
+        .execute(
+            LevelEdit.Brush(Brush {
+                layer: 1,
+                cells: [Pixel.at(0, 0), Pixel.at(1, 0)].to_list(),
+                tile: 1,
+                radius: 0,
+            }),
+        )
+        .map_err(|e| format("brush: {}", e))?
+    let _ = level
+        .execute(LevelEdit.Flood(Flood { layer: 1, at: Pixel.at(4, 4), tile: 2 }))
+        .map_err(|e| format("flood: {}", e))?
+    let _ = level
+        .execute(
+            LevelEdit.Stamp(Stamp {
+                layer: 1,
+                origin: Pixel.at(2, 2),
+                width: 2,
+                height: 1,
+                tiles: [1 as u32, 1 as u32].to_list(),
+                transparent: false,
+            }),
+        )
+        .map_err(|e| format("stamp: {}", e))?
+
+    if level.level().cell(1, Pixel.at(2, 2)) != Option.Some(1 as u32) {
+        return Result.Err("stamp did not write tile 1 at (2,2)".to_string())
+    }
+    level.undo().map_err(|e| format("level undo: {}", e))?
+    if level.level().cell(1, Pixel.at(2, 2)) != Option.Some(2 as u32) {
+        return Result.Err("undo did not restore flooded tile 2 at (2,2)".to_string())
+    }
+    level.redo().map_err(|e| format("level redo: {}", e))?
+    if level.level().cell(1, Pixel.at(2, 2)) != Option.Some(1 as u32) {
+        return Result.Err("redo did not re-apply stamp tile 1 at (2,2)".to_string())
+    }
+
+    let snap1 = level.snapshot().map_err(|e| format("level snapshot: {}", e))?
+    let reloaded = LevelSession.from_snapshot(snap1.as_str()).map_err(|e| format("level from_snapshot: {}", e))?
+    let snap2 = reloaded.snapshot().map_err(|e| format("level re-snapshot: {}", e))?
+    if snap1 != snap2 {
+        return Result.Err("level2d canonical JSON round-trip mismatch".to_string())
+    }
+    if reloaded.undo_count() != 0 || reloaded.redo_count() != 0 {
+        return Result.Err("reloaded level snapshot must not retain undo/redo history".to_string())
+    }
+
+    Result.Ok(
+        RemoteLevelReceipt {
+            tool_count,
+            edit_entity_count: edit_count,
+            screenshot_frame: shot_frame,
+            level_snapshot_bytes: snap1.len(),
+        },
+    )
+}
+
+/// Workflow 2: Headless 3D authoring, canonical JSON round-trip, and
+/// deterministic third-person playthrough with bit-exact FNV-1a verification.
+fn verify_editor3d_playthrough_workflow(): Result<Editor3dReceipt, String> {
+    let authored = ThirdPersonDemo.build_courtyard_session().map_err(|e| format("build_courtyard_session: {:?}", e))?
+    let saved_json = authored.save_json().map_err(|e| format("save_json: {:?}", e))?
+    let reloaded = Editor3dSession.load_json(saved_json.as_str()).map_err(|e| format("load_json: {:?}", e))?
+    let reloaded_json = reloaded.save_json().map_err(|e| format("reloaded save_json: {:?}", e))?
+    if saved_json != reloaded_json {
+        return Result.Err("editor3d canonical JSON mismatch after round-trip".to_string())
+    }
+
+    let run1 = ThirdPersonDemo.run().map_err(|e| format("ThirdPersonDemo.run #1: {:?}", e))?
+    let run2 = ThirdPersonDemo.run().map_err(|e| format("ThirdPersonDemo.run #2: {:?}", e))?
+
+    if !run1.reached_platform {
+        return Result.Err("third-person playthrough did not reach the raised platform".to_string())
+    }
+    if run1.state_checksum != run2.state_checksum {
+        return Result.Err(
+            format(
+                "non-deterministic 3D playthrough checksum: {} != {}",
+                run1.state_checksum,
+                run2.state_checksum,
+            ),
+        )
+    }
+    if run1.canonical_json_bytes != saved_json.len() {
+        return Result.Err(
+            format(
+                "unexpected courtyard canonical JSON size: {} vs {}",
+                run1.canonical_json_bytes,
+                saved_json.len(),
+            ),
+        )
+    }
+
+    Result.Ok(
+        Editor3dReceipt {
+            canonical_json_bytes: saved_json.len(),
+            total_ticks: run1.total_ticks,
+            state_checksum: run1.state_checksum,
+        },
+    )
+}
+
+priv enum BugMode : Copy, Clone, Eq {
+    StuckAfter(u64),
+    CrashAt(u64),
+    Fixed,
+}
+
+priv struct PlantableBugTarget {
+    mode: BugMode,
+    frame: u64,
+    pos_x: f64,
+    pos_y: f64,
+    pos_z: f64,
+}
+
+PlantableBugTarget {
+    fn new(mode: BugMode): PlantableBugTarget {
+        PlantableBugTarget { mode, frame: 0, pos_x: 0.0, pos_y: 0.0, pos_z: 0.0 }
+    }
+}
+
+PlantableBugTarget : PlaytestTarget {
+    fn reset(&mut self, seed: u64): Result<String, String> {
+        self.frame = 0
+        self.pos_x = 0.0
+        self.pos_y = 0.0
+        self.pos_z = 0.0
+        Result.Ok(format("{{\"seed\":{},\"mode\":\"headless\"}}", seed))
+    }
+
+    fn step_with_input(&mut self, action: str, value: f64): Result<FrameTelemetry, String> {
+        let f = self.frame
+        self.frame += 1
+
+        match self.mode {
+            BugMode.CrashAt(target_frame) => {
+                if f == target_frame {
+                    return Result.Ok(
+                        FrameTelemetry {
+                            frame: f,
+                            pos_x: self.pos_x,
+                            pos_y: self.pos_y,
+                            pos_z: self.pos_z,
+                            frame_ms: 4.5,
+                            memory_bytes: 1024,
+                            crashed: true,
+                            crash_reason: "planted null-actor dereference".to_string(),
+                        },
+                    )
+                }
+                let step = if value.abs() > 0.05 { value } else { 0.5 }
+                match action {
+                    "move_left" => self.pos_x = self.pos_x - step.abs(),
+                    "jump" => self.pos_y = self.pos_y + step.abs(),
+                    _ => self.pos_x = self.pos_x + step.abs(),
+                }
+            }
+            BugMode.StuckAfter(freeze_frame) => {
+                if f < freeze_frame {
+                    let step = if value.abs() > 0.05 { value } else { 0.5 }
+                    match action {
+                        "move_left" => self.pos_x = self.pos_x - step.abs(),
+                        "jump" => self.pos_y = self.pos_y + step.abs(),
+                        _ => self.pos_x = self.pos_x + step.abs(),
+                    }
+                }
+            }
+            BugMode.Fixed => {
+                let step = if value.abs() > 0.05 { value } else { 0.5 }
+                match action {
+                    "move_left" => self.pos_x = self.pos_x - step.abs(),
+                    "jump" => self.pos_y = self.pos_y + step.abs(),
+                    _ => self.pos_x = self.pos_x + step.abs(),
+                }
+            }
+        }
+
+        Result.Ok(
+            FrameTelemetry {
+                frame: f,
+                pos_x: self.pos_x,
+                pos_y: self.pos_y,
+                pos_z: self.pos_z,
+                frame_ms: 4.2,
+                memory_bytes: 1024,
+                crashed: false,
+                crash_reason: String.new(),
+            },
+        )
+    }
+}
+
+priv fn run_bug_fix_cycle(
+    scenario_name: str,
+    bug_mode: BugMode,
+    seed: u64,
+    max_frames: u64,
+    stuck_limit: u32,
+): Result<PlaytestCycleReceipt, String> {
+    let cfg = BotConfig {
+        scenario_name: scenario_name.to_string(),
+        max_frames,
+        stuck_frame_limit: stuck_limit,
+        max_frame_ms: 16.667,
+        max_memory_growth_bytes: 1048576,
+        seed,
+    }
+    let policy = BotPolicy.SeededExplorer {
+        seed,
+        actions: ["move_right".to_string(), "move_left".to_string(), "jump".to_string()].to_list(),
+        hold_frames: 2,
+    }
+
+    // 1. Run against target with planted bug and capture FailureArtifact.
+    let mut buggy = PlantableBugTarget.new(bug_mode)
+    let first_run = run_bot_scenario(&mut buggy, &cfg, &policy)
+    if first_run.passed {
+        return Result.Err(format("expected planted bug scenario '{}' to fail", scenario_name))
+    }
+    let artifact = first_run.failure.ok_or_else(
+        || format("missing FailureArtifact for failed scenario '{}'", scenario_name),
+    )?
+    let artifact_json = artifact.to_json()?
+    let decoded = FailureArtifact.from_json(artifact_json.as_str())?
+
+    // 2. Replay saved artifact on a fresh buggy instance to confirm exact-frame reproduction.
+    let mut replay_target = PlantableBugTarget.new(bug_mode)
+    let replayed = replay_failure(&mut replay_target, &decoded, &cfg)
+    if !reproduces_exact_failure(&decoded, &replayed) {
+        return Result.Err(format("replay failed to reproduce exact failure for '{}'", scenario_name))
+    }
+
+    // 3. Apply fix and confirm scenario now passes cleanly.
+    let mut fixed = PlantableBugTarget.new(BugMode.Fixed)
+    let fixed_run = run_bot_scenario(&mut fixed, &cfg, &policy)
+    if !fixed_run.passed || fixed_run.failure.is_some() {
+        return Result.Err(format("fixed target still failed scenario '{}'", scenario_name))
+    }
+
+    Result.Ok(
+        PlaytestCycleReceipt {
+            scenario_name: scenario_name.to_string(),
+            failing_frame: decoded.failing_frame,
+            anomaly_kind: decoded.anomaly.kind_name().to_string(),
+            artifact_json_bytes: artifact_json.len(),
+            fixed_frames_executed: fixed_run.frames_executed,
+        },
+    )
+}
+
+/// Workflow 3a: Stuck-state planted bug detection, JSON artifact replay, and fix.
+fn verify_playtest_bug_fix_cycle(): Result<PlaytestCycleReceipt, String> {
+    run_bug_fix_cycle("agent_e2e_stuck_bug", BugMode.StuckAfter(6), 0x5EED_0001, 40, 5)
+}
+
+/// Workflow 3b: Crash planted bug detection, JSON artifact replay, and fix.
+fn verify_playtest_crash_fix_cycle(): Result<PlaytestCycleReceipt, String> {
+    run_bug_fix_cycle("agent_e2e_crash_bug", BugMode.CrashAt(12), 0x5EED_0002, 40, 10)
+}
+
+priv fn make_build_payload(size: usize, salt: u8): List<u8> {
+    let mut out = List<u8>.with_capacity(size)
+    for i in 0..size {
+        out.push(((i * 37 + (salt as usize)) % 251) as u8)
+    }
+    out
+}
+
+/// Workflow 4: Ephemeral Ed25519 key pair -> signed resumable delta patch ->
+/// signed Spanish (`es-ES`) DLC localization pack with string & voice fallback.
+fn verify_patch_and_spanish_dlc_workflow(): Result<PatchDlcReceipt, String> {
+    let (seed, pubkey) = ed25519_generate()
+
+    // 1. Signed, resumable chunked delta update (1.0.0 -> 1.1.0).
+    let base = make_build_payload(1024, 17)
+    let mut target = List<u8>.with_capacity(base.len() + 192)
+    target.extend_from_slice(base.as_slice()[0..280])
+    for i in 0..(192 as usize) {
+        target.push((0x90 + (i % 64)) as u8)
+    }
+    target.extend_from_slice(base.as_slice()[360..base.len()])
+
+    let mut bundle = build_chunked_delta(
+        "sprout.agent_e2e",
+        "1.0.0",
+        base.as_slice(),
+        "1.1.0",
+        target.as_slice(),
+        32,
+    ).map_err(|e| format("build_chunked_delta: {}", e))?
+    let chunk_count = bundle.manifest.chunks.len()
+    if chunk_count < 2 {
+        return Result.Err(format("expected >= 2 delta chunks for resume test, got {}", chunk_count))
+    }
+    sign_manifest(&mut bundle.manifest, seed.as_slice()).map_err(|e| format("sign_manifest: {}", e))?
+
+    let mut active = InstallState.from_payload("1.0.0", base.as_slice())
+    let mut tx = UpdateTransaction
+        .begin(bundle.manifest.clone(), pubkey.as_slice(), &active)
+        .map_err(|e| format("UpdateTransaction.begin: {}", e))?
+
+    // Receive first half of chunks, checkpoint, and resume cleanly.
+    let split = chunk_count / 2
+    for i in 0..split {
+        let idx = bundle.manifest.chunks[i].index
+        let bytes = bundle.chunks.get(&idx).ok_or_else(|| "missing delta chunk".to_string())?
+        let _ = tx.receive_chunk(idx, bytes.as_slice()).map_err(|e| format("receive_chunk: {}", e))?
+    }
+    let checkpoint = tx.to_checkpoint_json().map_err(|e| format("to_checkpoint_json: {}", e))?
+    let mut resumed = UpdateTransaction
+        .from_checkpoint_json(checkpoint.as_str(), pubkey.as_slice())
+        .map_err(|e| format("from_checkpoint_json: {}", e))?
+
+    // Re-delivering chunk 0 must deduplicate cleanly.
+    let first_idx = bundle.manifest.chunks[0].index
+    let first_chunk = bundle.chunks.get(&first_idx).ok_or_else(|| "missing chunk 0".to_string())?
+    let _ = resumed.receive_chunk(first_idx, first_chunk.as_slice()).map_err(|e| format("dedup chunk: {}", e))?
+
+    let remaining = resumed.missing_chunks()
+    if remaining.len() != chunk_count - split {
+        return Result.Err(
+            format("expected {} missing chunks on resume, got {}", chunk_count - split, remaining.len()),
+        )
+    }
+    for idx in remaining.iter() {
+        let bytes = bundle.chunks.get(&idx).ok_or_else(|| "missing resumed chunk".to_string())?
+        let _ = resumed.receive_chunk(idx, bytes.as_slice()).map_err(|e| format("receive remaining: {}", e))?
+    }
+
+    resumed.stage(&active).map_err(|e| format("stage: {}", e))?
+    if resumed.phase != TxPhase.Staged || active.version.as_str() != "1.0.0" {
+        return Result.Err("staging must leave active build untouched on 1.0.0".to_string())
+    }
+    resumed.commit(&mut active).map_err(|e| format("commit: {}", e))?
+    if resumed.phase != TxPhase.Committed || active.version.as_str() != "1.1.0" {
+        return Result.Err("commit did not promote active build to 1.1.0".to_string())
+    }
+    let expected_sha = sha256_hex(target.as_slice())
+    if active.payload != target || active.sha256_hex != expected_sha {
+        return Result.Err("committed payload or SHA-256 digest mismatch".to_string())
+    }
+    match resumed.commit(&mut active) {
+        Result.Err(PatchError.AlreadyCommitted) => {}
+        other => return Result.Err(format("double commit was not rejected with AlreadyCommitted: {:?}", other)),
+    }
+
+    // 2. Signed Spanish (es-ES) DLC localization pack with string & voice fallback.
+    let mut base_cat = LocaleCatalog.new("en-US").map_err(|e| format("LocaleCatalog.new: {:?}", e))?
+    base_cat.insert_simple("en-US", "ui.play", "Play").map_err(|e| format("insert en ui.play: {:?}", e))?
+    base_cat
+        .insert_simple("en-US", "ui.only_en", "English fallback notice")
+        .map_err(|e| format("insert en ui.only_en: {:?}", e))?
+    base_cat
+        .insert_entry(
+            "en-US",
+            StringEntry
+                .new("ui.seeds")
+                .with_form(PluralCategory.One, r#"{count} seed"#)
+                .with_form(PluralCategory.Other, r#"{count} seeds"#),
+        )
+        .map_err(|e| format("insert en ui.seeds: {:?}", e))?
+
+    let mut en_voices = VoiceBank.new("en-US").map_err(|e| format("VoiceBank.new en-US: {:?}", e))?
+    en_voices.insert(VoiceEntry {
+            cue_id: "vo.greeting".to_string(),
+            audio_asset_id: "audio/en/greeting.ogg".to_string(),
+            subtitle_key: "ui.play".to_string(),
+            duration_ms: 1200,
+        }).map_err(|e| format("insert en vo.greeting: {:?}", e))?
+    en_voices.insert(VoiceEntry {
+            cue_id: "vo.only_en".to_string(),
+            audio_asset_id: "audio/en/only_en.ogg".to_string(),
+            subtitle_key: "ui.only_en".to_string(),
+            duration_ms: 900,
+        }).map_err(|e| format("insert en vo.only_en: {:?}", e))?
+
+    let mut es_cat = LocaleCatalog.new("es-ES").map_err(|e| format("LocaleCatalog.new es-ES: {:?}", e))?
+    es_cat.insert_simple("es-ES", "ui.play", "Jugar").map_err(|e| format("insert es ui.play: {:?}", e))?
+    es_cat
+        .insert_entry(
+            "es-ES",
+            StringEntry
+                .new("ui.seeds")
+                .with_form(PluralCategory.One, r#"{count} semilla"#)
+                .with_form(PluralCategory.Other, r#"{count} semillas"#),
+        )
+        .map_err(|e| format("insert es ui.seeds: {:?}", e))?
+    let es_strings_json = es_cat.export_translator_json("es-ES").map_err(|e| format("export es-ES JSON: {:?}", e))?
+
+    let mut dlc_pack = DlcPackManifest {
+        pack_id: "sprout.l10n.es_es".to_string(),
+        version: "1.0.0".to_string(),
+        min_engine_version: "1.0.0".to_string(),
+        locale_tag: "es-ES".to_string(),
+        strings_json: es_strings_json,
+        voice_entries: [
+            VoiceEntry {
+                cue_id: "vo.greeting".to_string(),
+                audio_asset_id: "audio/es-ES/greeting.ogg".to_string(),
+                subtitle_key: "ui.play".to_string(),
+                duration_ms: 1350,
+            },
+        ].to_list(),
+        sha256_hex: String.new(),
+        signature_hex: String.new(),
+    }
+    sign_dlc_pack(&mut dlc_pack, seed.as_slice()).map_err(|e| format("sign_dlc_pack: {:?}", e))?
+
+    let mut mgr = DlcManager.new("1.0.0", pubkey, base_cat).map_err(|e| format("DlcManager.new: {:?}", e))?
+    mgr.set_base_voice_bank(en_voices).map_err(|e| format("set_base_voice_bank: {:?}", e))?
+
+    // Reject tampered DLC without altering active catalog.
+    let mut tampered = dlc_pack.clone()
+    tampered.version = "9.9.9".to_string()
+    if mgr.mount_pack(tampered).is_ok() {
+        return Result.Err("tampered DLC pack was unexpectedly accepted".to_string())
+    }
+
+    let mounted = mgr.mount_pack(dlc_pack).map_err(|e| format("mount_pack es-ES: {:?}", e))?
+    if mounted.locale_tag.as_str() != "es-ES" || mounted.voice_count != 1 {
+        return Result.Err(format("unexpected mounted DLC metadata: {:?}", mounted))
+    }
+
+    let empty = Map<String, String>.new()
+    let es_play = mgr.translate("es-ES", "ui.play", Option.None, &empty)
+    if es_play.text.as_str() != "Jugar" || es_play.matched_locale.as_str() != "es-ES" || es_play.used_fallback {
+        return Result.Err(format("unexpected es-ES ui.play result: {:?}", es_play))
+    }
+    let es_one = mgr.translate("es-ES", "ui.seeds", Option.Some(1), &empty)
+    let es_many = mgr.translate("es-ES", "ui.seeds", Option.Some(5), &empty)
+    if es_one.text.as_str() != "1 semilla" || es_many.text.as_str() != "5 semillas" {
+        return Result.Err(format("unexpected es-ES plural results: {:?} / {:?}", es_one, es_many))
+    }
+    let str_fb = mgr.translate("es-ES", "ui.only_en", Option.None, &empty)
+    if str_fb.text.as_str() != "English fallback notice"
+        || str_fb.matched_locale.as_str() != "en-US"
+        || !str_fb.used_fallback {
+        return Result.Err(format("unexpected string fallback result: {:?}", str_fb))
+    }
+
+    let vo_es = mgr.resolve_voice("es-ES", "vo.greeting").ok_or_else(|| "missing es-ES vo.greeting".to_string())?
+    if vo_es.entry.audio_asset_id.as_str() != "audio/es-ES/greeting.ogg" || vo_es.used_fallback {
+        return Result.Err(format("unexpected es-ES voice result: {:?}", vo_es))
+    }
+    let vo_fb = mgr.resolve_voice("es-ES", "vo.only_en").ok_or_else(|| "missing fallback vo.only_en".to_string())?
+    if vo_fb.entry.audio_asset_id.as_str() != "audio/en/only_en.ogg"
+        || vo_fb.matched_locale.as_str() != "en-US"
+        || !vo_fb.used_fallback {
+        return Result.Err(format("unexpected voice fallback result: {:?}", vo_fb))
+    }
+
+    // Unmount cleanly and confirm base catalog stays intact.
+    mgr.unmount_pack("sprout.l10n.es_es").map_err(|e| format("unmount_pack: {:?}", e))?
+    let after_unmount = mgr.translate("es-ES", "ui.play", Option.None, &empty)
+    if after_unmount.text.as_str() != "Play" || !after_unmount.used_fallback {
+        return Result.Err(format("expected fallback to 'Play' after unmount, got {:?}", after_unmount))
+    }
+
+    Result.Ok(
+        PatchDlcReceipt {
+            chunk_count,
+            final_version: active.version,
+            final_sha256_hex: active.sha256_hex,
+            dlc_pack_id: mounted.pack_id,
+            dlc_locale: mounted.locale_tag,
+        },
+    )
+}
