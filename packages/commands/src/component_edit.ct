@@ -1,0 +1,246 @@
+//! Typed, transactional editing of one persisted component. This is the
+//! off-frame document layer, never a dynamic cast into live ECS storage.
+priv use json
+priv use json.Value
+priv use sprout_core.WorldId
+priv use sprout_reflect.{ComponentCodec, ComponentSchema, SchemaRegistry}
+
+priv use scene.{CommandError, MAX_COMMAND_BYTES}
+
+priv const DOCUMENT_BYTES: usize = 262144
+priv const POINTER_BYTES: usize = 1024
+
+priv fn failure(code: str, where_: str, why: str): CommandError {
+    CommandError {
+        code: code.to_string(),
+        location: where_.to_string(),
+        message: why.to_string(),
+        suggestion: "inspect the current component schema and read the current value".to_string(),
+    }
+}
+
+priv fn tokens(path: str): Result<List<String>, CommandError> {
+    if path.len() > POINTER_BYTES {
+        return Result.Err(failure("property_path", "", "JSON pointer exceeds 1024 bytes"))
+    }
+    let parts = json.pointer_tokens(path).map_err(|e| failure("property_path", path, format("{}", e).as_str()))?
+    if parts.len() > 16 {
+        return Result.Err(failure("property_path", path, "JSON pointer exceeds 16 levels"))
+    }
+    Result.Ok(parts)
+}
+
+priv fn parse(text: str, limit: usize): Result<json.Document, CommandError> {
+    json.Document
+        .parse_with_limits(text, json.Limits.new(limit, 32, 8192))
+        .map_err(|e| failure("property_json", "/value", format("{}", e).as_str()))
+}
+
+// Parse/quote through Carrot's JSON package. Number.text() preserves integer
+// precision (including values above JS's safe-integer range); never go via f64.
+// If the current path is selected, replace exactly that already-existing value.
+priv fn render(
+    node: &Value,
+    out: &mut String,
+    path: &List<String>,
+    depth: usize,
+    active: bool,
+    replacement: str,
+): Result<(), CommandError> {
+    if active && depth == path.len() {
+        out.push_str(replacement)
+    } else {
+        match *node {
+            Value.Null => out.push_str("null"),
+            Value.Bool(v) => out.push_str(if v { "true" } else { "false" }),
+            Value.Number(n) => out.push_str(n.text()),
+            Value.String(s) => out.push_str(
+                json.to_string(&s).map_err(|e| failure("property_json", "/value", format("{}", e).as_str()))?.as_str(),
+            ),
+            Value.Object(entries) => {
+                out.push('{')
+                for (i, pair) in entries.iter().enumerate() {
+                    if i != 0 {
+                        out.push(',')
+                    }
+                    out.push_str(
+                        json
+                            .to_string(&pair.0)
+                            .map_err(|e| failure("property_json", "/value", format("{}", e).as_str()))?
+                            .as_str(),
+                    )
+                    out.push(':')
+                    let hit = active && path[depth] == pair.0
+                    render(&pair.1, &mut *out, path, depth + 1, hit, replacement)?
+                }
+                out.push('}')
+            }
+            Value.Array(items) => {
+                out.push('[')
+                for (i, item) in items.iter().enumerate() {
+                    if i != 0 {
+                        out.push(',')
+                    }
+                    let hit = active && path[depth].as_str() == format("{}", i).as_str()
+                    render(item, &mut *out, path, depth + 1, hit, replacement)?
+                }
+                out.push(']')
+            }
+        }
+    }
+    if out.len() > DOCUMENT_BYTES {
+        return Result.Err(failure("property_size", "/value", "component output exceeds 256 KiB"))
+    }
+    Result.Ok(())
+}
+
+priv fn selected(doc: &json.Document, absolute: str): Result<String, CommandError> {
+    let v =
+        doc.pointer(absolute).map_err(|e| failure("property_path", absolute, format("{}", e).as_str()))?
+        orelse return Result.Err(failure("property_missing", absolute, "no property at that path"))
+    let mut out = String.new()
+    let ignored = List<String>.new()
+    render(&v, &mut out, &ignored, 0, false, "")?
+    Result.Ok(out)
+}
+
+/// A validated inverse command. Command journals can retain just the old/new
+/// property rather than a whole scene or component. Conflicts never overwrite.
+struct PropertyChange : Clone {
+    owner: WorldId,
+    component: String,
+    type_id: String,
+    path: String,
+    before_json: String,
+    after_json: String,
+}
+
+/// Owns the canonical **persisted** fields, not transient runtime caches.
+struct ComponentDocument<T> {
+    priv codec: ComponentCodec<T>,
+    priv owner: WorldId,
+    priv text: String,
+}
+
+ComponentDocument<T> where T: Serialize + Deserialize {
+    /// Resolve both the stable name and ID; the concrete T is still known to
+    /// Carrot at every load/save. Changing an unrelated object never matches.
+    fn new(owner: WorldId, registry: &SchemaRegistry, value: &T): Result<ComponentDocument<T>, CommandError> {
+        let codec = ComponentCodec<T>
+            .new()
+            .map_err(|e| failure("component_schema", "/component", format("{}", e).as_str()))?
+        let schema = codec.schema()
+        let registered =
+            registry.find(schema.name.as_str(), schema.id.as_str())
+            orelse return Result.Err(
+                failure("component_unregistered", "/component", "register this exact component before editing"),
+            )
+        let expected = registered
+            .schema_json()
+            .map_err(|e| failure("component_schema", "/component", format("{}", e).as_str()))?
+        let actual = schema
+            .schema_json()
+            .map_err(|e| failure("component_schema", "/component", format("{}", e).as_str()))?
+        if expected != actual {
+            return Result.Err(
+                failure("component_mismatch", "/component", "registered descriptor does not match the requested type"),
+            )
+        }
+        let text = codec.encode(value).map_err(|e| failure("component_value", "/value", format("{}", e).as_str()))?
+        Result.Ok(ComponentDocument { codec, owner, text })
+    }
+
+    fn schema(&self): &ComponentSchema {
+        self.codec.schema()
+    }
+
+    fn snapshot(&self): str {
+        self.text.as_str()
+    }
+
+    fn value(&self): Result<T, CommandError> {
+        Result.Ok(
+            self.codec
+                .decode(self.text.as_str())
+                .map_err(|e| failure("component_value", "/value", format("{}", e).as_str()))?
+                .value,
+        )
+    }
+
+    /// JSON Pointer relative to the component's payload, never its envelope.
+    fn read(&self, path: str): Result<String, CommandError> {
+        let _ = tokens(path)?
+        let doc = parse(self.text.as_str(), DOCUMENT_BYTES)?
+        selected(&doc, format("/value{}", path).as_str())
+    }
+
+    /// Replace an existing property atomically. Both argument and prior
+    /// property are bounded for a small undo record. The typed decode ensures
+    /// integer width, enum choices, alias rules and nested fields really fit.
+    fn replace(&mut self, path: str, new_json: str): Result<PropertyChange, CommandError> {
+        let mut parts = tokens(path)?
+        parts.insert(0, "value".to_string())
+        let absolute = format("/value{}", path)
+        let doc = parse(self.text.as_str(), DOCUMENT_BYTES)?
+        let before = selected(&doc, absolute.as_str())?
+        if before.len() > MAX_COMMAND_BYTES {
+            return Result.Err(failure("property_size", path, "old property exceeds inverse-command limit"))
+        }
+        let replacement = parse(new_json, MAX_COMMAND_BYTES)?
+        let mut compact = String.new()
+        let ignored = List<String>.new()
+        render(replacement.root(), &mut compact, &ignored, 0, false, "")?
+        let mut candidate = String.new()
+        render(doc.root(), &mut candidate, &parts, 0, true, compact.as_str())?
+        let checked = self.codec
+            .decode(candidate.as_str())
+            .map_err(|e| failure("component_value", path, format("{}", e).as_str()))?
+        if !checked.renamed.is_empty() {
+            return Result.Err(failure("property_alias", path, "commands must use canonical property names"))
+        }
+        let next = self.codec
+            .encode(&checked.value)
+            .map_err(|e| failure("component_value", path, format("{}", e).as_str()))?
+        let after = selected(&parse(next.as_str(), DOCUMENT_BYTES)?, absolute.as_str())?
+        if after.len() > MAX_COMMAND_BYTES {
+            return Result.Err(failure("property_size", path, "normalized property exceeds inverse-command limit"))
+        }
+        let descriptor = self.codec.schema()
+        let change = PropertyChange {
+            owner: self.owner,
+            component: descriptor.name.clone(),
+            type_id: descriptor.id.clone(),
+            path: path.to_string(),
+            before_json: before,
+            after_json: after,
+        }
+        self.text = next
+        Result.Ok(change)
+    }
+
+    priv fn replay(&mut self, change: &PropertyChange, backwards: bool): Result<(), CommandError> {
+        if self.owner != change.owner
+            || self.codec.schema().name != change.component
+            || self.codec.schema().id != change.type_id {
+            return Result.Err(
+                failure("property_address", "/component", "change belongs to another entity or component"),
+            )
+        }
+        let expected = if backwards { change.after_json.as_str() } else { change.before_json.as_str() }
+        let target = if backwards { change.before_json.as_str() } else { change.after_json.as_str() }
+        if self.read(change.path.as_str())?.as_str() != expected {
+            return Result.Err(
+                failure("property_conflict", change.path.as_str(), "the property changed since this command"),
+            )
+        }
+        let _ = self.replace(change.path.as_str(), target)?
+        Result.Ok(())
+    }
+
+    fn undo(&mut self, change: &PropertyChange): Result<(), CommandError> {
+        self.replay(change, true)
+    }
+    fn redo(&mut self, change: &PropertyChange): Result<(), CommandError> {
+        self.replay(change, false)
+    }
+}

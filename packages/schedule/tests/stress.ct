@@ -1,0 +1,220 @@
+use std.time.{Duration, Instant}
+
+use sprout_ecs.{AccessSet, Res, ResMut, access_for}
+use sprout_jobs.{Batch, JobPool}
+
+use sprout_schedule.{Plan, Schedule, run_parallel}
+
+// A small deterministic PRNG is used only to generate reproducible DAGs.
+// The independent oracle below uses bit masks, not the ECS witnesses.
+struct A {}
+struct B {}
+struct RA {
+    a: Res<A>,
+}
+struct WA {
+    a: ResMut<A>,
+}
+struct RB {
+    b: Res<B>,
+}
+struct WB {
+    b: ResMut<B>,
+}
+struct RW {
+    a: Res<A>,
+    b: ResMut<B>,
+}
+priv fn next(r: &mut usize): usize {
+    *r = (*r * 25173 + 13849) % 65536
+    *r
+}
+priv fn access(k: usize): AccessSet {
+    match k {
+        0 => access_for<RA>(),
+        1 => access_for<WA>(),
+        2 => access_for<RB>(),
+        3 => access_for<WB>(),
+        4 => access_for<RW>(),
+        _ => AccessSet.new(),
+    }
+}
+priv fn masks(k: usize): (u32, u32) {
+    match k {
+        0 => (1, 0),
+        1 => (0, 1),
+        2 => (2, 0),
+        3 => (0, 2),
+        4 => (1, 2),
+        _ => (0, 0),
+    }
+}
+priv fn collide(k: usize, j: usize): bool {
+    let (a, aw) = masks(k)
+    let (b, bw) = masks(j)
+    (aw & (b | bw)) != 0 || (bw & (a | aw)) != 0
+}
+
+struct Description {
+    plan: Plan,
+    kinds: List<usize>,
+    edges: List<(usize, usize)>,
+}
+
+priv fn random_graph(seed: usize, n: usize): Description {
+    let mut random = seed
+    let mut order = List<usize>.new()
+    let mut kinds = List<usize>.new()
+    let mut edges = List<(usize, usize)>.new()
+    let mut b = Schedule.new()
+    for i in 0..n {
+        let k = next(&mut random) % 6
+        let _ = b.add("system:{i}", access(k)).unwrap()
+        order.push(i)
+        kinds.push(k)
+    }
+    for i in 0..n {
+        let j = i + next(&mut random) % (n - i)
+        order.swap(i, j)
+    }
+    for i in 0..n {
+        for j in i + 1..n {
+            if next(&mut random) % 7 == 0 {
+                let from = order[i]
+                let to = order[j]
+                b.before("system:{from}", "system:{to}").unwrap()
+                edges.push((from, to))
+            }
+        }
+    }
+    Description { plan: b.compile().unwrap(), kinds, edges }
+}
+
+test "96 seeded DAGs preserve edges, isolate hazards and cover each system exactly once" {
+    for s in 0..96 as usize {
+        let d = random_graph(s, 15)
+        let mut seen: [bool; 15] = [false; 15]
+        for p in 0..d.plan.phase_count() {
+            let ids = d.plan.systems_in(p)
+            for i in 0..ids.len() {
+                let here = ids[i]
+                assert(!seen[here])?
+                seen[here] = true
+                assert_eq(d.plan.phase_of(here), p)?
+                for j in i + 1..ids.len() {
+                    assert(!collide(d.kinds[here], d.kinds[ids[j]]))?
+                }
+            }
+        }
+        for item in seen {
+            assert(item)?
+        }
+        for edge in d.edges.iter() {
+            assert(d.plan.phase_of(edge.0) < d.plan.phase_of(edge.1))?
+        }
+        let mut expected: usize = 0
+        for i in 0..d.kinds.len() {
+            for j in i + 1..d.kinds.len() {
+                if collide(d.kinds[i], d.kinds[j]) {
+                    expected += 1
+                }
+            }
+        }
+        assert_eq(d.plan.conflicts().len(), expected)?
+        for h in d.plan.conflicts() {
+            assert(collide(d.kinds[h.before], d.kinds[h.after]))?
+            assert(d.plan.phase_of(h.before) < d.plan.phase_of(h.after))?
+        }
+    }
+}
+
+struct Sample {
+    a: i32,
+    b: i32,
+    digest: i32,
+    kinds: List<usize>,
+}
+struct Work : Copy, Clone {
+    k: usize,
+    v: i32,
+}
+priv fn sample(kinds: &List<usize>): Sample {
+    Sample { a: 2, b: 5, digest: 0, kinds: kinds.as_slice().to_list() }
+}
+priv fn snap(s: &Sample, id: usize): Work {
+    let k = s.kinds[id]
+    let value = match k {
+        0 | 1 | 4 => s.a,
+        2 | 3 => s.b,
+        _ => 1,
+    }
+    Work { k, v: value }
+}
+priv fn process(w: Work): i32 {
+    (w.v * 3 + w.k as i32 + 1) % 50599
+}
+priv fn publish(s: &mut Sample, id: usize, value: i32) {
+    match s.kinds[id] {
+        1 => s.a = value,
+        3 | 4 => s.b = value,
+        _ => {}
+    }
+    // A caller-thread trace makes stable publication externally testable.
+    s.digest = (s.digest * 3 + id as i32 + value) % 50599
+}
+
+test "32 hostile read-write DAGs match independent serial execution across reused workers" {
+    let mut pool = JobPool<Work, i32>.new(4, process).unwrap()
+    let mut scratch = Batch<Work, i32>.new(12)
+    for seed in 0..32 as usize {
+        let d = random_graph(seed + 317, 12)
+        let mut serial = sample(&d.kinds)
+        let mut parallel = sample(&d.kinds)
+        for _ in 0..3 {
+            // Independent oracle: each conflict-free wave may prepare/compute/apply
+            // each job consecutively because it does not depend on sibling writes.
+            d.plan.run_exclusive(&mut serial, |state, id| {
+                let value = process(snap(&*state, id))
+                publish(state, id, value)
+            })
+            let done = run_parallel(&d.plan, &mut parallel, scratch, &mut pool, snap, publish).unwrap()
+            assert_eq(done.completed, 12)?
+            assert_eq((parallel.a, parallel.b, parallel.digest), (serial.a, serial.b, serial.digest))?
+            scratch = done.batch
+        }
+    }
+}
+
+priv fn rendezvous(reads: Shared<AtomicI32>): bool {
+    let _ = reads.get().fetch_add(1)
+    let start = Instant.now()
+    while reads.get().load() < 2 && start.elapsed().as_millis() < 3000 {
+        time.sleep(Duration.from_millis(1))
+    }
+    reads.get().load() == 2
+}
+
+test "two independent jobs actually rendezvous before either returns" {
+    let mut builder = Schedule.new()
+    let _ = builder.add("A", access_for<WA>()).unwrap()
+    let _ = builder.add("B", access_for<WB>()).unwrap()
+    let plan = builder.compile().unwrap()
+    let arrivals = Shared.new(AtomicI32.new(0))
+    let mut pool = JobPool<Shared<AtomicI32>, bool>.new(2, rendezvous).unwrap()
+    let mut observed: usize = 0
+    let done = run_parallel(
+        &plan,
+        &mut observed,
+        Batch<Shared<AtomicI32>, bool>.new(2),
+        &mut pool,
+        |_, _| arrivals.clone(),
+        |v, _, met| {
+            if met {
+                *v += 1
+            }
+        },
+    ).unwrap()
+    assert_eq((done.phases, done.completed, observed), (1, 2, 2))?
+    assert_eq(done.worker_mask, 3)?
+    assert_eq(arrivals.get().load(), 2)?
+}
