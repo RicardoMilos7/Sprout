@@ -64,10 +64,14 @@ carrot test editor/desktop
 carrot run editor/desktop -- --project editor/demo --window-smoke
 ```
 
-The GPU smoke test checks that eight chrome-only repaints per tab reuse the
-existing engine attachment and that direct camera navigation invalidates it.
-The test records engine submissions, not estimated FPS. On Linux this was run
-with Vulkan llvmpipe; desktop presentation and native input still need a working
+The GPU smoke test verifies the visible colors of all three starter objects
+at independently projected screen coordinates (including the selected 2D
+rim). Eight chrome-only repaints per tab must produce **zero** changed scene
+pixels and no scene resubmissions. Moving the 2D or 3D camera must change
+both the submission count and the actual pixels in the clipped pane. On the
+Linux llvmpipe reference run, 512 pixels changed for a 2D pan and 1,588 for
+a 3D orbit; the threshold tolerates different GPU rasterizers. These are not
+FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
 
 The `editor` library remains window-independent, with `EditorModel`, the shared

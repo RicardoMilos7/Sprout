@@ -129,3 +129,19 @@ All command application is transactional against a validated candidate;
 rejected data leaves both canonical state and its journal untouched.
 This surface authors data and executes built-in replay, not an arbitrary
 live graphics editor or remote system command.
+
+### Actual sample Play simulation
+
+The separate `preview.*` family executes the **same fixed-step ECS preview**
+used by the editor's isolated subprocess (remote mode materializes the
+world directly in the private control process). `preview.start` takes the
+current canonical edit document; `preview.input` supplies finite normalized
+move axes; `preview.step` advances 1–240 actual 60 Hz simulation ticks and
+returns measured step execution nanoseconds. `preview.control` pauses or
+resumes; an explicit step works in either state. `preview.status` reports
+the active position/frame; `preview.snapshot` captures the real mutated ECS
+authored projection; `preview.stop` discards it. A new start from the
+unchanged edit scene resets the motion. This uses the documented sample
+movement system (first enabled Actor, otherwise first authored entity),
+not arbitrary project gameplay. The legacy `play.*` authoring-clock API
+remains for existing scripted playtest adapters.

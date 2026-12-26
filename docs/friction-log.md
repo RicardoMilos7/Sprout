@@ -29,3 +29,11 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   diagnostic or proof of compiler leakage. Host gates run each declared member
   in a separate bounded process with explicit coverage validation, retaining
   all locked targets, lints, tests, and native sanitizer invocations.
+
+
+- [carrot#2129](https://github.com/RicardoMilos7/carrot/issues/2129) on pin
+  `857d02a0e024`: official glTF loader rejects a valid original embedded
+  textured GLB; normal/UV/indices/material resources absent from public
+  Triangle. [Exact reproduction](../spikes/gltf-materials/README.md) and
+  [Sprout importer gate #96](https://github.com/RicardoMilos7/Sprout/issues/96).
+  Preserve the legacy cook rather than silently dropping attributes.

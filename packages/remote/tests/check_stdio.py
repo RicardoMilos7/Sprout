@@ -116,14 +116,39 @@ def test(path):
         assert {"scene.snapshot", "scene.dispatch", "schema.describe"} <= names
         result = p.call("create", "tools/call", dict(name="scene.dispatch", arguments=create))["result"]
         assert not result["isError"] and json.loads(result["content"][0]["text"])["count"] == 1
-        # A real reflected level starts empty, defines a tile, paints cells,
-        # rejects a malformed edit atomically, and round-trips the journal.
         def tool(n, name, args=None):
             response = p.call(n, "tools/call", {"name": name, "arguments": args or {}})
             assert "result" in response, response
             inner = response["result"]
             assert not inner["isError"], inner
             return json.loads(inner["content"][0]["text"])
+        # The remote sample preview uses the same real ECS step kernel as
+        # the editor child; authoring remains unchanged across a full run.
+        authoring = tool("preview-before", "scene.snapshot")["snapshot"]
+        initial = tool("preview-start", "preview.start")
+        assert initial["mode"] == "Playing" and initial["frame"] == 0 and initial["entity_count"] == 1, initial
+        assert {"preview.start","preview.status","preview.input","preview.step","preview.control","preview.snapshot","preview.stop"} <= names
+        tool("preview-pause", "preview.control", {"action":"pause"})
+        tool("preview-move", "preview.input", {"x":1,"y":-0.5})
+        advanced = tool("preview-step", "preview.step", {"count":60})
+        assert advanced["status"]["frame"] == 60 and advanced["step_elapsed_ns"] >= 0
+        pos = advanced["status"]["position"]
+        assert abs(pos["x"] - 3) < 1e-4 and abs(pos["y"] - 1) < 1e-4, pos
+        live_scene = json.loads(tool("preview-live", "preview.snapshot")["snapshot"])
+        assert abs(live_scene["entities"][0]["position"]["x"] - 3) < 1e-4
+        bad = p.call("preview-invalid","tools/call",{"name":"preview.input","arguments":{"x":2,"y":0}})
+        assert bad["result"]["isError"]
+        assert tool("preview-still", "preview.status") == advanced["status"]
+        tool("preview-resume", "preview.control", {"action":"resume"})
+        assert tool("preview-more", "preview.step", {"count":2})["status"]["frame"] == 62
+        assert tool("preview-stop", "preview.stop")["mode"] == "Stopped"
+        assert tool("preview-after", "scene.snapshot")["snapshot"] == authoring
+        restarted = tool("preview-restart", "preview.start")
+        assert restarted["frame"] == 0 and restarted["position"] == initial["position"]
+        tool("preview-stop-again", "preview.stop")
+
+        # A real reflected level starts empty, defines a tile, paints cells,
+        # rejects a malformed edit atomically, and round-trips the journal.
         assert {"level.new", "level.dispatch", "level.schema", "level.snapshot",
                 "scene.runtime_snapshot", "editor3d.demo_replay"} <= names
         assert tool("level-schema", "level.schema", {"method": "brush"})["inputSchema"]["type"] == "object"

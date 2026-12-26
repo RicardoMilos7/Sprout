@@ -1,5 +1,7 @@
 # Upstream reproduction: retain glTF primitive attributes and material resources
 
+Tracked upstream as [Carrot #2129](https://github.com/RicardoMilos7/carrot/issues/2129).
+
 With Carrot 0.12.1 dev, commit `857d02a0e024878bbed5e9980da79ab6d0d890e8`, official `gltf` package, Linux x86-64:
 
 ```sh

@@ -142,6 +142,7 @@ priv struct QueueEntry {
     fallback_proxy_id: Option<u64>,
     enqueue_seq: u64,
     phase: EntryPhase,
+    active_index: usize,
     pending_bytes: Option<List<u8>>,
     verified_bytes: Option<List<u8>>,
     total_bytes: usize,
@@ -190,6 +191,9 @@ priv struct SortCandidate : Copy, Clone, Eq, Debug {
 }
 
 priv fn sort_candidates(candidates: &mut List<SortCandidate>) {
+    if candidates.len() < 2 {
+        return
+    }
     candidates.sort_by(|a: &SortCandidate, b: &SortCandidate|: Ordering {
         b.effective_priority
             .cmp(&a.effective_priority)
@@ -207,6 +211,10 @@ struct AssetStreamQueue {
     priv config: StreamConfig,
     priv entries: Map<u64, QueueEntry>,
     priv reverse_deps: Map<u64, List<u64>>,
+    priv active: List<u64>,
+    priv depths: Map<u64, usize>,
+    priv depths_dirty: bool,
+    priv candidates: List<SortCandidate>,
     priv next_seq: u64,
     priv in_flight_count: usize,
     priv resident_count: usize,
@@ -225,6 +233,10 @@ AssetStreamQueue {
                 config,
                 entries: Map<u64, QueueEntry>.new(),
                 reverse_deps: Map<u64, List<u64>>.new(),
+                active: .new(),
+                depths: .new(),
+                depths_dirty: false,
+                candidates: .new(),
                 next_seq: 0,
                 in_flight_count: 0,
                 resident_count: 0,
@@ -271,7 +283,8 @@ AssetStreamQueue {
 
     fn pending_count(&self): usize {
         let mut count: usize = 0
-        for (_, entry) in self.entries.iter() {
+        for id in self.active.iter() {
+            let entry = self.entries.get(&id).unwrap()
             if entry.phase == EntryPhase.Queued {
                 count += 1
             }
@@ -281,7 +294,8 @@ AssetStreamQueue {
 
     fn staged_bytes(&self): usize {
         let mut total: usize = 0
-        for (_, entry) in self.entries.iter() {
+        for id in self.active.iter() {
+            let entry = self.entries.get(&id).unwrap()
             if let Option.Some(bytes) = entry.pending_bytes {
                 total += bytes.len()
             }
@@ -437,6 +451,7 @@ AssetStreamQueue {
             fallback_proxy_id: request.fallback_proxy_id,
             enqueue_seq: seq,
             phase: EntryPhase.Queued,
+            active_index: self.active.len(),
             pending_bytes: Option.None,
             verified_bytes: Option.None,
             total_bytes: 0,
@@ -444,6 +459,8 @@ AssetStreamQueue {
             last_error: Option.None,
         }
         self.entries.insert(asset_id, entry)
+        self.active.push(asset_id)
+        self.depths_dirty = true
 
         // Promote all transitive dependencies already present in the queue.
         self.promote_dependencies(asset_id, initial_priority)
@@ -469,7 +486,8 @@ AssetStreamQueue {
             Option.Some(e) => e,
             Option.None => return false,
         }
-        match entry.phase {
+        let old_index = entry.active_index
+        let canceled = match entry.phase {
             EntryPhase.Queued | EntryPhase.AwaitingDecode | EntryPhase.AwaitingUpload | EntryPhase.IoFailed => {
                 entry.phase = EntryPhase.Canceled
                 entry.pending_bytes = Option.None
@@ -493,6 +511,33 @@ AssetStreamQueue {
             }
             EntryPhase.Resident | EntryPhase.Canceled | EntryPhase.Corrupt => false,
         }
+        if canceled {
+            if old_index != usize.MAX {
+                self.finish_active(asset_id)
+            }
+            self.depths_dirty = true
+        }
+        canceled
+    }
+
+    // Every pipeline entry owns exactly one packed slot; swap-removal repairs
+    // the moved entry. Scheduling still uses the original sort key.
+    priv fn finish_active(&mut self, asset_id: u64) {
+        let index = self.entries.get(&asset_id).unwrap().active_index
+        assert(index != usize.MAX)
+        assert_eq(self.active[index], asset_id)
+        let _ = self.active.swap_remove(index)
+        self.entries.get_mut(&asset_id).unwrap().active_index = usize.MAX
+        if index < self.active.len() {
+            let moved = self.active[index]
+            self.entries.get_mut(&moved).unwrap().active_index = index
+        }
+        if self.active.is_empty() {
+            // No candidates can consume this snapshot. Drop the historical
+            // graph cache; the next enqueue will build its own fresh one.
+            self.depths = Map<u64, usize>.new()
+            self.depths_dirty = true
+        }
     }
 
     /// Releases a resident asset and updates residency counters deterministically.
@@ -504,11 +549,13 @@ AssetStreamQueue {
         if !is_resident {
             return false
         }
+        // Remove outgoing edges while their request still exists.
+        self.remove_reverse_edges_for(asset_id)
+        self.depths_dirty = true
         let removed = match self.entries.remove(&asset_id) {
             Option.Some(e) => e,
             Option.None => return false,
         }
-        self.remove_reverse_edges_for(asset_id)
         if self.resident_count > 0 {
             self.resident_count -= 1
         }
@@ -529,6 +576,28 @@ AssetStreamQueue {
     /// 4. Dispatch queued requests up to `max_concurrent_io`, prioritizing higher
     ///    effective priority and dependencies before dependents.
     fn tick<S: StreamChunkSource>(&mut self, source: &mut S, tick: u64): StreamTickReport {
+        if self.active.is_empty() {
+            return StreamTickReport {
+                tick,
+                dispatched: 0,
+                io_completed: 0,
+                io_errors: 0,
+                decoded: 0,
+                corrupt_rejected: 0,
+                uploaded_bytes: 0,
+                became_resident: 0,
+                in_flight_count: 0,
+                resident_count: self.resident_count,
+                resident_bytes: self.resident_bytes,
+            }
+        }
+        // Keep the original single depth snapshot throughout each tick. A
+        // corrupt decode invalidates the next snapshot, not this one's order.
+        if self.depths_dirty {
+            self.depths = self.compute_dependency_depths()
+            self.depths_dirty = false
+        }
+        let mut candidates = std.mem.replace(&mut self.candidates, List<SortCandidate>.new())
         let mut io_completed: usize = 0
         let mut io_errors: usize = 0
         let mut decoded: usize = 0
@@ -538,12 +607,13 @@ AssetStreamQueue {
         let mut dispatched: usize = 0
 
         // 1. Poll currently in-flight I/O entries deterministically by enqueue order.
-        let mut in_flight_ids = List<SortCandidate>.new()
-        for (id, entry) in self.entries.iter() {
+        candidates.clear()
+        for id in self.active.iter() {
+            let entry = self.entries.get(&id).unwrap()
             if entry.phase == EntryPhase.IoInFlight {
-                in_flight_ids.push(
+                candidates.push(
                     SortCandidate {
-                        asset_id: *id,
+                        asset_id: id,
                         effective_priority: entry.effective_priority,
                         dep_depth: 0,
                         enqueue_seq: entry.enqueue_seq,
@@ -551,9 +621,9 @@ AssetStreamQueue {
                 )
             }
         }
-        sort_candidates(&mut in_flight_ids)
+        sort_candidates(&mut candidates)
 
-        for cand in in_flight_ids.iter() {
+        for cand in candidates.iter() {
             let poll = source.poll_io(cand.asset_id, tick)
             match poll {
                 IoPollResult.Pending => {}
@@ -579,6 +649,7 @@ AssetStreamQueue {
                             }
                             self.io_error_count += 1
                             io_errors += 1
+                            self.finish_active(cand.asset_id)
                         }
                     }
                 }
@@ -586,14 +657,14 @@ AssetStreamQueue {
         }
 
         // 2. Decode & verify up to `max_decode_per_frame` chunks.
-        let depths = self.compute_dependency_depths()
-        let mut decode_candidates = List<SortCandidate>.new()
-        for (id, entry) in self.entries.iter() {
+        candidates.clear()
+        for id in self.active.iter() {
+            let entry = self.entries.get(&id).unwrap()
             if entry.phase == EntryPhase.AwaitingDecode {
-                let d = depths.get(id).map(|v: &usize|: usize { *v }) orelse 0
-                decode_candidates.push(
+                let d = self.depths.get(&id).map(|v: &usize|: usize { *v }) orelse 0
+                candidates.push(
                     SortCandidate {
-                        asset_id: *id,
+                        asset_id: id,
                         effective_priority: entry.effective_priority,
                         dep_depth: d,
                         enqueue_seq: entry.enqueue_seq,
@@ -601,9 +672,9 @@ AssetStreamQueue {
                 )
             }
         }
-        sort_candidates(&mut decode_candidates)
+        sort_candidates(&mut candidates)
 
-        for cand in decode_candidates.iter() {
+        for cand in candidates.iter() {
             if decoded >= self.config.max_decode_per_frame {
                 break
             }
@@ -641,6 +712,8 @@ AssetStreamQueue {
                     entry.last_error = Option.Some("sha256 digest mismatch".to_string())
                     self.corrupt_count += 1
                     corrupt_rejected += 1
+                    self.depths_dirty = true
+                    self.finish_active(cand.asset_id)
                 }
             }
         }
@@ -648,13 +721,14 @@ AssetStreamQueue {
         // 3. Upload verified chunks whose dependencies are all `Resident`.
         let mut budget_left = self.config.max_upload_bytes_per_frame
         loop {
-            let mut upload_candidates = List<SortCandidate>.new()
-            for (id, entry) in self.entries.iter() {
+            candidates.clear()
+            for id in self.active.iter() {
+                let entry = self.entries.get(&id).unwrap()
                 if entry.phase == EntryPhase.AwaitingUpload && self.all_dependencies_resident(&entry.dependencies) {
-                    let d = depths.get(id).map(|v: &usize|: usize { *v }) orelse 0
-                    upload_candidates.push(
+                    let d = self.depths.get(&id).map(|v: &usize|: usize { *v }) orelse 0
+                    candidates.push(
                         SortCandidate {
-                            asset_id: *id,
+                            asset_id: id,
                             effective_priority: entry.effective_priority,
                             dep_depth: d,
                             enqueue_seq: entry.enqueue_seq,
@@ -662,13 +736,13 @@ AssetStreamQueue {
                     )
                 }
             }
-            if upload_candidates.is_empty() {
+            if candidates.is_empty() {
                 break
             }
-            sort_candidates(&mut upload_candidates)
+            sort_candidates(&mut candidates)
 
             let mut progressed = false
-            for cand in upload_candidates.iter() {
+            for cand in candidates.iter() {
                 let (total, done) = match self.entries.get(&cand.asset_id) {
                     Option.Some(e) => (e.total_bytes, e.uploaded_bytes),
                     Option.None => continue,
@@ -682,6 +756,7 @@ AssetStreamQueue {
                         self.resident_bytes += entry.total_bytes
                         became_resident += 1
                         progressed = true
+                        self.finish_active(cand.asset_id)
                     }
                     // Restart outer loop so dependents unblocked by this asset can upload.
                     break
@@ -711,6 +786,7 @@ AssetStreamQueue {
                     Option.None => false,
                 }
                 if finished {
+                    self.finish_active(cand.asset_id)
                     // Restart outer loop so dependents unblocked by this asset can upload.
                     break
                 }
@@ -724,13 +800,14 @@ AssetStreamQueue {
         }
 
         // 4. Dispatch queued entries up to `max_concurrent_io`.
-        let mut dispatch_candidates = List<SortCandidate>.new()
-        for (id, entry) in self.entries.iter() {
+        candidates.clear()
+        for id in self.active.iter() {
+            let entry = self.entries.get(&id).unwrap()
             if entry.phase == EntryPhase.Queued {
-                let d = depths.get(id).map(|v: &usize|: usize { *v }) orelse 0
-                dispatch_candidates.push(
+                let d = self.depths.get(&id).map(|v: &usize|: usize { *v }) orelse 0
+                candidates.push(
                     SortCandidate {
-                        asset_id: *id,
+                        asset_id: id,
                         effective_priority: entry.effective_priority,
                         dep_depth: d,
                         enqueue_seq: entry.enqueue_seq,
@@ -738,9 +815,9 @@ AssetStreamQueue {
                 )
             }
         }
-        sort_candidates(&mut dispatch_candidates)
+        sort_candidates(&mut candidates)
 
-        for cand in dispatch_candidates.iter() {
+        for cand in candidates.iter() {
             if self.in_flight_count >= self.config.max_concurrent_io {
                 break
             }
@@ -753,6 +830,8 @@ AssetStreamQueue {
             }
         }
 
+        candidates.clear()
+        self.candidates = candidates
         StreamTickReport {
             tick,
             dispatched,
@@ -769,7 +848,8 @@ AssetStreamQueue {
     }
 
     priv fn has_zero_byte_ready_upload(&self): bool {
-        for (_, entry) in self.entries.iter() {
+        for id in self.active.iter() {
+            let entry = self.entries.get(&id).unwrap()
             if entry.phase == EntryPhase.AwaitingUpload
                 && entry.total_bytes == entry.uploaded_bytes
                 && self.all_dependencies_resident(&entry.dependencies) {
@@ -822,8 +902,15 @@ AssetStreamQueue {
             Option.None => return,
         }
         for dep in deps.iter() {
-            if let Option.Some(list) = self.reverse_deps.get_mut(&dep) {
-                list.retain(|id: &u64|: bool { *id != asset_id })
+            let empty = match self.reverse_deps.get_mut(&dep) {
+                Option.Some(list) => {
+                    list.retain(|id: &u64|: bool { *id != asset_id })
+                    list.is_empty()
+                }
+                Option.None => false,
+            }
+            if empty {
+                let _ = self.reverse_deps.remove(&dep)
             }
         }
     }
@@ -898,4 +985,134 @@ AssetStreamQueue {
         }
         depths
     }
+}
+
+priv struct InvariantSource {}
+InvariantSource : StreamChunkSource {
+    fn poll_io(&mut self, asset_id: u64, tick: u64): IoPollResult {
+        if tick % 3 == asset_id % 3 {
+            if asset_id % 7 == 0 {
+                return IoPollResult.IoError("scripted error".to_string())
+            }
+            if asset_id % 11 == 0 {
+                return IoPollResult.Ready(List.from([1 as u8]))
+            }
+            return IoPollResult.Ready(List<u8>.new())
+        }
+        IoPollResult.Pending
+    }
+}
+
+priv fn assert_active(q: &AssetStreamQueue) {
+    let mut count: usize = 0
+    for (id, e) in q.entries.iter() {
+        let active =
+            e.phase == EntryPhase.Queued
+            || e.phase == EntryPhase.IoInFlight
+            || e.phase == EntryPhase.AwaitingDecode
+            || e.phase == EntryPhase.AwaitingUpload
+        if active {
+            assert(e.active_index < q.active.len())
+            assert_eq(q.active[e.active_index], *id)
+            count += 1
+        } else {
+            assert_eq(e.active_index, usize.MAX)
+        }
+    }
+    assert_eq(q.active.len(), count)
+    if !q.depths_dirty {
+        let fresh = q.compute_dependency_depths()
+        for (key, depth) in fresh.iter() {
+            assert_eq(*q.depths.get(key).unwrap(), *depth)
+        }
+        assert_eq(fresh.len(), q.depths.len())
+    }
+}
+
+test "packed active records and depth snapshots survive repeated terminal transitions" {
+    let mut q = AssetStreamQueue
+        .new(StreamConfig { max_concurrent_io: 8, max_decode_per_frame: 3, max_upload_bytes_per_frame: 7 })
+        .unwrap()
+    let mut src = InvariantSource {}
+    for pass in 0..4 {
+        for n in 1..=64 {
+            let id = (pass * 100 + n) as u64
+            let deps = if n % 4 == 1 { List<u64>.new() } else { List.from([id - 1]) }
+            let r = StreamRequest {
+                asset_id: id,
+                kind: StreamAssetKind.Texture,
+                priority: (n % 8) as u8,
+                expected_sha256_hex: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+                dependencies: deps,
+                fallback_proxy_id: Option.None,
+            }
+            q.enqueue(r).unwrap()
+        }
+        for step in 0..100 {
+            if step % 4 == 0 {
+                let _ = q.cancel((pass * 100 + (step % 64) + 1) as u64)
+            }
+            if step % 7 == 0 {
+                let _ = q.release((pass * 100 + (step % 64) + 1) as u64)
+            }
+            let info = q.tick(&mut src, (pass * 100 + step) as u64)
+            assert(info.in_flight_count <= 8)?
+            assert(info.decoded <= 3)?
+            assert(info.uploaded_bytes <= 7)?
+            assert_active(&q)
+        }
+        for n in 1..=64 {
+            let id = (pass * 100 + n) as u64
+            let _ = q.cancel(id)
+            let _ = q.release(id)
+        }
+        assert_active(&q)
+        assert(q.active.is_empty())?
+        assert_eq(q.staged_bytes(), 0)?
+        assert_eq(q.in_flight_count(), 0)?
+    }
+}
+
+priv struct PendingSource {
+    calls: usize,
+}
+PendingSource : StreamChunkSource {
+    fn poll_io(&mut self, asset_id: u64, tick: u64): IoPollResult {
+        self.calls += 1
+        IoPollResult.Pending
+    }
+}
+
+test "warm pending reads and idle ticks make zero heap requests" {
+    let mut q = AssetStreamQueue.new(StreamConfig.default()).unwrap()
+    let mut src = PendingSource { calls: 0 }
+    q
+        .enqueue(
+            StreamRequest {
+                asset_id: 1,
+                kind: StreamAssetKind.Texture,
+                priority: 1,
+                expected_sha256_hex: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+                dependencies: .new(),
+                fallback_proxy_id: .None,
+            },
+        )
+        .unwrap()
+    let _ = q.tick(&mut src, 0)
+    let _ = q.tick(&mut src, 1)
+    let before = __alloc_count()
+    for t in 2..66 {
+        let r = q.tick(&mut src, t as u64)
+        assert_eq(r.in_flight_count, 1)?
+    }
+    assert_eq(__alloc_count() - before, 0)?
+    assert_eq(src.calls, 65)?
+    assert(q.cancel(1))?
+    let idle = __alloc_count()
+    for t in 66..130 {
+        let r = q.tick(&mut src, t as u64)
+        assert_eq(r.in_flight_count, 0)?
+    }
+    assert_eq(__alloc_count() - idle, 0)?
+    assert_eq(src.calls, 65)?
 }

@@ -67,3 +67,16 @@ carrot lint packages/asset_stream --deny-warnings
 carrot test packages/asset_stream
 python scripts/unsafe_inventory.py
 ```
+
+## Steady-state frame cost
+
+Terminal entries remain queryable for residency/fallback but are no longer
+visited in the frame-stage scans. A packed active list covers queued, reading,
+decode and upload work; sorting still uses the original priority, dependency
+rank and enqueue order. The graph-depth snapshot is refreshed only when the
+membership/edges affecting it change (enqueue, release, cancellation or
+corruption). Corrupt decode preserves the existing tick's ordering and
+invalidates the next snapshot. An idle queue does not need its depth cache.
+Warmed idle and singleton-pending frames allocate nothing; staging new data,
+rebuilding an altered graph or growing the work buffers can allocate.
+See [matched native scheduler measurements and limitations](bench/README.md).
