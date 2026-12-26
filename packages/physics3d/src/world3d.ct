@@ -1,0 +1,2197 @@
+//! Generational handles, 3D colliders, spatial-hash broadphase, narrowphase
+//! contact resolution, substepped/swept CCD, joint constraints, sleeping,
+//! triggers with deterministic Enter/Stay/Exit ordering, and deterministic
+//! `World3d` stepping.
+
+priv use sprout_math.Vec3f
+
+const DEFAULT_MAX_BODIES: usize = 16384
+const DEFAULT_MAX_JOINTS: usize = 16384
+const DEFAULT_CELL_SIZE: f32 = 2.0
+const MAX_CELLS_PER_BODY: i64 = 64
+const DEFAULT_SOLVER_ITERATIONS: usize = 6
+const DEFAULT_JOINT_ITERATIONS: usize = 6
+const DEFAULT_LINEAR_DAMPING: f32 = 0.01
+const SLEEP_SPEED_THRESHOLD: f32 = 0.15
+const SLEEP_TIME_THRESHOLD: f32 = 0.5
+const MAX_DT: f32 = 0.1
+const MAX_SUBSTEP_DT: f32 = 1.0 / 60.0
+const MAX_SUBSTEPS: usize = 8
+const CONTACT_SLOP: f32 = 0.0005
+const POSITION_CORRECTION_PERCENT: f32 = 0.8
+const CCD_SKIN: f32 = 0.001
+const EPS: f32 = 1e-6
+const EPS_SQ: f32 = 1e-12
+
+/// Errors returned by `World3d`, queries, and character controller APIs.
+error enum Physics3dError : Copy, Clone, Eq, Debug {
+    InvalidHandle "body or joint handle is invalid or stale",
+    InvalidShape "collider dimensions must be finite and strictly positive",
+    InvalidMass "dynamic body mass must be finite and strictly positive",
+    InvalidJoint "joint parameters or body pair are invalid",
+    CapacityExceeded "physics world body or joint capacity exceeded",
+    NonFinite "physics input or configuration contains a non-finite value",
+}
+
+/// Generational handle referencing a body inside a `World3d`.
+struct Body3dHandle : Copy, Clone, Eq, Hash, Debug {
+    index: u32,
+    generation: u32,
+}
+
+Body3dHandle {
+    fn invalid(): Body3dHandle {
+        Body3dHandle { index: 0, generation: 0 }
+    }
+
+    fn is_null(&self): bool {
+        self.generation == 0
+    }
+}
+
+/// Generational handle referencing a joint inside a `World3d`.
+struct Joint3dHandle : Copy, Clone, Eq, Hash, Debug {
+    index: u32,
+    generation: u32,
+}
+
+Joint3dHandle {
+    fn invalid(): Joint3dHandle {
+        Joint3dHandle { index: 0, generation: 0 }
+    }
+
+    fn is_null(&self): bool {
+        self.generation == 0
+    }
+}
+
+/// How a body responds to forces, gravity, and contacts.
+enum MotionType3d : Copy, Clone, Eq, Debug {
+    Static,
+    Kinematic,
+    Dynamic,
+}
+
+/// Supported primitive 3D colliders (Y-axis aligned for boxes and capsules).
+enum Collider3d : Copy, Clone, Debug {
+    Sphere(f32),
+    BoxHalfExtents(Vec3f),
+    Capsule {
+        radius: f32,
+        half_height: f32,
+    },
+}
+
+Collider3d {
+    /// Validate that all collider dimensions are finite and strictly positive.
+    fn validate(&self): Result<(), Physics3dError> {
+        match *self {
+            Collider3d.Sphere(r) => {
+                if !r.is_finite() {
+                    return Result.Err(Physics3dError.NonFinite)
+                }
+                if r <= 0.0 {
+                    return Result.Err(Physics3dError.InvalidShape)
+                }
+            }
+            Collider3d.BoxHalfExtents(he) => {
+                if !v3_is_finite(he) {
+                    return Result.Err(Physics3dError.NonFinite)
+                }
+                if he.x <= 0.0 || he.y <= 0.0 || he.z <= 0.0 {
+                    return Result.Err(Physics3dError.InvalidShape)
+                }
+            }
+            Collider3d.Capsule { radius, half_height } => {
+                if !(radius.is_finite() && half_height.is_finite()) {
+                    return Result.Err(Physics3dError.NonFinite)
+                }
+                if radius <= 0.0 || half_height < 0.0 {
+                    return Result.Err(Physics3dError.InvalidShape)
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Smallest characteristic extent used for CCD motion threshold checks.
+    fn min_extent(&self): f32 {
+        match *self {
+            Collider3d.Sphere(r) => r,
+            Collider3d.BoxHalfExtents(he) => he.x.min(he.y).min(he.z),
+            Collider3d.Capsule { radius, half_height: _ } => radius,
+        }
+    }
+
+    /// Compute the world-space axis-aligned bounding box at `position`.
+    fn aabb_at(&self, position: Vec3f): Aabb3d {
+        match *self {
+            Collider3d.Sphere(r) => {
+                let ext = Vec3f.new(r, r, r)
+                Aabb3d { min: v3_sub(position, ext), max: v3_add(position, ext) }
+            }
+            Collider3d.BoxHalfExtents(he) => { Aabb3d { min: v3_sub(position, he), max: v3_add(position, he) } }
+            Collider3d.Capsule { radius, half_height } => {
+                let ext = Vec3f.new(radius, radius + half_height, radius)
+                Aabb3d { min: v3_sub(position, ext), max: v3_add(position, ext) }
+            }
+        }
+    }
+}
+
+/// Axis-aligned 3D bounding box.
+struct Aabb3d : Copy, Clone, Debug {
+    min: Vec3f,
+    max: Vec3f,
+}
+
+Aabb3d {
+    fn intersects(&self, other: &Aabb3d): bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
+    }
+
+    fn expand(&self, margin: f32): Aabb3d {
+        let m = Vec3f.new(margin, margin, margin)
+        Aabb3d { min: v3_sub(self.min, m), max: v3_add(self.max, m) }
+    }
+
+    fn union_with(&self, other: &Aabb3d): Aabb3d {
+        Aabb3d {
+            min: Vec3f.new(
+                self.min.x.min(other.min.x),
+                self.min.y.min(other.min.y),
+                self.min.z.min(other.min.z),
+            ),
+            max: Vec3f.new(
+                self.max.x.max(other.max.x),
+                self.max.y.max(other.max.y),
+                self.max.z.max(other.max.z),
+            ),
+        }
+    }
+}
+
+/// Construction parameters for spawning a 3D physics body.
+struct Body3dDesc : Copy, Clone, Debug {
+    position: Vec3f,
+    velocity: Vec3f,
+    motion: MotionType3d,
+    collider: Collider3d,
+    mass: f32,
+    restitution: f32,
+    friction: f32,
+    is_trigger: bool,
+    ccd_enabled: bool,
+    allow_sleep: bool,
+}
+
+Body3dDesc {
+    /// Dynamic body defaults at `position`.
+    fn dynamic(position: Vec3f, collider: Collider3d): Body3dDesc {
+        Body3dDesc {
+            position,
+            velocity: v3_zero(),
+            motion: MotionType3d.Dynamic,
+            collider,
+            mass: 1.0,
+            restitution: 0.2,
+            friction: 0.5,
+            is_trigger: false,
+            ccd_enabled: false,
+            allow_sleep: true,
+        }
+    }
+
+    /// Static body defaults at `position`.
+    fn static_body(position: Vec3f, collider: Collider3d): Body3dDesc {
+        Body3dDesc {
+            position,
+            velocity: v3_zero(),
+            motion: MotionType3d.Static,
+            collider,
+            mass: 0.0,
+            restitution: 0.2,
+            friction: 0.6,
+            is_trigger: false,
+            ccd_enabled: false,
+            allow_sleep: true,
+        }
+    }
+
+    /// Kinematic body defaults at `position`.
+    fn kinematic(position: Vec3f, collider: Collider3d): Body3dDesc {
+        Body3dDesc {
+            position,
+            velocity: v3_zero(),
+            motion: MotionType3d.Kinematic,
+            collider,
+            mass: 0.0,
+            restitution: 0.2,
+            friction: 0.5,
+            is_trigger: false,
+            ccd_enabled: false,
+            allow_sleep: false,
+        }
+    }
+
+    /// Validate all fields before insertion into a `World3d`.
+    fn validate(&self): Result<(), Physics3dError> {
+        if !(
+            v3_is_finite(self.position)
+                && v3_is_finite(self.velocity)
+                && self.mass.is_finite()
+                && self.restitution.is_finite()
+                && self.friction.is_finite()
+        ) {
+            return Result.Err(Physics3dError.NonFinite)
+        }
+        self.collider.validate()?
+        if self.motion == MotionType3d.Dynamic && self.mass <= 0.0 {
+            return Result.Err(Physics3dError.InvalidMass)
+        }
+        if self.motion != MotionType3d.Dynamic && self.mass < 0.0 {
+            return Result.Err(Physics3dError.InvalidMass)
+        }
+        if self.restitution < 0.0 || self.friction < 0.0 {
+            return Result.Err(Physics3dError.InvalidMass)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Supported joint constraint types between two bodies.
+enum Joint3dKind : Copy, Clone, Debug {
+    Distance {
+        rest_length: f32,
+        stiffness: f32,
+    },
+    Spring {
+        rest_length: f32,
+        stiffness: f32,
+        damping: f32,
+    },
+    Fixed {
+        offset: Vec3f,
+    },
+}
+
+Joint3dKind {
+    fn validate(&self): Result<(), Physics3dError> {
+        match *self {
+            Joint3dKind.Distance { rest_length, stiffness } => {
+                if !(rest_length.is_finite() && stiffness.is_finite()) {
+                    return Result.Err(Physics3dError.NonFinite)
+                }
+                if rest_length < 0.0 || stiffness < 0.0 || stiffness > 1.0 {
+                    return Result.Err(Physics3dError.InvalidJoint)
+                }
+            }
+            Joint3dKind.Spring { rest_length, stiffness, damping } => {
+                if !(rest_length.is_finite() && stiffness.is_finite() && damping.is_finite()) {
+                    return Result.Err(Physics3dError.NonFinite)
+                }
+                if rest_length < 0.0 || stiffness < 0.0 || damping < 0.0 {
+                    return Result.Err(Physics3dError.InvalidJoint)
+                }
+            }
+            Joint3dKind.Fixed { offset } => {
+                if !v3_is_finite(offset) {
+                    return Result.Err(Physics3dError.NonFinite)
+                }
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+/// Overlap lifecycle phase reported for contacts and triggers.
+enum TriggerPhase : Copy, Clone, Eq, Debug {
+    Enter,
+    Stay,
+    Exit,
+}
+
+/// Contact or trigger overlap event ordered canonically by `(body_a.index, body_b.index)`.
+struct Contact3dEvent : Copy, Clone, Debug {
+    body_a: Body3dHandle,
+    body_b: Body3dHandle,
+    point: Vec3f,
+    normal: Vec3f,
+    penetration: f32,
+    is_trigger: bool,
+    phase: TriggerPhase,
+}
+
+/// Internal manifold produced by narrowphase collision tests.
+struct Manifold3d : Copy, Clone, Debug {
+    point: Vec3f,
+    normal: Vec3f,
+    penetration: f32,
+}
+
+struct BodyRecord : Copy, Clone, Debug {
+    position: Vec3f,
+    velocity: Vec3f,
+    force_accum: Vec3f,
+    motion: MotionType3d,
+    collider: Collider3d,
+    inv_mass: f32,
+    restitution: f32,
+    friction: f32,
+    is_trigger: bool,
+    ccd_enabled: bool,
+    allow_sleep: bool,
+    sleeping: bool,
+    sleep_timer: f32,
+}
+
+struct BodySlot {
+    generation: u32,
+    alive: bool,
+    body: BodyRecord,
+}
+
+struct JointRecord : Copy, Clone, Debug {
+    body_a: Body3dHandle,
+    body_b: Body3dHandle,
+    kind: Joint3dKind,
+}
+
+struct JointSlot {
+    generation: u32,
+    alive: bool,
+    joint: JointRecord,
+}
+
+struct CellKey : Copy, Clone, Eq, Hash, Debug {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+struct PairKey : Copy, Clone, Eq, Hash, Debug {
+    a_index: u32,
+    a_gen: u32,
+    b_index: u32,
+    b_gen: u32,
+}
+
+PairKey {
+    fn ordered(a: Body3dHandle, b: Body3dHandle): PairKey {
+        if a.index < b.index || (a.index == b.index && a.generation <= b.generation) {
+            PairKey { a_index: a.index, a_gen: a.generation, b_index: b.index, b_gen: b.generation }
+        } else {
+            PairKey { a_index: b.index, a_gen: b.generation, b_index: a.index, b_gen: a.generation }
+        }
+    }
+
+    fn handles(&self): (Body3dHandle, Body3dHandle) {
+        (
+            Body3dHandle { index: self.a_index, generation: self.a_gen },
+            Body3dHandle { index: self.b_index, generation: self.b_gen },
+        )
+    }
+}
+
+struct PairMeta : Copy, Clone, Debug {
+    point: Vec3f,
+    normal: Vec3f,
+    is_trigger: bool,
+}
+
+struct CandidatePair : Copy, Clone, Debug {
+    a: usize,
+    b: usize,
+}
+
+/// Deterministic, zero-`unsafe` 3D rigid-body physics world.
+struct World3d {
+    gravity: Vec3f,
+    cell_size: f32,
+    max_bodies: usize,
+    max_joints: usize,
+    solver_iterations: usize,
+    joint_iterations: usize,
+    linear_damping: f32,
+    priv bodies: List<BodySlot>,
+    priv free_bodies: List<u32>,
+    priv alive_body_count: usize,
+    priv joints: List<JointSlot>,
+    priv free_joints: List<u32>,
+    priv alive_joint_count: usize,
+    priv prev_overlaps: Map<PairKey, PairMeta>,
+    priv last_contacts: List<Contact3dEvent>,
+    priv last_triggers: List<Contact3dEvent>,
+    priv grid: Map<CellKey, List<usize>>,
+}
+
+World3d {
+    /// Create a new world with the given gravity vector and default capacities.
+    fn new(gravity: Vec3f): Result<World3d, Physics3dError> {
+        World3d.with_capacity(gravity, DEFAULT_MAX_BODIES, DEFAULT_MAX_JOINTS)
+    }
+
+    /// Create a new world with explicit maximum body and joint capacities.
+    fn with_capacity(gravity: Vec3f, max_bodies: usize, max_joints: usize): Result<
+        World3d,
+        Physics3dError,
+    > {
+        if !v3_is_finite(gravity) {
+            return Result.Err(Physics3dError.NonFinite)
+        }
+        Result.Ok(World3d {
+            gravity,
+            cell_size: DEFAULT_CELL_SIZE,
+            max_bodies,
+            max_joints,
+            solver_iterations: DEFAULT_SOLVER_ITERATIONS,
+            joint_iterations: DEFAULT_JOINT_ITERATIONS,
+            linear_damping: DEFAULT_LINEAR_DAMPING,
+            bodies: List<BodySlot>.new(),
+            free_bodies: List<u32>.new(),
+            alive_body_count: 0,
+            joints: List<JointSlot>.new(),
+            free_joints: List<u32>.new(),
+            alive_joint_count: 0,
+            prev_overlaps: Map<PairKey, PairMeta>.new(),
+            last_contacts: List<Contact3dEvent>.new(),
+            last_triggers: List<Contact3dEvent>.new(),
+            grid: Map<CellKey, List<usize>>.new(),
+        })
+    }
+
+    /// Number of currently live bodies.
+    fn body_count(&self): usize {
+        self.alive_body_count
+    }
+
+    /// Number of currently live joints.
+    fn joint_count(&self): usize {
+        self.alive_joint_count
+    }
+
+    /// Internal read access to body slot storage for `queries3d` and `controller3d`.
+    fn slot_count(&self): usize {
+        self.bodies.len()
+    }
+
+    /// Internal helper returning a live body handle and record for slot `idx`.
+    fn live_body_at(&self, idx: usize): Option<(Body3dHandle, BodyRecord)> {
+        if idx >= self.bodies.len() {
+            return Option.None
+        }
+        let slot = &self.bodies[idx]
+        if !slot.alive {
+            return Option.None
+        }
+        Option.Some((Body3dHandle { index: idx as u32, generation: slot.generation }, slot.body))
+    }
+
+    /// Validate a body handle and return its slot index.
+    priv fn resolve_body(&self, handle: Body3dHandle): Result<usize, Physics3dError> {
+        let idx = handle.index as usize
+        if handle.generation == 0 || idx >= self.bodies.len() {
+            return Result.Err(Physics3dError.InvalidHandle)
+        }
+        let slot = &self.bodies[idx]
+        if !slot.alive || slot.generation != handle.generation {
+            return Result.Err(Physics3dError.InvalidHandle)
+        }
+        Result.Ok(idx)
+    }
+
+    /// Validate a joint handle and return its slot index.
+    priv fn resolve_joint(&self, handle: Joint3dHandle): Result<usize, Physics3dError> {
+        let idx = handle.index as usize
+        if handle.generation == 0 || idx >= self.joints.len() {
+            return Result.Err(Physics3dError.InvalidHandle)
+        }
+        let slot = &self.joints[idx]
+        if !slot.alive || slot.generation != handle.generation {
+            return Result.Err(Physics3dError.InvalidHandle)
+        }
+        Result.Ok(idx)
+    }
+
+    /// Spawn a new body and return its generational handle.
+    fn spawn_body(&mut self, desc: Body3dDesc): Result<Body3dHandle, Physics3dError> {
+        desc.validate()?
+        if self.alive_body_count >= self.max_bodies {
+            return Result.Err(Physics3dError.CapacityExceeded)
+        }
+        let inv_mass = if desc.motion == MotionType3d.Dynamic { 1.0 / desc.mass } else { 0.0 }
+        let rec = BodyRecord {
+            position: desc.position,
+            velocity: if desc.motion == MotionType3d.Static { v3_zero() } else { desc.velocity },
+            force_accum: v3_zero(),
+            motion: desc.motion,
+            collider: desc.collider,
+            inv_mass,
+            restitution: desc.restitution.clamp(0.0, 1.0),
+            friction: desc.friction,
+            is_trigger: desc.is_trigger,
+            ccd_enabled: desc.ccd_enabled,
+            allow_sleep: desc.allow_sleep,
+            sleeping: false,
+            sleep_timer: 0.0,
+        }
+        let handle = if let Option.Some(free_idx) = self.free_bodies.pop() {
+            let slot = &mut self.bodies[free_idx as usize]
+            slot.alive = true
+            slot.body = rec
+            Body3dHandle { index: free_idx, generation: slot.generation }
+        } else {
+            let idx = self.bodies.len() as u32
+            let gen: u32 = 1
+            self.bodies.push(BodySlot { generation: gen, alive: true, body: rec })
+            Body3dHandle { index: idx, generation: gen }
+        }
+        self.alive_body_count = self.alive_body_count + 1
+        Result.Ok(handle)
+    }
+
+    /// Despawn a body, invalidating its handle and detaching any incident joints.
+    fn despawn_body(&mut self, handle: Body3dHandle): Result<(), Physics3dError> {
+        let idx = self.resolve_body(handle)?
+        let mut next_gen = self.bodies[idx].generation.wrapping_add(1)
+        if next_gen == 0 {
+            next_gen = 1
+        }
+        self.bodies[idx].generation = next_gen
+        self.bodies[idx].alive = false
+        self.free_bodies.push(idx as u32)
+        self.alive_body_count = self.alive_body_count - 1
+
+        // Remove incident joints and wake any remaining connected bodies.
+        let mut joints_to_remove: List<Joint3dHandle> = .new()
+        for j in 0..self.joints.len() {
+            if !self.joints[j].alive {
+                continue
+            }
+            let jt = self.joints[j].joint
+            if jt.body_a == handle || jt.body_b == handle {
+                joints_to_remove.push(Joint3dHandle {
+                    index: j as u32,
+                    generation: self.joints[j].generation,
+                })
+                if jt.body_a != handle {
+                    if let Result.Ok(other_idx) = self.resolve_body(jt.body_a) {
+                        self.wake_slot(other_idx)
+                    }
+                }
+                if jt.body_b != handle {
+                    if let Result.Ok(other_idx) = self.resolve_body(jt.body_b) {
+                        self.wake_slot(other_idx)
+                    }
+                }
+            }
+        }
+        for jh in joints_to_remove.iter() {
+            let _ = self.remove_joint(jh)
+        }
+
+        // Purge tracked overlap pairs containing the removed handle.
+        let mut stale_pairs: List<PairKey> = .new()
+        for (k, _) in self.prev_overlaps.iter() {
+            if (k.a_index == handle.index && k.a_gen == handle.generation)
+                || (k.b_index == handle.index && k.b_gen == handle.generation) {
+                stale_pairs.push(*k)
+            }
+        }
+        for k in stale_pairs.iter() {
+            let _ = self.prev_overlaps.remove(&k)
+        }
+        Result.Ok(())
+    }
+
+    /// Create a joint constraint between two distinct live bodies.
+    fn add_joint(
+        &mut self,
+        body_a: Body3dHandle,
+        body_b: Body3dHandle,
+        kind: Joint3dKind,
+    ): Result<Joint3dHandle, Physics3dError> {
+        kind.validate()?
+        let idx_a = self.resolve_body(body_a)?
+        let idx_b = self.resolve_body(body_b)?
+        if idx_a == idx_b {
+            return Result.Err(Physics3dError.InvalidJoint)
+        }
+        if self.alive_joint_count >= self.max_joints {
+            return Result.Err(Physics3dError.CapacityExceeded)
+        }
+        let rec = JointRecord { body_a, body_b, kind }
+        let handle = if let Option.Some(free_idx) = self.free_joints.pop() {
+            let slot = &mut self.joints[free_idx as usize]
+            slot.alive = true
+            slot.joint = rec
+            Joint3dHandle { index: free_idx, generation: slot.generation }
+        } else {
+            let idx = self.joints.len() as u32
+            let gen: u32 = 1
+            self.joints.push(JointSlot { generation: gen, alive: true, joint: rec })
+            Joint3dHandle { index: idx, generation: gen }
+        }
+        self.alive_joint_count = self.alive_joint_count + 1
+        self.wake_slot(idx_a)
+        self.wake_slot(idx_b)
+        Result.Ok(handle)
+    }
+
+    /// Remove a joint and invalidate its handle.
+    fn remove_joint(&mut self, handle: Joint3dHandle): Result<(), Physics3dError> {
+        let idx = self.resolve_joint(handle)?
+        let mut next_gen = self.joints[idx].generation.wrapping_add(1)
+        if next_gen == 0 {
+            next_gen = 1
+        }
+        self.joints[idx].generation = next_gen
+        self.joints[idx].alive = false
+        self.free_joints.push(idx as u32)
+        self.alive_joint_count = self.alive_joint_count - 1
+        Result.Ok(())
+    }
+
+    /// Check whether a body handle is currently valid and alive.
+    fn is_body_alive(&self, handle: Body3dHandle): bool {
+        self.resolve_body(handle).is_ok()
+    }
+
+    /// Check whether a joint handle is currently valid and alive.
+    fn is_joint_alive(&self, handle: Joint3dHandle): bool {
+        self.resolve_joint(handle).is_ok()
+    }
+
+    /// Read a body's current position.
+    fn position(&self, handle: Body3dHandle): Result<Vec3f, Physics3dError> {
+        let idx = self.resolve_body(handle)?
+        Result.Ok(self.bodies[idx].body.position)
+    }
+
+    /// Teleport a body to `position` and wake it.
+    fn set_position(&mut self, handle: Body3dHandle, position: Vec3f): Result<(), Physics3dError> {
+        if !v3_is_finite(position) {
+            return Result.Err(Physics3dError.NonFinite)
+        }
+        let idx = self.resolve_body(handle)?
+        self.bodies[idx].body.position = position
+        self.wake_slot(idx)
+        Result.Ok(())
+    }
+
+    /// Read a body's current linear velocity.
+    fn velocity(&self, handle: Body3dHandle): Result<Vec3f, Physics3dError> {
+        let idx = self.resolve_body(handle)?
+        Result.Ok(self.bodies[idx].body.velocity)
+    }
+
+    /// Set a body's linear velocity (static bodies ignore velocity writes) and wake it.
+    fn set_velocity(&mut self, handle: Body3dHandle, velocity: Vec3f): Result<(), Physics3dError> {
+        if !v3_is_finite(velocity) {
+            return Result.Err(Physics3dError.NonFinite)
+        }
+        let idx = self.resolve_body(handle)?
+        if self.bodies[idx].body.motion != MotionType3d.Static {
+            self.bodies[idx].body.velocity = velocity
+            self.wake_slot(idx)
+        }
+        Result.Ok(())
+    }
+
+    /// Query a body's collider shape.
+    fn collider(&self, handle: Body3dHandle): Result<Collider3d, Physics3dError> {
+        let idx = self.resolve_body(handle)?
+        Result.Ok(self.bodies[idx].body.collider)
+    }
+
+    /// Query whether a dynamic body is currently sleeping.
+    fn is_sleeping(&self, handle: Body3dHandle): Result<bool, Physics3dError> {
+        let idx = self.resolve_body(handle)?
+        Result.Ok(self.bodies[idx].body.sleeping)
+    }
+
+    /// Explicitly wake a body.
+    fn wake_body(&mut self, handle: Body3dHandle): Result<(), Physics3dError> {
+        let idx = self.resolve_body(handle)?
+        self.wake_slot(idx)
+        Result.Ok(())
+    }
+
+    /// Apply a linear impulse (N·s) to a dynamic body and wake it.
+    fn apply_impulse(&mut self, handle: Body3dHandle, impulse: Vec3f): Result<(), Physics3dError> {
+        if !v3_is_finite(impulse) {
+            return Result.Err(Physics3dError.NonFinite)
+        }
+        let idx = self.resolve_body(handle)?
+        let body = &mut self.bodies[idx].body
+        if body.motion == MotionType3d.Dynamic && body.inv_mass > 0.0 {
+            let next = v3_add(body.velocity, v3_scale(impulse, body.inv_mass))
+            if !v3_is_finite(next) {
+                return Result.Err(Physics3dError.NonFinite)
+            }
+            body.velocity = next
+            body.sleeping = false
+            body.sleep_timer = 0.0
+        }
+        Result.Ok(())
+    }
+
+    /// Accumulate a force (N) to be integrated on the next `step`.
+    fn add_force(&mut self, handle: Body3dHandle, force: Vec3f): Result<(), Physics3dError> {
+        if !v3_is_finite(force) {
+            return Result.Err(Physics3dError.NonFinite)
+        }
+        let idx = self.resolve_body(handle)?
+        let body = &mut self.bodies[idx].body
+        if body.motion == MotionType3d.Dynamic {
+            let next = v3_add(body.force_accum, force)
+            if !v3_is_finite(next) {
+                return Result.Err(Physics3dError.NonFinite)
+            }
+            body.force_accum = next
+            if v3_len_sq(force) > EPS_SQ {
+                body.sleeping = false
+                body.sleep_timer = 0.0
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// All contact and trigger events emitted during the last `step`, sorted
+    /// canonically by `(body_a.index, body_b.index, body_a.generation, body_b.generation)`.
+    fn contacts(&self): [Contact3dEvent] {
+        self.last_contacts.as_slice()
+    }
+
+    /// Only the trigger overlap events (`Enter`, `Stay`, `Exit`) from the last `step`,
+    /// sorted canonically by `(body_a.index, body_b.index, body_a.generation, body_b.generation)`.
+    fn trigger_events(&self): [Contact3dEvent] {
+        self.last_triggers.as_slice()
+    }
+
+    priv fn wake_slot(&mut self, idx: usize) {
+        self.bodies[idx].body.sleeping = false
+        self.bodies[idx].body.sleep_timer = 0.0
+    }
+
+    /// Advance the simulation deterministically by `dt` seconds.
+    fn step(&mut self, dt: f32): Result<(), Physics3dError> {
+        if !dt.is_finite() {
+            return Result.Err(Physics3dError.NonFinite)
+        }
+        self.last_contacts.clear()
+        self.last_triggers.clear()
+        if dt <= 0.0 {
+            return Result.Ok(())
+        }
+        let clamped_dt = dt.min(MAX_DT)
+        let num_substeps_raw = (clamped_dt / MAX_SUBSTEP_DT).ceil() as usize
+        let substeps = num_substeps_raw.max(1).min(MAX_SUBSTEPS)
+        let sub_dt = clamped_dt / (substeps as f32)
+
+        let mut step_overlaps: Map<PairKey, (Contact3dEvent, bool)> = Map<PairKey, (Contact3dEvent, bool)>.new()
+
+        for _ in 0..substeps {
+            self.step_single(sub_dt, &mut step_overlaps)?
+        }
+
+        // Clear accumulated forces after the full step.
+        for i in 0..self.bodies.len() {
+            if self.bodies[i].alive {
+                self.bodies[i].body.force_accum = v3_zero()
+            }
+        }
+
+        // Compute deterministic Enter / Stay / Exit transitions against prev_overlaps.
+        let mut next_overlaps: Map<PairKey, PairMeta> = Map<PairKey, PairMeta>.new()
+        let mut events: List<Contact3dEvent> = .new()
+
+        for (key, entry) in step_overlaps.iter() {
+            let mut ev = entry.0
+            let is_trig = entry.1
+            ev.is_trigger = is_trig
+            if self.prev_overlaps.contains_key(&*key) {
+                ev.phase = TriggerPhase.Stay
+            } else {
+                ev.phase = TriggerPhase.Enter
+            }
+            next_overlaps.insert(
+                *key,
+                PairMeta { point: ev.point, normal: ev.normal, is_trigger: is_trig },
+            )
+            events.push(ev)
+        }
+
+        for (key, meta) in self.prev_overlaps.iter() {
+            if !step_overlaps.contains_key(&*key) {
+                let (ba, bb) = key.handles()
+                if self.is_body_alive(ba) && self.is_body_alive(bb) {
+                    events.push(Contact3dEvent {
+                        body_a: ba,
+                        body_b: bb,
+                        point: meta.point,
+                        normal: meta.normal,
+                        penetration: 0.0,
+                        is_trigger: meta.is_trigger,
+                        phase: TriggerPhase.Exit,
+                    })
+                }
+            }
+        }
+
+        events.sort_by(|a: &Contact3dEvent, b: &Contact3dEvent|: Ordering {
+            a.body_a.index
+                .cmp(&b.body_a.index)
+                .then(a.body_b.index.cmp(&b.body_b.index))
+                .then(a.body_a.generation.cmp(&b.body_a.generation))
+                .then(a.body_b.generation.cmp(&b.body_b.generation))
+        })
+
+        for ev in events.iter() {
+            self.last_contacts.push(ev)
+            if ev.is_trigger {
+                self.last_triggers.push(ev)
+            }
+        }
+
+        self.prev_overlaps = next_overlaps
+        Result.Ok(())
+    }
+
+    priv fn step_single(
+        &mut self,
+        sub_dt: f32,
+        step_overlaps: &mut Map<PairKey, (Contact3dEvent, bool)>,
+    ): Result<(), Physics3dError> {
+        // 1. Integrate forces & gravity into velocities.
+        let damp = (1.0 - self.linear_damping * sub_dt).clamp(0.0, 1.0)
+        let gravity = self.gravity
+        for i in 0..self.bodies.len() {
+            if !self.bodies[i].alive {
+                continue
+            }
+            let body = &mut self.bodies[i].body
+            if body.motion != MotionType3d.Dynamic || body.sleeping {
+                continue
+            }
+            let accel = v3_add(gravity, v3_scale(body.force_accum, body.inv_mass))
+            body.velocity = v3_scale(v3_add(body.velocity, v3_scale(accel, sub_dt)), damp)
+        }
+
+        // 2. Apply spring forces and joint velocity/position constraints before moving.
+        self.apply_joint_springs(sub_dt)
+
+        // 3. Advance positions (using swept CCD for fast `ccd_enabled` bodies).
+        for i in 0..self.bodies.len() {
+            if !self.bodies[i].alive {
+                continue
+            }
+            let motion = self.bodies[i].body.motion
+            let sleeping = self.bodies[i].body.sleeping
+            if motion == MotionType3d.Static || sleeping {
+                continue
+            }
+            let vel = self.bodies[i].body.velocity
+            let disp = v3_scale(vel, sub_dt)
+            let disp_len = v3_len(disp)
+            let ccd =
+                self.bodies[i].body.ccd_enabled && !self.bodies[i].body.is_trigger && motion == MotionType3d.Dynamic
+            let min_ext = self.bodies[i].body.collider.min_extent()
+            if ccd && disp_len > min_ext * 0.5 && disp_len > EPS {
+                self.advance_with_ccd(i, disp, sub_dt, step_overlaps)
+            } else {
+                self.bodies[i].body.position = v3_add(self.bodies[i].body.position, disp)
+            }
+        }
+
+        // 4. Broadphase spatial hash grid -> deterministic sorted candidate pairs.
+        let candidates = self.build_broadphase_pairs()
+
+        // 5. Narrowphase contact collection + trigger tracking.
+        let mut active_contacts: List<(usize, usize, Manifold3d)> = .new()
+        for pair in candidates.iter() {
+            let a_slot = &self.bodies[pair.a]
+            let b_slot = &self.bodies[pair.b]
+            if !a_slot.alive || !b_slot.alive {
+                continue
+            }
+            let a_rec = a_slot.body
+            let b_rec = b_slot.body
+            let a_is_static_or_sleep = a_rec.motion == MotionType3d.Static || a_rec.sleeping
+            let b_is_static_or_sleep = b_rec.motion == MotionType3d.Static || b_rec.sleeping
+            if a_is_static_or_sleep && b_is_static_or_sleep {
+                // Keep existing sleeping/static overlap entries alive in trigger/contact map.
+                if a_rec.is_trigger || b_rec.is_trigger {
+                    if let Option.Some(m) = collide_pair(
+                        a_rec.collider,
+                        a_rec.position,
+                        b_rec.collider,
+                        b_rec.position,
+                    ) {
+                        record_overlap(
+                            step_overlaps,
+                            Body3dHandle { index: pair.a as u32, generation: a_slot.generation },
+                            Body3dHandle { index: pair.b as u32, generation: b_slot.generation },
+                            m,
+                            true,
+                        )
+                    }
+                }
+                continue
+            }
+
+            if let Option.Some(m) = collide_pair(a_rec.collider, a_rec.position, b_rec.collider, b_rec.position) {
+                let ha = Body3dHandle { index: pair.a as u32, generation: a_slot.generation }
+                let hb = Body3dHandle { index: pair.b as u32, generation: b_slot.generation }
+                let is_trig = a_rec.is_trigger || b_rec.is_trigger
+                record_overlap(step_overlaps, ha, hb, m, is_trig)
+                if !is_trig {
+                    active_contacts.push((pair.a, pair.b, m))
+                }
+            }
+        }
+
+        // 6. Iterative impulse velocity solver.
+        for _ in 0..self.solver_iterations {
+            for c in active_contacts.iter() {
+                self.solve_contact_velocity(c.0, c.1, c.2)
+            }
+        }
+
+        // 7. Positional correction for non-trigger contacts.
+        for c in active_contacts.iter() {
+            let a_rec = self.bodies[c.0].body
+            let b_rec = self.bodies[c.1].body
+            if let Option.Some(m) = collide_pair(a_rec.collider, a_rec.position, b_rec.collider, b_rec.position) {
+                self.solve_contact_position(c.0, c.1, m)
+            }
+        }
+
+        // 8. Joint distance / fixed constraints.
+        for _ in 0..self.joint_iterations {
+            self.solve_joint_constraints()
+        }
+
+        // 9. Sleep update and finiteness safety check.
+        for i in 0..self.bodies.len() {
+            if !self.bodies[i].alive {
+                continue
+            }
+            let body = &mut self.bodies[i].body
+            if !v3_is_finite(body.position) || !v3_is_finite(body.velocity) {
+                return Result.Err(Physics3dError.NonFinite)
+            }
+            if body.motion != MotionType3d.Dynamic || !body.allow_sleep {
+                continue
+            }
+            if !body.sleeping {
+                if v3_len_sq(body.velocity) <= SLEEP_SPEED_THRESHOLD * SLEEP_SPEED_THRESHOLD {
+                    body.sleep_timer = body.sleep_timer + sub_dt
+                    if body.sleep_timer >= SLEEP_TIME_THRESHOLD {
+                        body.velocity = v3_zero()
+                        body.sleeping = true
+                    }
+                } else {
+                    body.sleep_timer = 0.0
+                }
+            }
+        }
+
+        Result.Ok(())
+    }
+
+    priv fn advance_with_ccd(
+        &mut self,
+        idx: usize,
+        disp: Vec3f,
+        _sub_dt: f32,
+        step_overlaps: &mut Map<PairKey, (Contact3dEvent, bool)>,
+    ) {
+        let mut remaining = disp
+        let mover_handle = Body3dHandle {
+            index: idx as u32,
+            generation: self.bodies[idx].generation,
+        }
+        for _ in 0..4 {
+            let dist = v3_len(remaining)
+            if dist <= EPS {
+                break
+            }
+            let dir = v3_scale(remaining, 1.0 / dist)
+            let mover = self.bodies[idx].body
+            let mut best_t = dist + 1.0
+            let mut best_idx: Option<usize> = Option.None
+            let mut best_point = v3_zero()
+            let mut best_normal = v3_new_up()
+
+            for j in 0..self.bodies.len() {
+                if j == idx || !self.bodies[j].alive {
+                    continue
+                }
+                let other = self.bodies[j].body
+                if other.is_trigger {
+                    continue
+                }
+                if let Option.Some((t, pt, n)) = swept_collider_hit(
+                    mover.collider,
+                    mover.position,
+                    dir,
+                    dist,
+                    other.collider,
+                    other.position,
+                ) {
+                    if t < best_t {
+                        best_t = t
+                        best_idx = Option.Some(j)
+                        best_point = pt
+                        best_normal = n
+                    }
+                }
+            }
+
+            if let Option.Some(hit_idx) = best_idx {
+                let travel = (best_t - CCD_SKIN).max(0.0)
+                self.bodies[idx].body.position = v3_add(self.bodies[idx].body.position, v3_scale(dir, travel))
+
+                // Normal from swept_collider_hit points toward the mover; flip to point mover -> hit.
+                let normal_a_to_b = v3_neg(best_normal)
+                let manifold = Manifold3d {
+                    point: best_point,
+                    normal: normal_a_to_b,
+                    penetration: 0.0,
+                }
+                let hit_handle = Body3dHandle {
+                    index: hit_idx as u32,
+                    generation: self.bodies[hit_idx].generation,
+                }
+                record_overlap(step_overlaps, mover_handle, hit_handle, manifold, false)
+                self.solve_contact_velocity(idx, hit_idx, manifold)
+
+                let left = (dist - best_t).max(0.0)
+                let vel = self.bodies[idx].body.velocity
+                let vn = v3_dot(vel, best_normal)
+                if left > EPS && vn >= 0.0 {
+                    // Reflect/slide remaining travel along the new post-impact velocity direction.
+                    let speed = v3_len(vel)
+                    if speed > EPS {
+                        remaining = v3_scale(vel, left / speed)
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            } else {
+                self.bodies[idx].body.position = v3_add(self.bodies[idx].body.position, remaining)
+                break
+            }
+        }
+    }
+
+    priv fn build_broadphase_pairs(&mut self): List<CandidatePair> {
+        self.grid.clear()
+        let mut oversized: List<usize> = .new()
+        let mut normal_bodies: List<(usize, Aabb3d)> = .new()
+        let inv_cell = 1.0 / self.cell_size
+
+        for i in 0..self.bodies.len() {
+            if !self.bodies[i].alive {
+                continue
+            }
+            let aabb = self.bodies[i].body.collider.aabb_at(self.bodies[i].body.position)
+            let min_x = (aabb.min.x * inv_cell).floor() as i64
+            let min_y = (aabb.min.y * inv_cell).floor() as i64
+            let min_z = (aabb.min.z * inv_cell).floor() as i64
+            let max_x = (aabb.max.x * inv_cell).floor() as i64
+            let max_y = (aabb.max.y * inv_cell).floor() as i64
+            let max_z = (aabb.max.z * inv_cell).floor() as i64
+            let span_x = max_x - min_x + 1
+            let span_y = max_y - min_y + 1
+            let span_z = max_z - min_z + 1
+            if span_x <= 0
+                || span_y <= 0
+                || span_z <= 0
+                || span_x > MAX_CELLS_PER_BODY
+                || span_y > MAX_CELLS_PER_BODY
+                || span_z > MAX_CELLS_PER_BODY
+                || span_x * span_y > MAX_CELLS_PER_BODY
+                || span_x * span_y * span_z > MAX_CELLS_PER_BODY {
+                oversized.push(i)
+                continue
+            }
+            normal_bodies.push((i, aabb))
+            for cx in min_x..=max_x {
+                for cy in min_y..=max_y {
+                    for cz in min_z..=max_z {
+                        let key = CellKey { x: cx as i32, y: cy as i32, z: cz as i32 }
+                        if let Option.Some(bucket) = self.grid.get_mut(&key) {
+                            bucket.push(i)
+                        } else {
+                            let mut bucket: List<usize> = .new()
+                            bucket.push(i)
+                            self.grid.insert(key, bucket)
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pairs: List<CandidatePair> = .new()
+
+        // Pairs within spatial hash cells.
+        for (_, bucket) in self.grid.iter() {
+            let n = bucket.len()
+            for bi in 0..n {
+                let a = bucket[bi]
+                let aabb_a = self.bodies[a].body.collider.aabb_at(self.bodies[a].body.position)
+                for bj in (bi + 1)..n {
+                    let b = bucket[bj]
+                    let aabb_b = self.bodies[b].body.collider.aabb_at(self.bodies[b].body.position)
+                    if aabb_a.intersects(&aabb_b) {
+                        if a < b {
+                            pairs.push(CandidatePair { a, b })
+                        } else {
+                            pairs.push(CandidatePair { a: b, b: a })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Oversized bodies vs normal bodies.
+        for oi in oversized.iter() {
+            let aabb_o = self.bodies[oi].body.collider.aabb_at(self.bodies[oi].body.position)
+            for nb in normal_bodies.iter() {
+                if aabb_o.intersects(&nb.1) {
+                    if oi < nb.0 {
+                        pairs.push(CandidatePair { a: oi, b: nb.0 })
+                    } else {
+                        pairs.push(CandidatePair { a: nb.0, b: oi })
+                    }
+                }
+            }
+        }
+
+        // Oversized vs oversized.
+        let ov_len = oversized.len()
+        for i in 0..ov_len {
+            let a = oversized[i]
+            let aabb_a = self.bodies[a].body.collider.aabb_at(self.bodies[a].body.position)
+            for j in (i + 1)..ov_len {
+                let b = oversized[j]
+                let aabb_b = self.bodies[b].body.collider.aabb_at(self.bodies[b].body.position)
+                if aabb_a.intersects(&aabb_b) {
+                    if a < b {
+                        pairs.push(CandidatePair { a, b })
+                    } else {
+                        pairs.push(CandidatePair { a: b, b: a })
+                    }
+                }
+            }
+        }
+
+        // Deterministic sort + deduplicate.
+        pairs.sort_by(|p: &CandidatePair, q: &CandidatePair|: Ordering { p.a.cmp(&q.a).then(p.b.cmp(&q.b)) })
+
+        let mut unique: List<CandidatePair> = .new()
+        let mut has_prev = false
+        let mut prev_a: usize = 0
+        let mut prev_b: usize = 0
+        for p in pairs.iter() {
+            if !has_prev || p.a != prev_a || p.b != prev_b {
+                unique.push(p)
+                prev_a = p.a
+                prev_b = p.b
+                has_prev = true
+            }
+        }
+        unique
+    }
+
+    priv fn solve_contact_velocity(&mut self, a: usize, b: usize, m: Manifold3d) {
+        let ba = self.bodies[a].body
+        let bb = self.bodies[b].body
+        let inv_mass_a = if ba.motion == MotionType3d.Dynamic { ba.inv_mass } else { 0.0 }
+        let inv_mass_b = if bb.motion == MotionType3d.Dynamic { bb.inv_mass } else { 0.0 }
+        let inv_sum = inv_mass_a + inv_mass_b
+        if inv_sum <= 0.0 {
+            return
+        }
+
+        let rv = v3_sub(bb.velocity, ba.velocity)
+        let vel_along_normal = v3_dot(rv, m.normal)
+        if vel_along_normal > 0.0 {
+            return
+        }
+
+        // Wake a sleeping dynamic body if hit with a meaningful closing velocity.
+        if -vel_along_normal > SLEEP_SPEED_THRESHOLD * 2.0 {
+            if ba.sleeping && ba.motion == MotionType3d.Dynamic {
+                self.wake_slot(a)
+            }
+            if bb.sleeping && bb.motion == MotionType3d.Dynamic {
+                self.wake_slot(b)
+            }
+        }
+
+        let restitution: f32 = if -vel_along_normal < 0.5 { 0.0 } else { ba.restitution.max(bb.restitution) }
+        let j = -(1.0 + restitution) * vel_along_normal / inv_sum
+        let impulse = v3_scale(m.normal, j)
+
+        if inv_mass_a > 0.0 && !self.bodies[a].body.sleeping {
+            self.bodies[a].body.velocity = v3_sub(
+                self.bodies[a].body.velocity,
+                v3_scale(impulse, inv_mass_a),
+            )
+        }
+        if inv_mass_b > 0.0 && !self.bodies[b].body.sleeping {
+            self.bodies[b].body.velocity = v3_add(
+                self.bodies[b].body.velocity,
+                v3_scale(impulse, inv_mass_b),
+            )
+        }
+
+        // Coulomb friction along tangent.
+        let rv2 = v3_sub(self.bodies[b].body.velocity, self.bodies[a].body.velocity)
+        let vn2 = v3_dot(rv2, m.normal)
+        let tangent_raw = v3_sub(rv2, v3_scale(m.normal, vn2))
+        let t_len = v3_len(tangent_raw)
+        if t_len > EPS {
+            let tangent = v3_scale(tangent_raw, 1.0 / t_len)
+            let jt_raw = -v3_dot(rv2, tangent) / inv_sum
+            let mu = (ba.friction * bb.friction).sqrt()
+            let max_friction = j * mu
+            let jt = jt_raw.clamp(-max_friction, max_friction)
+            let f_impulse = v3_scale(tangent, jt)
+            if inv_mass_a > 0.0 && !self.bodies[a].body.sleeping {
+                self.bodies[a].body.velocity = v3_sub(
+                    self.bodies[a].body.velocity,
+                    v3_scale(f_impulse, inv_mass_a),
+                )
+            }
+            if inv_mass_b > 0.0 && !self.bodies[b].body.sleeping {
+                self.bodies[b].body.velocity = v3_add(
+                    self.bodies[b].body.velocity,
+                    v3_scale(f_impulse, inv_mass_b),
+                )
+            }
+        }
+    }
+
+    priv fn solve_contact_position(&mut self, a: usize, b: usize, m: Manifold3d) {
+        let ba = self.bodies[a].body
+        let bb = self.bodies[b].body
+        let inv_mass_a = if ba.motion == MotionType3d.Dynamic && !ba.sleeping { ba.inv_mass } else { 0.0 }
+        let inv_mass_b = if bb.motion == MotionType3d.Dynamic && !bb.sleeping { bb.inv_mass } else { 0.0 }
+        let inv_sum = inv_mass_a + inv_mass_b
+        if inv_sum <= 0.0 {
+            return
+        }
+        let depth = (m.penetration - CONTACT_SLOP).max(0.0)
+        if depth <= 0.0 {
+            return
+        }
+        let corr = v3_scale(m.normal, depth * POSITION_CORRECTION_PERCENT / inv_sum)
+        if inv_mass_a > 0.0 {
+            self.bodies[a].body.position = v3_sub(
+                self.bodies[a].body.position,
+                v3_scale(corr, inv_mass_a),
+            )
+        }
+        if inv_mass_b > 0.0 {
+            self.bodies[b].body.position = v3_add(
+                self.bodies[b].body.position,
+                v3_scale(corr, inv_mass_b),
+            )
+        }
+    }
+
+    priv fn apply_joint_springs(&mut self, sub_dt: f32) {
+        for j in 0..self.joints.len() {
+            if !self.joints[j].alive {
+                continue
+            }
+            let jt = self.joints[j].joint
+            let Joint3dKind.Spring { rest_length, stiffness, damping } = jt.kind else {
+                continue
+            }
+            let Result.Ok(ia) = self.resolve_body(jt.body_a) else {
+                continue
+            }
+            let Result.Ok(ib) = self.resolve_body(jt.body_b) else {
+                continue
+            }
+            let ba = self.bodies[ia].body
+            let bb = self.bodies[ib].body
+            let inv_a = if ba.motion == MotionType3d.Dynamic { ba.inv_mass } else { 0.0 }
+            let inv_b = if bb.motion == MotionType3d.Dynamic { bb.inv_mass } else { 0.0 }
+            if inv_a + inv_b <= 0.0 {
+                continue
+            }
+            let delta = v3_sub(bb.position, ba.position)
+            let dist = v3_len(delta)
+            if dist <= EPS {
+                continue
+            }
+            let dir = v3_scale(delta, 1.0 / dist)
+            let stretch = dist - rest_length
+            let rel_v = v3_dot(v3_sub(bb.velocity, ba.velocity), dir)
+            let force_mag = stiffness * stretch + damping * rel_v
+            if force_mag.abs() > SLEEP_SPEED_THRESHOLD * 0.5 {
+                if ba.sleeping && inv_a > 0.0 {
+                    self.wake_slot(ia)
+                }
+                if bb.sleeping && inv_b > 0.0 {
+                    self.wake_slot(ib)
+                }
+            }
+            let impulse = v3_scale(dir, force_mag * sub_dt)
+            if inv_a > 0.0 {
+                self.bodies[ia].body.velocity = v3_add(
+                    self.bodies[ia].body.velocity,
+                    v3_scale(impulse, inv_a),
+                )
+            }
+            if inv_b > 0.0 {
+                self.bodies[ib].body.velocity = v3_sub(
+                    self.bodies[ib].body.velocity,
+                    v3_scale(impulse, inv_b),
+                )
+            }
+        }
+    }
+
+    priv fn solve_joint_constraints(&mut self) {
+        for j in 0..self.joints.len() {
+            if !self.joints[j].alive {
+                continue
+            }
+            let jt = self.joints[j].joint
+            let Result.Ok(ia) = self.resolve_body(jt.body_a) else {
+                continue
+            }
+            let Result.Ok(ib) = self.resolve_body(jt.body_b) else {
+                continue
+            }
+            let ba = self.bodies[ia].body
+            let bb = self.bodies[ib].body
+            let inv_a = if ba.motion == MotionType3d.Dynamic { ba.inv_mass } else { 0.0 }
+            let inv_b = if bb.motion == MotionType3d.Dynamic { bb.inv_mass } else { 0.0 }
+            let inv_sum = inv_a + inv_b
+            if inv_sum <= 0.0 {
+                continue
+            }
+            match jt.kind {
+                Joint3dKind.Distance { rest_length, stiffness } => {
+                    let delta = v3_sub(bb.position, ba.position)
+                    let dist = v3_len(delta)
+                    if dist <= EPS {
+                        continue
+                    }
+                    let err = dist - rest_length
+                    if err.abs() <= CONTACT_SLOP {
+                        continue
+                    }
+                    let dir = v3_scale(delta, 1.0 / dist)
+                    let corr = v3_scale(dir, err * stiffness / inv_sum)
+                    if inv_a > 0.0 {
+                        self.bodies[ia].body.position = v3_add(ba.position, v3_scale(corr, inv_a))
+                    }
+                    if inv_b > 0.0 {
+                        self.bodies[ib].body.position = v3_sub(bb.position, v3_scale(corr, inv_b))
+                    }
+                    // Kill separating relative velocity along the rod.
+                    let rv = v3_dot(v3_sub(bb.velocity, ba.velocity), dir)
+                    let jv = -rv * stiffness / inv_sum
+                    let imp = v3_scale(dir, jv)
+                    if inv_a > 0.0 {
+                        self.bodies[ia].body.velocity = v3_sub(ba.velocity, v3_scale(imp, inv_a))
+                    }
+                    if inv_b > 0.0 {
+                        self.bodies[ib].body.velocity = v3_add(bb.velocity, v3_scale(imp, inv_b))
+                    }
+                }
+                Joint3dKind.Fixed { offset } => {
+                    let target = v3_add(ba.position, offset)
+                    let err = v3_sub(bb.position, target)
+                    if v3_len_sq(err) <= EPS_SQ {
+                        continue
+                    }
+                    let corr = v3_scale(err, 1.0 / inv_sum)
+                    if inv_a > 0.0 {
+                        self.bodies[ia].body.position = v3_add(ba.position, v3_scale(corr, inv_a))
+                    }
+                    if inv_b > 0.0 {
+                        self.bodies[ib].body.position = v3_sub(bb.position, v3_scale(corr, inv_b))
+                    }
+                    let rv = v3_sub(bb.velocity, ba.velocity)
+                    let imp = v3_scale(rv, 1.0 / inv_sum)
+                    if inv_a > 0.0 {
+                        self.bodies[ia].body.velocity = v3_add(ba.velocity, v3_scale(imp, inv_a))
+                    }
+                    if inv_b > 0.0 {
+                        self.bodies[ib].body.velocity = v3_sub(bb.velocity, v3_scale(imp, inv_b))
+                    }
+                }
+                Joint3dKind.Spring { rest_length: _, stiffness: _, damping: _ } => {}
+            }
+        }
+    }
+}
+
+priv fn record_overlap(
+    map: &mut Map<PairKey, (Contact3dEvent, bool)>,
+    ha: Body3dHandle,
+    hb: Body3dHandle,
+    m: Manifold3d,
+    is_trigger: bool,
+) {
+    let key = PairKey.ordered(ha, hb)
+    let swapped = key.a_index != ha.index || key.a_gen != ha.generation
+    let (body_a, body_b, normal) = if swapped { (hb, ha, v3_neg(m.normal)) } else { (ha, hb, m.normal) }
+    let ev = Contact3dEvent {
+        body_a,
+        body_b,
+        point: m.point,
+        normal,
+        penetration: m.penetration,
+        is_trigger,
+        phase: TriggerPhase.Enter,
+    }
+    map.insert(key, (ev, is_trigger))
+}
+
+// ---------- Vector math helpers (package-internal) ----------
+
+fn v3_zero(): Vec3f {
+    Vec3f.new(0.0, 0.0, 0.0)
+}
+
+fn v3_new_up(): Vec3f {
+    Vec3f.new(0.0, 1.0, 0.0)
+}
+
+fn v3_add(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn v3_sub(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn v3_neg(a: Vec3f): Vec3f {
+    Vec3f.new(-a.x, -a.y, -a.z)
+}
+
+fn v3_scale(a: Vec3f, s: f32): Vec3f {
+    Vec3f.new(a.x * s, a.y * s, a.z * s)
+}
+
+fn v3_dot(a: Vec3f, b: Vec3f): f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn v3_len_sq(a: Vec3f): f32 {
+    v3_dot(a, a)
+}
+
+fn v3_len(a: Vec3f): f32 {
+    v3_len_sq(a).sqrt()
+}
+
+fn v3_is_finite(a: Vec3f): bool {
+    a.x.is_finite() && a.y.is_finite() && a.z.is_finite()
+}
+
+fn v3_clamp_box(p: Vec3f, box_min: Vec3f, box_max: Vec3f): Vec3f {
+    Vec3f.new(
+        p.x.clamp(box_min.x, box_max.x),
+        p.y.clamp(box_min.y, box_max.y),
+        p.z.clamp(box_min.z, box_max.z),
+    )
+}
+
+// ---------- Narrowphase geometry (normal points from A -> B) ----------
+
+fn collide_pair(col_a: Collider3d, pos_a: Vec3f, col_b: Collider3d, pos_b: Vec3f): Option<Manifold3d> {
+    match (col_a, col_b) {
+        (Collider3d.Sphere(ra), Collider3d.Sphere(rb)) => { collide_sphere_sphere(pos_a, ra, pos_b, rb) }
+        (Collider3d.Sphere(ra), Collider3d.BoxHalfExtents(heb)) => { collide_sphere_box(pos_a, ra, pos_b, heb) }
+        (Collider3d.BoxHalfExtents(hea), Collider3d.Sphere(rb)) => {
+            flip_manifold(collide_sphere_box(pos_b, rb, pos_a, hea))
+        }
+        (Collider3d.Sphere(ra), Collider3d.Capsule { radius: rb, half_height: hb }) => {
+            collide_sphere_capsule(pos_a, ra, pos_b, rb, hb)
+        }
+        (Collider3d.Capsule { radius: ra, half_height: ha }, Collider3d.Sphere(rb)) => {
+            flip_manifold(collide_sphere_capsule(pos_b, rb, pos_a, ra, ha))
+        }
+        (Collider3d.BoxHalfExtents(hea), Collider3d.BoxHalfExtents(heb)) => { collide_box_box(pos_a, hea, pos_b, heb) }
+        (Collider3d.BoxHalfExtents(hea), Collider3d.Capsule { radius: rb, half_height: hb }) => {
+            collide_box_capsule(pos_a, hea, pos_b, rb, hb)
+        }
+        (Collider3d.Capsule { radius: ra, half_height: ha }, Collider3d.BoxHalfExtents(heb)) => {
+            flip_manifold(collide_box_capsule(pos_b, heb, pos_a, ra, ha))
+        }
+        (
+            Collider3d.Capsule { radius: ra, half_height: ha },
+            Collider3d.Capsule { radius: rb, half_height: hb },
+        ) => { collide_capsule_capsule(pos_a, ra, ha, pos_b, rb, hb) }
+    }
+}
+
+priv fn flip_manifold(m: Option<Manifold3d>): Option<Manifold3d> {
+    if let Option.Some(man) = m {
+        Option.Some(Manifold3d {
+            point: man.point,
+            normal: v3_neg(man.normal),
+            penetration: man.penetration,
+        })
+    } else {
+        Option.None
+    }
+}
+
+priv fn collide_sphere_sphere(pa: Vec3f, ra: f32, pb: Vec3f, rb: f32): Option<Manifold3d> {
+    let diff = v3_sub(pb, pa)
+    let r_sum = ra + rb
+    let dist_sq = v3_len_sq(diff)
+    if dist_sq > r_sum * r_sum {
+        return Option.None
+    }
+    let dist = dist_sq.sqrt()
+    let normal = if dist > EPS { v3_scale(diff, 1.0 / dist) } else { Vec3f.new(0.0, 1.0, 0.0) }
+    let pen = r_sum - dist
+    let point = v3_add(pa, v3_scale(normal, ra - pen * 0.5))
+    Option.Some(Manifold3d { point, normal, penetration: pen })
+}
+
+priv fn collide_sphere_box(ps: Vec3f, rs: f32, pb: Vec3f, he: Vec3f): Option<Manifold3d> {
+    let bmin = v3_sub(pb, he)
+    let bmax = v3_add(pb, he)
+    let closest = v3_clamp_box(ps, bmin, bmax)
+    let diff = v3_sub(closest, ps)
+    let dist_sq = v3_len_sq(diff)
+
+    if dist_sq > EPS_SQ {
+        if dist_sq > rs * rs {
+            return Option.None
+        }
+        let dist = dist_sq.sqrt()
+        let normal = v3_scale(diff, 1.0 / dist)
+        return Option.Some(Manifold3d {
+            point: closest,
+            normal,
+            penetration: rs - dist,
+        })
+    }
+
+    // Sphere center is inside the box: push out through the nearest face.
+    // Normal must point from sphere (A) toward box (B), i.e. inward opposite the exit vector.
+    let dx_min = (ps.x - bmin.x).abs()
+    let dx_max = (bmax.x - ps.x).abs()
+    let dy_min = (ps.y - bmin.y).abs()
+    let dy_max = (bmax.y - ps.y).abs()
+    let dz_min = (ps.z - bmin.z).abs()
+    let dz_max = (bmax.z - ps.z).abs()
+
+    let mut min_dist = dy_max
+    let mut normal = Vec3f.new(0.0, -1.0, 0.0)
+    let mut pt = Vec3f.new(ps.x, bmax.y, ps.z)
+
+    if dy_min < min_dist {
+        min_dist = dy_min
+        normal = Vec3f.new(0.0, 1.0, 0.0)
+        pt = Vec3f.new(ps.x, bmin.y, ps.z)
+    }
+    if dx_max < min_dist {
+        min_dist = dx_max
+        normal = Vec3f.new(-1.0, 0.0, 0.0)
+        pt = Vec3f.new(bmax.x, ps.y, ps.z)
+    }
+    if dx_min < min_dist {
+        min_dist = dx_min
+        normal = Vec3f.new(1.0, 0.0, 0.0)
+        pt = Vec3f.new(bmin.x, ps.y, ps.z)
+    }
+    if dz_max < min_dist {
+        min_dist = dz_max
+        normal = Vec3f.new(0.0, 0.0, -1.0)
+        pt = Vec3f.new(ps.x, ps.y, bmax.z)
+    }
+    if dz_min < min_dist {
+        min_dist = dz_min
+        normal = Vec3f.new(0.0, 0.0, 1.0)
+        pt = Vec3f.new(ps.x, ps.y, bmin.z)
+    }
+
+    Option.Some(Manifold3d { point: pt, normal, penetration: rs + min_dist })
+}
+
+priv fn collide_sphere_capsule(ps: Vec3f, rs: f32, pc: Vec3f, rc: f32, hc: f32): Option<Manifold3d> {
+    let seg_y = ps.y.clamp(pc.y - hc, pc.y + hc)
+    let cap_pt = Vec3f.new(pc.x, seg_y, pc.z)
+    collide_sphere_sphere(ps, rs, cap_pt, rc)
+}
+
+priv fn collide_box_box(pa: Vec3f, hea: Vec3f, pb: Vec3f, heb: Vec3f): Option<Manifold3d> {
+    let diff = v3_sub(pb, pa)
+    let ox = hea.x + heb.x - diff.x.abs()
+    if ox < 0.0 {
+        return Option.None
+    }
+    let oy = hea.y + heb.y - diff.y.abs()
+    if oy < 0.0 {
+        return Option.None
+    }
+    let oz = hea.z + heb.z - diff.z.abs()
+    if oz < 0.0 {
+        return Option.None
+    }
+
+    let mut min_pen = oy
+    let mut normal = Vec3f.new(0.0, if diff.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+    if ox < min_pen {
+        min_pen = ox
+        normal = Vec3f.new(if diff.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+    }
+    if oz < min_pen {
+        min_pen = oz
+        normal = Vec3f.new(0.0, 0.0, if diff.z >= 0.0 { 1.0 } else { -1.0 })
+    }
+
+    let mid = v3_scale(v3_add(pa, pb), 0.5)
+    Option.Some(Manifold3d { point: mid, normal, penetration: min_pen })
+}
+
+priv fn collide_box_capsule(
+    pb: Vec3f,
+    he: Vec3f,
+    pc: Vec3f,
+    rc: f32,
+    hc: f32,
+): Option<Manifold3d> {
+    let bmin_y = pb.y - he.y
+    let bmax_y = pb.y + he.y
+    let cmin_y = pc.y - hc
+    let cmax_y = pc.y + hc
+    // Closest Y on vertical capsule segment to box Y interval.
+    let seg_y = if cmax_y < bmin_y {
+        cmax_y
+    } else if cmin_y > bmax_y {
+        cmin_y
+    } else {
+        // Vertical segments overlap: choose the midpoint of overlap (or nearest face when strictly inside).
+        let ov_min = cmin_y.max(bmin_y)
+        let ov_max = cmax_y.min(bmax_y)
+        (ov_min + ov_max) * 0.5
+    }
+    let sphere_center = Vec3f.new(pc.x, seg_y, pc.z)
+    flip_manifold(collide_sphere_box(sphere_center, rc, pb, he))
+}
+
+priv fn collide_capsule_capsule(
+    pa: Vec3f,
+    ra: f32,
+    ha: f32,
+    pb: Vec3f,
+    rb: f32,
+    hb: f32,
+): Option<Manifold3d> {
+    let amin_y = pa.y - ha
+    let amax_y = pa.y + ha
+    let bmin_y = pb.y - hb
+    let bmax_y = pb.y + hb
+    let (ya, yb) = if amax_y < bmin_y {
+        (amax_y, bmin_y)
+    } else if amin_y > bmax_y {
+        (amin_y, bmax_y)
+    } else {
+        let mid = (amin_y.max(bmin_y) + amax_y.min(bmax_y)) * 0.5
+        (mid, mid)
+    }
+    collide_sphere_sphere(Vec3f.new(pa.x, ya, pa.z), ra, Vec3f.new(pb.x, yb, pb.z), rb)
+}
+
+// ---------- Analytical ray & swept shape casts (shared with queries3d / CCD) ----------
+
+/// Analytical ray vs collider hit returning `(t, normal)` where `t in [0, max_dist]`.
+fn ray_vs_collider(
+    origin: Vec3f,
+    dir: Vec3f,
+    max_dist: f32,
+    col: Collider3d,
+    pos: Vec3f,
+): Option<(f32, Vec3f)> {
+    match col {
+        Collider3d.Sphere(r) => ray_vs_sphere(origin, dir, max_dist, pos, r),
+        Collider3d.BoxHalfExtents(he) => ray_vs_box(origin, dir, max_dist, pos, he),
+        Collider3d.Capsule { radius, half_height } => {
+            ray_vs_capsule(origin, dir, max_dist, pos, radius, half_height)
+        }
+    }
+}
+
+fn ray_vs_sphere(
+    origin: Vec3f,
+    dir: Vec3f,
+    max_dist: f32,
+    center: Vec3f,
+    radius: f32,
+): Option<(f32, Vec3f)> {
+    let oc = v3_sub(origin, center)
+    let b = v3_dot(oc, dir)
+    let c = v3_len_sq(oc) - radius * radius
+    if c <= 0.0 {
+        let dist = v3_len(oc)
+        let n = if dist > EPS { v3_scale(oc, 1.0 / dist) } else { v3_neg(dir) }
+        return Option.Some((0.0, n))
+    }
+    let disc = b * b - c
+    if disc < 0.0 {
+        return Option.None
+    }
+    let t = -b - disc.sqrt()
+    if t < 0.0 || t > max_dist {
+        return Option.None
+    }
+    let hit_pt = v3_add(origin, v3_scale(dir, t))
+    let raw_n = v3_sub(hit_pt, center)
+    let n_len = v3_len(raw_n)
+    let n = if n_len > EPS { v3_scale(raw_n, 1.0 / n_len) } else { v3_neg(dir) }
+    Option.Some((t, n))
+}
+
+fn ray_vs_box(
+    origin: Vec3f,
+    dir: Vec3f,
+    max_dist: f32,
+    center: Vec3f,
+    he: Vec3f,
+): Option<(f32, Vec3f)> {
+    let bmin = v3_sub(center, he)
+    let bmax = v3_add(center, he)
+    let mut tmin: f32 = 0.0
+    let mut tmax = max_dist
+    let mut hit_normal = v3_neg(dir)
+
+    // X slab
+    if dir.x.abs() < EPS {
+        if origin.x < bmin.x || origin.x > bmax.x {
+            return Option.None
+        }
+    } else {
+        let inv = 1.0 / dir.x
+        let mut t1 = (bmin.x - origin.x) * inv
+        let mut t2 = (bmax.x - origin.x) * inv
+        let mut nx: f32 = -1.0
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+            nx = 1.0
+        }
+        if t1 > tmin {
+            tmin = t1
+            hit_normal = Vec3f.new(nx, 0.0, 0.0)
+        }
+        if t2 < tmax {
+            tmax = t2
+        }
+        if tmin > tmax {
+            return Option.None
+        }
+    }
+
+    // Y slab
+    if dir.y.abs() < EPS {
+        if origin.y < bmin.y || origin.y > bmax.y {
+            return Option.None
+        }
+    } else {
+        let inv = 1.0 / dir.y
+        let mut t1 = (bmin.y - origin.y) * inv
+        let mut t2 = (bmax.y - origin.y) * inv
+        let mut ny: f32 = -1.0
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+            ny = 1.0
+        }
+        if t1 > tmin {
+            tmin = t1
+            hit_normal = Vec3f.new(0.0, ny, 0.0)
+        }
+        if t2 < tmax {
+            tmax = t2
+        }
+        if tmin > tmax {
+            return Option.None
+        }
+    }
+
+    // Z slab
+    if dir.z.abs() < EPS {
+        if origin.z < bmin.z || origin.z > bmax.z {
+            return Option.None
+        }
+    } else {
+        let inv = 1.0 / dir.z
+        let mut t1 = (bmin.z - origin.z) * inv
+        let mut t2 = (bmax.z - origin.z) * inv
+        let mut nz: f32 = -1.0
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+            nz = 1.0
+        }
+        if t1 > tmin {
+            tmin = t1
+            hit_normal = Vec3f.new(0.0, 0.0, nz)
+        }
+        if t2 < tmax {
+            tmax = t2
+        }
+        if tmin > tmax {
+            return Option.None
+        }
+    }
+
+    if tmin < 0.0 || tmin > max_dist {
+        return Option.None
+    }
+    Option.Some((tmin, hit_normal))
+}
+
+fn ray_vs_capsule(
+    origin: Vec3f,
+    dir: Vec3f,
+    max_dist: f32,
+    center: Vec3f,
+    radius: f32,
+    half_height: f32,
+): Option<(f32, Vec3f)> {
+    let mut best_t = max_dist + 1.0
+    let mut best_n = v3_neg(dir)
+    let mut found = false
+
+    // Top and bottom cap spheres.
+    let top = Vec3f.new(center.x, center.y + half_height, center.z)
+    let bot = Vec3f.new(center.x, center.y - half_height, center.z)
+    if let Option.Some((t, n)) = ray_vs_sphere(origin, dir, max_dist, top, radius) {
+        if t < best_t {
+            best_t = t
+            best_n = n
+            found = true
+        }
+    }
+    if let Option.Some((t, n)) = ray_vs_sphere(origin, dir, max_dist, bot, radius) {
+        if t < best_t {
+            best_t = t
+            best_n = n
+            found = true
+        }
+    }
+
+    // Infinite vertical cylinder clipped to [bot.y, top.y].
+    if half_height > 0.0 {
+        let ox = origin.x - center.x
+        let oz = origin.z - center.z
+        let a = dir.x * dir.x + dir.z * dir.z
+        let b = ox * dir.x + oz * dir.z
+        let c = ox * ox + oz * oz - radius * radius
+        if a > EPS_SQ {
+            let disc = b * b - a * c
+            if disc >= 0.0 {
+                let t = (-b - disc.sqrt()) / a
+                if t >= 0.0 && t <= max_dist && t < best_t {
+                    let hy = origin.y + dir.y * t
+                    if hy >= bot.y && hy <= top.y {
+                        let hx = ox + dir.x * t
+                        let hz = oz + dir.z * t
+                        let hlen = (hx * hx + hz * hz).sqrt()
+                        let n = if hlen > EPS { Vec3f.new(hx / hlen, 0.0, hz / hlen) } else { v3_neg(dir) }
+                        best_t = t
+                        best_n = n
+                        found = true
+                    }
+                }
+            }
+        } else if c <= 0.0 && origin.y >= bot.y && origin.y <= top.y {
+            best_t = 0.0
+            best_n = v3_neg(dir)
+            found = true
+        }
+    }
+
+    if found {
+        Option.Some((best_t, best_n))
+    } else {
+        Option.None
+    }
+}
+
+/// Sphere-cast (swept sphere of `radius`) against a collider.
+/// Returns `(t, impact_point_on_target, outward_normal)` for `t in [0, max_dist]`.
+fn sphere_cast_vs_collider(
+    origin: Vec3f,
+    dir: Vec3f,
+    radius: f32,
+    max_dist: f32,
+    col: Collider3d,
+    pos: Vec3f,
+): Option<(f32, Vec3f, Vec3f)> {
+    match col {
+        Collider3d.Sphere(r) => {
+            let (t, n) = ray_vs_sphere(origin, dir, max_dist, pos, r + radius)?
+            let pt = v3_add(pos, v3_scale(n, r))
+            Option.Some((t, pt, n))
+        }
+        Collider3d.Capsule { radius: cr, half_height } => {
+            let (t, n) = ray_vs_capsule(origin, dir, max_dist, pos, cr + radius, half_height)?
+            let center_at_t = v3_add(origin, v3_scale(dir, t))
+            let pt = v3_sub(center_at_t, v3_scale(n, radius))
+            Option.Some((t, pt, n))
+        }
+        Collider3d.BoxHalfExtents(he) => { sphere_cast_vs_box(origin, dir, radius, max_dist, pos, he) }
+    }
+}
+
+priv fn sphere_cast_vs_box(
+    origin: Vec3f,
+    dir: Vec3f,
+    radius: f32,
+    max_dist: f32,
+    center: Vec3f,
+    he: Vec3f,
+): Option<(f32, Vec3f, Vec3f)> {
+    let bmin = v3_sub(center, he)
+    let bmax = v3_add(center, he)
+    // Check starting overlap.
+    let start_closest = v3_clamp_box(origin, bmin, bmax)
+    let start_diff = v3_sub(origin, start_closest)
+    let start_dsq = v3_len_sq(start_diff)
+    if start_dsq <= radius * radius {
+        let d = start_dsq.sqrt()
+        let n = if d > EPS { v3_scale(start_diff, 1.0 / d) } else { v3_neg(dir) }
+        return Option.Some((0.0, start_closest, n))
+    }
+
+    // Fast reject against expanded AABB.
+    let expanded_he = v3_add(he, Vec3f.new(radius, radius, radius))
+    let (t_exp, n_exp) = ray_vs_box(origin, dir, max_dist, center, expanded_he)?
+    let p_exp = v3_add(origin, v3_scale(dir, t_exp))
+
+    // If the expanded-box hit lies strictly on a face slab, it is exact!
+    let in_x = p_exp.x >= bmin.x && p_exp.x <= bmax.x
+    let in_y = p_exp.y >= bmin.y && p_exp.y <= bmax.y
+    let in_z = p_exp.z >= bmin.z && p_exp.z <= bmax.z
+    if (in_x && in_y) || (in_y && in_z) || (in_x && in_z) {
+        let pt = v3_clamp_box(p_exp, bmin, bmax)
+        return Option.Some((t_exp, pt, n_exp))
+    }
+
+    // Otherwise check the 8 corners and 12 edges (rounded-box Minkowski sum).
+    let mut best_t = max_dist + 1.0
+    let mut best_n = n_exp
+    let mut found = false
+
+    // 8 corners.
+    let xs = [bmin.x, bmax.x]
+    let ys = [bmin.y, bmax.y]
+    let zs = [bmin.z, bmax.z]
+    for cx in xs {
+        for cy in ys {
+            for cz in zs {
+                if let Option.Some((t, n)) = ray_vs_sphere(
+                    origin,
+                    dir,
+                    max_dist,
+                    Vec3f.new(cx, cy, cz),
+                    radius,
+                ) {
+                    if t < best_t {
+                        best_t = t
+                        best_n = n
+                        found = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 4 edges parallel to X.
+    for cy in ys {
+        for cz in zs {
+            if let Option.Some((t, n)) = ray_vs_axis_edge(
+                origin.y - cy,
+                origin.z - cz,
+                origin.x,
+                dir.y,
+                dir.z,
+                dir.x,
+                bmin.x,
+                bmax.x,
+                radius,
+                max_dist,
+                0,
+            ) {
+                if t < best_t {
+                    best_t = t
+                    best_n = n
+                    found = true
+                }
+            }
+        }
+    }
+
+    // 4 edges parallel to Y.
+    for cx in xs {
+        for cz in zs {
+            if let Option.Some((t, n)) = ray_vs_axis_edge(
+                origin.x - cx,
+                origin.z - cz,
+                origin.y,
+                dir.x,
+                dir.z,
+                dir.y,
+                bmin.y,
+                bmax.y,
+                radius,
+                max_dist,
+                1,
+            ) {
+                if t < best_t {
+                    best_t = t
+                    best_n = n
+                    found = true
+                }
+            }
+        }
+    }
+
+    // 4 edges parallel to Z.
+    for cx in xs {
+        for cy in ys {
+            if let Option.Some((t, n)) = ray_vs_axis_edge(
+                origin.x - cx,
+                origin.y - cy,
+                origin.z,
+                dir.x,
+                dir.y,
+                dir.z,
+                bmin.z,
+                bmax.z,
+                radius,
+                max_dist,
+                2,
+            ) {
+                if t < best_t {
+                    best_t = t
+                    best_n = n
+                    found = true
+                }
+            }
+        }
+    }
+
+    if found {
+        let hit_center = v3_add(origin, v3_scale(dir, best_t))
+        let pt = v3_clamp_box(hit_center, bmin, bmax)
+        Option.Some((best_t, pt, best_n))
+    } else {
+        Option.None
+    }
+}
+
+priv fn ray_vs_axis_edge(
+    ou: f32,
+    ov: f32,
+    ow: f32,
+    du: f32,
+    dv: f32,
+    dw: f32,
+    wmin: f32,
+    wmax: f32,
+    radius: f32,
+    max_dist: f32,
+    axis: i32,
+): Option<(f32, Vec3f)> {
+    let a = du * du + dv * dv
+    if a <= EPS_SQ {
+        return Option.None
+    }
+    let b = ou * du + ov * dv
+    let c = ou * ou + ov * ov - radius * radius
+    let disc = b * b - a * c
+    if disc < 0.0 {
+        return Option.None
+    }
+    let t = (-b - disc.sqrt()) / a
+    if t < 0.0 || t > max_dist {
+        return Option.None
+    }
+    let hw = ow + dw * t
+    if hw < wmin || hw > wmax {
+        return Option.None
+    }
+    let hu = ou + du * t
+    let hv = ov + dv * t
+    let l = (hu * hu + hv * hv).sqrt()
+    let (nu, nv) = if l > EPS { (hu / l, hv / l) } else { (1.0, 0.0) }
+    let n = if axis == 0 {
+        Vec3f.new(0.0, nu, nv)
+    } else if axis == 1 {
+        Vec3f.new(nu, 0.0, nv)
+    } else {
+        Vec3f.new(nu, nv, 0.0)
+    }
+    Option.Some((t, n))
+}
+
+/// Swept collider cast used by CCD to prevent fast bodies from tunneling.
+priv fn swept_collider_hit(
+    mover_col: Collider3d,
+    origin: Vec3f,
+    dir: Vec3f,
+    max_dist: f32,
+    target_col: Collider3d,
+    target_pos: Vec3f,
+): Option<(f32, Vec3f, Vec3f)> {
+    match mover_col {
+        Collider3d.Sphere(r) => { sphere_cast_vs_collider(origin, dir, r, max_dist, target_col, target_pos) }
+        Collider3d.Capsule { radius, half_height } => {
+            // Exact Minkowski sum with a vertical capsule extends target Y by half_height.
+            let inflated_target = match target_col {
+                Collider3d.BoxHalfExtents(he) => {
+                    Collider3d.BoxHalfExtents(Vec3f.new(he.x, he.y + half_height, he.z))
+                }
+                Collider3d.Capsule { radius: tr, half_height: th } => {
+                    Collider3d.Capsule { radius: tr, half_height: th + half_height }
+                }
+                Collider3d.Sphere(tr) => { Collider3d.Capsule { radius: tr, half_height } }
+            }
+            sphere_cast_vs_collider(origin, dir, radius, max_dist, inflated_target, target_pos)
+        }
+        Collider3d.BoxHalfExtents(he) => {
+            // Conservative Minkowski sum box for fast-moving boxes.
+            let inflated_target = match target_col {
+                Collider3d.BoxHalfExtents(the) => { Collider3d.BoxHalfExtents(v3_add(the, he)) }
+                Collider3d.Sphere(tr) => { Collider3d.BoxHalfExtents(v3_add(he, Vec3f.new(tr, tr, tr))) }
+                Collider3d.Capsule { radius: tr, half_height: th } => {
+                    Collider3d.BoxHalfExtents(v3_add(he, Vec3f.new(tr, tr + th, tr)))
+                }
+            }
+            let (t, n) = ray_vs_collider(origin, dir, max_dist, inflated_target, target_pos)?
+            let pt = v3_sub(v3_add(origin, v3_scale(dir, t)), v3_scale(n, he.x.min(he.y).min(he.z)))
+            Option.Some((t, pt, n))
+        }
+    }
+}

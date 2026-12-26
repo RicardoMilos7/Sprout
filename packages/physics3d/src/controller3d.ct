@@ -1,0 +1,536 @@
+//! Slope-aware, step-up-capable 3D capsule character controller operating
+//! deterministically against a borrowed `&World3d`.
+
+priv use sprout_math.Vec3f
+
+priv use world3d.{
+    Collider3d,
+    Physics3dError,
+    World3d,
+    collide_pair,
+    v3_add,
+    v3_dot,
+    v3_is_finite,
+    v3_neg,
+    v3_scale,
+    v3_sub,
+    v3_zero,
+}
+
+const DEG_TO_RAD: f32 = 3.141592653589793 / 180.0
+const MAX_SLIDE_ITERS: usize = 4
+const MAX_DEPEN_ITERS: usize = 6
+const CTRL_EPS: f32 = 1e-5
+const WALL_NORMAL_Y_LIMIT: f32 = 0.05
+const CEILING_NORMAL_Y_LIMIT: f32 = -0.5
+
+/// Tuning parameters for a `CharacterController3d`.
+struct CharacterConfig3d : Copy, Clone, Debug {
+    radius: f32,
+    half_height: f32,
+    max_slope_deg: f32,
+    step_height: f32,
+    gravity: f32,
+    skin_width: f32,
+}
+
+CharacterConfig3d {
+    /// Sensible upright humanoid defaults (1.8 m total height, 45° max slope).
+    fn default(): CharacterConfig3d {
+        CharacterConfig3d {
+            radius: 0.35,
+            half_height: 0.55,
+            max_slope_deg: 45.0,
+            step_height: 0.35,
+            gravity: -9.81,
+            skin_width: 0.02,
+        }
+    }
+
+    fn validate(&self): Result<(), Physics3dError> {
+        if !(
+            self.radius.is_finite()
+                && self.half_height.is_finite()
+                && self.max_slope_deg.is_finite()
+                && self.step_height.is_finite()
+                && self.gravity.is_finite()
+                && self.skin_width.is_finite()
+        ) {
+            return Result.Err(Physics3dError.NonFinite)
+        }
+        if self.radius <= 0.0 || self.half_height < 0.0 || self.step_height < 0.0 || self.skin_width < 0.0 {
+            return Result.Err(Physics3dError.InvalidShape)
+        }
+        if self.max_slope_deg < 0.0 || self.max_slope_deg > 89.0 {
+            return Result.Err(Physics3dError.InvalidShape)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Summary returned by `CharacterController3d.move_and_slide`.
+struct CharacterMoveResult : Copy, Clone, Debug {
+    position: Vec3f,
+    grounded: bool,
+    on_steep_slope: bool,
+    hit_ceiling: bool,
+    hit_wall: bool,
+    ground_normal: Vec3f,
+}
+
+/// Kinematic, slope-aware, step-capable capsule character controller.
+struct CharacterController3d : Copy, Clone, Debug {
+    position: Vec3f,
+    velocity: Vec3f,
+    config: CharacterConfig3d,
+    grounded: bool,
+    ground_normal: Vec3f,
+}
+
+CharacterController3d {
+    /// Create a validated character controller centered at `position`.
+    fn new(position: Vec3f, config: CharacterConfig3d): Result<
+        CharacterController3d,
+        Physics3dError,
+    > {
+        if !v3_is_finite(position) {
+            return Result.Err(Physics3dError.NonFinite)
+        }
+        config.validate()?
+        Result.Ok(CharacterController3d {
+            position,
+            velocity: v3_zero(),
+            config,
+            grounded: false,
+            ground_normal: Vec3f.new(0.0, 1.0, 0.0),
+        })
+    }
+
+    /// Move and slide the character capsule through `world` without mutating it.
+    ///
+    /// - Climbs walkable slopes (`angle <= max_slope_deg`).
+    /// - Rejects and slides down steep slopes (`angle > max_slope_deg`).
+    /// - Steps smoothly onto ledges up to `step_height`.
+    /// - Slides cleanly along walls and stops upward velocity on ceiling bumps.
+    fn move_and_slide(
+        &mut self,
+        world: &World3d,
+        desired_velocity: Vec3f,
+        dt: f32,
+    ): CharacterMoveResult {
+        if !(v3_is_finite(desired_velocity) && dt.is_finite()) || dt <= 0.0 {
+            return CharacterMoveResult {
+                position: self.position,
+                grounded: self.grounded,
+                on_steep_slope: false,
+                hit_ceiling: false,
+                hit_wall: false,
+                ground_normal: self.ground_normal,
+            }
+        }
+
+        let cfg = self.config
+        let min_walkable_ny = (cfg.max_slope_deg * DEG_TO_RAD).cos()
+        let was_grounded = self.grounded
+        let mut grounded = false
+        let mut on_steep_slope = false
+        let mut hit_ceiling = false
+        let mut hit_wall = false
+        let mut ground_normal = Vec3f.new(0.0, 1.0, 0.0)
+
+        let capsule = Collider3d.Capsule {
+            radius: cfg.radius,
+            half_height: cfg.half_height,
+        }
+
+        // First clear any initial overlap conservatively.
+        let mut pos = self.position
+        let init_push = resolve_overlaps(world, capsule, &mut pos, min_walkable_ny)
+        if init_push.walkable {
+            grounded = true
+            ground_normal = init_push.ground_normal
+        }
+        if init_push.steep {
+            on_steep_slope = true
+            ground_normal = init_push.steep_normal
+        }
+
+        // Update vertical velocity with gravity / jump request.
+        if desired_velocity.y > 0.0 {
+            self.velocity.y = desired_velocity.y
+            grounded = false
+        } else if was_grounded || grounded {
+            self.velocity.y = desired_velocity.y + cfg.gravity * dt
+        } else {
+            self.velocity.y = self.velocity.y + cfg.gravity * dt
+        }
+
+        // --- Horizontal movement with slope climbing, step-up, and wall sliding ---
+        let mut horiz = Vec3f.new(desired_velocity.x * dt, 0.0, desired_velocity.z * dt)
+        let horiz_len_sq = horiz.x * horiz.x + horiz.z * horiz.z
+        if horiz_len_sq > CTRL_EPS * CTRL_EPS {
+            // If standing on a walkable slope, align horizontal input tangent to the slope
+            // so the character climbs smoothly at full speed without pushing into the surface.
+            if (was_grounded || grounded) && ground_normal.y >= min_walkable_ny && ground_normal.y < 0.9999 {
+                let slope_y = -(ground_normal.x * horiz.x + ground_normal.z * horiz.z) / ground_normal.y
+                horiz = Vec3f.new(horiz.x, slope_y, horiz.z)
+            }
+
+            let mut remaining = horiz
+            for _ in 0..MAX_SLIDE_ITERS {
+                if v3_dot(remaining, remaining) <= CTRL_EPS * CTRL_EPS {
+                    break
+                }
+                let mut candidate = v3_add(pos, remaining)
+                let push = resolve_overlaps(world, capsule, &mut candidate, min_walkable_ny)
+                if push.hit_ceiling {
+                    hit_ceiling = true
+                }
+
+                if push.steep {
+                    // A capsule bottom hitting the corner of a low stair/ledge produces an
+                    // angled normal in the steep band; try stepping up first. A genuine
+                    // steep slope has no walkable landing within step_height and rejects.
+                    let prev_y = pos.y
+                    let can_try_step = cfg.step_height > 0.0 && (was_grounded || grounded)
+                    let mut stepped = false
+                    if can_try_step {
+                        if let Option.Some((step_pos, step_gn)) = try_step_up(
+                            world,
+                            capsule,
+                            pos,
+                            remaining,
+                            cfg.step_height,
+                            cfg.skin_width,
+                            min_walkable_ny,
+                        ) {
+                            if step_pos.y > prev_y + CTRL_EPS {
+                                pos = step_pos
+                                grounded = true
+                                ground_normal = step_gn
+                                stepped = true
+                            }
+                        }
+                    }
+                    if stepped {
+                        break
+                    }
+                    on_steep_slope = true
+                    hit_wall = true
+                    ground_normal = push.steep_normal
+                    // Steep slopes block uphill climbing: do not accept candidate.y > pos.y.
+                    // Project remaining movement perpendicular to the horizontal face normal.
+                    let hn_len = (
+                        push.steep_normal.x * push.steep_normal.x + push.steep_normal.z * push.steep_normal.z
+                    ).sqrt()
+                    if hn_len > CTRL_EPS {
+                        let hnx = push.steep_normal.x / hn_len
+                        let hnz = push.steep_normal.z / hn_len
+                        let vn = remaining.x * hnx + remaining.z * hnz
+                        if vn < 0.0 {
+                            remaining = Vec3f.new(
+                                remaining.x - hnx * vn,
+                                0.0,
+                                remaining.z - hnz * vn,
+                            )
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                    continue
+                }
+
+                if push.wall {
+                    let prev_y = pos.y
+                    // Try stepping up onto a low ledge if allowed.
+                    let can_try_step = cfg.step_height > 0.0 && (was_grounded || grounded)
+                    let mut stepped = false
+                    if can_try_step {
+                        if let Option.Some((step_pos, step_gn)) = try_step_up(
+                            world,
+                            capsule,
+                            pos,
+                            remaining,
+                            cfg.step_height,
+                            cfg.skin_width,
+                            min_walkable_ny,
+                        ) {
+                            if step_pos.y > prev_y + CTRL_EPS {
+                                pos = step_pos
+                                grounded = true
+                                ground_normal = step_gn
+                                stepped = true
+                            }
+                        }
+                    }
+                    if stepped {
+                        break
+                    }
+                    hit_wall = true
+                    pos = candidate
+                    let vn = v3_dot(remaining, push.wall_normal)
+                    if vn < 0.0 {
+                        remaining = v3_sub(remaining, v3_scale(push.wall_normal, vn))
+                        remaining.y = 0.0
+                    } else {
+                        break
+                    }
+                    continue
+                }
+
+                if push.walkable {
+                    pos = candidate
+                    grounded = true
+                    ground_normal = push.ground_normal
+                    break
+                }
+
+                pos = candidate
+                break
+            }
+        }
+
+        // --- Vertical movement (gravity / jumping / steep slope sliding) ---
+        let dy = self.velocity.y * dt
+        if dy.abs() > CTRL_EPS {
+            pos.y = pos.y + dy
+            let vpush = resolve_overlaps(world, capsule, &mut pos, min_walkable_ny)
+            if vpush.hit_ceiling {
+                hit_ceiling = true
+                if self.velocity.y > 0.0 {
+                    self.velocity.y = 0.0
+                }
+            }
+            if vpush.walkable && self.velocity.y <= 0.0 {
+                grounded = true
+                ground_normal = vpush.ground_normal
+                self.velocity.y = 0.0
+            } else if vpush.steep {
+                on_steep_slope = true
+                grounded = false
+                ground_normal = vpush.steep_normal
+                // Project velocity downward along the steep slope plane so the character slides down.
+                let vn = v3_dot(self.velocity, vpush.steep_normal)
+                if vn < 0.0 {
+                    self.velocity = v3_sub(self.velocity, v3_scale(vpush.steep_normal, vn))
+                }
+                let down_slide = Vec3f.new(
+                    vpush.steep_normal.x * (-cfg.gravity) * dt,
+                    0.0,
+                    vpush.steep_normal.z * (-cfg.gravity) * dt,
+                )
+                pos.x = pos.x + down_slide.x * dt * 10.0
+                pos.z = pos.z + down_slide.z * dt * 10.0
+                let _ = resolve_overlaps(world, capsule, &mut pos, min_walkable_ny)
+            }
+            if vpush.wall {
+                hit_wall = true
+            }
+        }
+
+        // --- Ground & steep-slope probe ---
+        if !grounded && desired_velocity.y <= 0.0 && self.velocity.y <= 0.0 {
+            let probe_dist = (cfg.skin_width * 2.0).max(0.04)
+            let mut probe_pos = Vec3f.new(pos.x, pos.y - probe_dist, pos.z)
+            let ppush = resolve_overlaps(world, capsule, &mut probe_pos, min_walkable_ny)
+            if ppush.walkable {
+                grounded = true
+                ground_normal = ppush.ground_normal
+                if was_grounded && probe_pos.y <= pos.y {
+                    pos.y = probe_pos.y
+                }
+                self.velocity.y = 0.0
+            } else if ppush.steep {
+                on_steep_slope = true
+                grounded = false
+                ground_normal = ppush.steep_normal
+            }
+        }
+
+        // Horizontal slide push when resting on a steep slope without upward intent.
+        if on_steep_slope && !grounded && desired_velocity.y <= 0.0 {
+            let g_mag = cfg.gravity.abs()
+            let slide_accel = g_mag * dt
+            let slide_dir = Vec3f.new(ground_normal.x, 0.0, ground_normal.z)
+            let sd_len = v3_dot(slide_dir, slide_dir).sqrt()
+            if sd_len > CTRL_EPS {
+                let sdx = slide_dir.x / sd_len
+                let sdz = slide_dir.z / sd_len
+                pos.x = pos.x + sdx * slide_accel * dt
+                pos.z = pos.z + sdz * slide_accel * dt
+                let _ = resolve_overlaps(world, capsule, &mut pos, min_walkable_ny)
+            }
+        }
+
+        self.position = pos
+        self.grounded = grounded
+        self.ground_normal = ground_normal
+        self.velocity.x = desired_velocity.x
+        self.velocity.z = desired_velocity.z
+
+        CharacterMoveResult {
+            position: self.position,
+            grounded,
+            on_steep_slope,
+            hit_ceiling,
+            hit_wall,
+            ground_normal,
+        }
+    }
+}
+
+priv struct PushSummary : Copy, Clone {
+    any_hit: bool,
+    walkable: bool,
+    steep: bool,
+    wall: bool,
+    hit_ceiling: bool,
+    ground_normal: Vec3f,
+    steep_normal: Vec3f,
+    wall_normal: Vec3f,
+}
+
+/// Resolve all solid capsule overlaps against `world`, updating `pos` in place.
+priv fn resolve_overlaps(
+    world: &World3d,
+    capsule: Collider3d,
+    pos: &mut Vec3f,
+    min_walkable_ny: f32,
+): PushSummary {
+    let mut summary = PushSummary {
+        any_hit: false,
+        walkable: false,
+        steep: false,
+        wall: false,
+        hit_ceiling: false,
+        ground_normal: Vec3f.new(0.0, 1.0, 0.0),
+        steep_normal: Vec3f.new(0.0, 1.0, 0.0),
+        wall_normal: Vec3f.new(1.0, 0.0, 0.0),
+    }
+
+    for _ in 0..MAX_DEPEN_ITERS {
+        let mut pushed_this_iter = false
+        for i in 0..world.slot_count() {
+            let Option.Some((_, body)) = world.live_body_at(i) else {
+                continue
+            }
+            if body.is_trigger {
+                continue
+            }
+            let Option.Some(m) = collide_pair(capsule, *pos, body.collider, body.position) else {
+                continue
+            }
+            if m.penetration <= CTRL_EPS {
+                continue
+            }
+            // Manifold normal points from capsule -> world body; negate to push capsule out.
+            let n = v3_neg(m.normal)
+            *pos = v3_add(*pos, v3_scale(n, m.penetration))
+            summary.any_hit = true
+            pushed_this_iter = true
+
+            if n.y >= min_walkable_ny {
+                if !summary.walkable || n.y > summary.ground_normal.y {
+                    summary.ground_normal = n
+                }
+                summary.walkable = true
+            } else if n.y > WALL_NORMAL_Y_LIMIT {
+                summary.steep = true
+                summary.steep_normal = n
+            } else if n.y <= CEILING_NORMAL_Y_LIMIT {
+                summary.hit_ceiling = true
+            } else {
+                summary.wall = true
+                summary.wall_normal = n
+            }
+        }
+        if !pushed_this_iter {
+            break
+        }
+    }
+    summary
+}
+
+/// Attempt to raise the capsule by up to `step_height`, move horizontally, and
+/// snap back down onto a walkable surface.
+priv fn try_step_up(
+    world: &World3d,
+    capsule: Collider3d,
+    start: Vec3f,
+    horiz: Vec3f,
+    step_height: f32,
+    skin_width: f32,
+    min_walkable_ny: f32,
+): Option<(Vec3f, Vec3f)> {
+    // 1. Lift up.
+    let mut lifted = Vec3f.new(start.x, start.y + step_height, start.z)
+    let up_push = resolve_overlaps(world, capsule, &mut lifted, min_walkable_ny)
+    if up_push.hit_ceiling {
+        return Option.None
+    }
+    let gained_y = lifted.y - start.y
+    if gained_y <= CTRL_EPS {
+        return Option.None
+    }
+
+    // 2. Move horizontally at elevated height.
+    let mut across = Vec3f.new(lifted.x + horiz.x, lifted.y, lifted.z + horiz.z)
+    let across_push = resolve_overlaps(world, capsule, &mut across, min_walkable_ny)
+    if across_push.wall || across_push.steep || across_push.hit_ceiling {
+        return Option.None
+    }
+
+    // 3. Sweep down in small increments to land accurately on the ledge top.
+    let max_drop = gained_y + skin_width
+    let steps: usize = 8
+    let drop_step = max_drop / (steps as f32)
+    let mut landing = across
+    for _ in 0..steps {
+        let mut probe = Vec3f.new(landing.x, landing.y - drop_step, landing.z)
+        let p = resolve_overlaps(world, capsule, &mut probe, min_walkable_ny)
+        if p.walkable {
+            if probe.y <= start.y + step_height + skin_width {
+                return Option.Some((probe, p.ground_normal))
+            }
+            return Option.None
+        }
+        if p.steep {
+            // Confirm this is a low ledge lip rather than a continuous steep slope by
+            // verifying that clear walkable top ground exists just ahead of the capsule.
+            let hlen = (horiz.x * horiz.x + horiz.z * horiz.z).sqrt()
+            if hlen > CTRL_EPS {
+                let cap_r = match capsule {
+                    Collider3d.Capsule { radius, half_height: _ } => radius,
+                    Collider3d.Sphere(r) => r,
+                    Collider3d.BoxHalfExtents(he) => he.x.min(he.z),
+                }
+                let mut ahead = Vec3f.new(
+                    across.x + (horiz.x / hlen) * cap_r,
+                    across.y,
+                    across.z + (horiz.z / hlen) * cap_r,
+                )
+                let ah_clear = resolve_overlaps(world, capsule, &mut ahead, min_walkable_ny)
+                if !ah_clear.wall && !ah_clear.steep && !ah_clear.hit_ceiling {
+                    let mut ap = ahead
+                    for _ in 0..steps {
+                        let mut ap_next = Vec3f.new(ap.x, ap.y - drop_step, ap.z)
+                        let ap_res = resolve_overlaps(world, capsule, &mut ap_next, min_walkable_ny)
+                        if ap_res.walkable {
+                            if ap_next.y <= start.y + step_height + skin_width {
+                                let step_top = Vec3f.new(across.x, ap_next.y, across.z)
+                                return Option.Some((step_top, ap_res.ground_normal))
+                            }
+                            return Option.None
+                        }
+                        ap = ap_next
+                    }
+                }
+            }
+            return Option.None
+        }
+        landing = probe
+    }
+    Option.None
+}
