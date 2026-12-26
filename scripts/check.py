@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -30,6 +31,38 @@ def workspace_packages(graph, root):
     if set(by_name) != set(members):
         raise ValueError("workspace metadata omits a declared member")
     return [by_name[name] for name in sorted(members)]
+
+
+def prune_ci_cache(env):
+    """Bound only dedicated, regenerable CI compiled-library caches.
+
+    The large workspace can accumulate several GiB of cached library
+    variants. Do not touch the user's default Carrot home or dependencies;
+    invoke only after a package process exits, with an explicit CI budget.
+    """
+    budget = env.get("SPROUT_CI_CACHE_LIMIT_MIB")
+    if budget is None:
+        return
+    if not budget.isdecimal() or int(budget) < 1:
+        raise ValueError("invalid SPROUT_CI_CACHE_LIMIT_MIB")
+    runner_temp = Path(env["RUNNER_TEMP"]).resolve()
+    home = Path(env["CARROT_HOME"]).resolve()
+    if env.get("GITHUB_ACTIONS") != "true" or home != runner_temp / "sprout-carrot-home":
+        raise ValueError("refusing to prune anything outside the dedicated hosted CI cache")
+    cache = home / "cache/std/libraries"
+    if not cache.exists():
+        return
+    if cache.resolve() != cache or not cache.is_dir():
+        raise ValueError("refusing to prune a redirected compiler cache")
+    size = 0
+    for entry in cache.rglob("*"):
+        if entry.is_symlink():
+            raise ValueError("refusing to prune a compiler cache with symlinks")
+        if entry.is_file():
+            size += entry.stat().st_size
+    if size > int(budget) * 1024 * 1024:
+        print(f"Pruning {size // (1024 * 1024)} MiB of regenerable compiled library variants", flush=True)
+        shutil.rmtree(cache)
 
 
 def main():
@@ -67,9 +100,11 @@ def main():
         for package in packages:
             run(exe, "check", package, "--all-targets", "--locked", *release)
             run(exe, "lint", package, "--deny-warnings")
+            prune_ci_cache(env)
     sanitizer = ["--sanitize", args.sanitize] if args.sanitize else []
     for package in packages:
         run(exe, "test", package, "--locked", *release, *sanitizer)
+        prune_ci_cache(env)
     if args.tests_only:
         return
     if args.profile == "release" and not args.sanitize:

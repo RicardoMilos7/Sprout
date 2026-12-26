@@ -61,3 +61,5 @@ SPROUT_CLUSTERS_BENCH=40 SPROUT_CLUSTER_POLICY=rebuild carrot run games/mesh-dem
 ```
 
 `all` is the exhaustive fragment path, `clustered` reuses a static GPU grid, and `rebuild` also times a new compute dispatch each frame. Each run performs 10 warmups; each timed frame is completion-fenced, and the final full RGBA image is compared with an actual reference render outside the timer. The statistics table explicitly excludes overflowed cells from its retained-index count because their shading instead uses all lights.
+
+[Counterbalanced Linux software results](benchmarks/lavapipe-clustered.json), three fresh release processes per mode, 100 measured frames each. Median completed-frame p50/p99: exhaustive **21.620/77.235 ms**; static bins **2.011/5.615 ms**; rebuilding every frame **4.860/16.198 ms**. All nine runs had 1,188 cells, 3,234 retained light indices, peak occupancy 24, no overflow and 613,008 index bytes. Each final image matched its full-light reference across all 12,707 illuminated pixels (±1 channel unit). This is a small offscreen scene on a software adapter, not a physical 1080p frame budget.

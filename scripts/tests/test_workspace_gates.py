@@ -37,3 +37,26 @@ class WorkspaceGates(unittest.TestCase):
                 with self.subTest(path=path), self.assertRaises(ValueError):
                     workspace_packages({"workspace_members": ["game"],
                                         "packages": [{"name": "game", "manifest_path": str(path)}]}, root)
+
+    def test_ci_cache_pruning_is_opt_in_and_does_not_touch_other_data(self):
+        from check import prune_ci_cache
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp).resolve()
+            home = runner / "sprout-carrot-home"
+            generated = home / "cache/std/libraries"
+            generated.mkdir(parents=True)
+            data = home / "important"
+            data.write_text("unchanged")
+            archive = generated / "generated.a"
+            archive.write_bytes(b"0" * (1024 * 1024 + 1))
+            env = {"CARROT_HOME": str(home), "RUNNER_TEMP": str(runner),
+                   "GITHUB_ACTIONS": "true"}
+            prune_ci_cache(env)
+            self.assertTrue(archive.is_file())
+            with self.assertRaises(ValueError):
+                prune_ci_cache({**env, "GITHUB_ACTIONS": "false",
+                                "SPROUT_CI_CACHE_LIMIT_MIB": "1"})
+            self.assertTrue(archive.is_file())
+            prune_ci_cache({**env, "SPROUT_CI_CACHE_LIMIT_MIB": "1"})
+            self.assertFalse(generated.exists())
+            self.assertEqual(data.read_text(), "unchanged")
