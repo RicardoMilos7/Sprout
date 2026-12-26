@@ -1,0 +1,142 @@
+#pragma once
+
+// Shared bounded contact queue for the plane-locked and unrestricted Jolt
+// worlds. Every callback stores only copied POD data; no Jolt body or game
+// reference escapes into another worker. Batch/set-tick/finish are called by
+// the coordinator outside PhysicsSystem::Update, after all jobs join.
+namespace {
+template<class Event, class Geometry>
+class ContactQueue final : public JPH::ContactListener {
+    struct Entry {
+        bool used = false;
+        JPH::SubShapeIDPair key;
+        sp2_handle a{}, b{};
+        uint32_t sensor = 0;
+    };
+    static constexpr size_t shard_count = 16;
+    static size_t key_hash(const JPH::SubShapeIDPair &key) { return size_t(key.GetHash()); }
+    struct Shard {
+        std::mutex mutex;
+        std::vector<Entry> cache;
+        size_t mask = 0;
+        size_t index(size_t hash) const { return (hash >> 4) & mask; }
+        size_t locate(const JPH::SubShapeIDPair &key, size_t hash) const {
+            size_t i = index(hash);
+            for (size_t probes = 0; probes < cache.size(); ++probes, i = (i + 1) & mask) {
+                if (!cache[i].used || cache[i].key == key) return i;
+            }
+            return cache.size();
+        }
+        void erase(size_t hole) {
+            // Mark the hole immediately: even if a shard were completely
+            // filled, backward-shift deletion must encounter a free slot.
+            cache[hole].used = false;
+            size_t i = (hole + 1) & mask;
+            while (cache[i].used) {
+                const size_t home = index(key_hash(cache[i].key));
+                if (((i - home) & mask) >= ((i - hole) & mask)) {
+                    cache[hole] = cache[i];
+                    cache[i].used = false;
+                    hole = i;
+                }
+                i = (i + 1) & mask;
+            }
+        }
+    };
+    uint64_t owner;
+    uint64_t current_tick = 0;
+    std::array<Shard,shard_count> shards;
+    std::atomic<size_t> next{0};
+    std::atomic<bool> overflow{false};
+    std::vector<Event> events;
+    size_t max_size;
+
+    void emit(const Event &event) {
+        // Preallocated slots are never resized during callbacks. Each writer
+        // owns one distinct index. Jolt's completed Update synchronizes the
+        // writes before the coordinator reads/sorts the initialized prefix.
+        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+        if (i < max_size) events[i] = event;
+        else overflow.store(true, std::memory_order_relaxed);
+    }
+    void contact(const JPH::Body &a, const JPH::Body &b,
+                 const JPH::ContactManifold &manifold, uint32_t phase) {
+        auto h1 = body_handle(owner, a), h2 = body_handle(owner, b);
+        auto normal = manifold.mWorldSpaceNormal;
+        JPH::RVec3 point = manifold.mBaseOffset;
+        if (!manifold.mRelativeContactPointsOn1.empty()) point = manifold.GetWorldSpaceContactPointOn1(0);
+        if (handle_key(h2) < handle_key(h1)) { std::swap(h1, h2); normal = -normal; }
+        Event event{};
+        event.a = h1; event.b = h2; event.tick = current_tick; event.phase = phase;
+        event.sensor = uint32_t(a.IsSensor() || b.IsSensor());
+        Geometry::set(event, point, normal);
+        const JPH::SubShapeIDPair key(a.GetID(), manifold.mSubShapeID1, b.GetID(), manifold.mSubShapeID2);
+        const auto hash = key_hash(key);
+        auto &shard = shards[hash & (shard_count - 1)];
+        {
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            const size_t i = shard.locate(key, hash);
+            if (i == shard.cache.size()) {
+                overflow.store(true, std::memory_order_relaxed);
+                return;
+            }
+            auto &record = shard.cache[i];
+            record.used = true; record.key = key;
+            record.a = h1; record.b = h2; record.sensor = event.sensor;
+        }
+        emit(event);
+    }
+public:
+    ContactQueue(uint64_t world, uint32_t event_cap, uint32_t contact_cap)
+        : owner(world), events(event_cap), max_size(event_cap) {
+        const size_t capacity = next_power(size_t(contact_cap) * 2) / shard_count;
+        for (auto &shard : shards) {
+            shard.cache.resize(capacity);
+            shard.mask = capacity - 1;
+        }
+    }
+    void begin_batch() {
+        overflow.store(false, std::memory_order_relaxed);
+        next.store(0, std::memory_order_relaxed);
+    }
+    void set_tick(uint64_t tick) { current_tick = tick; }
+    void finish_batch() {
+        std::sort(events.begin(), events.begin() + size(), [](const Event &a, const Event &b) {
+            return std::make_tuple(a.tick, handle_key(a.a), handle_key(a.b), a.phase)
+                 < std::make_tuple(b.tick, handle_key(b.a), handle_key(b.b), b.phase);
+        });
+    }
+    uint32_t size() const { return uint32_t(std::min(max_size, next.load(std::memory_order_relaxed))); }
+    bool lost() const { return overflow.load(std::memory_order_relaxed); }
+    const Event *data() const { return events.data(); }
+
+    void OnContactAdded(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold,
+                        JPH::ContactSettings &) override { contact(a, b, manifold, SP2_BEGIN); }
+    void OnContactPersisted(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold,
+                            JPH::ContactSettings &) override { contact(a, b, manifold, SP2_STAY); }
+    void OnContactRemoved(const JPH::SubShapeIDPair &key) override {
+        const auto hash = key_hash(key);
+        auto &shard = shards[hash & (shard_count - 1)];
+        Event event{};
+        {
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            const size_t i = shard.locate(key, hash);
+            if (i == shard.cache.size() || !shard.cache[i].used) {
+                overflow.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const auto &record = shard.cache[i];
+            event.a = record.a; event.b = record.b; event.sensor = record.sensor;
+            event.tick = current_tick; event.phase = SP2_END;
+            shard.erase(i);
+        }
+        emit(event);
+    }
+};
+
+struct Geometry2D {
+    static void set(sp2_contact &e, JPH::RVec3 p, JPH::Vec3 n) {
+        e.x = float(p.GetX()); e.y = float(p.GetY()); e.nx = n.GetX(); e.ny = n.GetY();
+    }
+};
+} // namespace

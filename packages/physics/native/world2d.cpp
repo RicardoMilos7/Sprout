@@ -129,103 +129,12 @@ size_t next_power(size_t n) {
     return result;
 }
 
-struct ContactEntry {
-    bool used = false;
-    JPH::SubShapeIDPair key;
-    sp2_contact event{};
-};
+} // namespace
 
-// All contact memory is bounded and allocated during world creation. Jolt
-// may deliver callbacks from several workers; nothing crosses into Carrot.
-// Remember handles in the table: OnContactRemoved forbids accessing bodies,
-// which may have been destroyed and had their BodyID recycled already.
-class Contacts final : public JPH::ContactListener {
-    uint64_t owner;
-    uint64_t current_tick = 0;
-    std::mutex mutex;
-    std::vector<ContactEntry> cache;
-    size_t mask;
-    size_t max_size;
-    bool overflow = false;
-    std::vector<sp2_contact> events;
+#include "contact_queue.h"
 
-    size_t index(const JPH::SubShapeIDPair &key) const { return size_t(key.GetHash()) & mask; }
-    size_t locate(const JPH::SubShapeIDPair &key) const {
-        size_t i = index(key);
-        for (size_t probes = 0; probes < cache.size(); ++probes, i = (i + 1) & mask) {
-            if (!cache[i].used || cache[i].key == key) return i;
-        }
-        return cache.size();
-    }
-    void erase(size_t hole) {
-        size_t i = (hole + 1) & mask;
-        while (cache[i].used) {
-            const size_t home = index(cache[i].key);
-            if (((i - home) & mask) >= ((i - hole) & mask)) {
-                cache[hole] = cache[i];
-                hole = i;
-            }
-            i = (i + 1) & mask;
-        }
-        cache[hole].used = false;
-    }
-    void emit(const sp2_contact &event) {
-        if (events.size() == max_size) overflow = true;
-        else events.push_back(event);
-    }
-    void contact(const JPH::Body &a, const JPH::Body &b,
-                 const JPH::ContactManifold &manifold, uint32_t phase) {
-        std::lock_guard<std::mutex> lock(mutex);
-        auto h1 = body_handle(owner, a), h2 = body_handle(owner, b);
-        auto normal = manifold.mWorldSpaceNormal;
-        JPH::RVec3 point = manifold.mBaseOffset;
-        if (!manifold.mRelativeContactPointsOn1.empty())
-            point = manifold.GetWorldSpaceContactPointOn1(0);
-        if (handle_key(h2) < handle_key(h1)) { std::swap(h1, h2); normal = -normal; }
-        sp2_contact e{h1, h2, current_tick, float(point.GetX()), float(point.GetY()),
-                      normal.GetX(), normal.GetY(), phase, uint32_t(a.IsSensor() || b.IsSensor())};
-        const JPH::SubShapeIDPair key(a.GetID(), manifold.mSubShapeID1, b.GetID(), manifold.mSubShapeID2);
-        const size_t i = locate(key);
-        if (i == cache.size()) { overflow = true; return; }
-        cache[i].used = true;
-        cache[i].key = key;
-        cache[i].event = e;
-        emit(e);
-    }
-public:
-    Contacts(uint64_t world, uint32_t event_cap, uint32_t contact_cap)
-        : owner(world), cache(next_power(size_t(contact_cap) * 2)), mask(cache.size() - 1), max_size(event_cap) {
-        events.reserve(event_cap);
-    }
-    void begin_batch() { overflow = false; events.clear(); }
-    void set_tick(uint64_t tick) { current_tick = tick; }
-    void finish_batch() {
-        // Canonical event order, even if callbacks later run on engine jobs.
-        std::sort(events.begin(), events.end(), [](const sp2_contact &a, const sp2_contact &b) {
-            return std::make_tuple(a.tick, handle_key(a.a), handle_key(a.b), a.phase)
-                 < std::make_tuple(b.tick, handle_key(b.a), handle_key(b.b), b.phase);
-        });
-    }
-    uint32_t size() const { return uint32_t(events.size()); }
-    bool lost() const { return overflow; }
-    const sp2_contact *data() const { return events.data(); }
-
-    void OnContactAdded(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold,
-                        JPH::ContactSettings &) override { contact(a, b, manifold, SP2_BEGIN); }
-    void OnContactPersisted(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold,
-                            JPH::ContactSettings &) override { contact(a, b, manifold, SP2_STAY); }
-    void OnContactRemoved(const JPH::SubShapeIDPair &key) override {
-        std::lock_guard<std::mutex> lock(mutex);
-        const size_t i = locate(key);
-        if (i == cache.size() || !cache[i].used) { overflow = true; return; }
-        auto event = cache[i].event;
-        event.tick = current_tick;
-        event.phase = SP2_END;
-        event.x = event.y = event.nx = event.ny = 0.0f;
-        emit(event);
-        erase(i);
-    }
-};
+namespace {
+using Contacts = ContactQueue<sp2_contact, Geometry2D>;
 
 // Jolt allocates its configured contact constraints as one large temporary
 // block per Update. Learn the real peak during warmup; retain the enlarged

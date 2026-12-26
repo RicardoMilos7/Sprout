@@ -28,3 +28,10 @@ if(BUILD_TESTING)
   add_test(NAME physics2d_parallel_pump COMMAND sprout_physics2d_parallel)
   set_tests_properties(physics2d_parallel_pump PROPERTIES TIMEOUT 30)
 endif()
+
+# Opt-in diagnostic executable, not a latency gate on shared hosted runners.
+# It uses persistent native test workers solely to isolate bridge timings.
+if(BUILD_TESTING)
+  add_executable(sprout_physics2d_bench EXCLUDE_FROM_ALL tests/native_bench.cpp)
+  target_link_libraries(sprout_physics2d_bench PRIVATE sprout_physics2d Threads::Threads)
+endif()
