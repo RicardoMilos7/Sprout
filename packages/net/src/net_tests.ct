@@ -25,6 +25,9 @@ priv use packet.{
     decode_packet,
     encode_packet,
     push_u32_le,
+    read_u16_le,
+    read_u32_le,
+    read_u64_le,
     zigzag_decode_i32,
     zigzag_encode_i32,
 }
@@ -939,4 +942,151 @@ test "two-peer client prediction and server reconciliation converge with zero de
     assert_eq(reconciled, expected)?
     assert_eq(wrong_predictor.correction_count(), 1 as u64)?
     assert(wrong_predictor.last_correction_manhattan() > 0)?
+}
+
+test "opposite integer world extrema preserve exact squared-distance and ordering" {
+    let at = i32.MIN
+    let snap = WorldSnapshot { tick: 1, entities: List.from([
+            NetEntityState { entity_id: 3, x: i32.MAX, y: i32.MAX, vx: 0, vy: 0, flags: 0 },
+            NetEntityState { entity_id: 2, x: i32.MAX, y: at, vx: 0, vy: 0, flags: 0 },
+            NetEntityState { entity_id: 1, x: -1, y: at, vx: 0, vy: 0, flags: 0 },
+            NetEntityState { entity_id: 0, x: at, y: at, vx: 0, vy: 0, flags: 0 },
+        ]) }
+    let filtered = filter_by_interest(&snap, at, at, i32.MAX)
+    assert_eq(filtered.entities.len(), 2)?
+    assert_eq(filtered.entities[0].entity_id, 1)?
+    assert_eq(filtered.entities[1].entity_id, 0)?
+    let prioritized = prioritize_by_interest(&snap, at, at, 4)
+    for i in 0..4 {
+        assert_eq(prioritized.entities[i as usize].entity_id, i as u32)?
+    }
+    assert(hit_test_circle(&snap, 1, at, at, i32.MAX))?
+    assert(!hit_test_circle(&snap, 2, at, at, i32.MAX))?
+    assert(!hit_test_circle(&snap, 3, at, at, i32.MAX))?
+}
+
+test "full u64 interpolation timeline remains exact at coordinate extremes" {
+    let mut interpolation = SnapshotInterpolator.new(3)
+    let a = NetEntityState { entity_id: 1, x: i32.MIN, y: i32.MAX, vx: i32.MIN, vy: i32.MAX, flags: 1 }
+    let b = NetEntityState { entity_id: 1, x: i32.MAX, y: i32.MIN, vx: i32.MAX, vy: i32.MIN, flags: 2 }
+    interpolation.push(0, WorldSnapshot { tick: 1, entities: List.from([a]) })
+    interpolation.push(u64.MAX, WorldSnapshot { tick: 2, entities: List.from([b]) })
+    let left = interpolation.sample(u64.MAX / 2).unwrap()
+    let right = interpolation.sample(u64.MAX / 2 + 1).unwrap()
+    assert_eq(left.entities[0].x, -1)?
+    assert_eq(left.entities[0].y, 0)?
+    assert_eq(left.entities[0].flags, 1)?
+    assert_eq(left.tick, 1)?
+    assert_eq(right.entities[0].x, -1)?
+    assert_eq(right.entities[0].y, 0)?
+    assert_eq(right.entities[0].flags, 2)?
+    assert_eq(right.tick, 2)?
+}
+
+priv fn delta_header(base_tick: u32): BitWriter {
+    let mut w = BitWriter.new()
+    w.write_bits(2, 2)
+    w.write_bits(0, 6)
+    w.write_varuint(base_tick.wrapping_add(1))
+    w.write_varuint(base_tick)
+    w
+}
+
+priv fn empty_delta(base_tick: u32): List<u8> {
+    let mut w = delta_header(base_tick)
+    w.write_varuint(0)
+    w.write_varuint(0)
+    w.write_varuint(0)
+    w.finish()
+}
+
+test "malformed local baselines and monotonic delta IDs reject before applying" {
+    let base = make_world(7, 6)
+    let empty = empty_delta(7)
+    let mut duplicate = base.clone()
+    duplicate.entities.push(base.entities[0])
+    assert_eq(apply_delta(Option.Some(&duplicate), empty.as_slice()).unwrap_err(), PacketError.MalformedPayload)?
+    let too_many = make_world(7, MAX_SNAPSHOT_ENTITIES + 1)
+    assert_eq(apply_delta(Option.Some(&too_many), empty.as_slice()).unwrap_err(), PacketError.TooLarge)?
+    // Unknown and duplicate removals, overflowed removal ID delta.
+    let first = base.entities[0].entity_id
+    for mode in 0..3 {
+        let mut w = delta_header(7)
+        if mode == 0 {
+            w.write_varuint(1)
+            w.write_varuint(u32.MAX)
+        } else {
+            w.write_varuint(2)
+            w.write_varuint(if mode == 1 { first } else { first + 1 })
+            w.write_varuint(if mode == 1 { 0 } else { u32.MAX })
+        }
+        w.write_varuint(0)
+        w.write_varuint(0)
+        let bytes = w.finish()
+        assert_eq(apply_delta(Option.Some(&base), bytes.as_slice()).unwrap_err(), PacketError.MalformedPayload)?
+    }
+    let mut spawn = delta_header(7)
+    spawn.write_varuint(0)
+    spawn.write_varuint(1)
+    spawn.write_varuint(first)
+    for _ in 0..4 {
+        spawn.write_zigzag_i32(0)
+    }
+    spawn.write_varuint(0)
+    spawn.write_varuint(0)
+    let bytes = spawn.finish()
+    assert_eq(apply_delta(Option.Some(&base), bytes.as_slice()).unwrap_err(), PacketError.MalformedPayload)?
+    for mode in 0..2 {
+        let mut update = delta_header(7)
+        update.write_varuint(0)
+        update.write_varuint(0)
+        update.write_varuint(1)
+        update.write_varuint(if mode == 0 { u32.MAX } else { first })
+        update.write_bits(if mode == 0 { 1 } else { 0 }, 5)
+        if mode == 0 {
+            update.write_zigzag_i32(9)
+        }
+        let bytes = update.finish()
+        assert_eq(apply_delta(Option.Some(&base), bytes.as_slice()).unwrap_err(), PacketError.MalformedPayload)?
+    }
+}
+
+test "remove respawn and update same ID uses ordered replacement semantics" {
+    let base = make_world(7, 3)
+    let first = base.entities[0].entity_id
+    let mut w = delta_header(7)
+    w.write_varuint(1)
+    w.write_varuint(first)
+    w.write_varuint(1)
+    w.write_varuint(first)
+    w.write_zigzag_i32(i32.MAX)
+    w.write_zigzag_i32(4)
+    w.write_zigzag_i32(0)
+    w.write_zigzag_i32(0)
+    w.write_varuint(2)
+    w.write_varuint(1)
+    w.write_varuint(first)
+    w.write_bits(1, 5)
+    w.write_zigzag_i32(1)
+    let wire = w.finish()
+    let decoded = apply_delta(Option.Some(&base), wire.as_slice())?
+    assert_eq(decoded.entities.len(), 3)?
+    assert_eq(decoded.entities[0].x, i32.MIN)?
+    assert_eq(decoded.entities[0].y, 4)?
+    assert_eq(decoded.entities[0].flags, 2)?
+    assert_eq(decoded.entities[1], base.entities[1])?
+    assert_eq(decoded.entities[2], base.entities[2])?
+}
+
+test "little endian helpers reject extreme offsets without overflow or panic" {
+    let b = List<u8>.from([1, 2, 3, 4, 5, 6, 7, 8])
+    for i in 0..8 {
+        let offset = usize.MAX - i as usize
+        assert(read_u16_le(b.as_slice(), offset).is_none())?
+        assert(read_u32_le(b.as_slice(), offset).is_none())?
+        assert(read_u64_le(b.as_slice(), offset).is_none())?
+    }
+    assert_eq(read_u64_le(b.as_slice(), 0).unwrap(), 0x0807060504030201)?
+    assert_eq(read_u16_le(b.as_slice(), 6).unwrap(), 0x0807)?
+    assert_eq(read_u32_le(b.as_slice(), 4).unwrap(), 0x08070605)?
 }
