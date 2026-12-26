@@ -1,0 +1,385 @@
+/// Observable dispatch counts, independent of OS thread IDs. Steals count jobs
+/// removed from another worker's queue; serial batches have no steals.
+struct JobStats : Copy, Clone, Eq, Debug {
+    completed: usize,
+    stolen: usize,
+    worker_mask: u64,
+}
+
+/// A reusable bounded batch. Its caller owns input and output slots between
+/// dispatches; the native pool owns the entire batch while jobs execute.
+/// Results use submission order regardless of execution order.
+struct Batch<I, O> {
+    priv limit: usize,
+    priv items: List<Option<I>>,
+    priv results: List<Option<O>>,
+    priv complete: bool,
+    priv stats: JobStats,
+}
+
+Batch<I, O> {
+    /// Reserve both input and output buffers once. Zero capacity is allowed.
+    /// No allocation for individual queue nodes is required.
+    fn new(capacity: usize): Batch<I, O> {
+        Batch {
+            limit: capacity,
+            items: List<Option<I>>.with_capacity(capacity),
+            results: List<Option<O>>.with_capacity(capacity),
+            complete: false,
+            stats: JobStats { completed: 0, stolen: 0, worker_mask: 0 },
+        }
+    }
+
+    fn len(&self): usize {
+        self.items.len()
+    }
+
+    fn capacity(&self): usize {
+        self.limit
+    }
+
+    fn is_complete(&self): bool {
+        self.complete
+    }
+
+    fn stats(&self): JobStats {
+        self.stats
+    }
+
+    /// Enqueue one owned job or return that very job unchanged if capacity
+    /// is exhausted or the batch must be reset. On success the index denotes
+    /// a slot in this batch (not a durable handle across reset).
+    fn submit(&mut self, job: I): Result<usize, I> {
+        if self.complete || self.items.len() == self.limit {
+            return Result.Err(job)
+        }
+        let index = self.items.len()
+        self.items.push(Option.Some(job))
+        self.results.push(Option.None)
+        Result.Ok(index)
+    }
+
+    /// Retrieve a result once, preserving ownership. Returns None for an
+    /// out-of-range index, an unexecuted job, or an already collected result.
+    fn take_result(&mut self, index: usize): Option<O> {
+        if !self.complete || index >= self.results.len() {
+            return Option.None
+        }
+        self.results[index].take()
+    }
+
+    /// Cancel the staged (undispatched) jobs or drop uncollected results.
+    /// Retains capacity, so use once per frame to invalidate old indices.
+    fn reset(&mut self) {
+        self.items.clear()
+        self.results.clear()
+        self.complete = false
+        self.stats = JobStats { completed: 0, stolen: 0, worker_mask: 0 }
+    }
+
+    /// A deterministic, synchronous FIFO execution path: works on targets
+    /// where native threads are unavailable. Calling twice is a no-op until
+    /// reset. No threads, locks or job erasure are used by this path.
+    fn run_serial<G: FnMut(I): O>(&mut self, operation: G): JobStats {
+        if self.complete {
+            return self.stats
+        }
+        let mut op = operation
+        for index in 0..self.len() {
+            let item = self.pop_slot(index)
+            let result = op(item)
+            self.store_result(index, result, 0)
+        }
+        self.finish()
+        self.stats
+    }
+
+    /// Internal worker API; indices are claimed exactly once under the
+    /// scheduler lock. Public callers must use submit/run/take_result.
+    priv fn pop_slot(&mut self, index: usize): I {
+        self.items[index].take().unwrap()
+    }
+
+    priv fn store_result(&mut self, index: usize, result: O, worker: usize) {
+        self.results[index] = Option.Some(result)
+        self.stats.completed += 1
+        self.stats.worker_mask = self.stats.worker_mask | (1 << worker)
+    }
+
+    priv fn finish(&mut self) {
+        self.complete = true
+    }
+}
+
+/// Native construction fails explicitly on unsupported targets; use Batch.run_serial.
+enum PoolError : Copy, Eq, Debug {
+    InvalidWorkerCount,
+    UnsupportedTarget,
+}
+
+/// Round-robin strided queue in the batch's input buffer: owner pops newest
+/// from its own end; idle workers steal the oldest from another queue.
+priv struct Lane : Copy {
+    first: usize,
+    count: usize,
+}
+
+priv struct Claimed<I> {
+    index: usize,
+    item: I,
+}
+
+priv enum Work<I> {
+    Stop,
+    Run(Claimed<I>),
+}
+
+priv struct Frame<I, O> {
+    batch: Batch<I, O>,
+    lanes: [Lane; 64],
+    workers: usize,
+    in_flight: usize,
+    closed: bool,
+}
+
+Frame<I, O> {
+    priv fn new(workers: usize): Frame<I, O> {
+        Frame {
+            batch: Batch<I, O>.new(0),
+            lanes: [Lane { first: 0, count: 0 }; 64],
+            workers: workers,
+            in_flight: 0,
+            closed: false,
+        }
+    }
+
+    priv fn begin(&mut self, batch: Batch<I, O>) {
+        let count = batch.len()
+        self.in_flight = count
+        for worker in 0..self.workers {
+            self.lanes[worker] = Lane {
+                first: worker,
+                count: if worker < count { (count - 1 - worker) / self.workers + 1 } else { 0 },
+            }
+        }
+        self.batch = batch
+    }
+
+    priv fn claim(&mut self, worker: usize): Option<Work<I>> {
+        if self.closed {
+            return Option.Some(Work.Stop)
+        }
+        if self.lanes[worker].count > 0 {
+            self.lanes[worker].count -= 1
+            let index = self.lanes[worker].first + self.lanes[worker].count * self.workers
+            return Option.Some(Work.Run(Claimed { index: index, item: self.batch.pop_slot(index) }))
+        }
+        for distance in 1..self.workers {
+            let victim = (worker + distance) % self.workers
+            if self.lanes[victim].count > 0 {
+                let index = self.lanes[victim].first
+                self.lanes[victim].first += self.workers
+                self.lanes[victim].count -= 1
+                self.batch.stats.stolen += 1
+                return Option.Some(Work.Run(Claimed { index: index, item: self.batch.pop_slot(index) }))
+            }
+        }
+        Option.None
+    }
+
+    priv fn finish_job(&mut self, index: usize, result: O, worker: usize): bool {
+        self.batch.store_result(index, result, worker)
+        self.in_flight -= 1
+        self.in_flight == 0
+    }
+
+    /// Called only by the owner after every pending job has finished.
+    priv fn take_completed(&mut self): Option<Batch<I, O>> {
+        if self.in_flight != 0 {
+            return Option.None
+        }
+        let mut batch = mem.replace(&mut self.batch, Batch<I, O>.new(0))
+        batch.finish()
+        Option.Some(batch)
+    }
+}
+
+priv fn work_loop<I: Send, O: Send, G: Fn(I): O + Send + Sync>(
+    frame: Shared<Mutex<Frame<I, O>>>,
+    changed: Shared<Condvar>,
+    op: Shared<G>,
+    worker: usize,
+) {
+    loop {
+        let work = changed.get().wait_until(frame.get(), |state| state.claim(worker))
+        match work {
+            Work.Stop => { return }
+            Work.Run(claimed) => {
+                let index = claimed.index
+                // The user callback runs with NO scheduler lock. It must not
+                // block indefinitely; errors are owned result values.
+                let result = op.get()(claimed.item)
+                // Only the final completion wakes the owner.
+                let last = frame.get().lock(|state| state.finish_job(index, result, worker))
+                if last {
+                    changed.get().notify_all()
+                }
+            }
+        }
+    }
+}
+
+/// A persistent native worker pool. No job-queue node allocations and no
+/// thread creation during a frame; one lock serializes short queue operations.
+/// Worker handles are joined on destruction instead of detaching.
+struct JobPool<I: Send, O: Send> {
+    priv frame: Shared<Mutex<Frame<I, O>>>,
+    priv changed: Shared<Condvar>,
+    priv threads: List<thread.Thread<()>>,
+}
+
+JobPool<I, O> {
+    /// The operation must own its captures and be Send + Sync. One handler
+    /// stays alive for the lifetime of the pool. Valid worker count is 1..64.
+    fn new<G: Fn(I): O + Send + Sync>(workers: usize, operation: G): Result<
+        JobPool<I, O>,
+        PoolError,
+    > {
+        if target.os == target.Os.Browser || target.os == target.Os.Wasi {
+            Result.Err(PoolError.UnsupportedTarget)
+        } else {
+            if workers == 0 || workers > 64 {
+                return Result.Err(PoolError.InvalidWorkerCount)
+            }
+            let frame = Shared.new(Mutex.new(Frame<I, O>.new(workers)))
+            let changed = Shared.new(Condvar.new())
+            let op = Shared.new(operation)
+            let mut threads = List<thread.Thread<()>>.with_capacity(workers)
+            for worker in 0..workers {
+                let state = frame.clone()
+                let signal = changed.clone()
+                let handler = op.clone()
+                threads.push(thread.spawn(|| work_loop(state, signal, handler, worker)))
+            }
+            Result.Ok(JobPool { frame: frame, changed: changed, threads: threads })
+        }
+    }
+
+    fn workers(&self): usize {
+        self.threads.len()
+    }
+
+    /// Synchronously dispatches a staged batch, waits until all results are
+    /// available, then returns the same reusable storage to the caller.
+    /// The caller cannot touch its jobs while workers own the batch.
+    fn run(&mut self, batch: Batch<I, O>): Batch<I, O> {
+        if batch.is_complete() {
+            return batch
+        }
+        if target.os == target.Os.Browser || target.os == target.Os.Wasi {
+            panic("native jobs unavailable")
+        } else {
+            self.frame.get().lock(|state| state.begin(batch))
+            self.changed.get().notify_all()
+            self.changed.get().wait_until(self.frame.get(), |state| state.take_completed())
+        }
+    }
+}
+
+JobPool<I, O> : Drop {
+    fn drop(&mut self) {
+        if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+            self.frame.get().lock(|state| { state.closed = true })
+            self.changed.get().notify_all()
+            while let Option.Some(handle) = self.threads.pop() {
+                handle.join()
+            }
+        }
+    }
+}
+
+test "bounded serial jobs, stable slots, one take and reset" {
+    let mut batch = Batch<i32, i32>.new(3)
+    assert_eq(batch.submit(5).unwrap(), 0)?
+    assert_eq(batch.submit(6).unwrap(), 1)?
+    assert_eq(batch.submit(7).unwrap(), 2)?
+    assert_eq(batch.submit(8).unwrap_err(), 8)?
+    assert(batch.take_result(0).is_none())?
+    let stats = batch.run_serial(|n| n * n)
+    assert_eq(stats, JobStats { completed: 3, stolen: 0, worker_mask: 1 })?
+    assert_eq(batch.take_result(2).unwrap(), 49)?
+    assert_eq(batch.take_result(0).unwrap(), 25)?
+    assert_eq(batch.take_result(1).unwrap(), 36)?
+    assert(batch.take_result(2).is_none())?
+    assert(batch.take_result(3).is_none())?
+    assert_eq(batch.submit(9).unwrap_err(), 9)?
+    assert_eq(batch.run_serial(|n| n + 100), stats)?
+    batch.reset()
+    assert_eq(batch.capacity(), 3)?
+    assert_eq(batch.submit(10).unwrap(), 0)?
+    batch.run_serial(|n| n)
+    assert_eq(batch.take_result(0).unwrap(), 10)?
+}
+
+test "parallel empty batches and persistent execution over many frames" {
+    if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+        let mut pool = JobPool<i32, i32>.new(4, |n| n * n).unwrap()
+        let mut batch = Batch<i32, i32>.new(101)
+        batch = pool.run(batch)
+        assert(batch.is_complete())?
+        assert_eq(batch.stats().completed, 0)?
+        for frame in 0..100 {
+            batch.reset()
+            let len = (frame * 13) % 102
+            for index in 0..len {
+                assert_eq(batch.submit(index).unwrap(), index as usize)?
+            }
+            batch = pool.run(batch)
+            assert_eq(batch.stats().completed, len as usize)?
+            for index in 0..len {
+                assert_eq(batch.take_result(index as usize).unwrap(), index * index)?
+            }
+        }
+        assert_eq(pool.workers(), 4)?
+    }
+}
+
+test "real work is stolen from a deliberately uneven owner queue" {
+    if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+        let mut pool = JobPool<usize, usize>
+            .new(4, |n| {
+                if n % 4 == 0 {
+                    time.sleep(time.Duration.from_millis(2))
+                }
+                n
+            })
+            .unwrap()
+        let mut batch = Batch<usize, usize>.new(128)
+        for index in 0..128 as usize {
+            batch.submit(index).unwrap()
+        }
+        batch = pool.run(batch)
+        assert_eq(batch.stats().completed, 128)?
+        assert(batch.stats().stolen > 0)?
+        assert(batch.stats().worker_mask != 0)?
+        for index in 0..128 as usize {
+            assert_eq(batch.take_result(index).unwrap(), index)?
+        }
+    }
+}
+
+test "invalid worker counts return a typed error" {
+    if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+        let low = JobPool<i32, i32>.new(0, |n| n)
+        let high = JobPool<i32, i32>.new(65, |n| n)
+        assert(matches_invalid(low))?
+        assert(matches_invalid(high))?
+    }
+}
+
+priv fn matches_invalid(value: Result<JobPool<i32, i32>, PoolError>): bool {
+    match value {
+        .Err(PoolError.InvalidWorkerCount) => true,
+        _ => false,
+    }
+}

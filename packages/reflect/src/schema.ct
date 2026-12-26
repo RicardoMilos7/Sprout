@@ -1,0 +1,244 @@
+//! Runtime-neutral component reflection. Owned metadata is built once, not
+//! during a frame; no editor types, addresses or layout offsets are persisted.
+priv use std.hash.Hasher
+priv use std.serialize.{
+    alias,
+    default,
+    deserialize_with,
+    flatten,
+    from,
+    getter,
+    into,
+    rename,
+    rename_all,
+    rename_deserialize,
+    rename_serialize,
+    serialize_with,
+    skip,
+    skip_deserializing,
+    skip_serializing,
+    skip_serializing_if,
+    transparent,
+    try_from,
+    with,
+}
+
+priv use json
+
+/// The stable wire identity is chosen by the author. Changing the Carrot
+/// module, struct name or declaration order must not silently change it.
+annotation component on struct {
+    name: str,
+    version: u32,
+}
+
+error enum SchemaError {
+    Invalid(String) "invalid component schema: {0}",
+    Unsupported(String) "unsupported reflected type or wire annotation: {0}",
+    Record(String) "invalid component record: {0}",
+    Unknown(String) "unknown component field: {0}",
+    Ambiguous(String) "conflicting component field: {0}",
+}
+
+/// Fields/children are in source declaration order. `elements` has exactly
+/// one entry for list, array or optional, and no entries for other kinds.
+struct Shape : Clone, Serialize {
+    kind: String,
+    type_name: String,
+    length: Option<usize>,
+    fields: List<Field>,
+    elements: List<Shape>,
+}
+
+struct Field : Clone, Serialize {
+    source: String,
+    wire: String,
+    aliases: List<String>,
+    doc: Option<String>,
+    has_default: bool,
+    shape: Shape,
+}
+
+/// The full qualified name accompanies the compact type ID in every record.
+/// The hexadecimal spelling is lossless in JSON/JavaScript.
+struct ComponentSchema : Clone, Serialize {
+    id: String,
+    name: String,
+    version: u32,
+    shape: Shape,
+}
+
+interface Component {
+    fn reflect_schema(&self): Result<ComponentSchema, SchemaError> {
+        component_schema<Self>()
+    }
+}
+
+priv interface IsList {}
+List<T> : IsList {}
+priv interface IsOption {}
+Option<T> : IsOption {}
+
+/// FNV-1a/64 over the exact UTF-8 bytes, not ambient hash state, addresses,
+/// a file path or target layout. The ID is an index, not authentication.
+fn stable_type_id(name: str): u64 {
+    let mut hash = Hasher.new()
+    hash.write_bytes(name.as_bytes())
+    hash.finish()
+}
+
+priv fn valid_name(name: str): bool {
+    if name.is_empty() || name.len() > 128 {
+        return false
+    }
+    let mut start = true
+    let mut qualified = false
+    for b in name.as_bytes().iter() {
+        if b == 46 {
+            if start {
+                return false
+            }
+            qualified = true
+            start = true
+        } else {
+            let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+            if !letter && (start || b < 48 || b > 57) {
+                return false
+            }
+            start = false
+        }
+    }
+    qualified && !start
+}
+
+priv fn empty_shape(kind: str, name: str): Shape {
+    Shape { kind: kind.to_string(), type_name: name.to_string(), length: Option.None, fields: .new(), elements: .new() }
+}
+
+priv fn path_of(path: str, key: str): String {
+    let escaped = key.replace("~", "~0").replace("/", "~1")
+    format("{}/{}", path, escaped)
+}
+
+priv fn reserve_name(names: &mut Set<String>, name: str, path: str): Result<(), SchemaError> {
+    if name.is_empty() || name.len() > 128 {
+        return Result.Err(SchemaError.Invalid(format("{}: empty or oversized wire name", path)))
+    }
+    let owned = name.to_string()
+    if names.contains(&owned) {
+        return Result.Err(SchemaError.Ambiguous(path_of(path, name)))
+    }
+    names.insert(owned)
+    Result.Ok(())
+}
+
+priv fn shape_for<T>(path: str, depth: usize): Result<Shape, SchemaError> {
+    if depth > 16 {
+        return Result.Err(SchemaError.Unsupported(format("{}: nested schema exceeds 16 levels", path)))
+    }
+    if T.kind == TypeKind.Int {
+        Result.Ok(empty_shape("integer", T.name))
+    } else if T.kind == TypeKind.Float {
+        Result.Ok(empty_shape("number", T.name))
+    } else if T.kind == TypeKind.Bool {
+        Result.Ok(empty_shape("boolean", T.name))
+    } else if T.kind == TypeKind.String || T.kind == TypeKind.Char {
+        Result.Ok(empty_shape("string", T.name))
+    } else if T.kind == TypeKind.Unit {
+        Result.Ok(empty_shape("null", T.name))
+    } else if T.kind == TypeKind.Array {
+        let mut shape = empty_shape("array", T.name)
+        shape.length = Option.Some(T.len)
+        shape.elements.push(shape_for<T.Element>(path_of(path, "*").as_str(), depth + 1)?)
+        Result.Ok(shape)
+    } else if implements<T, IsList>() || implements<T, IsOption>() {
+        let mut shape = empty_shape(if implements<T, IsList>() { "list" } else { "optional" }, T.name)
+        for param in T.params {
+            // List's second type parameter is its allocator, not a wire element.
+            if param.index == 0 {
+                shape.elements.push(shape_for<param.Type>(path_of(path, "*").as_str(), depth + 1)?)
+            }
+        }
+        Result.Ok(shape)
+    } else if T.kind == TypeKind.Struct {
+        if T.path.starts_with("std.")
+            || T.has<rename_all>()
+            || T.has<transparent>()
+            || T.has<from>()
+            || T.has<try_from>()
+            || T.has<into>() {
+            return Result.Err(
+                SchemaError.Unsupported(format("{}: {} does not use a plain reflected record shape", path, T.path)),
+            )
+        }
+        let mut shape = empty_shape("record", T.name)
+        let mut names = Set<String>.new()
+        for f in T.fields {
+            if !f.has<skip>() {
+                if f.has<skip_serializing>()
+                    || f.has<skip_deserializing>()
+                    || f.has<skip_serializing_if>()
+                    || f.has<flatten>()
+                    || f.has<rename_serialize>()
+                    || f.has<rename_deserialize>()
+                    || f.has<serialize_with>()
+                    || f.has<deserialize_with>()
+                    || f.has<with>()
+                    || f.has<getter>() {
+                    return Result.Err(
+                        SchemaError.Unsupported(
+                            format("{}: field changes its wire shape", path_of(path, f.name.as_str())),
+                        ),
+                    )
+                }
+                let wire = if f.has<rename>() { f.get<rename>().unwrap().name.to_string() } else { f.name.clone() }
+                reserve_name(&mut names, wire.as_str(), path)?
+                let mut aliases = List<String>.new()
+                for old in f.get_all<alias>() {
+                    reserve_name(&mut names, old.name, path)?
+                    aliases.push(old.name.to_string())
+                }
+                let location = path_of(path, wire.as_str())
+                let nested = shape_for<f.Type>(location.as_str(), depth + 1)?
+                shape.fields.push(Field {
+                    source: f.name.clone(),
+                    wire,
+                    aliases,
+                    doc: f.doc.clone(),
+                    has_default: f.has<default>() || T.has<default>() || implements<f.Type, IsOption>(),
+                    shape: nested,
+                })
+            }
+        }
+        Result.Ok(shape)
+    } else {
+        Result.Err(SchemaError.Unsupported(format("{}: {}", path, T.path)))
+    }
+}
+
+fn component_schema<T>(): Result<ComponentSchema, SchemaError> {
+    if T.kind == TypeKind.Struct {
+        let meta =
+            T.get<component>()
+            orelse return Result.Err(SchemaError.Invalid(format("{} has no #[component] identity", T.path)))
+        if !valid_name(meta.name) || meta.version == 0 {
+            return Result.Err(SchemaError.Invalid(format("{}: expected a qualified name and version >= 1", meta.name)))
+        }
+        Result.Ok(ComponentSchema {
+            id: format("{:016x}", stable_type_id(meta.name)),
+            name: meta.name.to_string(),
+            version: meta.version,
+            shape: shape_for<T>("", 0)?,
+        })
+    } else {
+        Result.Err(SchemaError.Unsupported(format("{} is not a component record", T.path)))
+    }
+}
+
+ComponentSchema {
+    /// Canonical declaration order; JSON keys/strings are escaped by the
+    /// standard serializer, never by interpolating user-controlled metadata.
+    fn schema_json(&self): Result<String, SchemaError> {
+        json.to_string(self).map_err(|e| SchemaError.Invalid(format("{}", e)))
+    }
+}
