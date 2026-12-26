@@ -32,7 +32,7 @@ carrot test packages/reflect --release
 carrot test packages/reflect --target wasm32-browser  # Node, not browser UI
 ```
 
-The demo is a workspace package so it uses the real root lockfile even with official dependencies ([Carrot #2123](https://github.com/RicardoMilos7/carrot/issues/2123)). It prints the field documentation, writes this version-2 scene record, then reads a genuine version-1 shape and reports `/value/translation -> /value/position`:
+The demo is a workspace package so it uses the real root lockfile. It prints the field documentation, writes this version-2 scene record, then reads a genuine version-1 shape and reports `/value/translation -> /value/position`:
 
 ```json
 {"type_id":"dcc931f88cc8abe9","component":"game.Motion","version":2,"value":{"position":{"x":1.25,"y":-3},"hidden":false}}
@@ -53,7 +53,7 @@ Create the registry with `let mut registry = SchemaRegistry.new()` from `sprout_
 * Integers, finite JSON numbers, booleans, strings/chars, unit, plain nested records, `Option<T>`, `List<T>` and unit-only enums are supported. Standard `#[rename]`, `#[alias]`, `#[default]` and symmetric `#[skip]` on fields are read directly from the declaration. New encoding always uses canonical names. `Option` can be absent or null.
 * A misspelled field, duplicate key, alias and canonical spelling of the same field, unknown enum choice, mismatched type ID/name, missing required field, fractional/out-of-range integer, unsupported schema version or wrong JSON type fails the load. Unknown fields are **not** silently dropped. Paths use JSON Pointer escaping, so a literal `/` or `~` in a field name is unambiguous.
 * Untrusted component records are capped at 256 KiB, 32 JSON levels and 8,192 JSON nodes. Reflected types are limited to 16 nested edges. The package does not encode process-local references, function pointers, maps, custom serde wire adapters or payload enums. These require explicit persisted records; a guessed layout is worse than a rejected schema.
-* Fixed-size array **metadata** includes the real element type and extent. Native standard `Serialize`/`Deserialize` derives for `[T; N]` are not yet available ([Carrot #2122](https://github.com/RicardoMilos7/carrot/issues/2122)); prefer a named record with the exact fields or a validated list until then. No fixed-array wire format is silently substituted.
+* Fixed-size arrays `[T; N]` are stored as JSON arrays of exactly N elements. Any other length fails the load at its path, and renamed fields inside elements migrate like those in a list.
 * This is the component record/descriptor layer. It does not construct an editor, migrate arbitrary application logic, persist raw ECS entity handles or dispatch dynamic property writes. The receiving subsystem retains its typed storage and permission checks.
 
-**Browser floating-point boundary.** The portable example intentionally persists coordinates as `f64` on all targets. On the pinned Carrot revision, `f32.parse` and therefore JSON-to-`f32` cannot link on `wasm32-browser` (missing `strtof`). The [minimal probe](probes/browser_f32_parse.ct) passes natively and reproduces the upstream [Carrot #2124](https://github.com/RicardoMilos7/carrot/issues/2124) failure under Wasm; this is not a workaround in the compiler or a claim that `f32` browser deserialization works.
+**Browsers.** All reflection tests, including JSON to `f32`, also pass as WebAssembly: `carrot test packages/reflect --target wasm32-browser`.
