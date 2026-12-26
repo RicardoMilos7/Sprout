@@ -2,6 +2,9 @@
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
+#include <Jolt/Core/FPException.h>
+#include <Jolt/Core/FixedSizeFreeList.h>
+#include <Jolt/Core/JobSystemWithBarrier.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -20,6 +23,10 @@
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <algorithm>
+#include <atomic>
+#include <array>
+#include <condition_variable>
+#include <thread>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -46,6 +53,34 @@ bool same(sp2_handle a, sp2_handle b) {
 }
 auto handle_key(sp2_handle a) { return std::make_tuple(a.slot, a.generation); }
 
+// Diagnostic Jolt allocator counters. The wrapped allocators preserve exactly
+// Jolt's normal allocation/reallocation/free contracts. Atomic relaxed counters
+// remain safe if Jolt later dispatches dependency jobs on multiple engine workers.
+std::atomic<uint64_t> alloc_requests{0}, alloc_bytes{0};
+JPH::AllocateFunction default_alloc = nullptr;
+JPH::ReallocateFunction default_realloc = nullptr;
+JPH::AlignedAllocateFunction default_aligned_alloc = nullptr;
+void record_alloc(void *result, size_t size) {
+    if (result) {
+        alloc_requests.fetch_add(1, std::memory_order_relaxed);
+        alloc_bytes.fetch_add(size, std::memory_order_relaxed);
+    }
+}
+void *count_alloc(size_t size) {
+    void *result = default_alloc(size);
+    record_alloc(result, size);
+    return result;
+}
+void *count_realloc(void *old, size_t previous, size_t size) {
+    void *result = default_realloc(old, previous, size);
+    record_alloc(result, size);
+    return result;
+}
+void *count_aligned_alloc(size_t size, size_t alignment) {
+    void *result = default_aligned_alloc(size, alignment);
+    record_alloc(result, size);
+    return result;
+}
 std::mutex registry_mutex;
 uint64_t next_world = 1;
 uint32_t registry_users = 0;
@@ -59,6 +94,12 @@ public:
         if (registry_users == 0) {
             if (JPH::Factory::sInstance != nullptr) throw std::runtime_error("foreign Jolt registry");
             JPH::RegisterDefaultAllocator();
+            default_alloc = JPH::Allocate;
+            default_realloc = JPH::Reallocate;
+            default_aligned_alloc = JPH::AlignedAllocate;
+            JPH::Allocate = count_alloc;
+            JPH::Reallocate = count_realloc;
+            JPH::AlignedAllocate = count_aligned_alloc;
             JPH::Factory::sInstance = new JPH::Factory();
             JPH::RegisterTypes();
         }
@@ -73,6 +114,7 @@ public:
             JPH::UnregisterTypes();
             delete JPH::Factory::sInstance;
             JPH::Factory::sInstance = nullptr;
+            JPH::RegisterDefaultAllocator();
         }
     }
 };
@@ -185,10 +227,164 @@ public:
     }
 };
 
+// Jolt allocates its configured contact constraints as one large temporary
+// block per Update. Learn the real peak during warmup; retain the enlarged
+// arena rather than allocating/freeing hundreds of megabytes every frame.
+// Fallback remains available for exceptionally large scenes; allocation
+// telemetry exposes any subsequent requests, so a failed budget stays visible.
+class ScratchArena final : public JPH::TempAllocator {
+    std::unique_ptr<JPH::TempAllocatorImpl> arena;
+    JPH::TempAllocatorMalloc fallback;
+    size_t usage = 0, peak = 0;
+    static constexpr size_t quantum = 1024U * 1024U;
+    static constexpr size_t ceiling = 384U * quantum;
+    static size_t aligned(size_t n) {
+        return (n + JPH_RVECTOR_ALIGNMENT - 1) & ~(size_t(JPH_RVECTOR_ALIGNMENT) - 1);
+    }
+public:
+    explicit ScratchArena(uint32_t size) : arena(std::make_unique<JPH::TempAllocatorImpl>(size)) {}
+    void *Allocate(JPH::uint size) override {
+        if (!size) return nullptr;
+        usage += aligned(size);
+        peak = std::max(peak, usage);
+        return arena->CanAllocate(size) ? arena->Allocate(size) : fallback.Allocate(size);
+    }
+    void Free(void *address, JPH::uint size) override {
+        if (!address) return;
+        usage -= aligned(size);
+        if (arena->OwnsMemory(address)) arena->Free(address, size);
+        else fallback.Free(address, size);
+    }
+    void retain_peak() {
+        // PhysicsSystem.Update has joined all temporary allocations at this
+        // point. Do not resize a live arena or weaken the fallback bound.
+        if (usage != 0 || !arena->IsEmpty()) return;
+        const size_t needed = std::min(ceiling, (peak + quantum - 1) / quantum * quantum);
+        if (needed > arena->GetSize()) {
+            try { arena = std::make_unique<JPH::TempAllocatorImpl>(uint32_t(needed)); }
+            catch (...) { /* Keep the old arena; native counters show fallback. */ }
+        }
+        peak = 0;
+    }
+};
+
+// Adapt Jolt's dependency jobs to Sprout's persistent engine OS workers.
+// One engine token coordinates Update, the others execute ready native jobs
+// until the barrier is complete. No new threads and no calls into Carrot
+// originate here. A fixed ring retains one Jolt reference per queued job.
+thread_local bool on_engine_pump = false;
+
+class EngineJobs final : public JPH::JobSystemWithBarrier {
+    using Available = JPH::FixedSizeFreeList<Job>;
+    Available available;
+    std::array<Job *, JPH::cMaxPhysicsJobs> ready{};
+    size_t head = 0, tail = 0, count = 0;
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    bool stopping = true;
+    std::atomic<int> concurrency{1};
+    std::atomic<uint32_t> traced_worker_jobs{0};
+    bool trace = false;
+public:
+    EngineJobs() : JobSystemWithBarrier(JPH::cMaxPhysicsBarriers) {
+        available.Init(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsJobs);
+    }
+    bool prepare(int workers, bool trace_workers) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!stopping || count) return false;
+        head = tail = count = 0;
+        concurrency.store(workers, std::memory_order_relaxed);
+        traced_worker_jobs.store(0, std::memory_order_relaxed);
+        trace = trace_workers;
+        stopping = false;
+        return true;
+    }
+    int GetMaxConcurrency() const override {
+        return concurrency.load(std::memory_order_relaxed);
+    }
+    JobHandle CreateJob(const char *name, JPH::ColorArg color, const JobFunction &function,
+                        JPH::uint32 dependencies) override {
+        // Optional diagnostic (not used in timed runs). Count a job when
+        // its function actually executes on a pump, not when a stale ready
+        // reference for an already-finished job is merely dequeued.
+        JobFunction observed;
+        if (trace) {
+            observed = [this, function] {
+                if (on_engine_pump) traced_worker_jobs.fetch_add(1, std::memory_order_relaxed);
+                function();
+            };
+        }
+        const auto &operation = trace ? observed : function;
+        JPH::uint32 index;
+        do {
+            index = available.ConstructObject(name, color, this, operation, dependencies);
+            if (index == Available::cInvalidObjectIndex) std::this_thread::yield();
+        } while (index == Available::cInvalidObjectIndex);
+        Job *job = &available.Get(index);
+        JobHandle handle(job);
+        if (!dependencies) QueueJob(job);
+        return handle;
+    }
+    void FreeJob(Job *job) override { available.DestructObject(job); }
+    void QueueJob(Job *job) override {
+        job->AddRef();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            // The ring has the same size as the job pool; queued refs
+            // preclude reusing a slot. The fallback handles any unusual
+            // saturated dependency graph without dropping a job.
+            if (count < ready.size()) {
+                ready[tail] = job;
+                tail = (tail + 1) % ready.size();
+                ++count;
+                cv.notify_one();
+                return;
+            }
+        }
+        job->Execute();
+        job->Release();
+    }
+    void QueueJobs(Job **batch, JPH::uint count_jobs) override {
+        for (JPH::uint i = 0; i < count_jobs; ++i) QueueJob(batch[i]);
+    }
+    void pump() {
+        for (;;) {
+            Job *job;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [&] { return count || stopping; });
+                if (!count) return;
+                job = ready[head];
+                ready[head] = nullptr;
+                head = (head + 1) % ready.size();
+                --count;
+            }
+            // Jolt's barrier may already have executed this job. Execute
+            // atomically recognizes completed jobs; release our queued ref.
+            job->Execute();
+            job->Release();
+        }
+    }
+    void finish() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+        }
+        cv.notify_all();
+        pump(); // Coordinator drains any remaining ready references too.
+    }
+    uint32_t worker_jobs() const { return traced_worker_jobs.load(std::memory_order_relaxed); }
+    bool drained() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return stopping && count == 0;
+    }
+};
+
 struct BodySlot {
     JPH::BodyID id;
     uint32_t generation = 0;
     bool alive = false;
+    bool retired = false;  // hold native ID until ContactRemoved is delivered
     uint32_t motion = SP2_STATIC, shape = SP2_BOX, sensor = 0;
     float half_x = 0, half_y = 0;
 };
@@ -206,11 +402,17 @@ struct sp2_world {
     JPH::BroadPhaseLayerInterfaceTable layers{2, 2};
     std::unique_ptr<JPH::ObjectVsBroadPhaseLayerFilterTable> broad;
     Contacts contacts;
-    JPH::TempAllocatorImplWithMallocFallback scratch;
+    ScratchArena scratch;
     JPH::JobSystemSingleThreaded jobs{JPH::cMaxPhysicsJobs};
+    EngineJobs engine_jobs;
+    uint32_t parallel_workers = 0, parallel_ticks = 0;
+    std::array<std::atomic<bool>,16> entered{};
+    std::atomic<uint32_t> workers_done{0};
+    sp2_step_report parallel_report{};
     JPH::PhysicsSystem system;
     std::vector<BodySlot> bodies;
     std::vector<JointSlot> joints;
+    std::vector<uint32_t> retired_slots;
     uint64_t tick = 0;
 
     static uint32_t contact_limit(uint32_t count) { return std::max(1024U, count * 24U); }
@@ -225,6 +427,7 @@ struct sp2_world {
         broad = std::make_unique<JPH::ObjectVsBroadPhaseLayerFilterTable>(layers, 2, pairs, 2);
         system.Init(c.bodies, 0, std::max(1024U, c.bodies * 32U), contact_limit(c.bodies), layers, *broad, pairs);
         system.SetGravity(JPH::Vec3(c.gravity_x, c.gravity_y, 0));
+        retired_slots.reserve(c.bodies);
         system.SetContactListener(&contacts);
     }
     ~sp2_world() {
@@ -237,10 +440,8 @@ struct sp2_world {
         }
         auto &api = system.GetBodyInterface();
         for (auto &body : bodies) {
-            if (body.alive) {
-                api.RemoveBody(body.id);
-                api.DestroyBody(body.id);
-            }
+            if (body.alive) api.RemoveBody(body.id);
+            if (body.alive || body.retired) api.DestroyBody(body.id);
         }
     }
     BodySlot *get(const sp2_handle &h) {
@@ -329,7 +530,7 @@ int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out) 
             return SP2_NATIVE;
         }
         auto &slot = world->bodies[slot_index];
-        if (slot.alive || slot.generation == std::numeric_limits<uint32_t>::max()) {
+        if (slot.alive || slot.retired || slot.generation == std::numeric_limits<uint32_t>::max()) {
             api.DestroyBody(id);
             return SP2_LIMIT;
         }
@@ -360,8 +561,12 @@ int32_t sp2_remove(sp2_world *world, const sp2_handle *body) {
     }
     auto &api = world->system.GetBodyInterface();
     api.RemoveBody(slot->id);
-    api.DestroyBody(slot->id);
+    // Jolt delivers ContactRemoved during the next Update, which can still
+    // refer to the old narrow-phase BodyID. Keep that ID assigned until one
+    // successful update: it cannot wrap/reuse while cached contacts persist.
     slot->alive = false;
+    slot->retired = true;
+    world->retired_slots.push_back(body->slot);
     return SP2_OK;
 }
 
@@ -415,22 +620,81 @@ int32_t sp2_awake(sp2_world *world, const sp2_handle *body, uint32_t awake) {
     return SP2_OK;
 }
 
-int32_t sp2_step(sp2_world *world, uint32_t ticks, sp2_step_report *out) {
-    if (!world || !out || ticks == 0 || ticks > 16 || world->tick > UINT64_MAX - ticks) return SP2_ARGUMENT;
+namespace {
+sp2_step_report update_world(sp2_world *world, uint32_t ticks, JPH::JobSystem &scheduler) {
     world->contacts.begin_batch();
     sp2_step_report report{};
     for (uint32_t n = 0; n < ticks; ++n) {
         world->contacts.set_tick(++world->tick);
-        const auto error = world->system.Update(tick_seconds, 1, &world->scratch, &world->jobs);
+        const auto error = world->system.Update(tick_seconds, 1, &world->scratch, &scheduler);
+        world->scratch.retain_peak();
         ++report.ticks;
         report.update_errors |= uint32_t(error);
         if (error != JPH::EPhysicsUpdateError::None) break;
+        auto &api = world->system.GetBodyInterface();
+        for (const auto retired : world->retired_slots) {
+            auto &slot = world->bodies[retired];
+            api.DestroyBody(slot.id);
+            slot.retired = false;
+        }
+        world->retired_slots.clear();
     }
     world->contacts.finish_batch();
     report.tick = world->tick;
     report.overflow = uint32_t(world->contacts.lost());
     report.contacts = world->contacts.size();
-    *out = report;
+    return report;
+}
+bool valid_ticks(sp2_world *world, uint32_t ticks) {
+    return world && ticks > 0 && ticks <= 16 && world->tick <= UINT64_MAX - ticks;
+}
+} // namespace
+
+int32_t sp2_step(sp2_world *world, uint32_t ticks, sp2_step_report *out) {
+    if (!out || !valid_ticks(world, ticks) || world->parallel_workers) return SP2_ARGUMENT;
+    *out = update_world(world, ticks, world->jobs);
+    return SP2_OK;
+}
+
+int32_t sp2_parallel_begin(sp2_world *world, uint32_t ticks, uint32_t workers, uint32_t trace_workers) {
+    if (!valid_ticks(world, ticks) || workers < 2 || workers > 16 || !bit(trace_workers) || world->parallel_workers)
+        return SP2_ARGUMENT;
+    if (!world->engine_jobs.prepare(int(workers), trace_workers != 0)) return SP2_NATIVE;
+    world->parallel_workers = workers;
+    world->parallel_ticks = ticks;
+    world->workers_done.store(0, std::memory_order_relaxed);
+    for (auto &role : world->entered) role.store(false, std::memory_order_relaxed);
+    return SP2_OK;
+}
+
+int32_t sp2_parallel_worker(sp2_world *world, uint32_t role) {
+    if (!world || role >= world->parallel_workers ||
+        world->entered[role].exchange(true, std::memory_order_acq_rel)) return SP2_ARGUMENT;
+    JPH::FPExceptionsEnable enable_exceptions;
+    JPH_UNUSED(enable_exceptions);
+    struct RoleScope {
+        bool previous;
+        explicit RoleScope(bool pump) : previous(on_engine_pump) { on_engine_pump = pump; }
+        ~RoleScope() { on_engine_pump = previous; }
+    } scope(role != 0);
+    if (!role) {
+        world->parallel_report = update_world(world, world->parallel_ticks, world->engine_jobs);
+        world->engine_jobs.finish();
+    } else {
+        world->engine_jobs.pump();
+    }
+    world->workers_done.fetch_add(1, std::memory_order_release);
+    return SP2_OK;
+}
+
+int32_t sp2_parallel_end(sp2_world *world, sp2_step_report *out, uint32_t *worker_jobs) {
+    if (!world || !out || !worker_jobs || !world->parallel_workers) return SP2_ARGUMENT;
+    if (world->workers_done.load(std::memory_order_acquire) != world->parallel_workers
+        || !world->engine_jobs.drained()) return SP2_NATIVE;
+    *out = world->parallel_report;
+    *worker_jobs = world->engine_jobs.worker_jobs();
+    world->parallel_workers = 0;
+    world->parallel_ticks = 0;
     return SP2_OK;
 }
 
@@ -621,5 +885,12 @@ int32_t sp2_teleport(sp2_world *world, const sp2_handle *body, float x, float y,
         api.SetLinearVelocity(slot->id, JPH::Vec3::sZero());
         api.SetAngularVelocity(slot->id, JPH::Vec3::sZero());
     }
+    return SP2_OK;
+}
+
+
+int32_t sp2_allocation_stats(sp2_world *world, sp2_alloc_stats *out) {
+    if (!world || !out) return SP2_ARGUMENT;
+    *out = {alloc_requests.load(std::memory_order_relaxed), alloc_bytes.load(std::memory_order_relaxed)};
     return SP2_OK;
 }

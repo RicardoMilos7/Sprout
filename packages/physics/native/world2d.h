@@ -45,6 +45,12 @@ typedef struct sp2_step_report {
     uint64_t tick;
 } sp2_step_report;
 
+/* Process-wide successful Jolt allocation/reallocation call counters.
+   Sample only with one active world to attribute deltas to a frame. */
+typedef struct sp2_alloc_stats {
+    uint64_t requests, bytes;
+} sp2_alloc_stats;
+
 typedef struct sp2_joint_desc {
     sp2_handle a, b;
     float anchor_ax, anchor_ay, anchor_bx, anchor_by, min_limit, max_limit;
@@ -76,6 +82,13 @@ int32_t sp2_impulse(sp2_world *world, const sp2_handle *body, float x, float y);
 int32_t sp2_teleport(sp2_world *world, const sp2_handle *body, float x, float y, float angle, uint32_t reset_velocity);
 int32_t sp2_awake(sp2_world *world, const sp2_handle *body, uint32_t awake);
 int32_t sp2_step(sp2_world *world, uint32_t ticks, sp2_step_report *out);
+/* Parallel protocol: exclusive owner calls begin, exactly one concurrent
+   worker per role [0,workers), joins all workers, then end. No other world
+   access until end. Role 0 coordinates Update; others pump dependency jobs. */
+int32_t sp2_parallel_begin(sp2_world *world, uint32_t ticks, uint32_t workers, uint32_t trace_workers);
+int32_t sp2_parallel_worker(sp2_world *world, uint32_t role);
+int32_t sp2_parallel_end(sp2_world *world, sp2_step_report *out, uint32_t *worker_jobs);
+int32_t sp2_allocation_stats(sp2_world *world, sp2_alloc_stats *out);
 int32_t sp2_contacts(sp2_world *world, uint32_t offset, sp2_contact *out,
                      uint32_t capacity, uint32_t *written);
 int32_t sp2_joint_create(sp2_world *world, const sp2_joint_desc *desc, sp2_handle *out);

@@ -1,6 +1,8 @@
 //! Safe native 2D Jolt bodies. World ownership is unique; all C entry points
 //! use synchronous caller-owned records. The public coordinate plane is XY.
 
+use sprout_jobs.{Batch, JobPool}
+
 /// Body handles are checked by world identity, slot and generation on every
 /// native call. Destroying a body permanently invalidates that handle.
 struct BodyHandle : C, Copy, Clone, Eq, Debug {
@@ -255,6 +257,14 @@ StepReport {
     }
 }
 
+/// Successful Jolt allocator calls and requested bytes across this process.
+/// With exactly one live world, deltas around a warmed step measure native
+/// Jolt allocations. Carrot counters and bridge setup allocations are separate.
+struct NativeAllocations : C, Copy, Clone, Debug {
+    requests: u64,
+    bytes: u64,
+}
+
 enum JointKind : Copy, Clone, Eq, Debug {
     Distance,
     Hinge,
@@ -376,6 +386,10 @@ c {
         reset_velocity: u32,
     ): i32
     priv fn sp2_step(world: CPtr<CVoid>, ticks: u32, out: CPtr<StepReport>): i32
+    priv fn sp2_parallel_begin(world: CPtr<CVoid>, ticks: u32, workers: u32, trace_workers: u32): i32
+    priv fn sp2_parallel_worker(world: CPtr<CVoid>, role: u32): i32
+    priv fn sp2_parallel_end(world: CPtr<CVoid>, out: CPtr<StepReport>, worker_jobs: CPtr<u32>): i32
+    priv fn sp2_allocation_stats(world: CPtr<CVoid>, out: CPtr<NativeAllocations>): i32
     priv fn sp2_contacts(
         world: CPtr<CVoid>,
         offset: u32,
@@ -409,6 +423,70 @@ priv fn status(code: i32): Result<(), PhysicsError> {
     }
 }
 
+// A token is private and can exist only inside the synchronous World2D
+// dispatch below. It contains an address, not an independently usable owner.
+priv struct WorkerToken {
+    address: usize,
+    role: u32,
+}
+
+priv fn run_token(token: WorkerToken): i32 {
+    // SAFETY: only step_parallel creates tokens while holding the exclusive world loan and joins all before returning; native protocol synchronizes the coordinator and ready-job pumps.
+    unsafe { sp2_parallel_worker(token.address as CPtr<CVoid>, token.role) }
+}
+
+/// Reusable Sprout engine-worker executor for native Jolt dependency jobs.
+/// Owns the existing persistent engine pool; never creates a native worker
+/// per step. Only one coordinator runs Update at once, with bounded native
+/// ready-ring pumps executing Jolt jobs on the remaining engine threads.
+struct PhysicsExecutor {
+    priv workers: usize,
+    priv trace: bool,
+    priv observed: u32,
+    priv batch: Batch<WorkerToken, i32>,
+    priv pool: JobPool<WorkerToken, i32>,
+}
+
+PhysicsExecutor {
+    fn new(workers: usize): Result<PhysicsExecutor, PhysicsError> {
+        if workers < 2 || workers > 16 {
+            return Result.Err(PhysicsError.InvalidArgument)
+        }
+        let pool = match JobPool<WorkerToken, i32>.new(workers, |token| run_token(token)) {
+            .Ok(pool) => pool,
+            .Err(_) => { return Result.Err(PhysicsError.NativeFailure) }
+        }
+        Result.Ok(
+            PhysicsExecutor {
+                workers: workers,
+                trace: false,
+                observed: 0,
+                batch: Batch<WorkerToken, i32>.new(workers),
+                pool: pool,
+            },
+        )
+    }
+
+    fn workers(&self): usize {
+        self.workers
+    }
+
+    /// Diagnostic only: instruments native job functions to count actual
+    /// executions on non-coordinator workers. Disable for latency/alloc tests.
+    fn trace_workers(&mut self, enabled: bool) {
+        self.trace = enabled
+        self.observed = 0
+    }
+
+    fn last_worker_jobs(&self): Option<u32> {
+        if self.trace {
+            Option.Some(self.observed)
+        } else {
+            Option.None
+        }
+    }
+}
+
 /// Exclusive native-world ownership. No Clone/Copy/Send/Sync assertion,
 /// borrowed physics pointers, or callback into game code is exposed.
 struct World2D {
@@ -438,6 +516,8 @@ World2D {
         Result.Ok(out)
     }
 
+    /// Logical removal invalidates the handle immediately. The native body
+    /// ID is reclaimed after the next successful step, after contact endings.
     fn remove(&mut self, body: BodyHandle): Result<(), PhysicsError> {
         // SAFETY: live unique world and stack handle valid for synchronous C validation; handle is not a dereferenced native pointer.
         status(unsafe { sp2_remove(self.native, &body as CPtr<BodyHandle>) })
@@ -501,6 +581,50 @@ World2D {
         let rc = unsafe { sp2_step(self.native, ticks, &mut report as CPtr<StepReport>) }
         status(rc)?
         Result.Ok(report)
+    }
+
+    /// Parallel alternative to step. The entire native Jolt dependency graph
+    /// executes on the borrowed reusable Sprout job executor; no native
+    /// extra threads, escaped pointers, or arbitrary C→Carrot callbacks.
+    fn step_parallel(&mut self, executor: &mut PhysicsExecutor, ticks: u32): Result<StepReport, PhysicsError> {
+        // SAFETY: exclusive live world, bounded worker count and tick count validated by native begin; no other world access until joined end.
+        let rc = unsafe { sp2_parallel_begin(self.native, ticks, executor.workers as u32, flag(executor.trace)) }
+        status(rc)?
+        // SAFETY: the live owner cannot move or drop while this exclusive call is active; only private synchronized worker tokens receive this address.
+        let address = unsafe { self.native as usize }
+        executor.batch.reset()
+        for role in 0..executor.workers {
+            let item = WorkerToken { address: address, role: role as u32 }
+            if executor.batch.submit(item).is_err() {
+                panic("fixed physics worker token admission invariant")
+            }
+        }
+        let batch = mem.replace(&mut executor.batch, Batch<WorkerToken, i32>.new(0))
+        executor.batch = executor.pool.run(batch)
+        let mut failed = false
+        for role in 0..executor.workers {
+            if executor.batch.take_result(role).unwrap() != 0 {
+                failed = true
+            }
+        }
+        let mut report = StepReport { ticks: 0, contacts: 0, overflow: 0, update_errors: 0, tick: 0 }
+        let mut observed: u32 = 0
+        // SAFETY: all engine tokens have joined; world is still exclusively live and outputs are disjoint initialized C records.
+        let end = unsafe { sp2_parallel_end(self.native, &mut report as CPtr<StepReport>, &mut observed as CPtr<u32>) }
+        status(end)?
+        executor.observed = observed
+        if failed {
+            return Result.Err(PhysicsError.NativeFailure)
+        }
+        Result.Ok(report)
+    }
+
+    fn native_allocations(&self): Result<NativeAllocations, PhysicsError> {
+        let mut out = NativeAllocations { requests: 0, bytes: 0 }
+        // SAFETY: live world and exclusive initialized C counter record, not retained by native code.
+        let rc = unsafe { sp2_allocation_stats(self.native, &mut out as CPtr<NativeAllocations>) }
+        status(rc)?
+        Result.Ok(out)
     }
 
     fn contact(&self, index: usize): Result<Option<ContactEvent>, PhysicsError> {
@@ -651,9 +775,7 @@ test "real Jolt gravity, batched contacts, sleeping and plane invariance" {
     let floor = world.spawn(ground).unwrap()
     let body = world.spawn(BodyDesc.box_at(0.0, 4.0, 0.5, 0.5)).unwrap()
     let mut contacts = List<ContactEvent>.with_capacity(1024)
-    for _ in 0..1024 {
-        contacts.push(ContactEvent.empty())
-    }
+    contacts.resize(1024, ContactEvent.empty())
     let mut began = false
     for _ in 0..20 {
         let report = world.step(16).unwrap()
@@ -692,4 +814,317 @@ test "stale and foreign body handles rejected before any batch write" {
     assert_eq(a.read_bodies(handles.as_slice(), &mut output).unwrap_err(), PhysicsError.StaleHandle)?
     assert_eq(output[0].x, 42.0)?
     assert_eq(b.body_state(other).unwrap().y, 1.0)?
+}
+
+test "sensor transition queue reports begin and end without stopping a dynamic body" {
+    let mut world = test_world()
+    let mut sensor = BodyDesc.box_at(0.0, 2.0, 2.0, 0.1)
+    sensor.motion = BodyMotion.Static
+    sensor.sensor = true
+    let trigger = world.spawn(sensor).unwrap()
+    let falling = world.spawn(BodyDesc.circle_at(0.0, 5.0, 0.25)).unwrap()
+    let mut begin = false
+    let mut end = false
+    let mut events = List<ContactEvent>.with_capacity(1024)
+    events.resize(1024, ContactEvent.empty())
+    for _ in 0..15 {
+        let report = world.step(16).unwrap()
+        assert(report.complete())?
+        let read = world.read_contacts(0, &mut events).unwrap()
+        assert_eq(read, report.contacts as usize)?
+        for i in 0..read {
+            let event = events[i]
+            if (event.a == trigger && event.b == falling) || (event.b == trigger && event.a == falling) {
+                assert(event.is_sensor())?
+                if event.phase() == ContactPhase.Begin {
+                    begin = true
+                }
+                if event.phase() == ContactPhase.End {
+                    end = true
+                }
+            }
+        }
+    }
+    assert(begin && end)?
+    assert(world.body_state(falling).unwrap().y < -5.0)?
+}
+
+test "ray and circle casts filter triggers and return actual fractions and normals" {
+    let mut world = test_world()
+    let mut solid = BodyDesc.box_at(0.0, -0.5, 5.0, 0.5)
+    solid.motion = BodyMotion.Static
+    let floor = world.spawn(solid).unwrap()
+    let mut sensor = BodyDesc.box_at(0.0, 2.0, 5.0, 0.1)
+    sensor.motion = BodyMotion.Static
+    sensor.sensor = true
+    let trigger = world.spawn(sensor).unwrap()
+    let sensor_hit = world.ray_cast(0.0, 5.0, 0.0, -10.0, true).unwrap().unwrap()
+    assert_eq(sensor_hit.body, trigger)?
+    assert(sensor_hit.is_sensor())?
+    let ray = world.ray_cast(0.0, 5.0, 0.0, -10.0, false).unwrap().unwrap()
+    assert_eq(ray.body, floor)?
+    assert((ray.fraction - 0.5).abs() < 0.002 && ray.ny > 0.9)?
+    let sphere = world.cast_circle(0.0, 5.0, 0.0, -10.0, 0.25, false).unwrap().unwrap()
+    assert_eq(sphere.body, floor)?
+    assert(sphere.fraction > 0.46 && sphere.fraction < ray.fraction && sphere.ny > 0.8)?
+    assert(world.ray_cast(10.0, 5.0, 0.0, -10.0, true).unwrap().is_none())?
+    assert_eq(world.ray_cast(0.0, 0.0, 0.0, 0.0, false).unwrap_err(), PhysicsError.InvalidArgument)?
+}
+
+test "distance joint keeps actual body centers at the requested limit and removal invalidates joint" {
+    let mut world = test_world()
+    let mut anchor_desc = BodyDesc.circle_at(0.0, 0.0, 0.1)
+    anchor_desc.motion = BodyMotion.Static
+    let anchor = world.spawn(anchor_desc).unwrap()
+    let bob = world.spawn(BodyDesc.circle_at(0.0, -2.0, 0.3)).unwrap()
+    let joint = world.create_joint(JointDesc.distance(anchor, bob, 0.0, 0.0, 0.0, -2.0, 2.0, 2.0)).unwrap()
+    world.set_velocity(bob, 5.0, 0.0, 0.0).unwrap()
+    for _ in 0..20 {
+        let step = world.step(16).unwrap()
+        assert(step.complete())?
+    }
+    let state = world.body_state(bob).unwrap()
+    let distance2 = state.x * state.x + state.y * state.y
+    assert(distance2 > 3.8 && distance2 < 4.2)?
+    assert(state.z.abs() < 0.00001)?
+    world.remove(bob).unwrap()
+    assert_eq(world.remove_joint(joint).unwrap_err(), PhysicsError.StaleHandle)?
+}
+
+test "a hinge constrains rotation around the plane normal with real limits" {
+    let mut world = test_world()
+    let mut fixed = BodyDesc.circle_at(0.0, 0.0, 0.05)
+    fixed.motion = BodyMotion.Static
+    let anchor = world.spawn(fixed).unwrap()
+    let arm = world.spawn(BodyDesc.box_at(0.0, -1.0, 0.1, 0.4)).unwrap()
+    let joint = world.create_joint(JointDesc.hinge(anchor, arm, 0.0, 0.0, -0.3, 0.3)).unwrap()
+    world.set_velocity(arm, 1.0, 0.0, 20.0).unwrap()
+    for _ in 0..12 {
+        let report = world.step(16).unwrap()
+        assert(report.complete())?
+        let state = world.body_state(arm).unwrap()
+        assert(state.angle.abs() < 0.5)?
+        assert(state.z.abs() < 0.00001)?
+    }
+    world.remove_joint(joint).unwrap()
+    assert_eq(world.remove_joint(joint).unwrap_err(), PhysicsError.StaleHandle)?
+}
+
+test "linear cast CCD stops a fast circle at a thin obstacle" {
+    let mut world = World2D
+        .new(WorldConfig { bodies: 32, joints: 0, events: 1024, gravity_x: 0.0, gravity_y: 0.0 })
+        .unwrap()
+    let mut wall_desc = BodyDesc.box_at(0.0, 0.0, 0.05, 2.0)
+    wall_desc.motion = BodyMotion.Static
+    world.spawn(wall_desc).unwrap()
+    let mut d = BodyDesc.circle_at(-5.0, 0.0, 0.2)
+    d.ccd = true
+    let fast = world.spawn(d).unwrap()
+    world.set_velocity(fast, 300.0, 0.0, 0.0).unwrap()
+    let report = world.step(4).unwrap()
+    assert(report.complete())?
+    assert(world.body_state(fast).unwrap().x < 0.1)?
+}
+
+test "fixed rotation, teleport and explicit wake obey the safe body contract" {
+    let mut world = test_world()
+    let mut desc = BodyDesc.box_at(0.0, 3.0, 0.4, 0.8)
+    desc.lock_rotation = true
+    let body = world.spawn(desc).unwrap()
+    world.set_velocity(body, 3.0, 2.0, 20.0).unwrap()
+    world.step(4).unwrap()
+    let state = world.body_state(body).unwrap()
+    assert(state.angle.abs() < 0.00001 && state.spin.abs() < 0.00001)?
+    world.teleport(body, 8.0, -2.0, 0.0, true).unwrap()
+    let teleported = world.body_state(body).unwrap()
+    assert_eq(teleported.x, 8.0)?
+    assert_eq(teleported.y, -2.0)?
+    assert_eq(teleported.vx, 0.0)?
+    assert_eq(teleported.vy, 0.0)?
+    world.set_awake(body, false).unwrap()
+    assert(!world.body_state(body).unwrap().is_active())?
+    world.set_awake(body, true).unwrap()
+    assert(world.body_state(body).unwrap().is_active())?
+}
+
+test "debug outline query is bounded, validated and based on transformed body state" {
+    let mut world = test_world()
+    let b = world.spawn(BodyDesc.box_at(2.0, 3.0, 1.0, 0.5)).unwrap()
+    let c = world.spawn(BodyDesc.circle_at(-2.0, 4.0, 0.75)).unwrap()
+    let needed = world.debug_line_count().unwrap()
+    assert_eq(needed, 28)?
+    let mut small = List.from([DebugLine.empty()])
+    small[0].x1 = 123.0
+    assert_eq(world.debug_lines(&mut small).unwrap_err(), PhysicsError.Capacity)?
+    assert_eq(small[0].x1, 123.0)?
+    let mut lines = List<DebugLine>.with_capacity(needed)
+    lines.resize(needed, DebugLine.empty())
+    assert_eq(world.debug_lines(&mut lines).unwrap(), needed)?
+    let mut box_lines = 0
+    let mut circle_lines = 0
+    for line in lines.iter() {
+        if line.body == b {
+            box_lines += 1
+            assert(line.x1 >= 1.0 && line.x1 <= 3.0 && line.y1 >= 2.5 && line.y1 <= 3.5)?
+        } else if line.body == c {
+            circle_lines += 1
+            let dx = line.x1 + 2.0
+            let dy = line.y1 - 4.0
+            assert((dx * dx + dy * dy - 0.5625).abs() < 0.0001)?
+        }
+    }
+    assert_eq(box_lines, 4)?
+    assert_eq(circle_lines, 24)?
+}
+
+test "event capacity overflow is explicit and invalid configuration fails closed" {
+    assert(World2D.new(WorldConfig { bodies: 8193, joints: 0, events: 1, gravity_x: 0.0, gravity_y: -9.81 }).is_err())?
+    let mut world = World2D
+        .new(WorldConfig { bodies: 16, joints: 0, events: 1, gravity_x: 0.0, gravity_y: -9.81 })
+        .unwrap()
+    let mut floor_desc = BodyDesc.box_at(0.0, -0.5, 6.0, 0.5)
+    floor_desc.motion = BodyMotion.Static
+    world.spawn(floor_desc).unwrap()
+    for i in 0..5 {
+        world.spawn(BodyDesc.circle_at(i as f32 * 2.0 - 4.0, 0.4, 0.5)).unwrap()
+    }
+    let report = world.step(1).unwrap()
+    assert_eq(report.contacts, 1)?
+    assert(report.overflow != 0 && !report.complete())?
+    let mut invalid = BodyDesc.box_at(0.0, 0.0, 0.0, 1.0)
+    assert_eq(world.spawn(invalid).unwrap_err(), PhysicsError.InvalidArgument)?
+    invalid.half_x = 1.0
+    invalid.x = f32.NAN
+    assert_eq(world.spawn(invalid).unwrap_err(), PhysicsError.InvalidArgument)?
+    assert_eq(world.step(17).unwrap_err(), PhysicsError.InvalidArgument)?
+}
+
+test "native BodyID reuse across hundreds of steps never revives a stale engine handle" {
+    let mut world = World2D
+        .new(WorldConfig { bodies: 1, joints: 0, events: 8, gravity_x: 0.0, gravity_y: 0.0 })
+        .unwrap()
+    let desc = BodyDesc.circle_at(0.0, 0.0, 0.25)
+    let initial = world.spawn(desc).unwrap()
+    world.remove(initial).unwrap()
+    assert_eq(world.spawn(desc).unwrap_err(), PhysicsError.Capacity)?
+    world.step(1).unwrap()
+    for _ in 0..300 {
+        let fresh = world.spawn(desc).unwrap()
+        assert(fresh != initial)?
+        assert_eq(world.body_state(initial).unwrap_err(), PhysicsError.StaleHandle)?
+        world.remove(fresh).unwrap()
+        assert(world.step(1).unwrap().complete())?
+    }
+}
+
+test "two independent worlds replay matching transforms and contact phases" {
+    let mut a = test_world()
+    let mut b = test_world()
+    let mut ground = BodyDesc.box_at(0.0, -0.5, 5.0, 0.5)
+    ground.motion = BodyMotion.Static
+    a.spawn(ground).unwrap()
+    b.spawn(ground).unwrap()
+    let first = a.spawn(BodyDesc.circle_at(0.0, 2.0, 0.5)).unwrap()
+    let second = b.spawn(BodyDesc.circle_at(0.0, 2.0, 0.5)).unwrap()
+    a.set_velocity(first, 1.0, 0.0, 0.0).unwrap()
+    b.set_velocity(second, 1.0, 0.0, 0.0).unwrap()
+    let mut events_a = List<ContactEvent>.with_capacity(1024)
+    let mut events_b = List<ContactEvent>.with_capacity(1024)
+    events_a.resize(1024, ContactEvent.empty())
+    events_b.resize(1024, ContactEvent.empty())
+    for _ in 0..120 {
+        let ra = a.step(1).unwrap()
+        let rb = b.step(1).unwrap()
+        assert(ra.complete() && rb.complete())?
+        assert_eq(ra.contacts, rb.contacts)?
+        let sa = a.body_state(first).unwrap()
+        let sb = b.body_state(second).unwrap()
+        assert_eq(sa.x, sb.x)?
+        assert_eq(sa.y, sb.y)?
+        assert_eq(sa.angle, sb.angle)?
+        let n = a.read_contacts(0, &mut events_a).unwrap()
+        assert_eq(n, b.read_contacts(0, &mut events_b).unwrap())?
+        for i in 0..n {
+            assert_eq(events_a[i].tick, events_b[i].tick)?
+            assert_eq(events_a[i].phase(), events_b[i].phase())?
+            assert_eq(events_a[i].nx, events_b[i].nx)?
+            assert_eq(events_a[i].ny, events_b[i].ny)?
+        }
+    }
+}
+
+#[timeout(30000)]
+test "persistent Sprout workers execute real Jolt dependency jobs with no native extra threads" {
+    let mut world = World2D
+        .new(WorldConfig { bodies: 512, joints: 16, events: 8192, gravity_x: 0.0, gravity_y: -9.81 })
+        .unwrap()
+    let mut floor = BodyDesc.box_at(0.0, -0.5, 20.0, 0.5)
+    floor.motion = BodyMotion.Static
+    world.spawn(floor).unwrap()
+    let mut bodies = List<BodyHandle>.with_capacity(256)
+    for i in 0..256 as usize {
+        let mut desc = BodyDesc.circle_at((i % 16) as f32 - 8.0, (i / 16) as f32 + 1.0, 0.4)
+        desc.allow_sleep = false
+        bodies.push(world.spawn(desc).unwrap())
+    }
+    let mut executor = PhysicsExecutor.new(4).unwrap()
+    executor.trace_workers(true)
+    let mut traced: u64 = 0
+    for _ in 0..20 {
+        let report = world.step_parallel(&mut executor, 4).unwrap()
+        assert(report.complete())?
+        traced += executor.last_worker_jobs().unwrap() as u64
+    }
+    assert(traced > 0)?
+    assert_eq(executor.workers(), 4)?
+    assert(world.body_state(bodies[255]).unwrap().z.abs() < 0.00001)?
+    // Serial path remains available after the joined engine dispatch.
+    assert(world.step(1).unwrap().complete())?
+    executor.trace_workers(false)
+    assert(executor.last_worker_jobs().is_none())?
+    assert(PhysicsExecutor.new(1).is_err())?
+}
+
+#[timeout(30000)]
+test "parallel engine jobs preserve serial physics trajectories and canonical contacts" {
+    let mut a = test_world()
+    let mut b = test_world()
+    let mut floor = BodyDesc.box_at(0.0, -0.5, 10.0, 0.5)
+    floor.motion = BodyMotion.Static
+    a.spawn(floor).unwrap()
+    b.spawn(floor).unwrap()
+    let mut ha = List<BodyHandle>.with_capacity(32)
+    let mut hb = List<BodyHandle>.with_capacity(32)
+    for i in 0..32 {
+        let d = BodyDesc.circle_at((i % 8) as f32 - 4.0, (i / 8) as f32 + 1.0, 0.4)
+        ha.push(a.spawn(d).unwrap())
+        hb.push(b.spawn(d).unwrap())
+    }
+    let mut executor = PhysicsExecutor.new(4).unwrap()
+    let mut sa = List<BodyState>.with_capacity(32)
+    let mut sb = List<BodyState>.with_capacity(32)
+    sa.resize(32, BodyState.empty())
+    sb.resize(32, BodyState.empty())
+    let mut ea = List<ContactEvent>.with_capacity(1024)
+    let mut eb = List<ContactEvent>.with_capacity(1024)
+    ea.resize(1024, ContactEvent.empty())
+    eb.resize(1024, ContactEvent.empty())
+    for _ in 0..120 {
+        let serial = a.step(1).unwrap()
+        let parallel = b.step_parallel(&mut executor, 1).unwrap()
+        assert(serial.complete() && parallel.complete())?
+        assert_eq(serial.contacts, parallel.contacts)?
+        a.read_bodies(ha.as_slice(), &mut sa).unwrap()
+        b.read_bodies(hb.as_slice(), &mut sb).unwrap()
+        for i in 0..32 as usize {
+            assert((sa[i].x - sb[i].x).abs() < 0.0001 && (sa[i].y - sb[i].y).abs() < 0.0001)?
+            assert(sb[i].z.abs() < 0.00001)?
+        }
+        let n = a.read_contacts(0, &mut ea).unwrap()
+        assert_eq(n, b.read_contacts(0, &mut eb).unwrap())?
+        for i in 0..n {
+            assert_eq(ea[i].phase(), eb[i].phase())?
+            assert_eq(ea[i].tick, eb[i].tick)?
+        }
+    }
 }

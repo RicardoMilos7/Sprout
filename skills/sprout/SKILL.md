@@ -124,3 +124,7 @@ contains the JSON text of exactly one replacement value. Property paths are
 RFC 6901 relative to the value; they can never access the envelope or a file.
 Component edits, create/delete and undo/redo share a single journal and
 validation path.
+
+Authoring documents accept up to **16,384 entities** and **8 MiB** of JSON.
+These are shared scene limits, not limits on a smaller transport page or the
+runtime ECS. Each individual command JSON is bounded to 4 KiB.

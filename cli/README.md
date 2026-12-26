@@ -41,3 +41,7 @@ descriptor. Use `sprout query component-schema sprout.Actor --json` to get its
 exact ID, then `sprout query component ENTITY --component sprout.Actor
 --type-id ID --path /health --json < scene.json` to query an attached value.
 The agent quickstart includes the corresponding add and edit operations.
+
+Authoring documents accept up to **16,384 entities** and **8 MiB** of JSON.
+These are shared scene limits, not limits on a smaller transport page or the
+runtime ECS. Each individual command JSON is bounded to 4 KiB.

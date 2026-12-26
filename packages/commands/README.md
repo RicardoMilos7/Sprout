@@ -56,7 +56,7 @@ Errors have `code`, `location`, `message` and `suggestion` fields.
 
 Inputs use strict JSON (duplicate and unknown fields rejected, bounded byte and
 node limits, finite coordinates only). Version-2 authoring snapshots allow up
-to 4,096 entities, 8 MiB parsed input, names of 1–96 UTF-8 bytes without control
+to 16,384 entities, 8 MiB parsed input, names of 1–96 UTF-8 bytes without control
 characters, and up to 4 KiB per command JSON payload. These are authoring
 bounds, not ECS runtime capacities.
 
@@ -115,3 +115,10 @@ Stream persistence: `load_scene(&mut reader)` validates a full bounded scene,
 and `save_scene(&scene, &mut writer)` performs a checked write and flush.
 They accept caller-owned Carrot readers/writers only; neither opens a file.
 For file replacement, publish a temporary file only after saving succeeds.
+
+
+Native clients can submit `Session.execute_batch(commands)`: verification is
+atomic and the group occupies one undo/redo step. `Session.entity_rows(first,
+limit)` borrows only a visible window, clamping safely even at `usize.MAX`.
+A remote transport may set a tighter page/response cap; that is separate from
+the shared document bounds.
