@@ -1,0 +1,541 @@
+//! Assistive semantics tree, modal focus trapping, live-region announcements,
+//! and pointer-free keyboard-only navigation verification (ENGINE.md §13.6).
+
+use errors.AccessibilityError
+
+/// Semantic role exposed to screen readers and keyboard navigation tooling.
+enum A11yRole : Copy, Clone, Eq, Debug {
+    Window,
+    Panel,
+    Button,
+    Checkbox,
+    Slider,
+    TextInput,
+    List,
+    ListItem,
+    Menu,
+    Dialog,
+    LiveRegion,
+}
+
+/// Urgency level for assistive live-region announcements.
+enum LivePoliteness : Copy, Clone, Eq, Debug {
+    Off,
+    Polite,
+    Assertive,
+}
+
+/// Queued announcement emitted for screen readers or other assistive clients.
+struct Announcement : Clone, Eq, Debug {
+    politeness: LivePoliteness,
+    text: String,
+}
+
+/// Single semantic node in an `A11yTree`.
+struct A11yNode : Clone, Debug {
+    id: u32,
+    role: A11yRole,
+    label: String,
+    value_text: String,
+    disabled: bool,
+    focusable: bool,
+    checked: Option<bool>,
+    expanded: Option<bool>,
+    modal: bool,
+    children: List<u32>,
+}
+
+A11yNode {
+    fn new(id: u32, role: A11yRole, label: str): A11yNode {
+        let focusable = match role {
+            A11yRole.Button | A11yRole.Checkbox | A11yRole.Slider | A11yRole.TextInput | A11yRole.ListItem => true,
+            _ => false,
+        }
+        A11yNode {
+            id,
+            role,
+            label: String.from(label),
+            value_text: String.new(),
+            disabled: false,
+            focusable,
+            checked: Option.None,
+            expanded: Option.None,
+            modal: false,
+            children: List<u32>.new(),
+        }
+    }
+
+    fn is_keyboard_focusable(&self): bool {
+        self.focusable && !self.disabled
+    }
+}
+
+/// Structured audit proving keyboard-only Tab-order reachability.
+struct ReachabilityReport : Clone, Debug {
+    scope_root: Option<u32>,
+    modal_trap_active: bool,
+    total_nodes: usize,
+    enabled_focusable_count: usize,
+    reachable_count: usize,
+    unreachable_ids: List<u32>,
+    tab_order: List<u32>,
+}
+
+ReachabilityReport {
+    fn all_reachable(&self): bool {
+        self.unreachable_ids.is_empty() && self.reachable_count == self.enabled_focusable_count
+    }
+}
+
+/// Validated acyclic accessibility tree supporting pointer-free keyboard
+/// traversal, modal dialog focus trapping, and live-region announcements.
+struct A11yTree {
+    root_id: Option<u32>,
+    nodes: Map<u32, A11yNode>,
+    focused_id: Option<u32>,
+    announcements: List<Announcement>,
+}
+
+A11yTree {
+    fn new(): A11yTree {
+        A11yTree {
+            root_id: Option.None,
+            nodes: Map<u32, A11yNode>.new(),
+            focused_id: Option.None,
+            announcements: List<Announcement>.new(),
+        }
+    }
+
+    fn insert_node(&mut self, node: A11yNode): Result<(), AccessibilityError> {
+        let id = node.id
+        if self.nodes.contains_key(&id) {
+            return Result.Err(AccessibilityError.DuplicateId)
+        }
+        if !node.children.is_empty() {
+            return Result.Err(AccessibilityError.InvalidTree)
+        }
+        self.nodes.insert(id, node)
+        Result.Ok(())
+    }
+
+    fn set_root(&mut self, id: u32): Result<(), AccessibilityError> {
+        if !self.nodes.contains_key(&id) {
+            return Result.Err(AccessibilityError.NotFound)
+        }
+        self.root_id = Option.Some(id)
+        self.validate()
+    }
+
+    /// Attaches `child_id` beneath `parent_id`, preserving strict acyclicity
+    /// and single-parent tree ownership.
+    fn add_child(&mut self, parent_id: u32, child_id: u32): Result<(), AccessibilityError> {
+        if parent_id == child_id {
+            return Result.Err(AccessibilityError.CyclicTree)
+        }
+        if !self.nodes.contains_key(&parent_id) || !self.nodes.contains_key(&child_id) {
+            return Result.Err(AccessibilityError.NotFound)
+        }
+        // Reject shared children / multiple parents.
+        for (nid, node) in self.nodes.iter() {
+            if node.children.contains(&child_id) {
+                if nid == parent_id {
+                    return Result.Err(AccessibilityError.DuplicateId)
+                }
+                return Result.Err(AccessibilityError.CyclicTree)
+            }
+        }
+        // Reject adding an ancestor of `parent_id` as its child.
+        if self.is_descendant(child_id, parent_id) {
+            return Result.Err(AccessibilityError.CyclicTree)
+        }
+        if let Option.Some(parent) = self.nodes.get_mut(&parent_id) {
+            parent.children.push(child_id)
+        }
+        Result.Ok(())
+    }
+
+    priv fn is_descendant(&self, ancestor_id: u32, target_id: u32): bool {
+        let mut stack = List<u32>.new()
+        let mut visited = Set<u32>.new()
+        stack.push(ancestor_id)
+        while let Option.Some(curr) = stack.pop() {
+            if curr == target_id {
+                return true
+            }
+            if visited.contains(&curr) {
+                continue
+            }
+            visited.insert(curr)
+            if let Option.Some(node) = self.nodes.get(&curr) {
+                for child in node.children.iter() {
+                    stack.push(child)
+                }
+            }
+        }
+        false
+    }
+
+    fn get_node(&self, id: u32): Option<&A11yNode> {
+        self.nodes.get(&id)
+    }
+
+    fn set_disabled(&mut self, id: u32, disabled: bool): Result<(), AccessibilityError> {
+        match self.nodes.get_mut(&id) {
+            Option.Some(node) => { node.disabled = disabled }
+            Option.None => return Result.Err(AccessibilityError.NotFound),
+        }
+        if disabled {
+            let order = self.tab_order()
+            if let Option.Some(fid) = self.focused_id {
+                if !order.contains(&fid) {
+                    self.focused_id = Option.None
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn set_modal(&mut self, id: u32, modal: bool): Result<(), AccessibilityError> {
+        match self.nodes.get_mut(&id) {
+            Option.Some(node) => { node.modal = modal }
+            Option.None => return Result.Err(AccessibilityError.NotFound),
+        }
+        // Keep focus inside the active modal scope whenever modal state changes.
+        let order = self.tab_order()
+        if let Option.Some(fid) = self.focused_id {
+            if !order.contains(&fid) {
+                self.focused_id = order.first().map(|v: &u32|: u32 { *v })
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn set_value_text(&mut self, id: u32, value_text: str): Result<(), AccessibilityError> {
+        match self.nodes.get_mut(&id) {
+            Option.Some(node) => {
+                node.value_text = String.from(value_text)
+                Result.Ok(())
+            }
+            Option.None => Result.Err(AccessibilityError.NotFound),
+        }
+    }
+
+    fn set_checked(&mut self, id: u32, checked: Option<bool>): Result<(), AccessibilityError> {
+        match self.nodes.get_mut(&id) {
+            Option.Some(node) => {
+                node.checked = checked
+                Result.Ok(())
+            }
+            Option.None => Result.Err(AccessibilityError.NotFound),
+        }
+    }
+
+    fn set_expanded(&mut self, id: u32, expanded: Option<bool>): Result<(), AccessibilityError> {
+        match self.nodes.get_mut(&id) {
+            Option.Some(node) => {
+                node.expanded = expanded
+                Result.Ok(())
+            }
+            Option.None => Result.Err(AccessibilityError.NotFound),
+        }
+    }
+
+    /// Validates that the tree is acyclic, has no missing children, no shared
+    /// parents, and no orphaned nodes when a root is configured.
+    fn validate(&self): Result<(), AccessibilityError> {
+        if self.nodes.is_empty() {
+            return match self.root_id {
+                Option.Some(_) => Result.Err(AccessibilityError.NotFound),
+                Option.None => Result.Ok(()),
+            }
+        }
+        let root = match self.root_id {
+            Option.Some(r) => r,
+            Option.None => return Result.Err(AccessibilityError.InvalidTree),
+        }
+        if !self.nodes.contains_key(&root) {
+            return Result.Err(AccessibilityError.NotFound)
+        }
+        let mut visited = Set<u32>.new()
+        let mut stack = List<u32>.new()
+        stack.push(root)
+        while let Option.Some(curr) = stack.pop() {
+            if visited.contains(&curr) {
+                return Result.Err(AccessibilityError.CyclicTree)
+            }
+            visited.insert(curr)
+            let node = match self.nodes.get(&curr) {
+                Option.Some(n) => n,
+                Option.None => return Result.Err(AccessibilityError.NotFound),
+            }
+            for child in node.children.iter() {
+                if !self.nodes.contains_key(&child) {
+                    return Result.Err(AccessibilityError.NotFound)
+                }
+                if visited.contains(&child) {
+                    return Result.Err(AccessibilityError.CyclicTree)
+                }
+                stack.push(child)
+            }
+        }
+        if visited.len() != self.nodes.len() {
+            return Result.Err(AccessibilityError.InvalidTree)
+        }
+        Result.Ok(())
+    }
+
+    /// Returns the deepest enabled modal `Dialog` id, if one is active.
+    fn active_modal_id(&self): Option<u32> {
+        let root = match self.root_id {
+            Option.Some(r) => r,
+            Option.None => return Option.None,
+        }
+        let mut active: Option<u32> = Option.None
+        self.find_active_modal(root, &mut active)
+        active
+    }
+
+    priv fn find_active_modal(&self, id: u32, active: &mut Option<u32>) {
+        let node = match self.nodes.get(&id) {
+            Option.Some(n) => n,
+            Option.None => return,
+        }
+        if node.disabled {
+            return
+        }
+        if node.role == A11yRole.Dialog && node.modal {
+            *active = Option.Some(id)
+        }
+        for child in node.children.iter() {
+            self.find_active_modal(child, active)
+        }
+    }
+
+    priv fn scope_root(&self): (Option<u32>, bool) {
+        match self.active_modal_id() {
+            Option.Some(mid) => (Option.Some(mid), true),
+            Option.None => (self.root_id, false),
+        }
+    }
+
+    priv fn collect_focusable(&self, id: u32, out: &mut List<u32>, visited: &mut Set<u32>) {
+        if visited.contains(&id) {
+            return
+        }
+        visited.insert(id)
+        let node = match self.nodes.get(&id) {
+            Option.Some(n) => n,
+            Option.None => return,
+        }
+        if node.disabled {
+            return
+        }
+        if node.focusable {
+            out.push(id)
+        }
+        for child in node.children.iter() {
+            self.collect_focusable(child, out, visited)
+        }
+    }
+
+    /// Returns the ordered list of enabled focusable node IDs in the current
+    /// keyboard scope (trapped to the active modal dialog when one is open).
+    fn tab_order(&self): List<u32> {
+        let mut out = List<u32>.new()
+        let (scope, _) = self.scope_root()
+        if let Option.Some(root) = scope {
+            let mut visited = Set<u32>.new()
+            self.collect_focusable(root, &mut out, &mut visited)
+        }
+        out
+    }
+
+    fn focused(&self): Option<u32> {
+        self.focused_id
+    }
+
+    fn clear_focus(&mut self) {
+        self.focused_id = Option.None
+    }
+
+    fn focus_first(&mut self): Option<u32> {
+        let order = self.tab_order()
+        if order.is_empty() {
+            self.focused_id = Option.None
+            return Option.None
+        }
+        let id = order[0]
+        self.focused_id = Option.Some(id)
+        Option.Some(id)
+    }
+
+    fn focus_next(&mut self): Option<u32> {
+        let order = self.tab_order()
+        if order.is_empty() {
+            self.focused_id = Option.None
+            return Option.None
+        }
+        let next_idx = match self.focused_id {
+            Option.Some(fid) => {
+                let mut found: Option<usize> = Option.None
+                for (i, id) in order.iter().enumerate() {
+                    if id == fid {
+                        found = Option.Some(i)
+                        break
+                    }
+                }
+                match found {
+                    Option.Some(idx) => (idx + 1) % order.len(),
+                    Option.None => 0,
+                }
+            }
+            Option.None => 0,
+        }
+        let id = order[next_idx]
+        self.focused_id = Option.Some(id)
+        Option.Some(id)
+    }
+
+    fn focus_prev(&mut self): Option<u32> {
+        let order = self.tab_order()
+        if order.is_empty() {
+            self.focused_id = Option.None
+            return Option.None
+        }
+        let prev_idx = match self.focused_id {
+            Option.Some(fid) => {
+                let mut found: Option<usize> = Option.None
+                for (i, id) in order.iter().enumerate() {
+                    if id == fid {
+                        found = Option.Some(i)
+                        break
+                    }
+                }
+                match found {
+                    Option.Some(idx) => {
+                        if idx == 0 {
+                            order.len() - 1
+                        } else {
+                            idx - 1
+                        }
+                    }
+                    Option.None => order.len() - 1,
+                }
+            }
+            Option.None => order.len() - 1,
+        }
+        let id = order[prev_idx]
+        self.focused_id = Option.Some(id)
+        Option.Some(id)
+    }
+
+    fn focus_id(&mut self, id: u32): Result<(), AccessibilityError> {
+        if !self.nodes.contains_key(&id) {
+            return Result.Err(AccessibilityError.NotFound)
+        }
+        let order = self.tab_order()
+        if !order.contains(&id) {
+            return Result.Err(AccessibilityError.FocusBlocked)
+        }
+        self.focused_id = Option.Some(id)
+        Result.Ok(())
+    }
+
+    /// Activates the currently focused node if it remains enabled and inside
+    /// the active modal scope. Toggles `checked` automatically for `Checkbox`
+    /// nodes with a boolean checked state.
+    fn activate_focused(&mut self): Option<u32> {
+        let fid = match self.focused_id {
+            Option.Some(id) => id,
+            Option.None => return Option.None,
+        }
+        let order = self.tab_order()
+        if !order.contains(&fid) {
+            return Option.None
+        }
+        if let Option.Some(node) = self.nodes.get_mut(&fid) {
+            if node.role == A11yRole.Checkbox {
+                if let Option.Some(checked) = node.checked {
+                    node.checked = Option.Some(!checked)
+                }
+            }
+            return Option.Some(fid)
+        }
+        Option.None
+    }
+
+    /// Queues a live-region announcement unless politeness is `Off` or text is empty.
+    fn announce(&mut self, politeness: LivePoliteness, text: str) {
+        if politeness == LivePoliteness.Off || text.trim().is_empty() {
+            return
+        }
+        self.announcements.push(Announcement { politeness, text: String.from(text) })
+    }
+
+    fn pending_announcements(&self): usize {
+        self.announcements.len()
+    }
+
+    fn drain_announcements(&mut self): List<Announcement> {
+        let drained = self.announcements.clone()
+        self.announcements.clear()
+        drained
+    }
+
+    /// Audits that 100% of enabled focusable nodes in the active keyboard scope
+    /// are reachable through pointer-free `focus_first` + `focus_next` traversal.
+    fn verify_keyboard_reachability(&self): ReachabilityReport {
+        let (scope_root, modal_trap_active) = self.scope_root()
+        let expected = self.tab_order()
+        let mut simulated = self.clone_traversal_snapshot()
+        let mut visited_order = List<u32>.new()
+        let mut visited_set = Set<u32>.new()
+        if let Option.Some(first) = simulated.focus_first() {
+            visited_order.push(first)
+            visited_set.insert(first)
+            let mut steps: usize = 1
+            let limit = expected.len() + 1
+            while steps < limit {
+                match simulated.focus_next() {
+                    Option.Some(next_id) => {
+                        if visited_set.contains(&next_id) {
+                            break
+                        }
+                        visited_order.push(next_id)
+                        visited_set.insert(next_id)
+                    }
+                    Option.None => break,
+                }
+                steps = steps + 1
+            }
+        }
+        let mut unreachable_ids = List<u32>.new()
+        for id in expected.iter() {
+            if !visited_set.contains(&id) {
+                unreachable_ids.push(id)
+            }
+        }
+        ReachabilityReport {
+            scope_root,
+            modal_trap_active,
+            total_nodes: self.nodes.len(),
+            enabled_focusable_count: expected.len(),
+            reachable_count: visited_set.len(),
+            unreachable_ids,
+            tab_order: visited_order,
+        }
+    }
+
+    priv fn clone_traversal_snapshot(&self): A11yTree {
+        let mut copy_nodes = Map<u32, A11yNode>.new()
+        for (id, node) in self.nodes.iter() {
+            copy_nodes.insert(*id, (*node).clone())
+        }
+        A11yTree {
+            root_id: self.root_id,
+            nodes: copy_nodes,
+            focused_id: Option.None,
+            announcements: List<Announcement>.new(),
+        }
+    }
+}
