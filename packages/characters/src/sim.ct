@@ -1,0 +1,804 @@
+//! Position-Based Dynamics (PBD) hair strands and cloth grids with bounded
+//! iteration counts, sphere body collision, and clean LOD degradation.
+
+priv use sprout_math.Vec3f
+
+const MAX_SIM_DT: f32 = 0.05
+const MAX_SOLVER_ITERATIONS: usize = 16
+const EPS_SQ: f32 = 0.00000001
+
+/// Validation errors returned by hair and cloth simulation constructors.
+error enum SimError : Copy, Clone, Eq, Debug {
+    InvalidDimension "simulation dimensions must meet minimum size requirements",
+    InvalidParam "simulation parameter is out of its valid range",
+    NonFinite "simulation input contains a non-finite value",
+    EmptyStrand "hair strand must contain at least two nodes",
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32): f32 {
+    if !v.is_finite() {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn vec3_is_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn vec3_add(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+priv fn vec3_sub(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn vec3_scale(v: Vec3f, s: f32): Vec3f {
+    Vec3f.new(v.x * s, v.y * s, v.z * s)
+}
+
+priv fn vec3_dot(a: Vec3f, b: Vec3f): f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn vec3_cross(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+priv fn vec3_len(v: Vec3f): f32 {
+    vec3_dot(v, v).sqrt()
+}
+
+priv fn solve_distance_constraint(
+    pos_a: Vec3f,
+    inv_mass_a: f32,
+    pos_b: Vec3f,
+    inv_mass_b: f32,
+    rest_length: f32,
+    stiffness: f32,
+): (Vec3f, Vec3f) {
+    let w_sum = inv_mass_a + inv_mass_b
+    if w_sum <= EPS_SQ {
+        return (pos_a, pos_b)
+    }
+    let delta = vec3_sub(pos_b, pos_a)
+    let dist_sq = vec3_dot(delta, delta)
+    if !dist_sq.is_finite() || dist_sq <= EPS_SQ {
+        return (pos_a, pos_b)
+    }
+    let dist = dist_sq.sqrt()
+    let diff = (dist - rest_length) / dist
+    let corr = vec3_scale(delta, diff * stiffness / w_sum)
+    let next_a = if inv_mass_a > 0.0 { vec3_add(pos_a, vec3_scale(corr, inv_mass_a)) } else { pos_a }
+    let next_b = if inv_mass_b > 0.0 { vec3_sub(pos_b, vec3_scale(corr, inv_mass_b)) } else { pos_b }
+    (next_a, next_b)
+}
+
+/// Hair rendering and simulation quality tier.
+enum HairMode : Copy, Clone, Eq, Debug {
+    Strands,
+    Cards,
+    Static,
+}
+
+/// Spherical body collider for PBD hair and cloth deflection.
+struct SphereCollider : Copy, Clone, Debug {
+    center: Vec3f,
+    radius: f32,
+}
+
+SphereCollider {
+    /// Construct a validated sphere collider with non-negative finite radius.
+    fn new(center: Vec3f, radius: f32): Result<SphereCollider, SimError> {
+        if !vec3_is_finite(center) || !radius.is_finite() {
+            return Result.Err(SimError.NonFinite)
+        }
+        if radius < 0.0 {
+            return Result.Err(SimError.InvalidParam)
+        }
+        Result.Ok(SphereCollider { center, radius })
+    }
+
+    /// Push a point radially outside this sphere if it penetrates.
+    fn resolve(&self, point: Vec3f): Vec3f {
+        if !vec3_is_finite(point) || self.radius <= 0.0 {
+            return point
+        }
+        let delta = vec3_sub(point, self.center)
+        let dist_sq = vec3_dot(delta, delta)
+        let r = self.radius
+        if dist_sq >= r * r {
+            return point
+        }
+        if dist_sq <= EPS_SQ {
+            return Vec3f.new(self.center.x, self.center.y, self.center.z + r)
+        }
+        let dist = dist_sq.sqrt()
+        vec3_add(self.center, vec3_scale(delta, r / dist))
+    }
+}
+
+/// Single Verlet/PBD particle along a hair strand.
+struct HairNode : Copy, Clone, Debug {
+    position: Vec3f,
+    prev_position: Vec3f,
+    inv_mass: f32,
+}
+
+/// Chain of Verlet/PBD nodes representing one simulated hair strand.
+struct HairStrand : Clone, Debug {
+    nodes: List<HairNode>,
+    segment_lengths: List<f32>,
+    root_position: Vec3f,
+    damping: f32,
+    stiffness: f32,
+}
+
+HairStrand {
+    /// Construct a uniform hair strand starting at `root` along unit `direction`.
+    fn new(
+        root: Vec3f,
+        direction: Vec3f,
+        segments: usize,
+        segment_length: f32,
+        damping: f32 = 0.06,
+        stiffness: f32 = 1.0,
+    ): Result<HairStrand, SimError> {
+        if !vec3_is_finite(root) || !vec3_is_finite(direction) || !segment_length.is_finite() {
+            return Result.Err(SimError.NonFinite)
+        }
+        if !damping.is_finite() || !stiffness.is_finite() {
+            return Result.Err(SimError.NonFinite)
+        }
+        if segments == 0 {
+            return Result.Err(SimError.EmptyStrand)
+        }
+        if segment_length <= 0.0 || damping < 0.0 || damping > 1.0 || stiffness <= 0.0 || stiffness > 1.0 {
+            return Result.Err(SimError.InvalidParam)
+        }
+        let d_len = vec3_len(direction)
+        if !d_len.is_finite() || d_len <= 0.00001 {
+            return Result.Err(SimError.InvalidParam)
+        }
+        let unit_dir = vec3_scale(direction, 1.0 / d_len)
+        let mut nodes: List<HairNode> = .new()
+        let mut segment_lengths: List<f32> = .new()
+        for i in 0..(segments + 1) {
+            let p = vec3_add(root, vec3_scale(unit_dir, (i as f32) * segment_length))
+            let inv_m: f32 = if i == 0 { 0.0 } else { 1.0 }
+            nodes.push(HairNode { position: p, prev_position: p, inv_mass: inv_m })
+            if i > 0 {
+                segment_lengths.push(segment_length)
+            }
+        }
+        Result.Ok(HairStrand { nodes, segment_lengths, root_position: root, damping, stiffness })
+    }
+
+    /// Construct a hair strand from explicit rest node positions (`>= 2` nodes).
+    fn from_nodes(positions: [Vec3f], damping: f32 = 0.06, stiffness: f32 = 1.0): Result<HairStrand, SimError> {
+        if positions.len() < 2 {
+            return Result.Err(SimError.EmptyStrand)
+        }
+        if !damping.is_finite()
+            || !stiffness.is_finite()
+            || damping < 0.0
+            || damping > 1.0
+            || stiffness <= 0.0
+            || stiffness > 1.0 {
+            return Result.Err(SimError.InvalidParam)
+        }
+        let mut nodes: List<HairNode> = .new()
+        let mut segment_lengths: List<f32> = .new()
+        for i in 0..positions.len() {
+            let p = positions[i]
+            if !vec3_is_finite(p) {
+                return Result.Err(SimError.NonFinite)
+            }
+            let inv_m: f32 = if i == 0 { 0.0 } else { 1.0 }
+            nodes.push(HairNode { position: p, prev_position: p, inv_mass: inv_m })
+            if i > 0 {
+                let seg = vec3_len(vec3_sub(p, positions[i - 1]))
+                if !seg.is_finite() || seg <= 0.00001 {
+                    return Result.Err(SimError.InvalidParam)
+                }
+                segment_lengths.push(seg)
+            }
+        }
+        let root_position = positions[0]
+        Result.Ok(HairStrand { nodes, segment_lengths, root_position, damping, stiffness })
+    }
+
+    /// Move the pinned root node (e.g., to follow head bone transform).
+    fn set_root(&mut self, root: Vec3f) {
+        if !vec3_is_finite(root) || self.nodes.len() == 0 {
+            return
+        }
+        self.root_position = root
+        self.nodes[0].position = root
+        self.nodes[0].prev_position = root
+    }
+
+    /// Step Verlet integration and PBD segment-length constraints with bounded iterations.
+    fn step(&mut self, dt: f32, gravity: Vec3f, wind: Vec3f, iterations: usize = 8) {
+        if self.nodes.len() < 2 || !dt.is_finite() || dt <= 0.0 {
+            return
+        }
+        let step_dt = clamp_f32(dt, 0.0, MAX_SIM_DT)
+        let dt_sq = step_dt * step_dt
+        let g = if vec3_is_finite(gravity) { gravity } else { Vec3f.new(0.0, 0.0, 0.0) }
+        let w = if vec3_is_finite(wind) { wind } else { Vec3f.new(0.0, 0.0, 0.0) }
+        let accel = vec3_add(g, w)
+        let vel_scale = 1.0 - clamp_f32(self.damping, 0.0, 1.0)
+
+        // Pin root and integrate free nodes.
+        self.nodes[0].position = self.root_position
+        self.nodes[0].prev_position = self.root_position
+        for i in 1..self.nodes.len() {
+            let cur = self.nodes[i].position
+            let prev = self.nodes[i].prev_position
+            let vel = vec3_scale(vec3_sub(cur, prev), vel_scale)
+            let next = vec3_add(vec3_add(cur, vel), vec3_scale(accel, dt_sq))
+            if vec3_is_finite(next) {
+                self.nodes[i].prev_position = cur
+                self.nodes[i].position = next
+            }
+        }
+
+        let iters = if iterations > MAX_SOLVER_ITERATIONS { MAX_SOLVER_ITERATIONS } else { iterations }
+        let stiff = clamp_f32(self.stiffness, 0.0, 1.0)
+        for _ in 0..iters {
+            self.nodes[0].position = self.root_position
+            for i in 0..self.segment_lengths.len() {
+                let (next_a, next_b) = solve_distance_constraint(
+                    self.nodes[i].position,
+                    self.nodes[i].inv_mass,
+                    self.nodes[i + 1].position,
+                    self.nodes[i + 1].inv_mass,
+                    self.segment_lengths[i],
+                    stiff,
+                )
+                self.nodes[i].position = next_a
+                self.nodes[i + 1].position = next_b
+            }
+        }
+        self.nodes[0].position = self.root_position
+    }
+
+    /// Number of particle nodes in this strand.
+    fn node_count(&self): usize {
+        self.nodes.len()
+    }
+
+    /// Position of the pinned root node.
+    fn root_position(&self): Vec3f {
+        self.root_position
+    }
+
+    /// Position of the distal tip node.
+    fn tip_position(&self): Vec3f {
+        if self.nodes.len() == 0 {
+            return self.root_position
+        }
+        self.nodes[self.nodes.len() - 1].position
+    }
+
+    /// Maximum absolute deviation from rest segment lengths across the strand.
+    fn max_segment_error(&self): f32 {
+        let mut max_err: f32 = 0.0
+        for i in 0..self.segment_lengths.len() {
+            let d = vec3_len(vec3_sub(self.nodes[i + 1].position, self.nodes[i].position))
+            let err = (d - self.segment_lengths[i]).abs()
+            if err > max_err {
+                max_err = err
+            }
+        }
+        max_err
+    }
+
+    /// Check that all node positions are finite.
+    fn is_finite(&self): bool {
+        for i in 0..self.nodes.len() {
+            if !vec3_is_finite(self.nodes[i].position) || !vec3_is_finite(self.nodes[i].prev_position) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Hair simulation system degrading cleanly across `Strands` -> `Cards` -> `Static`.
+struct HairSystem : Clone, Debug {
+    strands: List<HairStrand>,
+    mode: HairMode,
+    card_stride: usize,
+    solver_iterations: usize,
+    max_active_strands: usize,
+    last_simulated_strands: usize,
+    last_solver_iterations: usize,
+}
+
+HairSystem {
+    /// Create a hair system in full `Strands` mode.
+    fn new(strands: List<HairStrand>, card_stride: usize = 2, solver_iterations: usize = 8): HairSystem {
+        let total = strands.len()
+        let stride: usize = if card_stride < 2 { 2 } else { card_stride }
+        let iters = if solver_iterations > MAX_SOLVER_ITERATIONS { MAX_SOLVER_ITERATIONS } else { solver_iterations }
+        HairSystem {
+            strands,
+            mode: HairMode.Strands,
+            card_stride: stride,
+            solver_iterations: iters,
+            max_active_strands: total,
+            last_simulated_strands: 0,
+            last_solver_iterations: 0,
+        }
+    }
+
+    /// Configure hair LOD mode and maximum simulated strand budget.
+    fn apply_lod(&mut self, mode: HairMode, max_strands: usize) {
+        self.mode = mode
+        let cap = if max_strands < self.strands.len() { max_strands } else { self.strands.len() }
+        self.max_active_strands = match mode {
+            HairMode.Strands => cap,
+            HairMode.Cards => {
+                if cap == 0 || self.strands.len() == 0 {
+                    0
+                } else {
+                    let card_count = (self.strands.len() + self.card_stride - 1) / self.card_stride
+                    if card_count < cap {
+                        card_count
+                    } else {
+                        cap
+                    }
+                }
+            }
+            HairMode.Static => 0,
+        }
+    }
+
+    /// Current hair LOD mode.
+    fn mode(&self): HairMode {
+        self.mode
+    }
+
+    /// Total authored strand count regardless of LOD.
+    fn total_strand_count(&self): usize {
+        self.strands.len()
+    }
+
+    /// Number of strands scheduled to simulate under the current LOD & budget.
+    fn active_strand_count(&self): usize {
+        self.max_active_strands
+    }
+
+    /// Number of strands actually stepped during the most recent `step()` call.
+    fn last_simulated_strands(&self): usize {
+        self.last_simulated_strands
+    }
+
+    /// Effective solver iterations used during the most recent `step()` call.
+    fn last_solver_iterations(&self): usize {
+        self.last_solver_iterations
+    }
+
+    /// Advance active hair simulation according to the current LOD mode.
+    fn step(&mut self, dt: f32, gravity: Vec3f, wind: Vec3f) {
+        match self.mode {
+            HairMode.Static => {
+                self.last_simulated_strands = 0
+                self.last_solver_iterations = 0
+            }
+            HairMode.Strands => {
+                let count = if self.max_active_strands < self.strands.len() {
+                    self.max_active_strands
+                } else {
+                    self.strands.len()
+                }
+                let iters = self.solver_iterations
+                for i in 0..count {
+                    self.strands[i].step(dt, gravity, wind, iters)
+                }
+                self.last_simulated_strands = count
+                self.last_solver_iterations = if count > 0 { iters } else { 0 }
+            }
+            HairMode.Cards => {
+                let total = self.strands.len()
+                let limit = self.max_active_strands
+                if total == 0 || limit == 0 {
+                    self.last_simulated_strands = 0
+                    self.last_solver_iterations = 0
+                    return
+                }
+                let half_iters = self.solver_iterations / 2
+                let iters: usize = if half_iters < 1 && self.solver_iterations > 0 { 1 } else { half_iters }
+                let mut simulated: usize = 0
+                let mut idx: usize = 0
+                while idx < total && simulated < limit {
+                    self.strands[idx].step(dt, gravity, wind, iters)
+                    simulated = simulated + 1
+                    idx = idx + self.card_stride
+                }
+                // Copy representative card displacement onto non-simulated companion strands.
+                for s_idx in 0..total {
+                    if s_idx % self.card_stride != 0 {
+                        let card_idx = (s_idx / self.card_stride) * self.card_stride
+                        if card_idx < total {
+                            let card_root = self.strands[card_idx].root_position
+                            let my_root = self.strands[s_idx].root_position
+                            let n_card = self.strands[card_idx].nodes.len()
+                            let n_self = self.strands[s_idx].nodes.len()
+                            let copy_len = if n_card < n_self { n_card } else { n_self }
+                            for k in 1..copy_len {
+                                let offset = vec3_sub(self.strands[card_idx].nodes[k].position, card_root)
+                                let target = vec3_add(my_root, offset)
+                                if vec3_is_finite(target) {
+                                    self.strands[s_idx].nodes[k].prev_position = self.strands[s_idx].nodes[k].position
+                                    self.strands[s_idx].nodes[k].position = target
+                                }
+                            }
+                        }
+                    }
+                }
+                self.last_simulated_strands = simulated
+                self.last_solver_iterations = if simulated > 0 { iters } else { 0 }
+            }
+        }
+    }
+
+    /// Borrow a strand by index.
+    fn strand(&self, index: usize): Option<&HairStrand> {
+        if index < self.strands.len() {
+            Option.Some(&self.strands[index])
+        } else {
+            Option.None
+        }
+    }
+
+    /// Verify all strand positions are finite.
+    fn is_finite(&self): bool {
+        for i in 0..self.strands.len() {
+            if !self.strands[i].is_finite() {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Single Verlet/PBD particle in a cloth grid.
+struct ClothNode : Copy, Clone, Debug {
+    position: Vec3f,
+    prev_position: Vec3f,
+    inv_mass: f32,
+}
+
+struct ClothConstraint : Copy, Clone, Debug {
+    a: usize,
+    b: usize,
+    rest_length: f32,
+    stiffness: f32,
+}
+
+/// NxM PBD cloth grid with top-row pins, structural and shear distance
+/// constraints, wind/gravity, sphere body collision, and bounded iteration count.
+struct ClothGrid : Clone, Debug {
+    cols: usize,
+    rows: usize,
+    spacing: f32,
+    nodes: List<ClothNode>,
+    pin_positions: List<Vec3f>,
+    constraints: List<ClothConstraint>,
+    damping: f32,
+    max_iterations: usize,
+    last_iterations_run: usize,
+    active: bool,
+}
+
+ClothGrid {
+    /// Construct a vertical `cols x rows` cloth grid hanging along `-Y` from `origin`
+    /// with the top row (`row == 0`) pinned.
+    fn new(
+        origin: Vec3f,
+        cols: usize,
+        rows: usize,
+        spacing: f32,
+        damping: f32 = 0.04,
+        max_iterations: usize = 8,
+        structural_stiffness: f32 = 1.0,
+        shear_stiffness: f32 = 0.75,
+    ): Result<ClothGrid, SimError> {
+        if !vec3_is_finite(origin)
+            || !spacing.is_finite()
+            || !damping.is_finite()
+            || !structural_stiffness.is_finite()
+            || !shear_stiffness.is_finite() {
+            return Result.Err(SimError.NonFinite)
+        }
+        if cols < 2 || rows < 2 {
+            return Result.Err(SimError.InvalidDimension)
+        }
+        if spacing <= 0.0
+            || damping < 0.0
+            || damping > 1.0
+            || structural_stiffness <= 0.0
+            || structural_stiffness > 1.0
+            || shear_stiffness < 0.0
+            || shear_stiffness > 1.0 {
+            return Result.Err(SimError.InvalidParam)
+        }
+
+        let mut nodes: List<ClothNode> = .new()
+        let mut pin_positions: List<Vec3f> = .new()
+        for r in 0..rows {
+            for c in 0..cols {
+                let p = Vec3f.new(
+                    origin.x + (c as f32) * spacing,
+                    origin.y - (r as f32) * spacing,
+                    origin.z,
+                )
+                let inv_mass: f32 = if r == 0 { 0.0 } else { 1.0 }
+                nodes.push(ClothNode { position: p, prev_position: p, inv_mass })
+                pin_positions.push(p)
+            }
+        }
+
+        let diag_len = spacing * (2.0 as f32).sqrt()
+        let mut constraints: List<ClothConstraint> = .new()
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c
+                // Structural horizontal.
+                if c + 1 < cols {
+                    constraints.push(ClothConstraint {
+                        a: idx,
+                        b: idx + 1,
+                        rest_length: spacing,
+                        stiffness: structural_stiffness,
+                    })
+                }
+                // Structural vertical.
+                if r + 1 < rows {
+                    constraints.push(ClothConstraint {
+                        a: idx,
+                        b: idx + cols,
+                        rest_length: spacing,
+                        stiffness: structural_stiffness,
+                    })
+                }
+                // Shear diagonals.
+                if c + 1 < cols && r + 1 < rows && shear_stiffness > 0.0 {
+                    constraints.push(ClothConstraint {
+                        a: idx,
+                        b: idx + cols + 1,
+                        rest_length: diag_len,
+                        stiffness: shear_stiffness,
+                    })
+                    constraints.push(ClothConstraint {
+                        a: idx + 1,
+                        b: idx + cols,
+                        rest_length: diag_len,
+                        stiffness: shear_stiffness,
+                    })
+                }
+            }
+        }
+
+        let bounded_iters = if max_iterations > MAX_SOLVER_ITERATIONS { MAX_SOLVER_ITERATIONS } else { max_iterations }
+        Result.Ok(ClothGrid {
+            cols,
+            rows,
+            spacing,
+            nodes,
+            pin_positions,
+            constraints,
+            damping,
+            max_iterations: bounded_iters,
+            last_iterations_run: 0,
+            active: true,
+        })
+    }
+
+    /// Enable or disable cloth simulation (for LOD budget culling).
+    fn set_active(&mut self, active: bool) {
+        self.active = active
+    }
+
+    /// Total number of nodes (`cols * rows`).
+    fn node_count(&self): usize {
+        self.nodes.len()
+    }
+
+    /// Total number of structural and shear distance constraints.
+    fn constraint_count(&self): usize {
+        self.constraints.len()
+    }
+
+    /// Iterations executed during the most recent `step()` call.
+    fn last_iterations_run(&self): usize {
+        self.last_iterations_run
+    }
+
+    /// Borrow a node at grid coordinate `(col, row)`.
+    fn node(&self, col: usize, row: usize): Option<&ClothNode> {
+        if col < self.cols && row < self.rows {
+            Option.Some(&self.nodes[row * self.cols + col])
+        } else {
+            Option.None
+        }
+    }
+
+    /// Check whether `(col, row)` is pinned.
+    fn is_pinned(&self, col: usize, row: usize): bool {
+        if col < self.cols && row < self.rows {
+            self.nodes[row * self.cols + col].inv_mass <= EPS_SQ
+        } else {
+            false
+        }
+    }
+
+    /// Update pin state and anchor position for a grid node.
+    fn set_pin(&mut self, col: usize, row: usize, position: Vec3f, pinned: bool) {
+        if col >= self.cols || row >= self.rows || !vec3_is_finite(position) {
+            return
+        }
+        let idx = row * self.cols + col
+        if pinned {
+            self.nodes[idx].inv_mass = 0.0
+            self.nodes[idx].position = position
+            self.nodes[idx].prev_position = position
+            self.pin_positions[idx] = position
+        } else {
+            self.nodes[idx].inv_mass = 1.0
+        }
+    }
+
+    /// Step Verlet integration, distance constraints, and sphere collisions with bounded iterations.
+    fn step(
+        &mut self,
+        dt: f32,
+        gravity: Vec3f,
+        wind: Vec3f,
+        colliders: [SphereCollider],
+        iterations: usize = 8,
+    ) {
+        if !self.active || !dt.is_finite() || dt <= 0.0 {
+            self.last_iterations_run = 0
+            return
+        }
+        let step_dt = clamp_f32(dt, 0.0, MAX_SIM_DT)
+        let dt_sq = step_dt * step_dt
+        let g = if vec3_is_finite(gravity) { gravity } else { Vec3f.new(0.0, 0.0, 0.0) }
+        let w = if vec3_is_finite(wind) { wind } else { Vec3f.new(0.0, 0.0, 0.0) }
+        let vel_scale = 1.0 - clamp_f32(self.damping, 0.0, 1.0)
+
+        // Compute per-node aerodynamic wind force using local patch normals plus gentle drag.
+        let mut wind_accels: List<Vec3f> = .new()
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                let idx = r * self.cols + c
+                let c_left = if c > 0 { c - 1 } else { c }
+                let c_right = if c + 1 < self.cols { c + 1 } else { c }
+                let r_up = if r > 0 { r - 1 } else { r }
+                let r_down = if r + 1 < self.rows { r + 1 } else { r }
+                let dx = vec3_sub(
+                    self.nodes[r * self.cols + c_right].position,
+                    self.nodes[r * self.cols + c_left].position,
+                )
+                let dy = vec3_sub(
+                    self.nodes[r_down * self.cols + c].position,
+                    self.nodes[r_up * self.cols + c].position,
+                )
+                let n_raw = vec3_cross(dx, dy)
+                let n_len = vec3_len(n_raw)
+                let pressure = if n_len > EPS_SQ {
+                    let n = vec3_scale(n_raw, 1.0 / n_len)
+                    vec3_scale(n, vec3_dot(w, n))
+                } else {
+                    Vec3f.new(0.0, 0.0, 0.0)
+                }
+                let drag = vec3_scale(w, 0.35)
+                let a = vec3_add(pressure, drag)
+                wind_accels.push(if self.nodes[idx].inv_mass > 0.0 { a } else { Vec3f.new(0.0, 0.0, 0.0) })
+            }
+        }
+
+        // Verlet integration.
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].inv_mass <= EPS_SQ {
+                self.nodes[i].position = self.pin_positions[i]
+                self.nodes[i].prev_position = self.pin_positions[i]
+            } else {
+                let cur = self.nodes[i].position
+                let prev = self.nodes[i].prev_position
+                let vel = vec3_scale(vec3_sub(cur, prev), vel_scale)
+                let accel = vec3_add(g, wind_accels[i])
+                let next = vec3_add(vec3_add(cur, vel), vec3_scale(accel, dt_sq))
+                if vec3_is_finite(next) {
+                    self.nodes[i].prev_position = cur
+                    self.nodes[i].position = next
+                }
+            }
+        }
+
+        // Bounded constraint and collider projection loop.
+        let capped_by_max = if iterations < self.max_iterations { iterations } else { self.max_iterations }
+        let iters = if capped_by_max > MAX_SOLVER_ITERATIONS { MAX_SOLVER_ITERATIONS } else { capped_by_max }
+        for _ in 0..iters {
+            for ci in 0..self.constraints.len() {
+                let con = self.constraints[ci]
+                let (next_a, next_b) = solve_distance_constraint(
+                    self.nodes[con.a].position,
+                    self.nodes[con.a].inv_mass,
+                    self.nodes[con.b].position,
+                    self.nodes[con.b].inv_mass,
+                    con.rest_length,
+                    con.stiffness,
+                )
+                self.nodes[con.a].position = next_a
+                self.nodes[con.b].position = next_b
+            }
+            for ni in 0..self.nodes.len() {
+                if self.nodes[ni].inv_mass > EPS_SQ {
+                    let mut p = self.nodes[ni].position
+                    for col_i in 0..colliders.len() {
+                        p = colliders[col_i].resolve(p)
+                    }
+                    self.nodes[ni].position = p
+                } else {
+                    self.nodes[ni].position = self.pin_positions[ni]
+                }
+            }
+        }
+
+        // Final pin invariance & finite safety pass.
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].inv_mass <= EPS_SQ {
+                self.nodes[i].position = self.pin_positions[i]
+                self.nodes[i].prev_position = self.pin_positions[i]
+            } else {
+                let mut p = self.nodes[i].position
+                for col_i in 0..colliders.len() {
+                    p = colliders[col_i].resolve(p)
+                }
+                self.nodes[i].position = p
+            }
+        }
+
+        self.last_iterations_run = iters
+    }
+
+    /// Maximum absolute length error across all structural and shear constraints.
+    fn max_constraint_error(&self): f32 {
+        let mut max_err: f32 = 0.0
+        for i in 0..self.constraints.len() {
+            let con = self.constraints[i]
+            let d = vec3_len(vec3_sub(self.nodes[con.b].position, self.nodes[con.a].position))
+            let err = (d - con.rest_length).abs()
+            if err > max_err {
+                max_err = err
+            }
+        }
+        max_err
+    }
+
+    /// Check that all cloth node positions are finite.
+    fn is_finite(&self): bool {
+        for i in 0..self.nodes.len() {
+            if !vec3_is_finite(self.nodes[i].position) || !vec3_is_finite(self.nodes[i].prev_position) {
+                return false
+            }
+        }
+        true
+    }
+}

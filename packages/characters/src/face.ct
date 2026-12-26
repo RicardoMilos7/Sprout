@@ -1,0 +1,669 @@
+//! Facial rig with FACS-style blendshape weights, autonomous blink and
+//! micro-saccade timers, and critically-damped audio formant-to-viseme lip sync.
+
+priv use sprout_math.Vec3f
+
+const VISEME_COUNT: usize = 9
+const MAX_GAZE_YAW_RAD: f32 = 0.61086524
+const MAX_GAZE_PITCH_RAD: f32 = 0.43633231
+const MAX_FACE_DT: f32 = 0.1
+const DEFAULT_BLINK_DURATION: f32 = 0.18
+const DEFAULT_LIP_SYNC_OMEGA: f32 = 28.0
+const DEFAULT_SILENCE_THRESHOLD: f32 = 0.03
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32): f32 {
+    if !v.is_finite() {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn clamp_unit(v: f32): f32 {
+    clamp_f32(v, 0.0, 1.0)
+}
+
+priv fn clamp_sym(v: f32, limit: f32): f32 {
+    clamp_f32(v, -limit, limit)
+}
+
+/// Critically-damped spring step with overshoot clamping when crossing target.
+/// Always returns finite values within `[0.0, 1.0]`.
+priv fn damped_step_unit(current: f32, velocity: f32, target: f32, omega: f32, dt: f32): (f32, f32) {
+    let x = clamp_unit(current)
+    let t = clamp_unit(target)
+    let w = clamp_f32(omega, 1.0, 80.0)
+    if !dt.is_finite() || dt <= 0.0 {
+        return (x, 0.0)
+    }
+    let v = if velocity.is_finite() { velocity } else { 0.0 }
+    let exp_term = (-w * dt).exp()
+    let delta = x - t
+    let temp = (v + w * delta) * dt
+    let mut next_v = (v - w * temp) * exp_term
+    let mut next_x = t + (delta + temp) * exp_term
+
+    if !next_x.is_finite() || !next_v.is_finite() {
+        return (t, 0.0)
+    }
+
+    // Guarantee zero overshoot past the target when approaching or reversing.
+    let lo = if x < t { x } else { t }
+    let hi = if x > t { x } else { t }
+    if next_x < lo {
+        next_x = lo
+        next_v = 0.0
+    } else if next_x > hi {
+        next_x = hi
+        next_v = 0.0
+    }
+
+    next_x = clamp_unit(next_x)
+    (next_x, next_v)
+}
+
+const RNG_FALLBACK_STATE: u64 = 0x9E3779B97F4A7C15
+const RNG_MIX_MULT: u64 = 0x2545F4914F6CDD1D
+const RNG_DEFAULT_SEED: u64 = 0xA5A5A5A55A5A5A5A
+
+/// Deterministic xorshift64* step returning `(next_state, unit_f32 in [0, 1))`.
+priv fn next_rand_unit(state: u64): (u64, f32) {
+    let mut s = if state == 0 { RNG_FALLBACK_STATE } else { state }
+    s = s ^ (s >> 12)
+    s = s ^ (s << 25)
+    s = s ^ (s >> 27)
+    let mixed = s.wrapping_mul(RNG_MIX_MULT)
+    let top24 = (mixed >> 40) as u32
+    let u = (top24 as f32) / 16777216.0
+    (s, clamp_f32(u, 0.0, 0.9999999))
+}
+
+/// Standard nine-viseme mouth shape set for speech lip sync.
+enum Viseme : Copy, Clone, Eq, Debug {
+    Sil,
+    Aa,
+    Ee,
+    Ih,
+    Oh,
+    Ou,
+    Fv,
+    Th,
+    Mb,
+}
+
+Viseme {
+    /// Fixed array index in `0..VISEME_COUNT`.
+    fn index(&self): usize {
+        match *self {
+            Viseme.Sil => 0,
+            Viseme.Aa => 1,
+            Viseme.Ee => 2,
+            Viseme.Ih => 3,
+            Viseme.Oh => 4,
+            Viseme.Ou => 5,
+            Viseme.Fv => 6,
+            Viseme.Th => 7,
+            Viseme.Mb => 8,
+        }
+    }
+
+    /// Look up a viseme by its fixed array index.
+    fn from_index(index: usize): Option<Viseme> {
+        match index {
+            0 => Option.Some(Viseme.Sil),
+            1 => Option.Some(Viseme.Aa),
+            2 => Option.Some(Viseme.Ee),
+            3 => Option.Some(Viseme.Ih),
+            4 => Option.Some(Viseme.Oh),
+            5 => Option.Some(Viseme.Ou),
+            6 => Option.Some(Viseme.Fv),
+            7 => Option.Some(Viseme.Th),
+            8 => Option.Some(Viseme.Mb),
+            _ => Option.None,
+        }
+    }
+
+    /// All viseme variants in canonical index order.
+    fn all(): [Viseme; 9] {
+        [
+            Viseme.Sil,
+            Viseme.Aa,
+            Viseme.Ee,
+            Viseme.Ih,
+            Viseme.Oh,
+            Viseme.Ou,
+            Viseme.Fv,
+            Viseme.Th,
+            Viseme.Mb,
+        ]
+    }
+
+    /// Short canonical blendshape name for this viseme.
+    fn name(&self): str {
+        match *self {
+            Viseme.Sil => "viseme_sil",
+            Viseme.Aa => "viseme_aa",
+            Viseme.Ee => "viseme_ee",
+            Viseme.Ih => "viseme_ih",
+            Viseme.Oh => "viseme_oh",
+            Viseme.Ou => "viseme_ou",
+            Viseme.Fv => "viseme_fv",
+            Viseme.Th => "viseme_th",
+            Viseme.Mb => "viseme_mb",
+        }
+    }
+
+    /// Natural jaw opening target in `[0, 1]` associated with this viseme.
+    fn jaw_target(&self): f32 {
+        match *self {
+            Viseme.Sil => 0.0,
+            Viseme.Aa => 0.85,
+            Viseme.Ee => 0.35,
+            Viseme.Ih => 0.42,
+            Viseme.Oh => 0.72,
+            Viseme.Ou => 0.38,
+            Viseme.Fv => 0.16,
+            Viseme.Th => 0.24,
+            Viseme.Mb => 0.02,
+        }
+    }
+}
+
+/// Facial animation rig combining core expressive channels, arbitrary named
+/// FACS-style blendshapes in `[0, 1]`, viseme weights, and autonomous
+/// deterministic blink and micro-saccade timers.
+struct FacialRig : Clone {
+    jaw_open: f32,
+    smile: f32,
+    brow_raise: f32,
+    blink_left: f32,
+    blink_right: f32,
+    eye_gaze_yaw: f32,
+    eye_gaze_pitch: f32,
+    viseme_weights: [f32; 9],
+    blendshapes: Map<String, f32>,
+    blink_timer: f32,
+    blink_phase: f32,
+    blink_duration: f32,
+    saccade_timer: f32,
+    base_gaze_yaw: f32,
+    base_gaze_pitch: f32,
+    saccade_target_yaw: f32,
+    saccade_target_pitch: f32,
+    saccade_offset_yaw: f32,
+    saccade_offset_pitch: f32,
+    rng_state: u64,
+}
+
+FacialRig {
+    /// Create a neutral facial rig with a deterministic seed for autonomous blinks and saccades.
+    fn new(seed: u64 = 1): FacialRig {
+        let mut s = if seed == 0 { RNG_DEFAULT_SEED } else { seed }
+        let (s1, u_blink) = next_rand_unit(s)
+        s = s1
+        let (s2, u_saccade) = next_rand_unit(s)
+        s = s2
+        let mut blendshapes: Map<String, f32> = .new()
+        blendshapes.insert(String.from("jaw_open"), 0.0)
+        blendshapes.insert(String.from("smile"), 0.0)
+        blendshapes.insert(String.from("brow_raise"), 0.0)
+        blendshapes.insert(String.from("blink_left"), 0.0)
+        blendshapes.insert(String.from("blink_right"), 0.0)
+        let mut viseme_weights: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        viseme_weights[0] = 1.0
+        FacialRig {
+            jaw_open: 0.0,
+            smile: 0.0,
+            brow_raise: 0.0,
+            blink_left: 0.0,
+            blink_right: 0.0,
+            eye_gaze_yaw: 0.0,
+            eye_gaze_pitch: 0.0,
+            viseme_weights,
+            blendshapes,
+            blink_timer: 2.0 + u_blink * 3.0,
+            blink_phase: -1.0,
+            blink_duration: DEFAULT_BLINK_DURATION,
+            saccade_timer: 0.4 + u_saccade * 1.4,
+            base_gaze_yaw: 0.0,
+            base_gaze_pitch: 0.0,
+            saccade_target_yaw: 0.0,
+            saccade_target_pitch: 0.0,
+            saccade_offset_yaw: 0.0,
+            saccade_offset_pitch: 0.0,
+            rng_state: s,
+        }
+    }
+
+    /// Set a named FACS-style blendshape weight, clamped safely to `[0, 1]`.
+    /// Core channel names also update their typed fields.
+    fn set_blendshape(&mut self, name: str, weight: f32) {
+        let clamped = clamp_unit(weight)
+        self.blendshapes.insert(String.from(name), clamped)
+        if name == "jaw_open" {
+            self.jaw_open = clamped
+        } else if name == "smile" {
+            self.smile = clamped
+        } else if name == "brow_raise" {
+            self.brow_raise = clamped
+        } else if name == "blink_left" {
+            self.blink_left = clamped
+        } else if name == "blink_right" {
+            self.blink_right = clamped
+        }
+    }
+
+    /// Read a named blendshape weight in `[0, 1]` (`0.0` if unset).
+    fn get_blendshape(&self, name: str): f32 {
+        let key = String.from(name)
+        match self.blendshapes.get(&key) {
+            Option.Some(v) => clamp_unit(*v),
+            Option.None => 0.0,
+        }
+    }
+
+    /// Number of stored named blendshape channels.
+    fn blendshape_count(&self): usize {
+        self.blendshapes.len()
+    }
+
+    /// Set jaw open weight in `[0, 1]`.
+    fn set_jaw_open(&mut self, weight: f32) {
+        let v = clamp_unit(weight)
+        self.jaw_open = v
+        self.blendshapes.insert(String.from("jaw_open"), v)
+    }
+
+    /// Set smile weight in `[0, 1]`.
+    fn set_smile(&mut self, weight: f32) {
+        let v = clamp_unit(weight)
+        self.smile = v
+        self.blendshapes.insert(String.from("smile"), v)
+    }
+
+    /// Set brow raise weight in `[0, 1]`.
+    fn set_brow_raise(&mut self, weight: f32) {
+        let v = clamp_unit(weight)
+        self.brow_raise = v
+        self.blendshapes.insert(String.from("brow_raise"), v)
+    }
+
+    /// Set independent left and right blink weights in `[0, 1]`.
+    fn set_blink(&mut self, left: f32, right: f32) {
+        let l = clamp_unit(left)
+        let r = clamp_unit(right)
+        self.blink_left = l
+        self.blink_right = r
+        self.blendshapes.insert(String.from("blink_left"), l)
+        self.blendshapes.insert(String.from("blink_right"), r)
+    }
+
+    /// Set base eye gaze angles (radians), clamped to anatomical limits.
+    fn set_eye_gaze(&mut self, yaw_rad: f32, pitch_rad: f32) {
+        self.base_gaze_yaw = clamp_sym(yaw_rad, MAX_GAZE_YAW_RAD)
+        self.base_gaze_pitch = clamp_sym(pitch_rad, MAX_GAZE_PITCH_RAD)
+        self.eye_gaze_yaw = clamp_sym(self.base_gaze_yaw + self.saccade_offset_yaw, MAX_GAZE_YAW_RAD)
+        self.eye_gaze_pitch = clamp_sym(self.base_gaze_pitch + self.saccade_offset_pitch, MAX_GAZE_PITCH_RAD)
+    }
+
+    /// Start a natural blink immediately.
+    fn trigger_blink(&mut self) {
+        self.blink_phase = 0.0
+    }
+
+    /// Set a single viseme blendshape weight in `[0, 1]`.
+    fn set_viseme_weight(&mut self, viseme: Viseme, weight: f32) {
+        let v = clamp_unit(weight)
+        self.viseme_weights[viseme.index()] = v
+        self.blendshapes.insert(String.from(viseme.name()), v)
+    }
+
+    /// Read a viseme blendshape weight in `[0, 1]`.
+    fn get_viseme_weight(&self, viseme: Viseme): f32 {
+        clamp_unit(self.viseme_weights[viseme.index()])
+    }
+
+    /// Apply a full array of clamped viseme weights and jaw opening.
+    fn apply_viseme_weights(&mut self, weights: [f32; 9], jaw_open: f32) {
+        let all = Viseme.all()
+        for i in 0..VISEME_COUNT {
+            let v = clamp_unit(weights[i])
+            self.viseme_weights[i] = v
+            self.blendshapes.insert(String.from(all[i].name()), v)
+        }
+        self.set_jaw_open(jaw_open)
+    }
+
+    /// Return the viseme with the highest current weight.
+    fn dominant_viseme(&self): Viseme {
+        let all = Viseme.all()
+        let mut best_idx: usize = 0
+        let mut best_w = self.viseme_weights[0]
+        for i in 1..VISEME_COUNT {
+            if self.viseme_weights[i] > best_w {
+                best_w = self.viseme_weights[i]
+                best_idx = i
+            }
+        }
+        all[best_idx]
+    }
+
+    /// Unit gaze direction vector in head-local coordinates (`-Z` forward, `+X` right, `+Y` up).
+    fn gaze_direction(&self): Vec3f {
+        let yaw = clamp_sym(self.eye_gaze_yaw, MAX_GAZE_YAW_RAD)
+        let pitch = clamp_sym(self.eye_gaze_pitch, MAX_GAZE_PITCH_RAD)
+        let cp = pitch.cos()
+        let x = yaw.sin() * cp
+        let y = pitch.sin()
+        let z = -yaw.cos() * cp
+        Vec3f.new(x, y, z)
+    }
+
+    /// Advance autonomous blink and eye micro-saccade timers safely.
+    fn update_autonomous(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return
+        }
+        let step = clamp_f32(dt, 0.0, MAX_FACE_DT)
+
+        // Blink timer & smooth close/open envelope.
+        let dur = clamp_f32(self.blink_duration, 0.06, 0.6)
+        if self.blink_phase >= 0.0 {
+            self.blink_phase = self.blink_phase + step
+            if self.blink_phase >= dur {
+                self.blink_phase = -1.0
+                self.set_blink(0.0, 0.0)
+                let (s_next, u) = next_rand_unit(self.rng_state)
+                self.rng_state = s_next
+                self.blink_timer = 2.0 + u * 3.5
+            } else {
+                // Fast close (first 35%), slower open (remaining 65%).
+                let norm = self.blink_phase / dur
+                let blink_w = if norm < 0.35 { clamp_unit(norm / 0.35) } else { clamp_unit(1.0 - (norm - 0.35) / 0.65) }
+                self.set_blink(blink_w, blink_w)
+            }
+        } else {
+            self.blink_timer = self.blink_timer - step
+            if self.blink_timer <= 0.0 {
+                self.blink_phase = 0.0
+                self.set_blink(0.0, 0.0)
+            }
+        }
+
+        // Micro-saccade timer & exponential approach within tight anatomical cone.
+        self.saccade_timer = self.saccade_timer - step
+        if self.saccade_timer <= 0.0 {
+            let (s1, u_yaw) = next_rand_unit(self.rng_state)
+            let (s2, u_pitch) = next_rand_unit(s1)
+            let (s3, u_t) = next_rand_unit(s2)
+            self.rng_state = s3
+            // Natural micro-saccades: ~±4° yaw, ~±2.5° pitch.
+            self.saccade_target_yaw = (u_yaw * 2.0 - 1.0) * 0.07
+            self.saccade_target_pitch = (u_pitch * 2.0 - 1.0) * 0.045
+            self.saccade_timer = 0.45 + u_t * 1.55
+        }
+        let blend = 1.0 - (-18.0 * step).exp()
+        self.saccade_offset_yaw = self.saccade_offset_yaw + (self.saccade_target_yaw - self.saccade_offset_yaw) * blend
+        self.saccade_offset_pitch =
+            self.saccade_offset_pitch + (self.saccade_target_pitch - self.saccade_offset_pitch) * blend
+        self.eye_gaze_yaw = clamp_sym(self.base_gaze_yaw + self.saccade_offset_yaw, MAX_GAZE_YAW_RAD)
+        self.eye_gaze_pitch = clamp_sym(self.base_gaze_pitch + self.saccade_offset_pitch, MAX_GAZE_PITCH_RAD)
+    }
+
+    /// Reset all expressive channels and visemes to neutral.
+    fn reset(&mut self) {
+        self.set_jaw_open(0.0)
+        self.set_smile(0.0)
+        self.set_brow_raise(0.0)
+        self.set_blink(0.0, 0.0)
+        self.base_gaze_yaw = 0.0
+        self.base_gaze_pitch = 0.0
+        self.saccade_target_yaw = 0.0
+        self.saccade_target_pitch = 0.0
+        self.saccade_offset_yaw = 0.0
+        self.saccade_offset_pitch = 0.0
+        self.eye_gaze_yaw = 0.0
+        self.eye_gaze_pitch = 0.0
+        self.blink_phase = -1.0
+        let all = Viseme.all()
+        for i in 0..VISEME_COUNT {
+            let w: f32 = if i == 0 { 1.0 } else { 0.0 }
+            self.viseme_weights[i] = w
+            self.blendshapes.insert(String.from(all[i].name()), w)
+        }
+    }
+
+    /// Verify every facial channel, viseme, gaze angle, and blendshape is finite and in bounds.
+    fn is_finite_and_bounded(&self): bool {
+        let unit_ok = |v: f32|: bool { v.is_finite() && v >= 0.0 && v <= 1.0 }
+        if !(
+            unit_ok(self.jaw_open)
+                && unit_ok(self.smile)
+                && unit_ok(self.brow_raise)
+                && unit_ok(self.blink_left)
+                && unit_ok(self.blink_right)
+        ) {
+            return false
+        }
+        if !(
+            self.eye_gaze_yaw.is_finite()
+                && self.eye_gaze_yaw.abs() <= MAX_GAZE_YAW_RAD + 0.0001
+                && self.eye_gaze_pitch.is_finite()
+                && self.eye_gaze_pitch.abs() <= MAX_GAZE_PITCH_RAD + 0.0001
+        ) {
+            return false
+        }
+        for i in 0..VISEME_COUNT {
+            if !unit_ok(self.viseme_weights[i]) {
+                return false
+            }
+        }
+        for (_, v) in self.blendshapes.iter() {
+            if !unit_ok(*v) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Map audio amplitude envelope and low/mid/high formant band energies to a
+/// normalized nine-viseme target distribution in `[0, 1]` with zero NaN.
+fn classify_formants(
+    envelope: f32,
+    low_band: f32,
+    mid_band: f32,
+    high_band: f32,
+    silence_threshold: f32 = DEFAULT_SILENCE_THRESHOLD,
+): [f32; 9] {
+    let mut out: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let env = clamp_unit(envelope)
+    let thr = clamp_f32(silence_threshold, 0.0, 0.5)
+    let lo_raw = if low_band.is_finite() && low_band > 0.0 { low_band } else { 0.0 }
+    let mid_raw = if mid_band.is_finite() && mid_band > 0.0 { mid_band } else { 0.0 }
+    let hi_raw = if high_band.is_finite() && high_band > 0.0 { high_band } else { 0.0 }
+    let band_sum = lo_raw + mid_raw + hi_raw
+
+    if env <= thr || band_sum <= 0.00001 {
+        out[Viseme.Sil.index()] = 1.0
+        return out
+    }
+
+    let l = lo_raw / band_sum
+    let m = mid_raw / band_sum
+    let h = hi_raw / band_sum
+    let speech_alpha = clamp_unit((env - thr) / (1.0 - thr))
+
+    // Soft formant-space affinities (summed & normalized below).
+    let w_aa = clamp_unit(1.0 - ((l - 0.52).abs() * 2.1 + (m - 0.36).abs() * 2.1 + h * 1.6)) * (0.45 + 0.55 * env)
+    let w_oh = clamp_unit(1.0 - ((l - 0.72).abs() * 2.4 + (m - 0.22).abs() * 2.3 + h * 2.0)) * (0.4 + 0.6 * env)
+    let w_ou = clamp_unit(1.0 - ((l - 0.88).abs() * 2.8 + m * 2.1 + h * 2.4))
+    let w_ee = clamp_unit(1.0 - (l * 2.2 + (m - 0.68).abs() * 2.3 + (h - 0.24).abs() * 2.0))
+    let w_ih = clamp_unit(1.0 - ((l - 0.25).abs() * 2.2 + (m - 0.62).abs() * 2.2 + (h - 0.13).abs() * 2.4))
+    let w_fv = clamp_unit(1.0 - (l * 2.3 + (m - 0.32).abs() * 2.1 + (h - 0.62).abs() * 2.1))
+    let w_th = clamp_unit(1.0 - (l * 2.5 + (m - 0.18).abs() * 2.4 + (h - 0.78).abs() * 2.2))
+    let w_mb = clamp_unit(1.0 - ((l - 0.80).abs() * 2.0 + m * 2.0 + h * 2.0)) * (1.0 - clamp_unit((env - 0.25) / 0.45))
+
+    let active_scores = [w_aa, w_ee, w_ih, w_oh, w_ou, w_fv, w_th, w_mb]
+    let mut active_sum: f32 = 0.0
+    for i in 0..8 {
+        active_sum = active_sum + active_scores[i as usize]
+    }
+
+    if active_sum <= 0.00001 {
+        // Fallback: pick dominant band directly so loud energy always produces a mouth shape.
+        if l >= m && l >= h {
+            out[Viseme.Oh.index()] = speech_alpha
+        } else if m >= h {
+            out[Viseme.Ee.index()] = speech_alpha
+        } else {
+            out[Viseme.Fv.index()] = speech_alpha
+        }
+        out[Viseme.Sil.index()] = clamp_unit(1.0 - speech_alpha)
+        return out
+    }
+
+    let inv_sum = speech_alpha / active_sum
+    for i in 0..8 {
+        out[(i + 1) as usize] = clamp_unit(active_scores[i as usize] * inv_sum)
+    }
+    out[Viseme.Sil.index()] = clamp_unit(1.0 - speech_alpha)
+    out
+}
+
+/// Smoothed formant-driven lip-sync solver with zero NaN and zero overshoot.
+struct LipSyncSolver : Clone {
+    weights: [f32; 9],
+    velocities: [f32; 9],
+    jaw_open: f32,
+    jaw_velocity: f32,
+    smoothing_omega: f32,
+    silence_threshold: f32,
+    gain: f32,
+}
+
+LipSyncSolver {
+    /// Construct a lip-sync solver with smooth critically-damped response.
+    fn new(
+        smoothing_omega: f32 = DEFAULT_LIP_SYNC_OMEGA,
+        silence_threshold: f32 = DEFAULT_SILENCE_THRESHOLD,
+        gain: f32 = 1.0,
+    ): LipSyncSolver {
+        LipSyncSolver {
+            weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            velocities: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            jaw_open: 0.0,
+            jaw_velocity: 0.0,
+            smoothing_omega: clamp_f32(smoothing_omega, 1.0, 80.0),
+            silence_threshold: clamp_f32(silence_threshold, 0.0, 0.5),
+            gain: clamp_f32(gain, 0.0, 4.0),
+        }
+    }
+
+    /// Update smoothed viseme and jaw weights from one audio analysis frame.
+    /// Returns the dominant viseme after smoothing.
+    fn update(
+        &mut self,
+        envelope: f32,
+        low_band: f32,
+        mid_band: f32,
+        high_band: f32,
+        dt: f32,
+    ): Viseme {
+        if !dt.is_finite() || dt <= 0.0 {
+            return self.dominant_viseme()
+        }
+        let step = clamp_f32(dt, 0.0, MAX_FACE_DT)
+        let scaled_env = clamp_unit(envelope * self.gain)
+        let targets = classify_formants(scaled_env, low_band, mid_band, high_band, self.silence_threshold)
+
+        let all = Viseme.all()
+        let mut jaw_target: f32 = 0.0
+        for i in 0..VISEME_COUNT {
+            let (next_x, next_v) = damped_step_unit(
+                self.weights[i],
+                self.velocities[i],
+                targets[i],
+                self.smoothing_omega,
+                step,
+            )
+            self.weights[i] = next_x
+            self.velocities[i] = next_v
+            jaw_target = jaw_target + targets[i] * all[i].jaw_target()
+        }
+        let jaw_gain = clamp_unit((scaled_env - self.silence_threshold) / (1.0 - self.silence_threshold))
+        let clamped_jaw_target = clamp_unit(jaw_target * (0.45 + 0.55 * jaw_gain))
+        let (next_jaw, next_jaw_v) = damped_step_unit(
+            self.jaw_open,
+            self.jaw_velocity,
+            clamped_jaw_target,
+            self.smoothing_omega,
+            step,
+        )
+        self.jaw_open = next_jaw
+        self.jaw_velocity = next_jaw_v
+
+        self.dominant_viseme()
+    }
+
+    /// Copy the current smoothed viseme weights and jaw opening into a `FacialRig`.
+    fn apply_to_rig(&self, rig: &mut FacialRig) {
+        rig.apply_viseme_weights(self.weights, self.jaw_open)
+    }
+
+    /// Current smoothed weight for a specific viseme in `[0, 1]`.
+    fn weight(&self, viseme: Viseme): f32 {
+        clamp_unit(self.weights[viseme.index()])
+    }
+
+    /// Copy of all nine smoothed viseme weights.
+    fn weights(&self): [f32; 9] {
+        self.weights
+    }
+
+    /// Current smoothed jaw opening in `[0, 1]`.
+    fn jaw_open(&self): f32 {
+        clamp_unit(self.jaw_open)
+    }
+
+    /// Return the viseme with the highest current smoothed weight.
+    fn dominant_viseme(&self): Viseme {
+        let all = Viseme.all()
+        let mut best_idx: usize = 0
+        let mut best_w = self.weights[0]
+        for i in 1..VISEME_COUNT {
+            if self.weights[i] > best_w {
+                best_w = self.weights[i]
+                best_idx = i
+            }
+        }
+        all[best_idx]
+    }
+
+    /// Reset solver state back to pure silence with zero velocity.
+    fn reset(&mut self) {
+        self.weights = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        self.velocities = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        self.jaw_open = 0.0
+        self.jaw_velocity = 0.0
+    }
+
+    /// Verify all weights, velocities, and jaw opening are finite and within bounds.
+    fn is_finite_and_bounded(&self): bool {
+        for i in 0..VISEME_COUNT {
+            let w = self.weights[i]
+            if !w.is_finite() || w < 0.0 || w > 1.0 {
+                return false
+            }
+            if !self.velocities[i].is_finite() {
+                return false
+            }
+        }
+        self.jaw_open.is_finite() && self.jaw_open >= 0.0 && self.jaw_open <= 1.0 && self.jaw_velocity.is_finite()
+    }
+}

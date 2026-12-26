@@ -1,0 +1,657 @@
+//! Skin subsurface scattering (SSS) profiles, eye shading parameters, and
+//! distance + global scene budget character LOD controller.
+
+priv use sprout_math.Vec3f
+
+priv use sim.HairMode
+
+const MAX_SSS_RADIUS_CM: f32 = 10.0
+const MIN_SKIN_ROUGHNESS: f32 = 0.04
+const MIN_CORNEA_IOR: f32 = 1.0
+const MAX_CORNEA_IOR: f32 = 2.5
+
+/// Validation errors for character shading profiles and LOD budgets.
+error enum CharacterError : Copy, Clone, Eq, Debug {
+    NonFinite "character shading or LOD parameter must be finite",
+    OutOfRange "character shading or LOD parameter is out of its valid range",
+    InvalidBudget "character LOD distance thresholds or scene budget are invalid",
+}
+
+priv fn vec3_is_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32): f32 {
+    if !v.is_finite() {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Validated skin subsurface scattering (SSS) shading profile.
+/// `subsurface_radius_rgb` specifies per-channel scatter radius in centimetres.
+struct SkinSssProfile : Copy, Clone {
+    subsurface_radius_rgb: [f32; 3],
+    strength: f32,
+    roughness: f32,
+}
+
+SkinSssProfile {
+    /// Construct and validate a skin SSS profile.
+    fn new(
+        subsurface_radius_rgb: [f32; 3],
+        strength: f32,
+        roughness: f32,
+    ): Result<SkinSssProfile, CharacterError> {
+        let profile = SkinSssProfile { subsurface_radius_rgb, strength, roughness }
+        profile.validate()?
+        Result.Ok(profile)
+    }
+
+    /// Typical human dermis scatter profile (red scatters deepest, then green, then blue).
+    fn human_default(): SkinSssProfile {
+        SkinSssProfile { subsurface_radius_rgb: [1.0, 0.25, 0.1], strength: 0.65, roughness: 0.42 }
+    }
+
+    /// Disabled SSS profile suitable for distant LOD tiers.
+    fn disabled(): SkinSssProfile {
+        SkinSssProfile { subsurface_radius_rgb: [0.0, 0.0, 0.0], strength: 0.0, roughness: 0.5 }
+    }
+
+    /// Verify all channels, strength, and roughness are finite and within range.
+    fn validate(&self): Result<(), CharacterError> {
+        if !(
+            self.subsurface_radius_rgb[0].is_finite()
+                && self.subsurface_radius_rgb[1].is_finite()
+                && self.subsurface_radius_rgb[2].is_finite()
+                && self.strength.is_finite()
+                && self.roughness.is_finite()
+        ) {
+            return Result.Err(CharacterError.NonFinite)
+        }
+        for i in 0..3 {
+            let idx = i as usize
+            if self.subsurface_radius_rgb[idx] < 0.0 || self.subsurface_radius_rgb[idx] > MAX_SSS_RADIUS_CM {
+                return Result.Err(CharacterError.OutOfRange)
+            }
+        }
+        if self.strength < 0.0 || self.strength > 1.0 {
+            return Result.Err(CharacterError.OutOfRange)
+        }
+        if self.roughness < MIN_SKIN_ROUGHNESS || self.roughness > 1.0 {
+            return Result.Err(CharacterError.OutOfRange)
+        }
+        Result.Ok(())
+    }
+
+    /// True if all profile parameters pass validation.
+    fn is_valid(&self): bool {
+        match self.validate() {
+            Result.Ok(_) => true,
+            Result.Err(_) => false,
+        }
+    }
+
+    /// Return a clamped, finite copy safe to upload to shaders.
+    fn sanitized(&self): SkinSssProfile {
+        SkinSssProfile {
+            subsurface_radius_rgb: [
+                clamp_f32(self.subsurface_radius_rgb[0], 0.0, MAX_SSS_RADIUS_CM),
+                clamp_f32(self.subsurface_radius_rgb[1], 0.0, MAX_SSS_RADIUS_CM),
+                clamp_f32(self.subsurface_radius_rgb[2], 0.0, MAX_SSS_RADIUS_CM),
+            ],
+            strength: clamp_f32(self.strength, 0.0, 1.0),
+            roughness: clamp_f32(self.roughness, MIN_SKIN_ROUGHNESS, 1.0),
+        }
+    }
+}
+
+/// Validated eye shading parameters with normalized gaze direction.
+struct EyeParams : Copy, Clone, Debug {
+    iris_radius: f32,
+    cornea_ior: f32,
+    pupil_dilation: f32,
+    gaze_dir: Vec3f,
+}
+
+EyeParams {
+    /// Construct and validate eye shading parameters, normalizing `gaze_dir`.
+    fn new(
+        iris_radius: f32,
+        cornea_ior: f32,
+        pupil_dilation: f32,
+        gaze_dir: Vec3f,
+    ): Result<EyeParams, CharacterError> {
+        if !(
+            iris_radius.is_finite() && cornea_ior.is_finite() && pupil_dilation.is_finite() && vec3_is_finite(gaze_dir)
+        ) {
+            return Result.Err(CharacterError.NonFinite)
+        }
+        if iris_radius < 0.05 || iris_radius > 0.95 {
+            return Result.Err(CharacterError.OutOfRange)
+        }
+        if cornea_ior < MIN_CORNEA_IOR || cornea_ior > MAX_CORNEA_IOR {
+            return Result.Err(CharacterError.OutOfRange)
+        }
+        if pupil_dilation < 0.0 || pupil_dilation > 1.0 {
+            return Result.Err(CharacterError.OutOfRange)
+        }
+        let len_sq = gaze_dir.x * gaze_dir.x + gaze_dir.y * gaze_dir.y + gaze_dir.z * gaze_dir.z
+        if !len_sq.is_finite() || len_sq <= 0.000001 {
+            return Result.Err(CharacterError.OutOfRange)
+        }
+        let inv = 1.0 / len_sq.sqrt()
+        Result.Ok(EyeParams {
+            iris_radius,
+            cornea_ior,
+            pupil_dilation,
+            gaze_dir: Vec3f.new(gaze_dir.x * inv, gaze_dir.y * inv, gaze_dir.z * inv),
+        })
+    }
+
+    /// Standard human eye parameters looking straight forward (`-Z`).
+    fn human_default(): EyeParams {
+        EyeParams {
+            iris_radius: 0.48,
+            cornea_ior: 1.376,
+            pupil_dilation: 0.35,
+            gaze_dir: Vec3f.new(0.0, 0.0, -1.0),
+        }
+    }
+
+    /// Verify all parameters are finite, in range, and `gaze_dir` is unit length.
+    fn validate(&self): Result<(), CharacterError> {
+        let checked = EyeParams.new(self.iris_radius, self.cornea_ior, self.pupil_dilation, self.gaze_dir)?
+        let len_sq =
+            self.gaze_dir.x * self.gaze_dir.x + self.gaze_dir.y * self.gaze_dir.y + self.gaze_dir.z * self.gaze_dir.z
+        if (len_sq - 1.0).abs() > 0.01 {
+            return Result.Err(CharacterError.OutOfRange)
+        }
+        let _ = checked
+        Result.Ok(())
+    }
+
+    /// True if all eye parameters pass validation.
+    fn is_valid(&self): bool {
+        match self.validate() {
+            Result.Ok(_) => true,
+            Result.Err(_) => false,
+        }
+    }
+
+    /// Return a copy with a newly validated and normalized gaze direction.
+    fn with_gaze(&self, dir: Vec3f): Result<EyeParams, CharacterError> {
+        EyeParams.new(self.iris_radius, self.cornea_ior, self.pupil_dilation, dir)
+    }
+}
+
+/// Character detail tier ordered from highest (`Hero`) to lowest (`Far`).
+enum CharacterLodTier : Copy, Clone, Eq, Debug {
+    Hero,
+    Near,
+    Mid,
+    Far,
+}
+
+CharacterLodTier {
+    /// Zero-based LOD index (`0..4`).
+    fn index(&self): usize {
+        match *self {
+            CharacterLodTier.Hero => 0,
+            CharacterLodTier.Near => 1,
+            CharacterLodTier.Mid => 2,
+            CharacterLodTier.Far => 3,
+        }
+    }
+
+    /// Next lower detail tier, saturating at `Far`.
+    fn degrade(&self): CharacterLodTier {
+        match *self {
+            CharacterLodTier.Hero => CharacterLodTier.Near,
+            CharacterLodTier.Near => CharacterLodTier.Mid,
+            CharacterLodTier.Mid => CharacterLodTier.Far,
+            CharacterLodTier.Far => CharacterLodTier.Far,
+        }
+    }
+
+    /// True if this tier can degrade further.
+    fn can_degrade(&self): bool {
+        *self != CharacterLodTier.Far
+    }
+
+    /// Human-readable tier label.
+    fn label(&self): str {
+        match *self {
+            CharacterLodTier.Hero => "LOD0 (Hero)",
+            CharacterLodTier.Near => "LOD1 (Near)",
+            CharacterLodTier.Mid => "LOD2 (Mid)",
+            CharacterLodTier.Far => "LOD3 (Far)",
+        }
+    }
+}
+
+/// Per-character rendering and simulation budget for a single LOD tier.
+struct CharacterBudget : Copy, Clone, Debug {
+    max_vertices: u32,
+    max_bones: u32,
+    max_hair_strands: u32,
+    max_cloth_nodes: u32,
+    enable_sss: bool,
+    enable_lip_sync: bool,
+    hair_mode: HairMode,
+}
+
+CharacterBudget {
+    /// Default AAA per-character budget for a given LOD tier.
+    fn for_tier(tier: CharacterLodTier): CharacterBudget {
+        match tier {
+            CharacterLodTier.Hero => CharacterBudget {
+                max_vertices: 40000,
+                max_bones: 128,
+                max_hair_strands: 256,
+                max_cloth_nodes: 256,
+                enable_sss: true,
+                enable_lip_sync: true,
+                hair_mode: HairMode.Strands,
+            },
+            CharacterLodTier.Near => CharacterBudget {
+                max_vertices: 16000,
+                max_bones: 64,
+                max_hair_strands: 64,
+                max_cloth_nodes: 128,
+                enable_sss: true,
+                enable_lip_sync: true,
+                hair_mode: HairMode.Cards,
+            },
+            CharacterLodTier.Mid => CharacterBudget {
+                max_vertices: 6000,
+                max_bones: 32,
+                max_hair_strands: 16,
+                max_cloth_nodes: 32,
+                enable_sss: false,
+                enable_lip_sync: false,
+                hair_mode: HairMode.Cards,
+            },
+            CharacterLodTier.Far => CharacterBudget {
+                max_vertices: 1200,
+                max_bones: 16,
+                max_hair_strands: 0,
+                max_cloth_nodes: 0,
+                enable_sss: false,
+                enable_lip_sync: false,
+                hair_mode: HairMode.Static,
+            },
+        }
+    }
+
+    /// Zero-cost emergency fallback budget when scene limits are saturated.
+    fn minimal(): CharacterBudget {
+        CharacterBudget {
+            max_vertices: 0,
+            max_bones: 0,
+            max_hair_strands: 0,
+            max_cloth_nodes: 0,
+            enable_sss: false,
+            enable_lip_sync: false,
+            hair_mode: HairMode.Static,
+        }
+    }
+}
+
+/// Hard global budget across all characters simulated in a scene.
+struct SceneCharacterBudget : Copy, Clone, Debug {
+    max_total_vertices: u64,
+    max_total_bones: u64,
+    max_total_hair_strands: u64,
+    max_total_cloth_nodes: u64,
+    max_sss_characters: usize,
+    max_lip_sync_characters: usize,
+}
+
+SceneCharacterBudget {
+    /// Construct a custom global scene character budget.
+    fn new(
+        max_total_vertices: u64,
+        max_total_bones: u64,
+        max_total_hair_strands: u64,
+        max_total_cloth_nodes: u64,
+        max_sss_characters: usize,
+        max_lip_sync_characters: usize,
+    ): SceneCharacterBudget {
+        SceneCharacterBudget {
+            max_total_vertices,
+            max_total_bones,
+            max_total_hair_strands,
+            max_total_cloth_nodes,
+            max_sss_characters,
+            max_lip_sync_characters,
+        }
+    }
+
+    /// Balanced global budget suitable for 50+ character scenes.
+    fn default_crowd(): SceneCharacterBudget {
+        SceneCharacterBudget {
+            max_total_vertices: 220000,
+            max_total_bones: 2048,
+            max_total_hair_strands: 1024,
+            max_total_cloth_nodes: 1024,
+            max_sss_characters: 8,
+            max_lip_sync_characters: 6,
+        }
+    }
+}
+
+/// Input descriptor for one character evaluated by `CharacterLodController`.
+struct CharacterCandidate : Copy, Clone, Debug {
+    id: u64,
+    distance: f32,
+    priority: f32,
+}
+
+/// Final LOD tier and clamped per-character budget assigned to a character.
+struct CharacterLodAssignment : Copy, Clone, Debug {
+    id: u64,
+    tier: CharacterLodTier,
+    budget: CharacterBudget,
+}
+
+/// Aggregate resource usage reported after evaluating a crowd.
+struct CharacterBudgetUsage : Copy, Clone, Debug {
+    total_vertices: u64,
+    total_bones: u64,
+    total_hair_strands: u64,
+    total_cloth_nodes: u64,
+    sss_characters: usize,
+    lip_sync_characters: usize,
+    hero_count: usize,
+    near_count: usize,
+    mid_count: usize,
+    far_count: usize,
+}
+
+CharacterBudgetUsage {
+    /// True if every aggregate resource total is strictly within `scene`.
+    fn within_budget(&self, scene: &SceneCharacterBudget): bool {
+        self.total_vertices <= scene.max_total_vertices
+            && self.total_bones <= scene.max_total_bones
+            && self.total_hair_strands <= scene.max_total_hair_strands
+            && self.total_cloth_nodes <= scene.max_total_cloth_nodes
+            && self.sss_characters <= scene.max_sss_characters
+            && self.lip_sync_characters <= scene.max_lip_sync_characters
+    }
+}
+
+priv fn compute_usage(assignments: [CharacterLodAssignment]): CharacterBudgetUsage {
+    let mut usage = CharacterBudgetUsage {
+        total_vertices: 0,
+        total_bones: 0,
+        total_hair_strands: 0,
+        total_cloth_nodes: 0,
+        sss_characters: 0,
+        lip_sync_characters: 0,
+        hero_count: 0,
+        near_count: 0,
+        mid_count: 0,
+        far_count: 0,
+    }
+    for i in 0..assignments.len() {
+        let a = assignments[i]
+        usage.total_vertices = usage.total_vertices + (a.budget.max_vertices as u64)
+        usage.total_bones = usage.total_bones + (a.budget.max_bones as u64)
+        usage.total_hair_strands = usage.total_hair_strands + (a.budget.max_hair_strands as u64)
+        usage.total_cloth_nodes = usage.total_cloth_nodes + (a.budget.max_cloth_nodes as u64)
+        if a.budget.enable_sss {
+            usage.sss_characters = usage.sss_characters + 1
+        }
+        if a.budget.enable_lip_sync {
+            usage.lip_sync_characters = usage.lip_sync_characters + 1
+        }
+        match a.tier {
+            CharacterLodTier.Hero => { usage.hero_count = usage.hero_count + 1 }
+            CharacterLodTier.Near => { usage.near_count = usage.near_count + 1 }
+            CharacterLodTier.Mid => { usage.mid_count = usage.mid_count + 1 }
+            CharacterLodTier.Far => { usage.far_count = usage.far_count + 1 }
+        }
+    }
+    usage
+}
+
+priv fn sanitize_distance(distance: f32): f32 {
+    if !distance.is_finite() {
+        return 1000000.0
+    }
+    if distance < 0.0 {
+        0.0
+    } else {
+        distance
+    }
+}
+
+priv fn sanitize_priority(priority: f32): f32 {
+    if !priority.is_finite() {
+        return 0.0
+    }
+    priority
+}
+
+/// Evaluates camera distance and enforces hard global scene character budgets
+/// across crowds by gracefully degrading lower-priority/distant characters.
+struct CharacterLodController : Clone {
+    hero_max_dist: f32,
+    near_max_dist: f32,
+    mid_max_dist: f32,
+    tier_budgets: [CharacterBudget; 4],
+    scene_budget: SceneCharacterBudget,
+    last_usage: CharacterBudgetUsage,
+}
+
+CharacterLodController {
+    /// Create a controller with default distance thresholds and tier budgets.
+    fn new(scene_budget: SceneCharacterBudget = SceneCharacterBudget.default_crowd()): CharacterLodController {
+        CharacterLodController {
+            hero_max_dist: 6.0,
+            near_max_dist: 18.0,
+            mid_max_dist: 40.0,
+            tier_budgets: [
+                CharacterBudget.for_tier(CharacterLodTier.Hero),
+                CharacterBudget.for_tier(CharacterLodTier.Near),
+                CharacterBudget.for_tier(CharacterLodTier.Mid),
+                CharacterBudget.for_tier(CharacterLodTier.Far),
+            ],
+            scene_budget,
+            last_usage: CharacterBudgetUsage {
+                total_vertices: 0,
+                total_bones: 0,
+                total_hair_strands: 0,
+                total_cloth_nodes: 0,
+                sss_characters: 0,
+                lip_sync_characters: 0,
+                hero_count: 0,
+                near_count: 0,
+                mid_count: 0,
+                far_count: 0,
+            },
+        }
+    }
+
+    /// Configure monotonically increasing LOD distance thresholds in metres.
+    fn with_distances(
+        self,
+        hero_max_dist: f32,
+        near_max_dist: f32,
+        mid_max_dist: f32,
+    ): Result<CharacterLodController, CharacterError> {
+        if !(hero_max_dist.is_finite() && near_max_dist.is_finite() && mid_max_dist.is_finite()) {
+            return Result.Err(CharacterError.NonFinite)
+        }
+        if hero_max_dist < 0.0 || near_max_dist < hero_max_dist || mid_max_dist < near_max_dist {
+            return Result.Err(CharacterError.InvalidBudget)
+        }
+        let mut next = self
+        next.hero_max_dist = hero_max_dist
+        next.near_max_dist = near_max_dist
+        next.mid_max_dist = mid_max_dist
+        Result.Ok(next)
+    }
+
+    /// Override the per-character budget template for a specific LOD tier.
+    fn with_tier_budget(self, tier: CharacterLodTier, budget: CharacterBudget): CharacterLodController {
+        let mut next = self
+        next.tier_budgets[tier.index()] = budget
+        next
+    }
+
+    /// Select an unconstrained LOD tier based on camera distance alone.
+    fn tier_for_distance(&self, distance: f32): CharacterLodTier {
+        let d = sanitize_distance(distance)
+        if d <= self.hero_max_dist {
+            CharacterLodTier.Hero
+        } else if d <= self.near_max_dist {
+            CharacterLodTier.Near
+        } else if d <= self.mid_max_dist {
+            CharacterLodTier.Mid
+        } else {
+            CharacterLodTier.Far
+        }
+    }
+
+    /// Return the configured budget template for a LOD tier.
+    fn tier_budget(&self, tier: CharacterLodTier): CharacterBudget {
+        self.tier_budgets[tier.index()]
+    }
+
+    /// Most recent crowd usage snapshot computed by `evaluate`.
+    fn last_usage(&self): CharacterBudgetUsage {
+        self.last_usage
+    }
+
+    /// Evaluate a batch of characters and enforce all global scene budget limits.
+    /// Returned assignments preserve the exact order of `candidates`.
+    fn evaluate(&mut self, candidates: [CharacterCandidate]): List<CharacterLodAssignment> {
+        let n = candidates.len()
+        let mut assignments: List<CharacterLodAssignment> = .new()
+        let mut order: List<usize> = .new()
+        for i in 0..n {
+            let tier = self.tier_for_distance(candidates[i].distance)
+            let budget = self.tier_budgets[tier.index()]
+            assignments.push(CharacterLodAssignment { id: candidates[i].id, tier, budget })
+            order.push(i)
+        }
+
+        // Deterministic sort: highest priority first, then nearest, then lowest id.
+        order.sort_by(|a: &usize, b: &usize|: Ordering {
+            let ca = candidates[*a]
+            let cb = candidates[*b]
+            let pa = sanitize_priority(ca.priority)
+            let pb = sanitize_priority(cb.priority)
+            if pb < pa {
+                Ordering.Less
+            } else if pb > pa {
+                Ordering.Greater
+            } else {
+                let da = sanitize_distance(ca.distance)
+                let db = sanitize_distance(cb.distance)
+                if da < db {
+                    Ordering.Less
+                } else if da > db {
+                    Ordering.Greater
+                } else {
+                    ca.id.cmp(&cb.id)
+                }
+            }
+        })
+
+        let sb = self.scene_budget
+        let mut usage = compute_usage(assignments.as_slice())
+
+        // 1. Degrade lowest-priority/furthest characters down LOD tiers until within budget.
+        let mut scan = n
+        while !usage.within_budget(&sb) && scan > 0 {
+            scan = scan - 1
+            let idx = order[scan]
+            while assignments[idx].tier.can_degrade() && !usage.within_budget(&sb) {
+                let prev_b = assignments[idx].budget
+                let next_tier = assignments[idx].tier.degrade()
+                let next_b = self.tier_budgets[next_tier.index()]
+                assignments[idx].tier = next_tier
+                assignments[idx].budget = next_b
+                usage.total_vertices =
+                    usage.total_vertices - (prev_b.max_vertices as u64) + (next_b.max_vertices as u64)
+                usage.total_bones = usage.total_bones - (prev_b.max_bones as u64) + (next_b.max_bones as u64)
+                usage.total_hair_strands =
+                    usage.total_hair_strands - (prev_b.max_hair_strands as u64) + (next_b.max_hair_strands as u64)
+                usage.total_cloth_nodes =
+                    usage.total_cloth_nodes - (prev_b.max_cloth_nodes as u64) + (next_b.max_cloth_nodes as u64)
+                if prev_b.enable_sss {
+                    usage.sss_characters = usage.sss_characters - 1
+                }
+                if next_b.enable_sss {
+                    usage.sss_characters = usage.sss_characters + 1
+                }
+                if prev_b.enable_lip_sync {
+                    usage.lip_sync_characters = usage.lip_sync_characters - 1
+                }
+                if next_b.enable_lip_sync {
+                    usage.lip_sync_characters = usage.lip_sync_characters + 1
+                }
+            }
+        }
+
+        // 2. Hard-trim individual channels from lowest-priority backwards if even all-Far exceeds budget.
+        let mut trim = n
+        while !usage.within_budget(&sb) && trim > 0 {
+            trim = trim - 1
+            let idx = order[trim]
+
+            if usage.sss_characters > sb.max_sss_characters && assignments[idx].budget.enable_sss {
+                assignments[idx].budget.enable_sss = false
+                usage.sss_characters = usage.sss_characters - 1
+            }
+            if usage.lip_sync_characters > sb.max_lip_sync_characters && assignments[idx].budget.enable_lip_sync {
+                assignments[idx].budget.enable_lip_sync = false
+                usage.lip_sync_characters = usage.lip_sync_characters - 1
+            }
+            if usage.total_hair_strands > sb.max_total_hair_strands && assignments[idx].budget.max_hair_strands > 0 {
+                let excess = usage.total_hair_strands - sb.max_total_hair_strands
+                let cur = assignments[idx].budget.max_hair_strands as u64
+                let cut = if excess < cur { excess } else { cur }
+                assignments[idx].budget.max_hair_strands = (cur - cut) as u32
+                if assignments[idx].budget.max_hair_strands == 0 {
+                    assignments[idx].budget.hair_mode = HairMode.Static
+                }
+                usage.total_hair_strands = usage.total_hair_strands - cut
+            }
+            if usage.total_cloth_nodes > sb.max_total_cloth_nodes && assignments[idx].budget.max_cloth_nodes > 0 {
+                let excess = usage.total_cloth_nodes - sb.max_total_cloth_nodes
+                let cur = assignments[idx].budget.max_cloth_nodes as u64
+                let cut = if excess < cur { excess } else { cur }
+                assignments[idx].budget.max_cloth_nodes = (cur - cut) as u32
+                usage.total_cloth_nodes = usage.total_cloth_nodes - cut
+            }
+            if usage.total_bones > sb.max_total_bones && assignments[idx].budget.max_bones > 0 {
+                let excess = usage.total_bones - sb.max_total_bones
+                let cur = assignments[idx].budget.max_bones as u64
+                let cut = if excess < cur { excess } else { cur }
+                assignments[idx].budget.max_bones = (cur - cut) as u32
+                usage.total_bones = usage.total_bones - cut
+            }
+            if usage.total_vertices > sb.max_total_vertices && assignments[idx].budget.max_vertices > 0 {
+                let excess = usage.total_vertices - sb.max_total_vertices
+                let cur = assignments[idx].budget.max_vertices as u64
+                let cut = if excess < cur { excess } else { cur }
+                assignments[idx].budget.max_vertices = (cur - cut) as u32
+                usage.total_vertices = usage.total_vertices - cut
+            }
+        }
+
+        // Recompute exact tier counts & resource usage for reporting.
+        self.last_usage = compute_usage(assignments.as_slice())
+        assignments
+    }
+}
