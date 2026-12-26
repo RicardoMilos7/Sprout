@@ -70,3 +70,5 @@ For the human check, move both paddles, score on both sides, resize, focus
 a different window and return, restart and close. See the [100,000-sprite
 renderer benchmark and measured timings](../sprites-demo/README.md) for
 batch throughput; headless simulation speed isn't a GPU FPS claim.
+
+[Verification receipt and exact limits](docs/verification.md)

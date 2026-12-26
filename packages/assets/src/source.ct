@@ -3,7 +3,8 @@ priv use std.sync.Shared
 
 priv use crypto.Sha256
 
-priv use identity.{AssetError, AssetKind, Digest, MAX_DEPENDENCIES, MAX_SIDECAR, MAX_SOURCE, Sidecar}
+priv use identity.{AssetError, AssetKind, Digest, MAX_DEPENDENCIES, MAX_SIDECAR, MAX_SOURCE, Sidecar, bounded_label}
+priv use media.{MeshView, PcmView, mesh, pcm, validate_mesh}
 priv use scene_text.SceneText
 
 fn read_bounded(path: str, cap: usize): Result<List<u8>, AssetError> {
@@ -24,6 +25,10 @@ fn read_bounded(path: str, cap: usize): Result<List<u8>, AssetError> {
     Result.Ok(bytes)
 }
 
+/// A pure, bounded source-to-runtime transformation. The owning source may be
+/// sent to a worker; defer the transform so a verified cache hit skips it.
+type AssetDecoder = Fn(AssetKind, [u8]): Result<List<u8>, AssetError> + Send + Sync
+
 /// Owned input to one import. Disk reads are explicitly blocking and intended
 /// only for the loading worker or build tools, never for a frame callback.
 struct Source : Clone {
@@ -31,6 +36,8 @@ struct Source : Clone {
     path: String,
     priv data: Shared<List<u8>>,
     priv digest: Digest,
+    priv recipe: String,
+    priv decoder: Option<Shared<AssetDecoder>>,
 }
 Source {
     fn new(path: str, meta: Sidecar, bytes: List<u8>): Result<Source, AssetError> {
@@ -41,7 +48,16 @@ Source {
             return Result.Err(AssetError.Limit)
         }
         let digest = Digest.of(bytes.as_slice())
-        Result.Ok(Source { meta, path: path.to_string(), data: Shared.new(bytes), digest })
+        Result.Ok(
+            Source {
+                meta,
+                path: path.to_string(),
+                data: Shared.new(bytes),
+                digest,
+                recipe: "core/1".to_string(),
+                decoder: Option.None,
+            },
+        )
     }
     fn read(path: str): Result<Source, AssetError> {
         if path.is_empty() || path.len() > 4096 || path.as_bytes().contains(&0) {
@@ -54,6 +70,48 @@ Source {
     }
     fn bytes(&self): [u8] {
         self.data.get().as_slice()
+    }
+    /// Attach an adapter's validated runtime encoding while retaining the
+    /// original source digest and provenance in the cache key.
+    fn cooked(self, bytes: List<u8>): Result<Source, AssetError> {
+        validate_cooked(&self.meta, bytes.as_slice())?
+        Result.Ok(
+            Source {
+                meta: self.meta,
+                path: self.path,
+                data: Shared.new(bytes),
+                digest: self.digest,
+                recipe: self.recipe,
+                decoder: Option.None,
+            },
+        )
+    }
+    /// Identify the converter with a versioned key. Changing its recipe
+    /// invalidates this asset's cache entry and the keys of its dependents.
+    fn with_decoder(self, recipe: str, decode: AssetDecoder): Result<Source, AssetError> {
+        if !bounded_label(recipe) {
+            return Result.Err(AssetError.BadMetadata)
+        }
+        Result.Ok(
+            Source {
+                meta: self.meta,
+                path: self.path,
+                data: self.data,
+                digest: self.digest,
+                recipe: recipe.to_string(),
+                decoder: Option.Some(Shared.new(decode)),
+            },
+        )
+    }
+    fn recipe_id(&self): str {
+        self.recipe.as_str()
+    }
+    fn materialize(self): Result<Source, AssetError> {
+        if let Option.Some(d) = self.decoder.clone() {
+            let bytes = (*d.get())(self.meta.kind(), self.bytes())?
+            return self.cooked(bytes)
+        }
+        Result.Ok(self)
     }
     fn source_hash(&self): Digest {
         self.digest
@@ -97,7 +155,7 @@ fn add_u32(out: &mut List<u8>, v: u32) {
 /// Stable domain, importer ABI v1, normalized language, source digest, and
 /// ordered dependency IDs + compiled keys. All variable fields have a length,
 /// fixed-width terminator or fixed byte length, so concatenation is unambiguous.
-fn cache_key(meta: &Sidecar, source_hash: Digest, deps: [Digest]): Result<Digest, AssetError> {
+fn cache_key(meta: &Sidecar, recipe: str, source_hash: Digest, deps: [Digest]): Result<Digest, AssetError> {
     if deps.len() != meta.dependencies().len() || deps.len() > MAX_DEPENDENCIES {
         return Result.Err(AssetError.BadMetadata)
     }
@@ -105,6 +163,8 @@ fn cache_key(meta: &Sidecar, source_hash: Digest, deps: [Digest]): Result<Digest
     hash.update("sprout-import:1:".as_bytes())
     hash.update(meta.kind().label().as_bytes())
     let sep: [u8; 1] = [0]
+    hash.update(sep[0..1])
+    hash.update(recipe.as_bytes())
     hash.update(sep[0..1])
     hash.update(source_hash.bytes())
     for i in 0..deps.len() {
@@ -122,6 +182,10 @@ fn validate_cooked(meta: &Sidecar, data: [u8]): Result<(), AssetError> {
     }
     match meta.kind() {
         .Bytes => {}
+        .Mesh => validate_mesh(data)?,
+        .Sound => {
+            let _ = pcm(data)?
+        }
         .Rgba => {
             let _ = rgba(data)?
         }
@@ -141,9 +205,18 @@ fn validate_cooked(meta: &Sidecar, data: [u8]): Result<(), AssetError> {
 }
 
 fn import_payload(source: &Source): Result<Shared<List<u8>>, AssetError> {
+    if let Option.Some(d) = source.decoder {
+        let bytes = (*d.get())(source.meta.kind(), source.bytes())?
+        validate_cooked(&source.meta, bytes.as_slice())?
+        return Result.Ok(Shared.new(bytes))
+    }
     let data = source.bytes()
     match source.meta.kind() {
         .Bytes => {}
+        .Mesh => validate_mesh(data)?,
+        .Sound => {
+            let _ = pcm(data)?
+        }
         .Rgba => {
             let _ = rgba(data)?
         }
@@ -203,6 +276,18 @@ Artifact {
     }
     fn rekey(&self, key: Digest): Artifact {
         Artifact.new(self.kind_tag, key, self.payload.clone())
+    }
+    fn static_mesh(&self): Result<MeshView, AssetError> {
+        if self.kind_tag != AssetKind.Mesh {
+            return Result.Err(AssetError.Unsupported)
+        }
+        mesh(self.bytes())
+    }
+    fn audio(&self): Result<PcmView, AssetError> {
+        if self.kind_tag != AssetKind.Sound {
+            return Result.Err(AssetError.Unsupported)
+        }
+        pcm(self.bytes())
     }
     fn texture(&self): Result<RgbaView, AssetError> {
         if self.kind_tag != AssetKind.Rgba {

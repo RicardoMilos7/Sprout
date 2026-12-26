@@ -1,0 +1,197 @@
+priv use audio.decode_wav
+priv use gltf.{Asset, load}
+priv use images.{Limits, decode_with_limits}
+priv use sprout_assets.{AssetError, AssetKind, Source}
+
+priv const MAX_BYTES: usize = 8_388_608
+
+/// Read bytes and attach a versioned, deferred cooker. Verified cache hits skip decoding. Pass this to
+/// AssetLoader.submit_with to keep disk and decoder work off the frame thread.
+fn read_source(path: str): Result<Source, AssetError> {
+    defer_source(Source.read(path)?)
+}
+
+/// Accept image formats detected by official images, bounded standard PCM or
+/// IEEE-float WAV, or GLB 2.0 with embedded buffers and one static scene.
+/// Pre-cooked SRG1/SAU1/SMH1 sources are validated by the core importer.
+fn cook_source(source: Source): Result<Source, AssetError> {
+    defer_source(source)?.materialize()
+}
+
+/// Add the official converter to this owned source without running it yet.
+fn defer_source(source: Source): Result<Source, AssetError> {
+    let kind = source.meta.kind()
+    let data = source.bytes()
+    let needs = match kind {
+        .Rgba => !tag(data, 0, "SRG1"),
+        .Mesh => !tag(data, 0, "SMH1"),
+        .Sound => !tag(data, 0, "SAU1"),
+        _ => false,
+    }
+    if !needs {
+        return Result.Ok(source)
+    }
+    source.with_decoder("sprout-official-media/1", |t: AssetKind, b: [u8]|: Result<List<u8>, AssetError> {
+        convert(t, b)
+    })
+}
+priv fn convert(kind: AssetKind, data: [u8]): Result<List<u8>, AssetError> {
+    if data.len() > MAX_BYTES {
+        return Result.Err(AssetError.Limit)
+    }
+    match kind {
+        .Rgba => {
+            let image = decode_with_limits(
+                data,
+                Limits { max_width: 4096, max_height: 4096, max_decoded_bytes: MAX_BYTES - 12 },
+            ).map_err(|_e|: AssetError { AssetError.InvalidSource })?
+            let width = image.width()
+            let height = image.height()
+            if (width as u64) * (height as u64) * 4 > (MAX_BYTES - 12) as u64 {
+                return Result.Err(AssetError.Limit)
+            }
+            let rgba = image.to_rgba8()
+            let mut out = List<u8>.with_capacity(12 + rgba.as_bytes().len())
+            out.extend_from_slice("SRG1".as_bytes())
+            put(&mut out, width)
+            put(&mut out, height)
+            out.extend_from_slice(rgba.as_bytes())
+            Result.Ok(out)
+        }
+        .Sound => {
+            let frames = wav_frames(data)?
+            let audio = decode_wav(data).map_err(|_e|: AssetError { AssetError.InvalidSource })?
+            let n = audio.samples.len()
+            if n > (MAX_BYTES - 16) / 2 || n != frames as usize * audio.channels as usize {
+                return Result.Err(AssetError.InvalidSource)
+            }
+            let mut out = List<u8>.with_capacity(16 + n * 2)
+            out.extend_from_slice("SAU1".as_bytes())
+            put(&mut out, audio.sample_rate)
+            put(&mut out, audio.channels as u32)
+            put(&mut out, frames)
+            for x in audio.samples {
+                if !x.is_finite() {
+                    return Result.Err(AssetError.InvalidSource)
+                }
+                let s = ((x * 32768.0).round().clamp(-32768.0, 32767.0) as i32) as u16
+                out.push((s & 255) as u8)
+                out.push((s >> 8) as u8)
+            }
+            Result.Ok(out)
+        }
+        .Mesh => {
+            // No URI from a source file is opened here. Sidecar topology and
+            // optional future external buffers must be resolved by asset ID.
+            if !tag(data, 0, "glTF") {
+                return Result.Err(AssetError.Unsupported)
+            }
+            let scene = load(data, &List<Asset>.new()).map_err(|_e|: AssetError { AssetError.InvalidSource })?
+            if scene.triangles.len() > (MAX_BYTES - 8) / 52 {
+                return Result.Err(AssetError.Limit)
+            }
+            let mut out = List<u8>.with_capacity(8 + 52 * scene.triangles.len())
+            out.extend_from_slice("SMH1".as_bytes())
+            put(&mut out, scene.triangles.len() as u32)
+            for t in scene.triangles {
+                for f in t.a {
+                    put(&mut out, f.to_bits())
+                }
+                for f in t.b {
+                    put(&mut out, f.to_bits())
+                }
+                for f in t.c {
+                    put(&mut out, f.to_bits())
+                }
+                for f in t.color {
+                    put(&mut out, f.to_bits())
+                }
+            }
+            Result.Ok(out)
+        }
+        _ => Result.Err(AssetError.Unsupported),
+    }
+}
+priv fn tag(data: [u8], at: usize, s: str): bool {
+    if at > data.len() || s.len() > data.len() - at {
+        return false
+    }
+    let bytes = s.as_bytes()
+    for i in 0..bytes.len() {
+        if data[at + i] != bytes[i] {
+            return false
+        }
+    }
+    true
+}
+priv fn u16le(b: [u8], i: usize): u32 {
+    b[i] as u32 | (b[i + 1] as u32 << 8)
+}
+priv fn u32le(b: [u8], i: usize): u32 {
+    u16le(b, i) | (u16le(b, i + 2) << 16)
+}
+priv fn put(out: &mut List<u8>, v: u32) {
+    for k in 0..4 as u32 {
+        out.push(((v >> (8 * k)) & 255) as u8)
+    }
+}
+priv fn wav_frames(data: [u8]): Result<u32, AssetError> {
+    if data.len() < 12 || !tag(data, 0, "RIFF") || !tag(data, 8, "WAVE") || u32le(data, 4) as usize != data.len() - 8 {
+        return Result.Err(AssetError.InvalidSource)
+    }
+    let mut at: usize = 12
+    let mut align: usize = 0
+    let mut channels: usize = 0
+    let mut data_n: Option<usize> = .None
+    while at < data.len() {
+        if data.len() - at < 8 {
+            return Result.Err(AssetError.InvalidSource)
+        }
+        let n = u32le(data, at + 4) as usize
+        let body = at + 8
+        if n > data.len() - body {
+            return Result.Err(AssetError.InvalidSource)
+        }
+        let padding = n % 2
+        if padding > data.len() - body - n {
+            return Result.Err(AssetError.InvalidSource)
+        }
+        if tag(data, at, "fmt ") {
+            if align != 0 || n < 16 {
+                return Result.Err(AssetError.InvalidSource)
+            }
+            let encoding = u16le(data, body)
+            channels = u16le(data, body + 2) as usize
+            let rate = u32le(data, body + 4)
+            let bits = u16le(data, body + 14)
+            align = u16le(data, body + 12) as usize
+            if (encoding != 1 && encoding != 3)
+                || (encoding == 3 && bits != 32)
+                || (bits != 8 && bits != 16 && bits != 24 && bits != 32) {
+                return Result.Err(AssetError.Unsupported)
+            }
+            if channels == 0
+                || channels > 8
+                || rate < 8000
+                || rate > 192000
+                || align != channels * (bits as usize / 8) {
+                return Result.Err(AssetError.InvalidSource)
+            }
+        } else if tag(data, at, "data") {
+            if data_n.is_some() {
+                return Result.Err(AssetError.InvalidSource)
+            }
+            data_n = Option.Some(n)
+        }
+        at = body + n + padding
+    }
+    let n = data_n.ok_or(AssetError.InvalidSource)?
+    if align == 0 || n % align != 0 {
+        return Result.Err(AssetError.InvalidSource)
+    }
+    let frames = n / align
+    if frames > (MAX_BYTES - 16) / (2 * channels) {
+        return Result.Err(AssetError.Limit)
+    }
+    Result.Ok(frames as u32)
+}
