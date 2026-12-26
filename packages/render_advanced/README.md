@@ -64,3 +64,18 @@ in the SH coefficients, `ProbeGrid.sample_irradiance` trilinearly interpolates
 probe coefficients before evaluating against the surface normal. Moving lights
 and dynamic geometry feed incremental bounce updates blended with temporal
 hysteresis to avoid popping and flicker.
+
+## GPU temporal resolve
+
+`GpuTemporal` runs the 1:1 temporal resolve through the official `gpu` package. Create it from a `ForwardRenderer` with motion enabled after both have been sized; use the same device for the entire frame.
+
+```carrot
+let mut temporal = GpuTemporal.new(&device, renderer.output(), renderer.motion_texture().unwrap(), renderer.depth())?
+// After drawing each frame:
+let resolved = temporal.resolve(&device, TemporalResolve.new(0.10, 1.25))?
+// Sample or present 'resolved' directly. On a camera cut: temporal.reset().
+```
+
+The pass retains two color histories, a 24-bit normalized depth history, and its bind groups. No color, motion or depth is read back to the CPU in normal use. It reprojects using the renderer's signed motion, clips color history to the current linear-light 3×3 YCoCg variance box, then resolves into display-encoded RGBA8. Motion outside the frame, invalid flow, transparency and disocclusion reject history. `depth_delta` is a tolerance in normalized device depth, **not** world units. The first draw and the first after `reset()` return current color unchanged. After source target replacement/resize, create a new pass so it cannot reuse incompatible history. Reprojection currently uses nearest history; this is temporal antialiasing at one resolution, not a vendor upscaler, TSR or frame generation.
+
+Run [the real imported-mesh GPU oracle](../../games/mesh-demo/README.md) to check color/depth/motion wiring, linear-light CPU/GPU agreement, and rejection behavior.

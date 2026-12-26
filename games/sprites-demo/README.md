@@ -44,3 +44,22 @@ On the same software/host configuration above, six fresh release processes ran s
 The static comparison uploaded **zero** instance bytes after warmup, with a completed-frame p50/p99 of 46.754/184.355 ms in one run. That is a different workload, not evidence that no updates are faster than updates. On this shared virtual machine **none of these runs meets 60 FPS**; do not infer monitor refresh, dedicated-GPU performance or VRAM from software-adapter timing/RSS. [Individual trials, hardware and protocol](benchmarks/lavapipe-linux.json).
 
 For the equivalent cooperative Wasm/canvas pathway, including a real WebGPU validation error and independent browser canvas snapshot, see the [browser sprite oracle](../sprites-web/README.md).
+
+### Two changing cells in a retained 100,000-sprite layer
+
+The two modes below run the **same release executable and identical visible scene**. A 400×250 target contains 100,000 non-overlapping 1×1 sprites; only the colors of the first and last sprite change. The control coalesces all dirty slots into one span. The default retains up to eight disjoint spans per stream, including these two single-slot writes.
+
+```sh
+SPROUT_SPRITES_BENCH=100 SPROUT_SPRITES_RETAINED=single-span carrot run games/sprites-demo --release --locked
+SPROUT_SPRITES_BENCH=100 SPROUT_SPRITES_RETAINED=sparse carrot run games/sprites-demo --release --locked
+```
+
+Counterbalanced A/B/B/A/A/B on software Vulkan, four llvmpipe workers, Carrot `857d02a0`. Each fresh process drew 12 warmup + 100 completed frames, then read the finished image once and checked **all 100,000 cells**. Medians of the three per-process statistics:
+
+| Per-frame measurement | Single span | Sparse |
+| --- | ---: | ---: |
+| Uploaded color bytes / writes | 400,000 / 1 | 8 / 2 |
+| CPU submission p50 / p99 | 175 / 1,926 µs | 119 / 2,774 µs |
+| GPU-completion fence included p50 / p99 | 43.558 / 164.690 ms | 45.399 / 132.897 ms |
+
+This saves **99.998% of transfer bytes on this sparse-edit workload**. Submit medians fell, but queue completion did not consistently get faster on the shared software adapter; no FPS or hardware speedup is claimed. [Per-trial values and host](benchmarks/lavapipe-sparse-linux.json). Applications can select one to eight spans to trade transferred data against queue calls. Dense and unchanged streams still make one or zero writes, respectively.

@@ -70,3 +70,30 @@ focus fits both perspective axes, not just vertical FOV, and respects the
 current clipping range; it returns false and keeps the previous state if the
 box cannot fit. These contracts are exercised by headless regression tests,
 not a claim of a native editor-window performance benchmark.
+
+### Ordered viewport controls from window/input hosts
+
+`ViewportGesture` is a small per-pane input adapter, not an independent editor
+or scene. Create one for each `SplitLayout.panes()` result, pass the actual
+`WindowEvent`s to `gesture.ingest(&event, &mut camera, candidates)`, and apply
+returned `ViewportIntent.Selection` IDs to the owning editor's selection.
+The same stream can be passed independently to `sprout_input.InputState` for
+held/rebindable keyboard and controller actions. Do not infer the click's
+location from the final frame cursor and coalesced button-edge flags: a press,
+release and subsequent move may all occur in a single frame.
+
+- Left drag previews a rectangle and emits a selection only on release.
+  Click selects a clipped surface hit; Shift extends, Ctrl/Super toggles.
+- Middle drag pans in camera space; right drag orbits; wheel zooms only the
+  hovered pane. No OS calls or new GPU objects are required by the adapter.
+- A press acquires exactly one half-open pane. Captured drags keep that
+  pane through negative/outside pointer coordinates. Native cursor leave
+  re-primes movement on re-entry and does not fabricate a new pointer sample.
+- Focus loss, resize, DPI change and Escape cancel pending selection; a
+  stale release cannot select an object. `set_rect` updates camera aspect
+  and clears the old capture.
+
+Host views still own layout, selection highlighting, snap settings, and
+routing editor commands to the shared scene. The package tests dispatch actual
+Carrot window event records (synthetic inputs); they do not prove physical
+pointer capture behavior in a desktop window.

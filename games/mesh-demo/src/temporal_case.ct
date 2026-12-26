@@ -1,0 +1,127 @@
+//! CPU/GPU parity with a one-pixel camera motion, disocclusion and camera cut.
+//! Row-major surrogate input supplements the actual GLB renderer inputs.
+priv use gpu.{AttachmentStore, DepthLoad, Device, Texture, TextureFormat, TextureUsage}
+priv use sprout_render3d.ForwardRenderer
+priv use sprout_render_advanced.{GpuTemporal, TemporalResolve}
+
+priv fn clear_z(device: &Device, z: &Texture, value: f32): Result<()> {
+    let p = device.command_encoder()?.begin_depth_only(z, DepthLoad.Clear(value), AttachmentStore.Store)?
+    device.queue()?.submit(p.end()?.finish()?)?
+    Result.Ok(())
+}
+priv fn linear(code: u8): f32 {
+    let v = code as f64 / 255.0
+    (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }) as f32
+}
+priv fn nonlinear(value: f32): i32 {
+    let v = (value as f64).max(0.0).min(1.0)
+    ((if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }) * 255.0 + 0.5) as i32
+}
+priv fn triplet(b: [u8], i: usize): [f32; 3] {
+    [linear(b[i * 4]), linear(b[i * 4 + 1]), linear(b[i * 4 + 2])]
+}
+priv fn exact(a: [u8], b: [u8]) {
+    if a.len() != b.len() {
+        panic("temporal output length mismatch")
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            panic("temporal clear/reset mismatch at {i}")
+        }
+    }
+}
+fn verify(device: &Device, renderer: &ForwardRenderer): Result<()> {
+    let filter = TemporalResolve.new(0.25, 1.3)
+    let mut game = GpuTemporal.new(device, renderer.output(), renderer.motion_texture().unwrap(), renderer.depth())?
+    let shown = game.resolve(device, filter)?
+    exact(device.read_rgba(shown)?.as_slice(), device.read_rgba(renderer.output())?.as_slice())
+    let w: usize = 8
+    let h: usize = 4
+    let mut old = List<u8>.with_capacity(w * h * 4)
+    let mut now = List<u8>.with_capacity(w * h * 4)
+    let mut mv = List<u8>.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            for k in 0..3 as usize {
+                old.push((20 + (x * 43 + y * 19 + k * 51) % 190) as u8)
+                now.push((25 + (x * 31 + y * 11 + k * 47) % 180) as u8)
+            }
+            old.push(255)
+            now.push(255)
+            // x UV displacement +1/8 → round(4095.875)+32768 = 36864.
+            if x == 2 {
+                for _ in 0..4 {
+                    mv.push(0)
+                }
+            } else {
+                for a in [0 as u8, 144, 0, 128] {
+                    mv.push(a)
+                }
+            }
+        }
+    }
+    let color = device.rgba_texture(w as u32, h as u32, old.as_slice())?
+    let flow = device.rgba_texture(w as u32, h as u32, mv.as_slice())?
+    let depth = device.texture_with_usage(
+        w as u32,
+        h as u32,
+        TextureFormat.Depth24Plus,
+        TextureUsage.render_attachment().combine(TextureUsage.texture_binding()),
+    )?
+    clear_z(device, &depth, 0.4)?
+    let mut pass = GpuTemporal.new(device, &color, &flow, &depth)?
+    if pass.output().is_some() {
+        panic("unwritten history must not be published")
+    }
+    exact(device.read_rgba(pass.resolve(device, filter)?)?.as_slice(), old.as_slice())
+    device.update_rgba(&color, now.as_slice())?
+    let read = device.read_rgba(pass.resolve(device, filter)?)?
+    let mut changed: usize = 0
+    let mut biggest: i32 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let at = y * w + x
+            let cur = triplet(now.as_slice(), at)
+            let mut neigh: [[f32; 3]; 9] = [[0.0; 3]; 9]
+            for j in 0..9 as usize {
+                let nx = (x as i32 + (j % 3) as i32 - 1).max(0).min(w as i32 - 1) as usize
+                let ny = (y as i32 + (j / 3) as i32 - 1).max(0).min(h as i32 - 1) as usize
+                neigh[j] = triplet(now.as_slice(), ny * w + nx)
+            }
+            let expected = if x == 0 || x == 2 {
+                cur
+            } else {
+                filter.resolve_pixel(cur, triplet(old.as_slice(), at - 1), neigh)
+            }
+            for k in 0..3 as usize {
+                let p = at * 4 + k
+                let delta = (nonlinear(expected[k]) - read[p] as i32).abs()
+                biggest = biggest.max(delta)
+                if delta > 2 {
+                    panic("temporal CPU/GPU mismatch at ({x},{y}) channel {k}, difference {delta}")
+                }
+                if (read[p] as i32 - now[p] as i32).abs() > 3 {
+                    changed += 1
+                }
+            }
+            if read[at * 4 + 3] != 255 {
+                panic("temporal alpha drift")
+            }
+        }
+    }
+    if changed < 16 {
+        panic("history was not blended despite valid reprojection")
+    }
+    clear_z(device, &depth, 0.8)?
+    exact(device.read_rgba(pass.resolve(device, filter)?)?.as_slice(), now.as_slice())
+    pass.reset()
+    device.update_rgba(&color, old.as_slice())?
+    exact(device.read_rgba(pass.resolve(device, filter)?)?.as_slice(), old.as_slice())
+    if pass.resolve(device, filter, f32.NAN).is_ok() {
+        panic("NaN depth threshold accepted")
+    }
+    println(
+        "PASS real renderer color+motion+depth fed GPU temporal resolve; 32 CPU/GPU reprojected samples, largest channel error {biggest}, {changed} significantly blended channels; depth/cut resets exact",
+    )
+    Result.Ok(())
+}

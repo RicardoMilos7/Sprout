@@ -1,0 +1,156 @@
+//! 1:1 GPU temporal antialiasing resolve. The history, motion and depth never
+//! go through the CPU. Applies the same YCoCg variance box as TemporalResolve,
+//! with typed history invalidation and a conservative depth disocclusion gate.
+priv use gpu.{
+    BindGroup,
+    Buffer,
+    BufferUsage,
+    Device,
+    GpuError,
+    RenderConfig,
+    RenderPipeline,
+    Texture,
+    TextureAlpha,
+    TextureFormat,
+    TextureUsage,
+}
+
+priv use temporal.TemporalResolve
+priv fn bad(message: str): GpuError {
+    GpuError { operation: "GpuTemporal".to_string(), message: message.to_string() }
+}
+priv fn group(
+    pipe: &RenderPipeline,
+    cur: &Texture,
+    hist: &Texture,
+    flow: &Texture,
+    depth: &Texture,
+    old: &Texture,
+    params: &Buffer,
+): Result<BindGroup, GpuError> {
+    let mut b = pipe.bind_group_layout(0)?.bindings()?
+    b.texture(0, &cur.view()?)?
+    b.texture(1, &hist.view()?)?
+    b.texture(2, &flow.view()?)?
+    b.texture(3, &depth.view()?)?
+    b.texture(4, &old.view()?)?
+    b.buffer(5, params)?
+    b.finish()
+}
+struct GpuTemporal {
+    priv a: Texture,
+    priv b: Texture,
+    priv previous_depth: Texture,
+    priv sample_a: BindGroup,
+    priv sample_b: BindGroup,
+    priv depth_group: BindGroup,
+    priv temporal: RenderPipeline,
+    priv store: RenderPipeline,
+    priv params: Buffer,
+    priv on_a: bool,
+    priv ready: bool,
+}
+GpuTemporal {
+    /// Binds the source textures once. After a viewport resize/renderer
+    /// replacement, construct a new pass from the updated source handles.
+    fn new(device: &Device, color: &Texture, flow: &Texture, depth: &Texture): Result<GpuTemporal, GpuError> {
+        let w = color.width()
+        let h = color.height()
+        if flow.width() != w
+            || flow.height() != h
+            || depth.width() != w
+            || depth.height() != h
+            || color.format() != TextureFormat.Rgba8Unorm
+            || flow.format() != TextureFormat.Rgba8Unorm
+            || flow.alpha() != TextureAlpha.Straight
+            || depth.format() != TextureFormat.Depth24Plus {
+            return Result.Err(bad("expected matching RGBA8 color, straight packed motion and Depth24Plus"))
+        }
+        if !(
+            color.usage().contains(TextureUsage.texture_binding())
+                && flow.usage().contains(TextureUsage.texture_binding())
+                && depth.usage().contains(TextureUsage.texture_binding())
+        ) {
+            return Result.Err(bad("all inputs must be sampleable"))
+        }
+        let a = device.render_target(w, h)?
+        let b = device.render_target(w, h)?
+        let previous_depth = device.render_target(w, h)?
+        let shader = device.shader(embed("resolve.wgsl"))?
+        let mut cfg = RenderConfig.new()
+        let temporal = device.render_pipeline(&shader, &cfg)?
+        cfg.fragment_entry = "store_depth".to_string()
+        let store = device.render_pipeline(&shader, &cfg)?
+        let params = device.buffer(16, BufferUsage.uniform())?
+        let sample_a = group(&temporal, color, &a, flow, depth, &previous_depth, &params)?
+        let sample_b = group(&temporal, color, &b, flow, depth, &previous_depth, &params)?
+        let mut bind = store.bind_group_layout(0)?.bindings()?
+        bind.texture(3, &depth.view()?)?
+        let depth_group = bind.finish()?
+        Result.Ok(
+            GpuTemporal {
+                a,
+                b,
+                previous_depth,
+                sample_a,
+                sample_b,
+                depth_group,
+                temporal,
+                store,
+                params,
+                on_a: false,
+                ready: false,
+            },
+        )
+    }
+    /// Invalidate without reallocating; the next output is an unmodified copy
+    /// of the current frame. No stale history after a camera cut or teleport.
+    fn reset(&mut self) {
+        self.ready = false
+    }
+    fn output(&self): Option<&Texture> {
+        if !self.ready {
+            return Option.None
+        }
+        if self.on_a {
+            Option.Some(&self.a)
+        } else {
+            Option.Some(&self.b)
+        }
+    }
+    /// Same-size reconstruction, no vendor extension, upscaling or frame
+    /// generation. `depth_delta` is a normalized depth tolerance, not metres.
+    fn resolve(&mut self, device: &Device, filter: TemporalResolve, depth_delta: f32 = 0.01): Result<
+        &Texture,
+        GpuError,
+    > {
+        if !depth_delta.is_finite()
+            || depth_delta < 0.0
+            || depth_delta > 1.0
+            || !filter.alpha.is_finite()
+            || !filter.variance_gamma.is_finite()
+            || filter.alpha < 0.01
+            || filter.alpha > 1.0
+            || filter.variance_gamma < 0.1
+            || filter.variance_gamma > 4.0 {
+            return Result.Err(bad("invalid temporal parameters"))
+        }
+        let values: [f32; 4] = [filter.alpha, filter.variance_gamma, depth_delta, if self.ready { 0.0 } else { 1.0 }]
+        let queue = device.queue()?
+        queue.write_f32(&self.params, 0, values[0..4])?
+        let (dst, src) = if self.on_a { (&self.b, &self.sample_a) } else { (&self.a, &self.sample_b) }
+        let mut p = device.command_encoder()?.begin_render(dst, 0)?
+        p.set_pipeline(&self.temporal)?
+        p.set_bind_group(0, src)?
+        p.draw(3, 1)?
+        let encoder = p.end()?
+        let mut d = encoder.begin_render(&self.previous_depth, 0)?
+        d.set_pipeline(&self.store)?
+        d.set_bind_group(0, &self.depth_group)?
+        d.draw(3, 1)?
+        queue.submit(d.end()?.finish()?)?
+        self.on_a = !self.on_a
+        self.ready = true
+        Result.Ok(self.output().unwrap())
+    }
+}

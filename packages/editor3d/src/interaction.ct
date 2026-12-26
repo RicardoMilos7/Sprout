@@ -1,0 +1,285 @@
+//! Ordered native editor input adapter; never reconstruct a mouse click from
+//! a frame's final CursorMoved position plus coalesced button-edge flags.
+priv use window.{KeyCode, KeyState, Modifiers, MouseButton, PhysicalPosition, ScrollDelta, WindowEvent}
+
+priv use viewport3d.{EditorCamera3d, PickableBounds3d, ViewportRect, select_in_box}
+
+/// Pointer selection operation; the owning editor applies it to its real
+/// stable-ID selection, never to a second selection model in this package.
+enum SelectionMode : Copy, Clone, Eq, Debug {
+    Replace,
+    Extend,
+    Toggle,
+}
+
+/// Client consumes these intentions in event order. `Selection` is allowed to
+/// contain zero IDs (a click on empty space can clear a replace selection).
+enum ViewportIntent : Clone, Debug {
+    Ignored,
+    CameraChanged,
+    PreviewChanged,
+    Cancelled,
+    Selection { ids: List<u64>, mode: SelectionMode },
+}
+
+priv enum DragKind : Copy, Clone, Eq {
+    Select,
+    Orbit,
+    Pan,
+}
+
+priv struct Drag : Copy, Clone {
+    kind: DragKind,
+    button: MouseButton,
+    mode: SelectionMode,
+    start: PhysicalPosition,
+    dragged: bool,
+}
+
+/// Half-open pane admission avoids two panes acquiring the same mouse press
+/// on a split boundary. A captured selection may later clamp to its edges.
+fn viewport_ndc(rect: ViewportRect, position: PhysicalPosition, clamp_to_pane: bool = false): Option<[f32; 2]> {
+    if !(rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite())
+        || rect.width <= 0.0
+        || rect.height <= 0.0 {
+        return Option.None
+    }
+    let x = (position.x as f64 - rect.x as f64) / rect.width as f64
+    let y = (position.y as f64 - rect.y as f64) / rect.height as f64
+    if !clamp_to_pane && (x < 0.0 || x >= 1.0 || y < 0.0 || y >= 1.0) {
+        return Option.None
+    }
+    Option.Some([(2.0 * x.clamp(0.0, 1.0) - 1.0) as f32, (1.0 - 2.0 * y.clamp(0.0, 1.0)) as f32])
+}
+
+/// One controller for each viewport. Host forwards original WindowEvents in
+/// order, may use `sprout_input.InputState` in parallel for rebindable held
+/// action processing, and applies selection intentions to the shared editor.
+/// Gesture state contains no allocation, scene ownership, OS window handle or
+/// rendering dependency beyond the already validated camera and bounds API.
+struct ViewportGesture {
+    priv rect: ViewportRect,
+    priv pointer: Option<PhysicalPosition>,
+    priv drag: Option<Drag>,
+    priv focused: bool,
+}
+
+ViewportGesture {
+    fn new(rect: ViewportRect): Option<ViewportGesture> {
+        viewport_ndc(rect, PhysicalPosition.new(0, 0), true)?
+        Option.Some(ViewportGesture { rect, pointer: Option.None, drag: Option.None, focused: true })
+    }
+
+    /// Reset capture when geometry changes; an old press must never select
+    /// an object revealed by a later resize or DPI/layout change.
+    fn set_rect(&mut self, rect: ViewportRect, camera: &mut EditorCamera3d): bool {
+        if viewport_ndc(rect, PhysicalPosition.new(0, 0), true).is_none() {
+            return false
+        }
+        let ratio = rect.width as f64 / rect.height as f64
+        if !ratio.is_finite() || ratio <= 0.0 || ratio > f32.MAX as f64 || ratio as f32 == 0.0 {
+            return false
+        }
+        let mut next = *camera
+        next.set_aspect(ratio as f32)
+        if next.to_camera().is_err() {
+            return false
+        }
+        *camera = next
+        self.rect = rect
+        self.pointer = Option.None
+        self.drag = Option.None
+        true
+    }
+
+    fn captured(&self): bool {
+        self.drag.is_some()
+    }
+
+    /// Selection preview rectangle in NDC (not a new scene selection). The
+    /// view can draw this using its normal overlays and submit only on release.
+    fn marquee(&self): Option<([f32; 2], [f32; 2])> {
+        let d = self.drag?
+        if d.kind != DragKind.Select || !d.dragged {
+            return Option.None
+        }
+        let p = self.pointer?
+        Option.Some((viewport_ndc(self.rect, d.start, true)?, viewport_ndc(self.rect, p, true)?))
+    }
+
+    priv fn cancel(&mut self): ViewportIntent {
+        let existed = self.drag.is_some()
+        self.drag = Option.None
+        self.pointer = Option.None
+        if existed {
+            ViewportIntent.Cancelled
+        } else {
+            ViewportIntent.Ignored
+        }
+    }
+
+    priv fn press(&mut self, button: MouseButton, mods: Modifiers): ViewportIntent {
+        if !self.focused || self.drag.is_some() {
+            return ViewportIntent.Ignored
+        }
+        let p = self.pointer orelse return ViewportIntent.Ignored
+        if viewport_ndc(self.rect, p).is_none() {
+            return ViewportIntent.Ignored
+        }
+        let kind = match button {
+            MouseButton.Left => DragKind.Select,
+            MouseButton.Middle => DragKind.Pan,
+            MouseButton.Right => DragKind.Orbit,
+            _ => return ViewportIntent.Ignored,
+        }
+        let mode = if mods.ctrl || mods.super_key {
+            SelectionMode.Toggle
+        } else if mods.shift {
+            SelectionMode.Extend
+        } else {
+            SelectionMode.Replace
+        }
+        self.drag = Option.Some(Drag { kind, button, mode, start: p, dragged: false })
+        ViewportIntent.PreviewChanged
+    }
+
+    priv fn move_pointer(&mut self, p: PhysicalPosition, camera: &mut EditorCamera3d): ViewportIntent {
+        if !self.focused {
+            return ViewportIntent.Ignored
+        }
+        let old = self.pointer
+        self.pointer = Option.Some(p)
+        let mut d = self.drag orelse return ViewportIntent.Ignored
+        let dx = p.x as f64 - d.start.x as f64
+        let dy = p.y as f64 - d.start.y as f64
+        if dx * dx + dy * dy >= 16.0 {
+            d.dragged = true
+        }
+        self.drag = Option.Some(d)
+        if d.kind == DragKind.Select {
+            return ViewportIntent.PreviewChanged
+        }
+        // Re-prime after a native CursorLeft (no teleporting pointer delta).
+        let last = old orelse return ViewportIntent.Ignored
+        let mx = p.x as f64 - last.x as f64
+        let my = p.y as f64 - last.y as f64
+        if mx == 0.0 && my == 0.0 {
+            return ViewportIntent.Ignored
+        }
+        if d.kind == DragKind.Orbit {
+            camera.orbit((-mx * 0.005) as f32, (-my * 0.005) as f32)
+        } else {
+            let height = if camera.preset.is_ortho() {
+                2.0 * camera.ortho_half_height as f64
+            } else {
+                2.0 * camera.distance as f64 * (camera.fov_y as f64 * 0.5).tan()
+            }
+            let per_pixel = height / self.rect.height as f64
+            camera.pan((-mx * per_pixel) as f32, (my * per_pixel) as f32)
+        }
+        ViewportIntent.CameraChanged
+    }
+
+    priv fn release(
+        &mut self,
+        button: MouseButton,
+        camera: &EditorCamera3d,
+        candidates: [PickableBounds3d],
+    ): ViewportIntent {
+        let d = self.drag orelse return ViewportIntent.Ignored
+        if d.button != button {
+            return ViewportIntent.Ignored
+        }
+        self.drag = Option.None
+        if d.kind != DragKind.Select {
+            return ViewportIntent.PreviewChanged
+        }
+        let p = self.pointer orelse return ViewportIntent.Cancelled
+        let mut ids: List<u64> = .new()
+        if d.dragged {
+            let a = viewport_ndc(self.rect, d.start, true) orelse return ViewportIntent.Cancelled
+            let b = viewport_ndc(self.rect, p, true) orelse return ViewportIntent.Cancelled
+            let cam = camera.to_camera().ok() orelse return ViewportIntent.Cancelled
+            ids = select_in_box(&cam, a, b, candidates)
+        } else {
+            let xy = viewport_ndc(self.rect, p) orelse return ViewportIntent.Cancelled
+            if camera.to_camera().is_err() {
+                return ViewportIntent.Cancelled
+            }
+            if let Option.Some(hit) = camera.pick_ndc(xy[0], xy[1], candidates) {
+                ids.push(hit.id)
+            }
+        }
+        ViewportIntent.Selection { ids, mode: d.mode }
+    }
+
+    /// Process one authentic or synthetic official window event. Drag capture
+    /// stays with the pane of the *press*, not whichever pane the cursor next
+    /// crosses. Focus loss, resize, DPI change and Escape cancel pending picks.
+    fn ingest(
+        &mut self,
+        event: &WindowEvent,
+        camera: &mut EditorCamera3d,
+        candidates: [PickableBounds3d],
+    ): ViewportIntent {
+        match *event {
+            WindowEvent.CursorMoved { position } => self.move_pointer(position, camera),
+            WindowEvent.CursorLeft => {
+                self.pointer = Option.None
+                if self.drag.is_some() {
+                    ViewportIntent.PreviewChanged
+                } else {
+                    ViewportIntent.Ignored
+                }
+            }
+            WindowEvent.MouseInput { button, state, modifiers } => {
+                if state == KeyState.Pressed {
+                    self.press(button, modifiers)
+                } else {
+                    self.release(button, &*camera, candidates)
+                }
+            }
+            WindowEvent.MouseWheel { delta, modifiers: _ } => {
+                if !self.focused || self.drag.is_some() {
+                    return ViewportIntent.Ignored
+                }
+                let p = self.pointer orelse return ViewportIntent.Ignored
+                if viewport_ndc(self.rect, p).is_none() {
+                    return ViewportIntent.Ignored
+                }
+                let steps = match delta {
+                    ScrollDelta.LineDelta { x: _, y } => y,
+                    ScrollDelta.PixelDelta { x: _, y } => y / 120.0,
+                }
+                if !steps.is_finite() || steps == 0.0 {
+                    return ViewportIntent.Ignored
+                }
+                let basis = if camera.preset.is_ortho() { camera.ortho_half_height } else { camera.distance }
+                camera.zoom((basis as f64 * steps.clamp(-4.0, 4.0) * 0.1) as f32)
+                ViewportIntent.CameraChanged
+            }
+            WindowEvent.Focused(focused) => {
+                self.focused = focused
+                if focused {
+                    ViewportIntent.Ignored
+                } else {
+                    self.cancel()
+                }
+            }
+            WindowEvent.Resized(_)
+                | WindowEvent.ScaleFactorChanged { scale_factor: _, new_inner_size: _ } => self.cancel(),
+            WindowEvent.Destroyed | WindowEvent.CloseRequested => {
+                self.focused = false
+                self.cancel()
+            }
+            WindowEvent.Keyboard(key) => {
+                if key.code == KeyCode.Escape && key.state == KeyState.Pressed && !key.repeat {
+                    self.cancel()
+                } else {
+                    ViewportIntent.Ignored
+                }
+            }
+            _ => ViewportIntent.Ignored,
+        }
+    }
+}
