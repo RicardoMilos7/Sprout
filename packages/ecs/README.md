@@ -155,3 +155,8 @@ is the selector's packed order (removals can swap entries). Use `run_filtered`
 when you require the usual archetype/row order or a negative filter. Both paths
 use the same conflict declarations; neither permits structural mutation in the
 callback.
+
+At high occupancy packed sparse traversal may cost more than the ordinary
+contiguous loop. The ordinary filter checks a completely full/empty sparse
+set once and can skip redundant membership tests. See [measurements for three
+selection densities and their tradeoff](bench/README.md#sparse-selections).
