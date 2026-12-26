@@ -21,7 +21,7 @@ carrot run packages/core --example fixed_clock
 
 ## Try Sprout Studio
 
-The native Radish editor defaults to a professional black workspace with
+The native Radish editor has a dark workspace by default with
 responsive 2D/3D/tile tabs, a dockable hierarchy and reflected Inspector,
 searchable asset tools, multi-object edits, undo/redo and isolated fixed-step
 preview. See the [editor guide](editor/README.md).
@@ -32,7 +32,7 @@ carrot run editor/desktop --locked -- --project editor/demo
 carrot run editor/desktop --locked -- --project editor/demo --capture studio.png
 ```
 
-[![Actual native editor offscreen capture](editor/studio.png)](editor/README.md)
+[![Actual native editor offscreen capture](editor/studio-3d.png)](editor/README.md)
 
 Real GPU rendering, native Jolt simulation, and CPU hot-path timing are
 tracked separately from physical device and hosted CI validation.

@@ -1,29 +1,35 @@
 //! Direct GPU composition: Radish writes the chrome, then Sprout's runtime
 //! renderers draw to their own sampled color attachments. Only diagnostic
 //! captures read pixels; a presented frame never takes a trip through the CPU.
-priv use gpu.{Device, GpuError, QuadBatch, Texture}
-priv use radish.{Program, Renderer, Scissor, Tree}
-priv use sprout_assets.MeshTriangle
+priv use gpu.{Device, GpuError, QuadBatch, SamplerFilter, Texture}
+priv use math.Quatf
+priv use radish.{Program, Rect, Renderer, Scissor, Tree}
 priv use sprout_editor3d.EditorCamera3d
-priv use sprout_math.{Mat4f, Transform3, Vec3f}
-priv use sprout_render2d.{Box2, Camera2d, SolidLayer}
+priv use sprout_math.{Transform3, Vec3f}
 priv use sprout_render3d.{
     AlphaMode,
     Bounds3,
+    Camera3d,
+    CascadeConfig,
     DirectionalLight,
     DrawInstance,
     ForwardRenderer,
     LightRig,
-    MeshData,
     PbrMaterial,
     Render3dConfig,
     RenderQueue,
+    SkyEnvironment,
+    SsaoConfig,
+    ToneMapMode,
 }
 
-priv use ground.{grid_plane, ground_mesh}
+priv use gizmo.{gizmo, paint_gizmo, paint_marquee, stroke}
+priv use ground.{GroundColors, grid_plane, grid_step, ground_mesh}
 priv use pane.{Pane, overlay_scissor, uncovered, visible_pane}
+priv use shapes.{Body, SHAPES, bodies, shape_mesh}
+priv use skin.{Skin, blend}
 priv use studio.{Msg, Studio, studio_theme}
-priv use world_view.{ACTOR, BACKDROP, GROUP, PICKED, ViewState, glyphs, grid_lines}
+priv use world_view.{AXES, Lens, PICKED, ViewState, body_color, flat_plan}
 
 priv fn problem(why: str): GpuError {
     GpuError { operation: "Sprout Studio viewport".to_string(), message: why.to_string() }
@@ -36,7 +42,7 @@ priv fn slot(app: &Program<Studio, Msg>, id: str, scale: f64, w: u32, h: u32): O
 /// Radish paints portals after its ordinary tree, so keep those pixels
 /// intact when overlaying the sampled scene. Use the actual mounted portal
 /// bounds, not a menu-specific key or guessed dropdown direction.
-priv fn covered<M>(tree: &Tree<M>, elevation: f64, scale: f64, w: i32, h: i32): List<Scissor> {
+priv fn covered<M>(tree: &Tree<M>, scale: f64, w: i32, h: i32): List<Scissor> {
     let mut out: List<Scissor> = .new()
     // A regular modal owns the window's interaction. Its backdrop can be an
     // ordinary sibling, so conservatively keep the complete Radish frame.
@@ -44,15 +50,14 @@ priv fn covered<M>(tree: &Tree<M>, elevation: f64, scale: f64, w: i32, h: i32): 
         out.push(Scissor.new(0, 0, w, h))
         return out
     }
-    // Dialog elevation in this pinned Radish is shifted by 4 * lift and
-    // blurred by 8 * lift; keep the widest halo and focus ring, rounded out.
-    let margin = (12.0 * elevation.max(0.0) + 2.0).max(5.0)
+    // Only the panel itself is kept. Its soft shadow would be cut out together
+    // with the bare chrome behind the scene and show as a flat frame.
     for index in tree.popovers {
         let node = &tree.nodes[index]
         if node.popover_hidden() {
             continue
         }
-        if let Option.Some(c) = overlay_scissor(node.bounds, margin, scale, w, h) {
+        if let Option.Some(c) = overlay_scissor(node.bounds, 0.0, scale, w, h) {
             out.push(c)
         }
     }
@@ -66,134 +71,226 @@ priv fn clip_piece(batch: &mut QuadBatch, piece: Scissor) {
         (piece.bottom - piece.top) as f32,
     )
 }
-priv fn box2(x: f32, y: f32, w: f32, h: f32): Box2 {
-    Box2 { x, y, width: w, height: h }
+/// Draw at twice the pane size and let the compositor average it down, unless
+/// the user turned smoothing off or the pane is already very large.
+priv fn oversample(model: &Studio, w: u32, h: u32): u32 {
+    if model.prefs.no_smoothing || w > 4096 || h > 4096 {
+        1
+    } else {
+        2
+    }
 }
+
 priv struct Flat {
     target: Texture,
-    scene: SolidLayer,
-    w: u32,
-    h: u32,
+    blank: Texture,
+    batch: QuadBatch,
 }
 Flat {
     fn new(device: &Device, w: u32, h: u32): Result<Flat, GpuError> {
-        let camera = Camera2d.fit(w as f32, h as f32, w, h, false).ok_or(problem("empty 2D camera"))?
+        let white = [255 as u8; 4]
         Result.Ok(
-            Flat { target: device.render_target(w, h)?, scene: SolidLayer.new(device, camera, w, h, 35000)?, w, h },
+            Flat {
+                target: device.render_target(w, h)?,
+                blank: device.rgba_texture(1, 1, white[0..4])?,
+                batch: QuadBatch.new(4096),
+            },
         )
     }
-    fn paint(&mut self, device: &Device, model: &Studio, scale: f64): Result<(), GpuError> {
-        self.scene.clear()
-        let w = self.w as f32
-        let h = self.h as f32
-        let size = w.min(h)
-        // A camera-anchored lattice shares glyph projection with the
-        // diagnostic canvas. Minor/major lines remain bounded at any zoom.
-        for line in grid_lines(model.camera.plane, w as f64, h as f64, scale) {
-            let at = line.offset as f32
-            let t = line.thickness as f32
-            let _ = self.scene.add(if line.vertical { box2(at, 0.0, t, h) } else { box2(0.0, at, w, t) }, line.color)
+    fn paint(&mut self, device: &mut Device, model: &Studio, w: u32, h: u32, scale: f64): Result<(), GpuError> {
+        if self.target.width() != w || self.target.height() != h {
+            self.target = device.render_target(w, h)?
         }
-        let q = scale as f32
-        for g in glyphs(&model.editor, &model.camera, false) {
-            let px = w * 0.5 + g.x * size
-            let py = h * 0.5 + g.y * size
-            if g.chosen {
-                let _ = self.scene.add(box2(px - 8.0 * q, py - 8.0 * q, 16.0 * q, 16.0 * q), PICKED)
-            }
-            let _ = self.scene.add(
-                box2(px - 5.0 * q, py - 5.0 * q, 10.0 * q, 10.0 * q),
-                if g.root { GROUP } else { ACTOR },
-            )
+        self.batch.clear()
+        for p in flat_plan(model, w as f64, h as f64, scale) {
+            self.batch.rect(p.x as f32, p.y as f32, p.w as f32, p.h as f32, p.r as f32, p.color)
         }
-        let _ = self.scene.draw(device, &self.target, BACKDROP)?
-        Result.Ok(())
+        device.draw_batch(&self.target, &self.batch, &self.blank, model.skin.backdrop)
     }
 }
-priv fn triangle(a: [f32; 3], b: [f32; 3], c: [f32; 3]): MeshTriangle {
-    MeshTriangle { a, b, c, color: [1.0; 4] }
-}
-/// An original, shared eight-face authoring mesh, rather than importing a
-/// character asset or assigning game geometry to an entity that has none.
-priv fn marker_mesh(): Result<MeshData, GpuError> {
-    let r: f32 = 0.4
-    let tips: [[f32; 3]; 4] = [[r, 0.0, 0.0], [0.0, 0.0, -r], [-r, 0.0, 0.0], [0.0, 0.0, r]]
-    let top: [f32; 3] = [0.0, r, 0.0]
-    let base: [f32; 3] = [0.0, -r, 0.0]
-    let mut faces = List<MeshTriangle>.with_capacity(8)
-    for i in 0..4 as usize {
-        let j = (i + 1) % 4
-        faces.push(triangle(top, tips[i], tips[j]))
-        faces.push(triangle(base, tips[j], tips[i]))
+
+/// Distinct authored colours that get their own material. Later ones share
+/// the last slot, which only a scene with a thousand colours can reach.
+priv const COLORS: usize = 1024
+
+priv fn linear(color: u32): [f32; 3] {
+    let mut out: [f32; 3] = [0.0; 3]
+    for i in 0..3 as usize {
+        let c = ((color >> (24 - 8 * i as u32)) & 255) as f32 / 255.0
+        out[i] = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
     }
-    MeshData.from_triangles(faces.as_slice()).map_err(|e| problem(format("marker mesh: {}", e).as_str()))
+    out
 }
+/// Radiance that the neutral tone curve shows as `color`. The curve darkens
+/// the toe, which would otherwise swallow the quiet floor and grid colours.
+priv fn radiance(color: u32): [f32; 3] {
+    let mut out = linear(color)
+    let low = out[0].min(out[1]).min(out[2])
+    let lift = if low < 0.04 { (low / 6.25).sqrt() - low } else { 0.04 }
+    for i in 0..3 as usize {
+        out[i] += lift
+    }
+    out
+}
+
+/// Key light, fill and sky. `floor` is how much of its base colour an
+/// upward-facing surface reflects, used to give the grid its exact skin colour.
+priv struct Mood {
+    rig: LightRig,
+    floor: [f32; 3],
+}
+priv fn mood(daylight: bool, shadows: bool): Result<Mood, GpuError> {
+    let mut rig = LightRig.new()
+    let down = Vec3f.new(-0.48, -1.0, -0.62)
+    let warm: [f32; 3] = if daylight { [1.0, 0.95, 0.86] } else { [1.0, 0.98, 0.95] }
+    let power: f32 = if daylight { 3.0 } else { 2.5 }
+    let _ = rig
+        .add_directional(DirectionalLight.new(down, warm, power, shadows).map_err(|_| problem("invalid key light"))?)
+        .map_err(|_| problem("cannot add key light"))?
+    let cool: [f32; 3] = [0.72, 0.82, 1.0]
+    let side = Vec3f.new(0.85, -0.35, 0.45)
+    let _ = rig
+        .add_directional(DirectionalLight.new(side, cool, 0.55).map_err(|_| problem("invalid fill light"))?)
+        .map_err(|_| problem("cannot add fill light"))?
+    let sky = SkyEnvironment {
+        zenith_color: if daylight { [0.22, 0.42, 0.82] } else { [0.86, 0.92, 1.0] },
+        horizon_color: if daylight { [0.72, 0.82, 0.92] } else { [0.72, 0.74, 0.78] },
+        ground_color: if daylight { [0.30, 0.30, 0.28] } else { [0.34, 0.33, 0.32] },
+        ambient_intensity: if daylight { 0.75 } else { 0.38 },
+        sun_direction: Vec3f.new(0.48, 1.0, 0.62).normalized().unwrap(),
+        sun_intensity: 0.0,
+    }
+    rig.set_sky(sky).map_err(|_| problem("invalid sky"))?
+    let mut floor: [f32; 3] = [0.0; 3]
+    let key = 1.0 / (0.48 * 0.48 + 1.0 + 0.62 * 0.62 as f32).sqrt() * power * 0.96 / 3.1415927
+    let fill = 0.35 / (0.85 * 0.85 + 0.35 * 0.35 + 0.45 * 0.45 as f32).sqrt() * 0.55 * 0.96 / 3.1415927
+    for i in 0..3 as usize {
+        floor[i] = key * warm[i] + fill * cool[i] + sky.zenith_color[i] * sky.ambient_intensity
+    }
+    Result.Ok(Mood { rig, floor })
+}
+priv fn ground_colors(skin: &Skin, floor: [f32; 3], daylight: bool, shadows: bool): GroundColors {
+    let fit = |color: u32|: [f32; 3] {
+        let c = radiance(color)
+        [c[0] / floor[0], c[1] / floor[1], c[2] / floor[2]]
+    }
+    // Under a sky the floor is a plain matte surface; in the studio it is
+    // a slightly raised version of the backdrop.
+    let contrast: u32 = if skin.dark { 0xffffffff } else { 0x000000ff }
+    let base: u32 = if daylight { 0x8c9196ff } else { blend(skin.backdrop, contrast, 0.07) }
+    let plate = fit(base)
+    let mix = |color: u32, amount: f64|: u32 { blend(base, color, amount) }
+    let ink: u32 = if daylight || !skin.dark { 0x20242aff } else { 0xffffffff }
+    GroundColors {
+        floor: [plate[0], plate[1], plate[2], if daylight { 0.96 } else if shadows { 0.8 } else { 0.0 }],
+        minor: fit(mix(ink, 0.09)),
+        major: fit(mix(ink, 0.2)),
+        axes: [fit(mix(AXES[0], 0.8)), fit(mix(AXES[1], 0.8)), fit(mix(AXES[2], 0.8))],
+    }
+}
+
 priv struct Spatial {
     renderer: ForwardRenderer,
-    mesh: u32,
-    bounds: Bounds3,
-    materials: [u32; 3],
+    meshes: [(u32, Bounds3); 6],
+    hulls: [(u32, Bounds3); 6],
+    palette: Map<u32, u32>,
+    rim: u32,
     ground: [DrawInstance; 3],
+    bodies: List<Body>,
     instances: List<DrawInstance>,
-    instance_revision: Option<(u64, u64, bool, usize)>,
+    built: Option<(u64, u64, Vec3f)>,
+    daylight: bool,
+    shadows: bool,
     w: u32,
     h: u32,
 }
 Spatial {
-    fn new(device: &Device, w: u32, h: u32): Result<Spatial, GpuError> {
-        let mut renderer = ForwardRenderer.new(device, Render3dConfig.portable(w, h), 16385, 4)?
-        let geometry = marker_mesh()?
-        let bounds = geometry.bounds()
-        let mesh = renderer.add_mesh(geometry.upload(device).map_err(|e| problem(format("upload: {}", e).as_str()))?)?
-        let base: [[f32; 3]; 3] = [[0.35, 0.62, 0.94], [0.30, 0.75, 0.41], [1.0, 0.52, 0.15]]
-        let mut materials: [u32; 3] = [0; 3]
-        for i in 0..3 as usize {
-            let c = base[i]
-            let mat = PbrMaterial
-                .new(
-                    [c[0], c[1], c[2], 1.0],
-                    0.05,
-                    0.52,
-                    [c[0] * 0.1, c[1] * 0.1, c[2] * 0.1],
-                    0.5,
-                    AlphaMode.Opaque,
-                    true,
-                )
-                .map_err(|_| problem("invalid editor material"))?
-            materials[i] = renderer.add_material(mat)?
+    fn new(device: &Device, model: &Studio, w: u32, h: u32): Result<Spatial, GpuError> {
+        let mut config = Render3dConfig.portable(w, h)
+        config.tonemap = ToneMapMode.Neutral
+        // Every entity, the ground and an outline per selected entity.
+        let mut renderer = ForwardRenderer.new(device, config, 32800, COLORS + 2)?
+        let nothing = Bounds3.new(Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(1.0, 1.0, 1.0)).unwrap()
+        let mut meshes: [(u32, Bounds3); 6] = [(0, nothing); 6]
+        let mut hulls = meshes
+        for i in 0..SHAPES {
+            for hull in [false, true] {
+                let data = shape_mesh(i, hull) orelse return Result.Err(problem("invalid built-in shape"))
+                let bounds = data.bounds()
+                let id = renderer.add_mesh(data.upload(device).map_err(|e| problem(format("upload: {}", e).as_str()))?)?
+                if hull {
+                    hulls[i] = (id, bounds)
+                } else {
+                    meshes[i] = (id, bounds)
+                }
+            }
         }
-        let grid_material = renderer.add_material(PbrMaterial.default())?
-        let seed = DrawInstance.new(mesh, grid_material, Transform3.identity(), bounds, AlphaMode.Opaque)
+        let glow = radiance(PICKED)
+        let rim = renderer.add_material(
+            PbrMaterial
+                .new([0.0, 0.0, 0.0, 1.0], 0.0, 1.0, glow, 0.5, AlphaMode.Opaque, false)
+                .map_err(|_| problem("invalid outline material"))?,
+        )?
+        let sheet = renderer.add_material(
+            PbrMaterial
+                .new([1.0; 4], 0.0, 1.0, [0.0; 3], 0.5, AlphaMode.Blend, true)
+                .map_err(|_| problem("invalid ground material"))?,
+        )?
+        let daylight = model.prefs.light.as_str() == "daylight"
+        let shadows = !model.prefs.no_shadows
+        let light = mood(daylight, shadows)?
+        let colors = ground_colors(&model.skin, light.floor, daylight, shadows)
+        let seed = DrawInstance.new(0, sheet, Transform3.identity(), nothing, AlphaMode.Blend)
         let mut grids: [DrawInstance; 3] = [seed; 3]
         for i in 0..3 as usize {
-            let geometry = ground_mesh(i)?
-            let grid_bounds = geometry.bounds()
-            let grid_id = renderer.add_mesh(
-                geometry.upload(device).map_err(|why| problem(format("grid upload: {}", why).as_str()))?,
+            let data = ground_mesh(i, &colors)?
+            let bounds = data.bounds()
+            let id = renderer.add_mesh(
+                data.upload(device).map_err(|why| problem(format("grid upload: {}", why).as_str()))?,
             )?
-            grids[i] = DrawInstance.new(grid_id, grid_material, Transform3.identity(), grid_bounds, AlphaMode.Opaque)
+            grids[i] = DrawInstance.new(id, sheet, Transform3.identity(), bounds, AlphaMode.Blend)
         }
-        let mut lights = LightRig.new()
-        let light = DirectionalLight
-            .new(Vec3f.new(-0.5, -1.0, -0.65), [1.0, 1.0, 1.0], 1.8)
-            .map_err(|_| problem("invalid key light"))?
-        let _ = lights.add_directional(light).map_err(|_| problem("cannot add key light"))?
-        renderer.set_lights(&lights)?
+        renderer.set_lights(&light.rig)?
+        if daylight {
+            renderer.set_procedural_sky(device)?
+        }
+        if shadows {
+            renderer.set_ssao(device, SsaoConfig { radius: 0.5, bias: 0.02, strength: 0.7, samples: 16 })?
+        }
         Result.Ok(
             Spatial {
                 renderer,
-                mesh,
-                bounds,
-                materials,
+                meshes,
+                hulls,
+                palette: .new(),
+                rim,
                 ground: grids,
+                bodies: .new(),
+                instances: .new(),
+                built: Option.None,
+                daylight,
+                shadows,
                 w,
                 h,
-                instances: .new(),
-                instance_revision: Option.None,
             },
         )
     }
-    fn paint(&mut self, device: &Device, model: &Studio, w: u32, h: u32): Result<(), GpuError> {
+    priv fn material(&mut self, color: u32): Result<u32, GpuError> {
+        if let Option.Some(id) = self.palette.get(&color) {
+            return Result.Ok(*id)
+        }
+        let c = linear(color)
+        let look = PbrMaterial
+            .new([c[0], c[1], c[2], 1.0], 0.0, 0.62, [0.0; 3], 0.5, AlphaMode.Opaque, false)
+            .map_err(|_| problem("invalid object colour"))?
+        if self.palette.len() < COLORS {
+            let id = self.renderer.add_material(look)?
+            let _ = self.palette.insert(color, id)
+            return Result.Ok(id)
+        }
+        Result.Ok(self.rim + 1 + COLORS as u32)
+    }
+    fn paint(&mut self, device: &Device, model: &Studio, w: u32, h: u32, scale: f64): Result<(), GpuError> {
         if self.w != w || self.h != h {
             self.renderer.resize(device, w, h)?
             self.w = w
@@ -202,45 +299,75 @@ Spatial {
         let mut orbit = model.camera.spatial
         orbit.set_aspect(w as f32 / h as f32)
         let cam = orbit.to_camera().map_err(|_| problem("invalid orbit camera"))?
-        let plane = grid_plane(orbit.preset)
-        let version = (model.editor.version(), model.scene_epoch, model.show_ground, plane)
-        if self.instance_revision != Option.Some(version) {
-            let mut selected = Set<String>.new()
-            for id in model.editor.selection() {
-                let _ = selected.insert(id.clone())
-            }
-            let n = model.editor.scene().count()
-            let total = n + if model.show_ground { 1 as usize } else { 0 as usize }
-            if self.instances.len() != total {
-                let seed = DrawInstance.new(
-                    self.mesh,
-                    self.materials[0],
-                    Transform3.identity(),
-                    self.bounds,
-                    AlphaMode.Opaque,
-                )
-                self.instances.resize(total, seed)
-            }
-            // Update the retained array in place. Camera-only navigation does
-            // not reconstruct or copy large DrawInstance records.
-            for (i, obj) in model.editor.visible(0, n).iter().enumerate() {
-                let p = obj.position
-                let t =
-                    Transform3.from_matrix(Mat4f.translation(Vec3f.new(p.x, p.y, p.z)))
-                    orelse return Result.Err(problem("invalid authored position"))
-                let m: usize = if selected.contains(&obj.id) { 2 } else if obj.parent.is_none() { 1 } else { 0 }
-                self.instances[i].world = t
-                self.instances[i].previous_world = t
-                self.instances[i].material_id = self.materials[m]
-            }
-            if model.show_ground {
-                self.instances[n] = self.ground[plane]
-            }
-            self.instance_revision = Option.Some(version)
+        let version = (model.editor.version(), model.scene_epoch, model.drag)
+        let fresh = match self.built {
+            Option.Some(old) =>
+                old.0 == version.0
+                && old.1 == version.1
+                && old.2.x == version.2.x
+                && old.2.y == version.2.y
+                && old.2.z == version.2.z,
+            Option.None => false,
         }
+        if !fresh {
+            self.bodies = bodies(model)
+            self.instances.clear()
+            for i in 0..self.bodies.len() {
+                let body = self.bodies[i]
+                let world = body.world() orelse return Result.Err(problem("invalid authored transform"))
+                let paint = self.material(body_color(&body))?
+                let (mesh, bounds) = self.meshes[body.shape]
+                // lint: expect(large_copy_in_loop, reason = "one DrawInstance per object, stored directly in the reused list")
+                self.instances.push(DrawInstance.new(mesh, paint, world, bounds, AlphaMode.Opaque))
+            }
+            self.built = Option.Some(version)
+        }
+        // Outlines keep a constant width on screen, so they follow the camera.
+        let solid = self.bodies.len()
+        self.instances.truncate(solid)
+        let lens = Lens.deep(orbit, Rect.new(0.0, 0.0, w as f64, h as f64))
+        for i in 0..solid {
+            let body = self.bodies[i]
+            if !body.chosen {
+                continue
+            }
+            let k = lens.density(body.at) orelse continue
+            let world = body.world((2.4 * scale / k) as f32) orelse continue
+            let (mesh, bounds) = self.hulls[body.shape]
+            // lint: expect(large_copy_in_loop, reason = "one DrawInstance per selected object, stored directly in the reused list")
+            self.instances.push(DrawInstance.new(mesh, self.rim, world, bounds, AlphaMode.Opaque))
+        }
+        if !model.prefs.hide_grid {
+            let distance = if orbit.preset.is_ortho() { orbit.ortho_half_height * 1.6 } else { orbit.distance }
+            let step = grid_step(distance)
+            let mut sheet = self.ground[grid_plane(orbit.preset)]
+            // Just below its true height: objects often rest exactly on zero.
+            let sink = if grid_plane(orbit.preset) == 0 { distance * -0.0015 } else { 0.0 }
+            let grown =
+                Transform3.trs(Vec3f.new(0.0, sink, 0.0), Quatf.identity(), Vec3f.new(step, step, step))
+                orelse Transform3.identity()
+            sheet.world = grown
+            sheet.previous_world = grown
+            self.instances.push(sheet)
+        }
+        self.shade(device, &cam, orbit, solid)
         let q = RenderQueue.build(&cam, self.instances.as_slice())
-        let _ = self.renderer.draw(device, &cam, &q, BACKDROP)?
+        let _ = self.renderer.draw(device, &cam, &q, model.skin.backdrop)?
         Result.Ok(())
+    }
+    /// Shadows are an aid, not content: a view that cannot fit its cascades
+    /// is drawn without them instead of failing the frame.
+    priv fn shade(&mut self, device: &Device, cam: &Camera3d, orbit: EditorCamera3d, solid: usize) {
+        if !self.shadows {
+            return
+        }
+        let far = (orbit.distance * 2.6).max(18.0).min(orbit.far)
+        let config = CascadeConfig { cascade_count: 3, near: orbit.near, far, split_lambda: 0.6, shadow_map_size: 2048 }
+        let cast = self.instances.as_slice()
+        if orbit.preset.is_ortho()
+            || self.renderer.update_sun_shadows(device, cam, 0, cast[0..solid], config, 40.0, 0.0012).is_err() {
+            self.renderer.clear_sun_shadows()
+        }
     }
 }
 /// Reuse engine attachments when only the Radish chrome changed (editing a
@@ -250,7 +377,8 @@ Spatial {
 priv struct SceneStamp : Copy, Clone {
     version: u64,
     selection: u64,
-    grid: bool,
+    look: u64,
+    drag: Vec3f,
     view: ViewState,
     w: u32,
     h: u32,
@@ -261,7 +389,8 @@ SceneStamp {
         SceneStamp {
             version: model.editor.version(),
             selection: model.scene_epoch,
-            grid: model.show_ground,
+            look: model.look_epoch,
+            drag: model.drag,
             view: model.camera,
             w: p.source_w,
             h: p.source_h,
@@ -272,6 +401,10 @@ SceneStamp {
         let o = old orelse return false
         if self.version != o.version
             || self.selection != o.selection
+            || self.look != o.look
+            || self.drag.x != o.drag.x
+            || self.drag.y != o.drag.y
+            || self.drag.z != o.drag.z
             || self.w != o.w
             || self.h != o.h
             || self.scale != o.scale {
@@ -282,9 +415,6 @@ SceneStamp {
         }
         // Pointer navigation can mutate the camera directly. Compare every
         // camera input, not just the toolbar gesture counter.
-        if self.grid != o.grid {
-            return false
-        }
         let a = self.view.spatial
         let b = o.view.spatial
         a.preset == b.preset
@@ -309,6 +439,8 @@ struct EditorGpu {
     priv spatial: List<Spatial>,
     priv flat_stamp: Option<SceneStamp>,
     priv depth_stamp: Option<SceneStamp>,
+    /// What lights, floor and materials were built from.
+    priv look: Option<(Skin, bool, bool)>,
     /// Number of real scene render passes, excluding Radish chrome and composites.
     scene_passes: u64,
 }
@@ -325,6 +457,7 @@ EditorGpu {
                 spatial: List<Spatial>.with_capacity(1),
                 flat_stamp: Option.None,
                 depth_stamp: Option.None,
+                look: Option.None,
                 scene_passes: 0,
             },
         )
@@ -339,68 +472,93 @@ EditorGpu {
     fn paint(&mut self, device: &mut Device, app: &Program<Studio, Msg>, scale: f64): Result<(), GpuError> {
         let w = self.output.width()
         let h = self.output.height()
-        self.chrome.draw_gpu(&app.tree, w as i32, h as i32, scale, device, &self.output)?
-        let covers = covered(&app.tree, self.chrome.theme.elevation, scale, w as i32, h as i32)
-        if let Option.Some(p) = slot(app, "world-2d", scale, w, h) {
-            if self.flat.is_empty() || self.flat[0].w != p.source_w || self.flat[0].h != p.source_h {
-                self.flat.clear()
-                self.flat.push(Flat.new(&*device, p.source_w, p.source_h)?)
-            }
-            let stamp = SceneStamp.new(&app.model, p, scale)
-            if !stamp.matches(self.flat_stamp, false) {
-                self.flat[0].paint(&*device, &app.model, scale)?
-                self.flat_stamp = Option.Some(stamp)
-                self.scene_passes = self.scene_passes.wrapping_add(1)
-            }
-            let scene = Scissor.new(p.left, p.top, p.right, p.bottom)
-            if covers.is_empty() {
-                let whole = [scene]
-                prepare(&mut self.batch, p, whole[0..1])
-            } else {
-                let pieces = uncovered(scene, covers.as_slice())
-                prepare(&mut self.batch, p, pieces.as_slice())
-            }
-            if self.batch.len() > 0 {
-                device.append_batch(&self.output, &self.batch, &self.flat[0].target)?
-            }
+        let model = &app.model
+        let look = (model.skin, model.prefs.light.as_str() == "daylight", model.prefs.no_shadows)
+        let kept = match self.look {
+            Option.Some(old) => old.0 == look.0 && old.1 == look.1 && old.2 == look.2,
+            Option.None => false,
         }
-        if let Option.Some(p) = slot(app, "world-3d", scale, w, h) {
-            if self.spatial.is_empty() {
-                self.spatial.push(Spatial.new(&*device, p.source_w, p.source_h)?)
-            }
-            let stamp = SceneStamp.new(&app.model, p, scale)
-            if !stamp.matches(self.depth_stamp, true) {
-                self.spatial[0].paint(&*device, &app.model, p.source_w, p.source_h)?
-                self.depth_stamp = Option.Some(stamp)
-                self.scene_passes = self.scene_passes.wrapping_add(1)
-            }
-            let scene = Scissor.new(p.left, p.top, p.right, p.bottom)
-            let camera = app.model.camera.spatial
-            // The ordinary frame remains allocation-free here. Only visible
-            // foreground panels need a temporary region list and extra quads.
-            if covers.is_empty() {
-                let whole = [scene]
-                prepare(&mut self.batch, p, whole[0..1])
-                orientation_badge(&mut self.batch, p, camera, scale as f32)
+        if !kept {
+            self.look = Option.Some(look)
+            self.chrome.theme = model.skin.theme()
+            self.spatial.clear()
+        }
+        self.chrome.draw_gpu(&app.tree, w as i32, h as i32, scale, device, &self.output)?
+        let covers = covered(&app.tree, scale, w as i32, h as i32)
+        for spatial in [false, true] {
+            let p = slot(app, if spatial { "world-3d" } else { "world-2d" }, scale, w, h) orelse continue
+            let stamp = SceneStamp.new(model, p, scale)
+            let finer = oversample(model, p.source_w, p.source_h)
+            let (sw, sh, density) = (p.source_w * finer, p.source_h * finer, scale * finer as f64)
+            if spatial {
+                if self.spatial.is_empty() {
+                    self.spatial.push(Spatial.new(&*device, model, sw, sh)?)
+                    self.depth_stamp = Option.None
+                }
+                if !stamp.matches(self.depth_stamp, true) {
+                    self.spatial[0].paint(&*device, model, sw, sh, density)?
+                    self.depth_stamp = Option.Some(stamp)
+                    self.scene_passes = self.scene_passes.wrapping_add(1)
+                }
             } else {
-                let pieces = uncovered(scene, covers.as_slice())
-                prepare(&mut self.batch, p, pieces.as_slice())
-                // The badge uses the same scissors as the sampled scene (not
-                // a new render target, readback or hit target).
-                for piece in pieces {
-                    clip_piece(&mut self.batch, piece)
-                    orientation_badge(&mut self.batch, p, camera, scale as f32)
+                if self.flat.is_empty() {
+                    self.flat.push(Flat.new(&*device, sw, sh)?)
+                }
+                if !stamp.matches(self.flat_stamp, false) {
+                    self.flat[0].paint(device, model, sw, sh, density)?
+                    self.flat_stamp = Option.Some(stamp)
+                    self.scene_passes = self.scene_passes.wrapping_add(1)
                 }
             }
+            let scene = Scissor.new(p.left, p.top, p.right, p.bottom)
+            let whole = [scene]
+            let pieces = if covers.is_empty() { List<Scissor>.new() } else { uncovered(scene, covers.as_slice()) }
+            let parts = if covers.is_empty() { whole[0..1] } else { pieces.as_slice() }
+            prepare(&mut self.batch, p, parts)
+            // Guides share the scene's scissors, so they never cover a menu.
+            for piece in parts {
+                clip_piece(&mut self.batch, piece)
+                overlay(&mut self.batch, model, p, spatial, scale)
+            }
             if self.batch.len() > 0 {
-                device.append_batch(&self.output, &self.batch, self.spatial[0].renderer.output())?
+                let image = if spatial { self.spatial[0].renderer.output() } else { &self.flat[0].target }
+                device.append_batch(&self.output, &self.batch, image)?
             }
         }
         Result.Ok(())
     }
 }
+/// Interactive guides on top of the cached scene image: moving the pointer
+/// over an arrow or stretching a selection box never redraws the scene.
+priv fn overlay(batch: &mut QuadBatch, model: &Studio, p: Pane, spatial: bool, scale: f64) {
+    let left = p.left as f64 - p.u0 as f64 * p.source_w as f64
+    let top = p.top as f64 - p.v0 as f64 * p.source_h as f64
+    let mut view = model.camera
+    view.spatial.set_aspect(p.source_w as f32 / p.source_h as f32)
+    let lens = Lens.of(
+        &view,
+        spatial,
+        Rect.new(0.0, 0.0, p.source_w as f64 / scale, p.source_h as f64 / scale),
+    )
+    if let Option.Some(shown) = gizmo(model, spatial, &lens) {
+        let hot = match model.hot {
+            Option.Some((pane, grip)) if pane == spatial => Option.Some(grip),
+            _ => Option.None,
+        }
+        paint_gizmo(batch, &shown, hot, left, top, scale)
+    }
+    if let Option.Some((pane, area)) = model.marquee {
+        if pane == spatial {
+            paint_marquee(batch, area, left, top, scale, model.skin.accent)
+        }
+    }
+    if spatial {
+        orientation_badge(batch, p, view.spatial, scale as f32, &model.skin)
+    }
+}
 priv fn prepare(batch: &mut QuadBatch, p: Pane, pieces: [Scissor]) {
     batch.clear()
+    batch.set_filter(SamplerFilter.Linear)
     batch.bind(0)
     for piece in pieces {
         clip_piece(batch, piece)
@@ -427,21 +585,21 @@ priv struct AxisGuide : Copy, Clone {
     y: f32,
     depth: f32,
     color: u32,
-    label: [u8; 5],
+    letter: usize,
 }
 priv fn guides(cam: EditorCamera3d): [AxisGuide; 3] {
     let r = cam.right()
     let u = cam.up()
     let f = cam.forward()
     [
-        AxisGuide { x: r.x, y: -u.x, depth: f.x, color: 0xf28a8bff, label: [5, 5, 2, 5, 5] },
-        AxisGuide { x: r.y, y: -u.y, depth: f.y, color: 0x7fdaa5ff, label: [5, 5, 2, 2, 2] },
-        AxisGuide { x: r.z, y: -u.z, depth: f.z, color: 0x8db5ffff, label: [7, 1, 2, 4, 7] },
+        AxisGuide { x: r.x, y: -u.x, depth: f.x, color: AXES[0], letter: 0 },
+        AxisGuide { x: r.y, y: -u.y, depth: f.y, color: AXES[1], letter: 1 },
+        AxisGuide { x: r.z, y: -u.z, depth: f.z, color: AXES[2], letter: 2 },
     ]
 }
 /// An unobtrusive read-only orientation indicator, in the uncut pane's
 /// coordinates. Nothing new can intercept the scene's existing pointer router.
-priv fn orientation_badge(batch: &mut QuadBatch, p: Pane, cam: EditorCamera3d, scale: f32) {
+priv fn orientation_badge(batch: &mut QuadBatch, p: Pane, cam: EditorCamera3d, scale: f32, skin: &Skin) {
     if !scale.is_finite()
         || scale <= 0.0
         || (p.source_w as f32) < 112.0 * scale
@@ -452,8 +610,15 @@ priv fn orientation_badge(batch: &mut QuadBatch, p: Pane, cam: EditorCamera3d, s
     let top = p.top as f32 - p.v0 * p.source_h as f32
     let x = right - 46.0 * scale
     let y = top + 46.0 * scale
-    batch.rect(x - 36.0 * scale, y - 36.0 * scale, 72.0 * scale, 72.0 * scale, 9.0 * scale, 0x454954ff)
-    batch.rect(x - 35.0 * scale, y - 35.0 * scale, 70.0 * scale, 70.0 * scale, 8.0 * scale, 0x1b1d22ef)
+    batch.rect(x - 36.0 * scale, y - 36.0 * scale, 72.0 * scale, 72.0 * scale, 9.0 * scale, skin.line)
+    batch.rect(
+        x - 35.0 * scale,
+        y - 35.0 * scale,
+        70.0 * scale,
+        70.0 * scale,
+        8.0 * scale,
+        (skin.surface & 0xffffff00) | 0xe6,
+    )
     let mut axes = guides(cam)
     // Only three entries; draw the farthest one first.
     for i in 0..3 as usize {
@@ -465,34 +630,27 @@ priv fn orientation_badge(batch: &mut QuadBatch, p: Pane, cam: EditorCamera3d, s
             }
         }
     }
-    let q = scale.max(1.0)
     for axis in axes {
         let length = (axis.x * axis.x + axis.y * axis.y).sqrt()
-        for i in 1..15 {
-            let at = i as f32 * (18.0 / 14.0) * scale
-            batch.rect(x + axis.x * at - q, y + axis.y * at - q, 2.0 * q, 2.0 * q, q, axis.color)
-        }
-        let px = x + axis.x * 18.0 * scale
-        let py = y + axis.y * 18.0 * scale
-        batch.rect(px - 2.5 * q, py - 2.5 * q, 5.0 * q, 5.0 * q, 2.5 * q, axis.color)
+        let from = (x as f64, y as f64)
+        let to = ((x + axis.x * 17.0 * scale) as f64, (y + axis.y * 17.0 * scale) as f64)
+        stroke(batch, from, to, 2.0 * scale as f64, 2.0 * scale as f64, axis.color)
+        stroke(batch, to, to, 5.5 * scale as f64, 5.5 * scale as f64, axis.color)
         // The axis pointing into the image is a dot at the center. Its label
         // is omitted if it has no readable non-overlapping projected length.
         if length >= 0.45 {
-            let lx = x + axis.x / length * 27.0 * scale - 2.25 * q
-            let ly = y + axis.y / length * 27.0 * scale - 3.75 * q
-            for row in 0..5 as usize {
-                for col in 0..3 as usize {
-                    if axis.label[row] & (1 << (2 as u8 - col as u8)) != 0 {
-                        batch.rect(
-                            lx + col as f32 * 1.5 * q,
-                            ly + row as f32 * 1.5 * q,
-                            1.5 * q,
-                            1.5 * q,
-                            0.0,
-                            axis.color,
-                        )
-                    }
-                }
+            let lx = (x + axis.x / length * 27.0 * scale) as f64
+            let ly = (y + axis.y / length * 27.0 * scale) as f64
+            let half = 3.2 * scale as f64
+            let pen = 1.5 * scale as f64
+            // Letter strokes on a grid of -1..1.
+            let strokes: [(f64, f64, f64, f64); 3] = match axis.letter {
+                0 => [(-0.8, -1.0, 0.8, 1.0), (0.8, -1.0, -0.8, 1.0), (0.0, 0.0, 0.0, 0.0)],
+                1 => [(-0.8, -1.0, 0.0, 0.0), (0.8, -1.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)],
+                _ => [(-0.8, -1.0, 0.8, -1.0), (0.8, -1.0, -0.8, 1.0), (-0.8, 1.0, 0.8, 1.0)],
+            }
+            for (ax, ay, bx, by) in strokes {
+                stroke(batch, (lx + ax * half, ly + ay * half), (lx + bx * half, ly + by * half), pen, pen, axis.color)
             }
         }
     }
@@ -532,7 +690,7 @@ test "a mounted Radish portal above its low anchor occludes only covered scene p
     let node = &tree.nodes[index]
     assert(!node.popover_hidden())?
     assert(node.bounds.y < 160.0)?
-    let masks = covered(&tree, 1.0, 1.0, 240, 200)
+    let masks = covered(&tree, 1.0, 240, 200)
     let pieces = uncovered(Scissor.new(0, 0, 240, 160), masks.as_slice())
     assert(!pieces.is_empty())?
     let point_x = (node.bounds.x + node.bounds.width * 0.5) as i32

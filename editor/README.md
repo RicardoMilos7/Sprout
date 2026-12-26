@@ -1,23 +1,22 @@
 # Sprout Studio
 
-![Actual Radish studio showing a selected Sapling, reflected properties and the project asset catalog](studio.png)
+<img src="icon/sprout.png" alt="Sprout Studio icon: two leaves on a dark green tile" width="96">
 
-Studio starts with a neutral near-black palette, restrained mint selection
-and proportional embedded Carrot Sans typography. No OS theme or downloaded
-font is required. These are actual 1180×760 frames from the Linux executable
-using Vulkan's llvmpipe software adapter. The editor composites Sprout’s attachments and
-Radish’s widgets on one GPU device. They are offscreen captures, not a physical
-GPU benchmark or a window-system test.
+![The demo garden in the 3D view with the house selected, move arrows, scene tree and inspector](studio-3d.png)
 
-![The 3D tab renders three lit authoring meshes through Sprout's depth-tested PBR renderer](studio-3d.png)
+![The same garden in the 2D view](studio.png)
 
-![Compact 720×600 workspace with all nine panels reachable through tabs](studio-compact.png)
+![The Settings tab: theme, accent, lighting, shadows, grid and editing steps](studio-settings.png)
+
+![The Daylight theme with outdoor lighting](studio-light.png)
+
+![Compact 720×600 workspace with every panel reachable through tabs](studio-compact.png)
 
 ![Compact Assets workspace with the real garden-plan texture and filtered catalog](studio-assets.png)
 
-The 720×600 and 860×740 views above use the actual native-compiled Radish
-software capture path, not a responsive mock. The two 1180×760 scene captures
-above use the native GPU composition path.
+These are captures of the actual executable, not mock-ups. The first four are
+GPU frames: Sprout's scene and Radish's widgets on one device. The compact and
+tile captures use the software path. None of them is a performance claim.
 
 Launch the native Radish editor from the repository root:
 
@@ -43,36 +42,48 @@ without publishing it to the project. Undoing all the way back to the clean
 scene retires the superseded recovery copy. See the [journal format and
 failure behavior](RECOVERY.md), including limits on power-loss durability.
 
-- Use the **Hierarchy** to select an object. **Multi: on** adds to the
-  selection; arrow buttons in **Inspector** nudge every selected object as a
-  single undoable change. Object names and reflected components use the same
-  typed commands as the headless editor. Ctrl/Cmd-Z and Shift-Z undo/redo
-  scene changes outside a text field; while editing text they act on the
-  field’s own history. Ctrl/Cmd-S saves, Ctrl/Cmd-P opens the command palette.
-  Native text editing uses the focused field’s IME caret, system clipboard
-  on explicit copy/paste, and Radish’s accessibility actions when an OS
-  provider is listening.
-- Click a reflected property such as **health**, enter a JSON value, and choose
-  **Apply to selection**. A rejected edit leaves all selected objects as they
-  were. **Undo** and **Redo** travel through the shared command journal.
-- The project header separates File/View/Commands from Play, Pause, Step,
-  history and document Save controls. Drag Radish tabs to dock them, resize
-  dividers, and reopen closed panes from **View**. The wider workspace keeps
-  Hierarchy, scene tabs, Inspector and bottom tools visible; smaller windows
-  switch to compact panel tabs without resetting the desktop dock layout.
-  **File → Save layout** persists `.sprout-dock` separately from the scene and
-  restores the active document view; selecting another compact tool pane is
-  navigation state. **Commands** searches actions by name.
-- **2D Scene** uses Sprout’s instanced 2D renderer; **3D Scene** uses its
-  depth-tested mesh renderer. Click or drag a marquee to select; Shift extends,
-  Ctrl/Command toggles. Scroll to zoom, middle-drag to pan, and right-drag to
-  orbit in perspective. Click **Perspective** to cycle top, front, right and
-  perspective views without losing the previous orbit. **Frame selected**
-  fits all selected objects to the dock pane; the optional unit grid and
-  colored world axes never enter the scene or catch picks. A green marker is
-  a root, blue is a child, and amber marks selection. These are authoring meshes, not arbitrary game geometry.
-  Viewport attachments remain on the device; normal presentation never reads
-  pixels back through the CPU.
+- The **Scene** tree shows parents and children with an icon for each kind of
+  object. Filter it by name, fold branches, and duplicate, group, frame or
+  delete from its toolbar. The layers button keeps adding to the selection.
+- **Add** places a cube, sphere, cylinder, cone, plane, actor or empty group in
+  front of the camera. Shapes carry an optional *appearance* (mesh, colour,
+  rotation, scale) saved in the scene. Scenes without one still load.
+- **2D Scene** and **3D Scene** show the same objects. Click or drag a box to
+  select; Shift extends and Ctrl/Command toggles. Drag an object, or one of the
+  arrows on it, to move the whole selection as one undo step. Moves snap to the
+  grid unless snapping is off. The wheel zooms, middle drag pans and right drag
+  orbits. The grid, arrows and outlines are guides: they never enter the scene.
+- The **Inspector** edits position, rotation, scale, mesh, colour and the Actor
+  component of everything selected. Type a value and press Enter, or click
+  elsewhere, to apply it. A rejected value changes nothing. Fields show a dash
+  where the selected objects differ.
+- **Settings** has the theme (Midnight, Graphite, Daylight), accent, scene
+  lighting, shadows, edge smoothing, grid, snapping and step sizes, and lists
+  the shortcuts. Changes apply at once. They are stored for your user account,
+  not in the project. If that file cannot be read, Studio says so and starts
+  with the defaults.
+- Drag tabs to dock them, resize dividers, and reopen panes from **View**.
+  Windows smaller than 900×550 switch to compact tabs without changing the
+  saved docking. **File → Save layout** persists `.sprout-dock` separately from
+  the scene.
+- The **Console** groups repeated lines and filters warnings and errors.
+- Text fields use the IME caret, the system clipboard on explicit copy and
+  paste, and Radish's accessibility actions when an OS provider is listening.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+S, Ctrl+Z, Ctrl+Y | Save, undo, redo |
+| Ctrl+P | Search commands |
+| Ctrl+D, Delete | Duplicate, delete |
+| Ctrl+A, Esc | Select all, deselect |
+| Q, W, X | Select tool, move tool, snapping |
+| Arrow keys | Nudge the selection |
+| F, Home, G | Frame selection, frame everything, toggle grid |
+| F5, F6, F7 | Play or stop, pause, step |
+| Ctrl+1, Ctrl+2, Ctrl+, | 2D scene, 3D scene, settings |
+
+Plain keys never act while you are typing in a field.
+
 - **Assets** reads actual metadata in the project's `assets/` directory.
   Search by name, path or metadata, narrow by folder or kind, and sort by path,
   name or type. Select a row for its stable UUID, source and license. No game
@@ -132,6 +143,10 @@ From the repo root, these diagnostics exercise distinct paths:
 carrot run editor/desktop --locked -- --project editor/demo --gpu-capture studio-2d.png
 carrot run editor/desktop --locked -- --project editor/demo --gpu-capture-3d studio-3d.png
 carrot run editor/desktop --locked -- --project editor/demo --gpu-smoke
+# GPU captures take a size, a scale and a few actions, applied in order.
+carrot run editor/desktop --locked -- --project editor/demo --gpu-capture out.png --size 1440x900 --open settings --set theme=daylight
+# Write the app icon as PNG, ICO and SVG.
+carrot run editor/desktop --locked -- --export-icon editor/icon
 
 # Software Radish-only reference. It does NOT prove GPU scene submission.
 carrot run editor/desktop --locked -- --project editor/demo --capture studio-cpu.png
@@ -150,23 +165,25 @@ carrot run editor/desktop --locked -- --project editor/demo --window-smoke
 ```
 
 The GPU smoke test verifies the visible colors of all three starter objects
-at independently projected screen coordinates (including the selected 2D
-rim). Eight chrome-only repaints per tab must produce **zero** changed scene
+at independently projected screen coordinates, and the selected one's amber
+outline. Eight chrome-only repaints per tab must produce **zero** changed scene
 pixels and no scene resubmissions. Moving the 2D or 3D camera must change
-both the submission count and the actual pixels in the clipped pane. On the
-Linux llvmpipe reference run on the black workspace, 19,298 pixels changed
-for a 2D pan and 17,689 for a 3D orbit with the grid enabled. Hiding the grid
-changed 8,685 pixels. An actual asset dropdown overlapping the viewport
+both the submission count and the actual pixels in the clipped pane. Hiding
+the grid must remove rasterized lines, and the move arrows must appear without
+redrawing the scene. An actual asset dropdown overlapping the viewport
 matches separately rendered Radish chrome exactly; dismissing restores the
 cached scene without resubmitting its GPU pass. See [viewport composition](VIEWPORT-COMPOSITION.md).
 The threshold tolerates different GPU rasterizers. These are not
 FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
 
-The redesigned Studio passed **49/49 native tests**, strict lint and the isolated
-Play process smoke. The [profiling guide](desktop/bench/README.md) records real
-10,000-entity interaction and idle receipts (including observed budget misses),
-not hardware presentation claims.
+The desktop package has 67 native tests. On Windows run them with
+`carrot test editor/desktop --release`: a few unoptimised widget tests need more
+than the 1 MB default stack there. The [profiling guide](desktop/bench/README.md)
+records real 10,000-entity interaction and idle receipts from an earlier
+layout. The current inspector and tree mount about four times as many widgets
+at that size. On a Ryzen 7 5800X3D and Radeon RX 7800 XT the median select, page, nudge
+and undo took 3.3–5.1 ms of CPU time, or 6.2–8.4 ms including the GPU pass.
 
 The `editor` library remains window-independent, with `EditorModel`, the shared
 command palette, prefab overrides, task queue and recovery model. Shipped game

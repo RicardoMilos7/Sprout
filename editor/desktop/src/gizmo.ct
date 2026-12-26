@@ -1,0 +1,308 @@
+//! The move gizmo: arrows on the selection, which arrow is under the pointer,
+//! and the world offset a drag means. Pure geometry; the pointer routes it and
+//! the compositor draws it.
+priv use gpu.QuadBatch
+priv use radish.Rect
+priv use sprout_editor3d.{PickRay, ViewPreset}
+priv use sprout_math.Vec3f
+
+priv use shapes.Body
+priv use studio.Studio
+priv use world_view.{AXES, Lens, add, dot, sub, times}
+
+/// Arrow length and how close the pointer must be, in logical pixels.
+priv const REACH: f64 = 78.0
+priv const NEAR: f64 = 7.0
+
+enum Grip : Copy, Clone, Eq, Debug {
+    X,
+    Y,
+    Z,
+    /// The object itself: move in the plane that faces the view.
+    Plane,
+}
+Grip {
+    priv fn axis(self): Vec3f {
+        match self {
+            Grip.X => Vec3f.new(1.0, 0.0, 0.0),
+            Grip.Y => Vec3f.new(0.0, 1.0, 0.0),
+            _ => Vec3f.new(0.0, 0.0, 1.0),
+        }
+    }
+}
+priv const GRIPS: [Grip; 3] = [Grip.X, Grip.Y, Grip.Z]
+
+struct Gizmo : Copy, Clone {
+    origin: Vec3f,
+    root: (f64, f64),
+    /// Screen end of each arrow; None when it points at the viewer.
+    tips: [Option<(f64, f64)>; 3],
+}
+
+/// The gizmo for the current selection in one pane, including the live drag.
+fn gizmo(model: &Studio, spatial: bool, lens: &Lens): Option<Gizmo> {
+    if model.prefs.hide_gizmo || model.editor.selection().is_empty() || model.recovery.pending_decision() {
+        return Option.None
+    }
+    let mut sum = Vec3f.new(0.0, 0.0, 0.0)
+    let mut n: f32 = 0.0
+    for id in model.editor.selection() {
+        let p = model.editor.scene().entity(id.as_str()).ok()?.position
+        sum = add(sum, Vec3f.new(p.x, p.y, p.z))
+        n += 1.0
+    }
+    let origin = add(times(sum, 1.0 / n), model.drag)
+    let root = lens.project(origin)?
+    let k = lens.density(origin)?
+    let mut tips: [Option<(f64, f64)>; 3] = [Option.None; 3]
+    for i in 0..3 as usize {
+        let grip = GRIPS[i]
+        if !spatial && i == 2 {
+            continue
+        }
+        let end = lens.project(add(origin, times(grip.axis(), (REACH / k) as f32))) orelse continue
+        let (dx, dy) = (end.0 - root.0, end.1 - root.1)
+        if (dx * dx + dy * dy).sqrt() >= 20.0 {
+            tips[i] = Option.Some(end)
+        }
+    }
+    Option.Some(Gizmo { origin, root, tips })
+}
+
+priv fn distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)): f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0)
+    let (ex, ey) = (p.0 - a.0 - dx * t, p.1 - a.1 - dy * t)
+    (ex * ex + ey * ey).sqrt()
+}
+Gizmo {
+    /// The arrow under a pane point. The area around the centre belongs to the
+    /// object, so it can still be clicked and dragged freely.
+    fn grip_at(&self, x: f64, y: f64): Option<Grip> {
+        let mut best: Option<Grip> = Option.None
+        let mut nearest = NEAR
+        for i in 0..3 as usize {
+            let end = self.tips[i] orelse continue
+            let start = (
+                self.root.0 + (end.0 - self.root.0) * 0.22,
+                self.root.1 + (end.1 - self.root.1) * 0.22,
+            )
+            let d = distance((x, y), start, end)
+            if d < nearest {
+                nearest = d
+                best = Option.Some(GRIPS[i])
+            }
+        }
+        best
+    }
+}
+
+/// Where a ray meets the plane a free drag moves in.
+priv fn on_plane(ray: PickRay, origin: Vec3f, normal: Vec3f): Option<Vec3f> {
+    let toward = dot(ray.direction, normal)
+    if toward.abs() < 0.03 {
+        return Option.None
+    }
+    let t = dot(sub(origin, ray.origin), normal) / toward
+    if t.is_finite() && t > 0.0 {
+        Option.Some(add(ray.origin, times(ray.direction, t)))
+    } else {
+        Option.None
+    }
+}
+/// Distance along an axis through `origin` that is nearest to a ray.
+priv fn on_axis(ray: PickRay, origin: Vec3f, axis: Vec3f): Option<f32> {
+    let w = sub(origin, ray.origin)
+    let b = dot(axis, ray.direction)
+    let room = 1.0 - b * b
+    if room < 0.002 {
+        return Option.None
+    }
+    let s = (b * dot(ray.direction, w) - dot(axis, w)) / room
+    if s.is_finite() {
+        Option.Some(s)
+    } else {
+        Option.None
+    }
+}
+
+/// World offset for a drag from one pane point to another. None while the
+/// view gives no usable depth, for example with the ground seen edge-on.
+fn drag_offset(
+    lens: &Lens,
+    preset: Option<ViewPreset>,
+    grip: Grip,
+    origin: Vec3f,
+    from: (f64, f64),
+    to: (f64, f64),
+): Option<Vec3f> {
+    let a = lens.ray(from.0, from.1)
+    let b = lens.ray(to.0, to.1)
+    if grip != Grip.Plane {
+        let axis = grip.axis()
+        return Option.Some(times(axis, on_axis(b, origin, axis)? - on_axis(a, origin, axis)?))
+    }
+    // Perspective and top views slide on the ground; front, right and 2D
+    // views slide in the plane they show.
+    let ground = Vec3f.new(0.0, 1.0, 0.0)
+    let normal = match preset {
+        Option.Some(ViewPreset.Perspective) if dot(lens.forward, ground).abs() > 0.12 => ground,
+        _ => lens.forward,
+    }
+    let moved = sub(on_plane(b, origin, normal)?, on_plane(a, origin, normal)?)
+    if dot(moved, moved).sqrt() < 100000.0 {
+        Option.Some(moved)
+    } else {
+        Option.None
+    }
+}
+
+/// Land the dragged point on grid multiples of `step` on the axes that moved.
+fn snapped(offset: Vec3f, start: Vec3f, step: f32): Vec3f {
+    let fix = |d: f32, p: f32|: f32 {
+        if d == 0.0 || step <= 0.0 {
+            d
+        } else {
+            ((p + d) / step).round() * step - p
+        }
+    }
+    Vec3f.new(fix(offset.x, start.x), fix(offset.y, start.y), fix(offset.z, start.z))
+}
+
+/// The topmost object under a pane point, as an index into `all`.
+fn body_at(lens: &Lens, all: [Body], spatial: bool, x: f64, y: f64): Option<usize> {
+    let mut best: Option<usize> = Option.None
+    let mut nearest = f64.MAX
+    if spatial {
+        let ray = lens.ray(x, y)
+        for (i, body) in all.iter().enumerate() {
+            let at = body.hit(ray, lens.far) orelse continue
+            // Strict comparison keeps the canonical first object on a tie.
+            if at < nearest && at >= lens.near as f64 {
+                nearest = at
+                best = Option.Some(i)
+            }
+        }
+        return best
+    }
+    let order = world_view.depth_order(all)
+    // A shape is hit where it is painted. A guide is small, so the closest
+    // one within reach wins over whatever is behind it.
+    for i in order.iter() {
+        let body = &all[i]
+        let (px, py) = lens.project(body.at) orelse continue
+        if body.styled {
+            let outline = shapes.silhouette(body)
+            if shapes.covers(outline.as_slice(), (x - px) / lens.scale, (py - y) / lens.scale) {
+                best = Option.Some(i)
+                nearest = f64.MAX
+            }
+        }
+        let (dx, dy) = (px - x, py - y)
+        let reach = if body.styled { 4.0 } else { 8.0 }
+        let d = dx * dx + dy * dy
+        if dx.abs() <= reach && dy.abs() <= reach && d < nearest {
+            nearest = d
+            best = Option.Some(i)
+        }
+    }
+    best
+}
+
+/// A round line whose thickness goes from `wide` to `narrow`.
+fn stroke(batch: &mut QuadBatch, a: (f64, f64), b: (f64, f64), wide: f64, narrow: f64, color: u32) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let length = (dx * dx + dy * dy).sqrt()
+    let steps = (length / 0.75).ceil().max(1.0).min(400.0) as i32
+    for i in 0..steps + 1 {
+        let t = i as f64 / steps as f64
+        let r = (wide + (narrow - wide) * t) * 0.5
+        batch.rect(
+            (a.0 + dx * t - r) as f32,
+            (a.1 + dy * t - r) as f32,
+            (r * 2.0) as f32,
+            (r * 2.0) as f32,
+            r as f32,
+            color,
+        )
+    }
+}
+/// Draw in physical pixels. `at` moves pane-local logical points to the target.
+fn paint_gizmo(batch: &mut QuadBatch, shown: &Gizmo, hot: Option<Grip>, left: f64, top: f64, scale: f64) {
+    let place = |p: (f64, f64)|: (f64, f64) { (left + p.0 * scale, top + p.1 * scale) }
+    let root = place(shown.root)
+    for i in 0..3 as usize {
+        let end = shown.tips[i] orelse continue
+        let tip = place(end)
+        let lit = hot == Option.Some(GRIPS[i])
+        let color: u32 = if lit { 0xffe08aff } else { AXES[i] }
+        let neck = (root.0 + (tip.0 - root.0) * 0.82, root.1 + (tip.1 - root.1) * 0.82)
+        let line = if lit { 3.4 } else { 2.4 } * scale
+        // A dark edge keeps the arrow readable over any object.
+        stroke(batch, root, neck, line + 2.0 * scale, line + 2.0 * scale, 0x00000040)
+        stroke(batch, root, neck, line, line, color)
+        stroke(batch, neck, tip, 11.0 * scale, 1.0 * scale, color)
+    }
+    let r = 4.5 * scale
+    let discs: [(f64, u32); 2] = [(1.5 * scale, 0x101215ff), (0.0, 0xf2f4f7ff)]
+    for (grow, color) in discs {
+        let q = r + grow
+        batch.rect((root.0 - q) as f32, (root.1 - q) as f32, (q * 2.0) as f32, (q * 2.0) as f32, q as f32, color)
+    }
+}
+/// The box selection rectangle, in the same coordinates.
+fn paint_marquee(batch: &mut QuadBatch, area: [f64; 4], left: f64, top: f64, scale: f64, color: u32) {
+    let x = left + area[0].min(area[2]) * scale
+    let y = top + area[1].min(area[3]) * scale
+    let w = (area[2] - area[0]).abs() * scale
+    let h = (area[3] - area[1]).abs() * scale
+    let t = scale.max(1.0).round()
+    let edge = color
+    batch.rect(x as f32, y as f32, w as f32, h as f32, 0.0, (color & 0xffffff00) | 0x26)
+    batch.rect(x as f32, y as f32, w as f32, t as f32, 0.0, edge)
+    batch.rect(x as f32, (y + h - t) as f32, w as f32, t as f32, 0.0, edge)
+    batch.rect(x as f32, y as f32, t as f32, h as f32, 0.0, edge)
+    batch.rect((x + w - t) as f32, y as f32, t as f32, h as f32, 0.0, edge)
+}
+
+priv use world_view.ViewState
+
+test "dragging an arrow moves only along its axis and follows the pointer" {
+    let pane = Rect.new(0.0, 0.0, 800.0, 500.0)
+    let mut view = ViewState.new()
+    view.spatial.set_aspect(1.6)
+    let start = Vec3f.new(0.5, 0.25, -0.5)
+    for spatial in [false, true] {
+        let lens = Lens.of(&view, spatial, pane)
+        let preset = if spatial { Option.Some(view.spatial.preset) } else { Option.None }
+        for grip in [Grip.X, Grip.Y] {
+            let goal = add(start, times(grip.axis(), 1.5))
+            let d = drag_offset(
+                &lens,
+                preset,
+                grip,
+                start,
+                lens.project(start).unwrap(),
+                lens.project(goal).unwrap(),
+            ).unwrap()
+            assert((dot(d, grip.axis()) - 1.5).abs() < 0.01)?
+            assert(dot(d, d).sqrt() - dot(d, grip.axis()).abs() < 0.001)?
+        }
+    }
+    // A free drag in perspective stays on the ground.
+    let lens = Lens.deep(view.spatial, pane)
+    let d = drag_offset(
+        &lens,
+        Option.Some(ViewPreset.Perspective),
+        Grip.Plane,
+        start,
+        lens.project(start).unwrap(),
+        lens.project(Vec3f.new(2.0, 0.25, 1.0)).unwrap(),
+    ).unwrap()
+    assert(d.y.abs() < 0.001 && (d.x - 1.5).abs() < 0.01 && (d.z - 1.5).abs() < 0.01)?
+}
+
+test "snapping lands on the grid and leaves unmoved axes alone" {
+    let d = snapped(Vec3f.new(0.9, 0.0, -0.3), Vec3f.new(0.1, 0.37, 0.0), 0.5)
+    assert((d.x - 0.9).abs() < 0.0001 && d.y == 0.0 && (d.z + 0.5).abs() < 0.0001)?
+}

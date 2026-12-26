@@ -2,6 +2,25 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## December 26 — Studio redesign, scene shapes and settings
+
+- Studio has a new interface with an original icon set and app icon, a scene
+  tree, an inspector for transform, mesh, colour and Actor fields, menus,
+  a command palette with shortcuts, and a Settings tab with three themes.
+  Settings are stored per user, outside the project.
+- Scenes can carry an optional appearance per entity through the new
+  `SetVisual` command. Older scenes load unchanged.
+- 3D and 2D views draw the authored shapes with shadows, contact shading and
+  smooth edges. Objects can be dragged directly or by move arrows, with
+  snapping and one undo step per drag.
+- Physics packages on Windows link the static MSVC runtime that Carrot uses;
+  their tests failed to link before.
+- Checked on Windows 11 with a Radeon RX 7800 XT: 67 desktop tests in release
+  mode, the GPU, window and play smoke tests, and 76 of 77 workspace packages
+  in debug mode. The remaining one, `sprout_editor_desktop`, overflows the 1 MB
+  Windows stack in 5 debug tests (23 before this change). Linux and macOS were
+  not run for this change.
+
 ## December 26 — Studio interface and interaction performance (#98)
 
 - Native Studio defaults to neutral near-black chrome, embedded proportional
