@@ -1,0 +1,774 @@
+//! Skeletal hierarchy validation, forward kinematics, skinning palettes,
+//! masked & additive pose blending, 1D blend spaces, retargeting, morph
+//! target weights, root motion extraction, and analytical 2-bone IK.
+priv use sprout_math.{Mat4f, Transform3, Vec3f}
+
+priv use clip.AnimationClip
+priv use curve.{quat_conjugate, quat_mul, quat_normalize, quat_slerp, quat_to_mat4}
+priv use errors.{AnimationError, MAX_BLEND_SAMPLES, MAX_BONES, MAX_MORPH_TARGETS}
+
+/// Static description of a bone in a `Skeleton`.
+struct BoneDesc : Clone {
+    name: String,
+    parent: Option<usize>,
+    bind_translation: Vec3f,
+    bind_rotation: [f32; 4],
+    bind_scale: Vec3f,
+}
+
+BoneDesc {
+    fn new(
+        name: String,
+        parent: Option<usize>,
+        bind_translation: Vec3f,
+        bind_rotation: [f32; 4],
+        bind_scale: Vec3f,
+    ): BoneDesc {
+        BoneDesc { name, parent, bind_translation, bind_rotation, bind_scale }
+    }
+}
+
+/// Validated acyclic bone hierarchy with cached topological evaluation order.
+struct Skeleton : Clone {
+    bones: List<BoneDesc>,
+    topo_order: List<usize>,
+}
+
+priv fn vec3_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn vec3_add(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+priv fn vec3_sub(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn vec3_lerp(a: Vec3f, b: Vec3f, w: f32): Vec3f {
+    Vec3f.new(a.x + (b.x - a.x) * w, a.y + (b.y - a.y) * w, a.z + (b.z - a.z) * w)
+}
+
+priv fn trs_to_transform3(t: Vec3f, r: [f32; 4], s: Vec3f): Result<Transform3, AnimationError> {
+    if !(vec3_finite(t) && vec3_finite(s)) {
+        return Result.Err(AnimationError.InvalidTransform)
+    }
+    let q = quat_normalize(r)?
+    let rot = quat_to_mat4(q)
+    let scale = Mat4f.from_column_major([
+        s.x,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        s.y,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        s.z,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ])
+    let mat = Mat4f.translation(t).times(&rot).times(&scale)
+    match Transform3.from_matrix(mat) {
+        Option.Some(tr) => Result.Ok(tr),
+        Option.None => Result.Err(AnimationError.InvalidTransform),
+    }
+}
+
+Skeleton {
+    fn new(bones: List<BoneDesc>): Result<Skeleton, AnimationError> {
+        let count = bones.len()
+        if count > MAX_BONES {
+            return Result.Err(AnimationError.TooManyBones)
+        }
+        let mut normalized_bones: List<BoneDesc> = .new()
+        for i in 0..count {
+            let b = &bones[i]
+            if !(vec3_finite(b.bind_translation) && vec3_finite(b.bind_scale)) {
+                return Result.Err(AnimationError.NonFinite)
+            }
+            let norm_q = quat_normalize(b.bind_rotation)?
+            if let Option.Some(p) = b.parent {
+                if p >= count || p == i {
+                    return Result.Err(AnimationError.InvalidBoneParent)
+                }
+            }
+            normalized_bones.push(BoneDesc {
+                name: b.name.clone(),
+                parent: b.parent,
+                bind_translation: b.bind_translation,
+                bind_rotation: norm_q,
+                bind_scale: b.bind_scale,
+            })
+        }
+
+        // Iterative topological sort with cycle detection (0 = unvisited, 1 = visiting, 2 = done).
+        let mut state: List<u8> = .new()
+        for _ in 0..count {
+            state.push(0)
+        }
+        let mut topo_order: List<usize> = .new()
+        let mut stack: List<usize> = .new()
+        for start in 0..count {
+            if state[start] == 2 {
+                continue
+            }
+            let mut cur = start
+            loop {
+                if state[cur] == 1 {
+                    return Result.Err(AnimationError.InvalidBoneParent)
+                }
+                if state[cur] == 2 {
+                    break
+                }
+                state[cur] = 1
+                stack.push(cur)
+                match normalized_bones[cur].parent {
+                    Option.Some(p) => { cur = p }
+                    Option.None => break,
+                }
+            }
+            while !stack.is_empty() {
+                let node = stack.pop().unwrap()
+                state[node] = 2
+                topo_order.push(node)
+            }
+        }
+
+        Result.Ok(Skeleton { bones: normalized_bones, topo_order })
+    }
+
+    fn len(&self): usize {
+        self.bones.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.bones.is_empty()
+    }
+
+    fn bone(&self, index: usize): Option<&BoneDesc> {
+        self.bones.get(index)
+    }
+
+    fn find_bone(&self, name: str): Option<usize> {
+        for i in 0..self.bones.len() {
+            if self.bones[i].name.as_str() == name {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn topo_order(&self): [usize] {
+        self.topo_order.as_slice()
+    }
+
+    fn bind_pose(&self): SkeletonPose {
+        let mut locals: List<BonePose> = .new()
+        for b in self.bones.iter() {
+            locals.push(BonePose.new(b.bind_translation, b.bind_rotation, b.bind_scale))
+        }
+        SkeletonPose { locals }
+    }
+
+    /// Compute inverse bind-pose transforms for GPU skinning palettes.
+    fn inverse_bind_matrices(&self): Result<List<Transform3>, AnimationError> {
+        let world = self.bind_pose().compute_world_transforms(self)?
+        let mut inv: List<Transform3> = .new()
+        for tr in world.iter() {
+            match tr.inverse() {
+                // lint: expect(large_copy_in_loop, reason = "Transform3 is stored directly in the returned List<Transform3>")
+                Option.Some(i) => inv.push(i),
+                Option.None => return Result.Err(AnimationError.InvalidTransform),
+            }
+        }
+        Result.Ok(inv)
+    }
+}
+
+/// Local-space TRS pose for a single bone.
+struct BonePose : Copy, Clone {
+    translation: Vec3f,
+    rotation: [f32; 4],
+    scale: Vec3f,
+}
+
+BonePose {
+    fn identity(): BonePose {
+        BonePose {
+            translation: Vec3f.new(0.0, 0.0, 0.0),
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: Vec3f.new(1.0, 1.0, 1.0),
+        }
+    }
+
+    fn new(translation: Vec3f, rotation: [f32; 4], scale: Vec3f): BonePose {
+        BonePose { translation, rotation, scale }
+    }
+
+    fn to_transform3(&self): Result<Transform3, AnimationError> {
+        trs_to_transform3(self.translation, self.rotation, self.scale)
+    }
+
+    fn blend(&self, other: &BonePose, weight: f32): BonePose {
+        let w = if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 }
+        BonePose {
+            translation: vec3_lerp(self.translation, other.translation, w),
+            rotation: quat_slerp(self.rotation, other.rotation, w),
+            scale: vec3_lerp(self.scale, other.scale, w),
+        }
+    }
+}
+
+/// Per-bone blend weights in `[0, 1]` for layered pose blending.
+struct LayerMask : Clone, Debug {
+    weights: List<f32>,
+}
+
+LayerMask {
+    fn new(weights: List<f32>): Result<LayerMask, AnimationError> {
+        if weights.len() > MAX_BONES {
+            return Result.Err(AnimationError.TooManyBones)
+        }
+        for w in weights.iter() {
+            if !(w.is_finite() && w >= 0.0 && w <= 1.0) {
+                return Result.Err(AnimationError.InvalidWeight)
+            }
+        }
+        Result.Ok(LayerMask { weights })
+    }
+
+    fn uniform(bone_count: usize, weight: f32): Result<LayerMask, AnimationError> {
+        if bone_count > MAX_BONES {
+            return Result.Err(AnimationError.TooManyBones)
+        }
+        if !(weight.is_finite() && weight >= 0.0 && weight <= 1.0) {
+            return Result.Err(AnimationError.InvalidWeight)
+        }
+        let mut weights: List<f32> = .new()
+        for _ in 0..bone_count {
+            weights.push(weight)
+        }
+        Result.Ok(LayerMask { weights })
+    }
+
+    /// Build a mask enabling `weight` for `root_bone` and all its descendants.
+    fn from_subtree(skeleton: &Skeleton, root_bone: usize, weight: f32): Result<LayerMask, AnimationError> {
+        if root_bone >= skeleton.bones.len() {
+            return Result.Err(AnimationError.InvalidBoneParent)
+        }
+        if !(weight.is_finite() && weight >= 0.0 && weight <= 1.0) {
+            return Result.Err(AnimationError.InvalidWeight)
+        }
+        let mut weights: List<f32> = .new()
+        for _ in 0..skeleton.bones.len() {
+            weights.push(0.0)
+        }
+        weights[root_bone] = weight
+        for idx in skeleton.topo_order.iter() {
+            if let Option.Some(p) = skeleton.bones[idx].parent {
+                if weights[p] > 0.0 {
+                    weights[idx] = weight
+                }
+            }
+        }
+        Result.Ok(LayerMask { weights })
+    }
+
+    fn weight(&self, index: usize): Option<f32> {
+        match self.weights.get(index) {
+            Option.Some(v) => Option.Some(*v),
+            Option.None => Option.None,
+        }
+    }
+}
+
+/// Local-space poses for every bone in a skeleton.
+struct SkeletonPose : Clone {
+    locals: List<BonePose>,
+}
+
+SkeletonPose {
+    fn new(locals: List<BonePose>): SkeletonPose {
+        SkeletonPose { locals }
+    }
+
+    fn from_skeleton(skeleton: &Skeleton): SkeletonPose {
+        skeleton.bind_pose()
+    }
+
+    fn len(&self): usize {
+        self.locals.len()
+    }
+
+    /// Forward kinematics evaluated in topological order (parent before child).
+    fn compute_world_transforms(&self, skeleton: &Skeleton): Result<List<Transform3>, AnimationError> {
+        let count = skeleton.bones.len()
+        if self.locals.len() != count {
+            return Result.Err(AnimationError.PoseLengthMismatch)
+        }
+        let mut world: List<Transform3> = .new()
+        for _ in 0..count {
+            // lint: expect(large_copy_in_loop, reason = "Transform3 is pre-allocated in the returned List<Transform3>")
+            world.push(Transform3.identity())
+        }
+        for idx in skeleton.topo_order.iter() {
+            let local_tr = self.locals[idx].to_transform3()?
+            match skeleton.bones[idx].parent {
+                Option.Some(p) => {
+                    match world[p].times(&local_tr) {
+                        Option.Some(w) => world[idx] = w,
+                        Option.None => return Result.Err(AnimationError.InvalidTransform),
+                    }
+                }
+                Option.None => world[idx] = local_tr,
+            }
+        }
+        Result.Ok(world)
+    }
+
+    /// Compute GPU skinning matrices (`world[i] * inverse_bind[i]`).
+    fn compute_skinning_matrices(&self, skeleton: &Skeleton, inverse_binds: [Transform3]): Result<
+        List<Transform3>,
+        AnimationError,
+    > {
+        let world = self.compute_world_transforms(skeleton)?
+        if inverse_binds.len() != world.len() {
+            return Result.Err(AnimationError.PoseLengthMismatch)
+        }
+        let mut palette: List<Transform3> = .new()
+        for i in 0..world.len() {
+            match world[i].times(&inverse_binds[i]) {
+                // lint: expect(large_copy_in_loop, reason = "Transform3 is stored directly in the returned List<Transform3>")
+                Option.Some(m) => palette.push(m),
+                Option.None => return Result.Err(AnimationError.InvalidTransform),
+            }
+        }
+        Result.Ok(palette)
+    }
+}
+
+/// Blend pose `a` toward pose `b` by `weight` in `[0, 1]`, optionally scaled
+/// per bone by a `LayerMask`.
+fn blend_poses(a: &SkeletonPose, b: &SkeletonPose, weight: f32, mask: Option<&LayerMask>): Result<
+    SkeletonPose,
+    AnimationError,
+> {
+    if !(weight.is_finite() && weight >= 0.0 && weight <= 1.0) {
+        return Result.Err(AnimationError.InvalidWeight)
+    }
+    let count = a.locals.len()
+    if b.locals.len() != count {
+        return Result.Err(AnimationError.PoseLengthMismatch)
+    }
+    if let Option.Some(m) = mask {
+        if m.weights.len() != count {
+            return Result.Err(AnimationError.PoseLengthMismatch)
+        }
+    }
+    let mut locals: List<BonePose> = .new()
+    for i in 0..count {
+        let mw = match mask {
+            Option.Some(m) => m.weights[i],
+            Option.None => 1.0,
+        }
+        locals.push(a.locals[i].blend(&b.locals[i], weight * mw))
+    }
+    Result.Ok(SkeletonPose { locals })
+}
+
+/// Apply an additive pose delta (`additive - reference`) scaled by `weight`
+/// on top of `base`.
+fn blend_additive(
+    base: &SkeletonPose,
+    additive: &SkeletonPose,
+    reference: &SkeletonPose,
+    weight: f32,
+): Result<SkeletonPose, AnimationError> {
+    if !(weight.is_finite() && weight >= 0.0 && weight <= 1.0) {
+        return Result.Err(AnimationError.InvalidWeight)
+    }
+    let count = base.locals.len()
+    if additive.locals.len() != count || reference.locals.len() != count {
+        return Result.Err(AnimationError.PoseLengthMismatch)
+    }
+    let identity_q: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    let mut locals: List<BonePose> = .new()
+    for i in 0..count {
+        let b = base.locals[i]
+        let a = additive.locals[i]
+        let r = reference.locals[i]
+        let dt = vec3_sub(a.translation, r.translation)
+        let ds = vec3_sub(a.scale, r.scale)
+        let t = Vec3f.new(
+            b.translation.x + dt.x * weight,
+            b.translation.y + dt.y * weight,
+            b.translation.z + dt.z * weight,
+        )
+        let s = Vec3f.new(b.scale.x + ds.x * weight, b.scale.y + ds.y * weight, b.scale.z + ds.z * weight)
+        let delta_q = quat_mul(a.rotation, quat_conjugate(r.rotation))
+        let weighted_delta = quat_slerp(identity_q, delta_q, weight)
+        let rot = quat_mul(weighted_delta, b.rotation)
+        locals.push(BonePose.new(t, rot, s))
+    }
+    Result.Ok(SkeletonPose { locals })
+}
+
+/// Mapping from target skeleton bone indices to optional source skeleton bone indices.
+struct RetargetMap : Clone, Debug {
+    target_to_source: List<Option<usize>>,
+}
+
+RetargetMap {
+    /// Automatically pair bones between `source` and `target` by exact name match.
+    fn by_name(source: &Skeleton, target: &Skeleton): RetargetMap {
+        let mut mapping: List<Option<usize>> = .new()
+        for t_bone in target.bones.iter() {
+            mapping.push(source.find_bone(t_bone.name.as_str()))
+        }
+        RetargetMap { target_to_source: mapping }
+    }
+
+    fn new(target_to_source: List<Option<usize>>): RetargetMap {
+        RetargetMap { target_to_source }
+    }
+}
+
+/// Retarget a `source_pose` onto `target_skeleton` by transferring local rotation
+/// deltas relative to bind pose and scaling root translation deltas by `height_scale`.
+fn retarget_pose(
+    source_skeleton: &Skeleton,
+    source_pose: &SkeletonPose,
+    target_skeleton: &Skeleton,
+    retarget_map: &RetargetMap,
+    height_scale: f32 = 1.0,
+): Result<SkeletonPose, AnimationError> {
+    if !(height_scale.is_finite() && height_scale > 0.0) {
+        return Result.Err(AnimationError.InvalidScale)
+    }
+    if source_pose.locals.len() != source_skeleton.bones.len() {
+        return Result.Err(AnimationError.PoseLengthMismatch)
+    }
+    if retarget_map.target_to_source.len() != target_skeleton.bones.len() {
+        return Result.Err(AnimationError.PoseLengthMismatch)
+    }
+    let mut locals: List<BonePose> = .new()
+    for t_idx in 0..target_skeleton.bones.len() {
+        let t_bind = &target_skeleton.bones[t_idx]
+        match retarget_map.target_to_source[t_idx] {
+            Option.None => locals.push(BonePose.new(t_bind.bind_translation, t_bind.bind_rotation, t_bind.bind_scale)),
+            Option.Some(s_idx) => {
+                if s_idx >= source_skeleton.bones.len() {
+                    return Result.Err(AnimationError.InvalidBoneParent)
+                }
+                let s_bind = &source_skeleton.bones[s_idx]
+                let s_cur = source_pose.locals[s_idx]
+                let delta_rot = quat_mul(s_cur.rotation, quat_conjugate(s_bind.bind_rotation))
+                let target_rot = quat_mul(delta_rot, t_bind.bind_rotation)
+                let target_trans = if t_bind.parent.is_none() {
+                    let dt = vec3_sub(s_cur.translation, s_bind.bind_translation)
+                    Vec3f.new(
+                        t_bind.bind_translation.x + dt.x * height_scale,
+                        t_bind.bind_translation.y + dt.y * height_scale,
+                        t_bind.bind_translation.z + dt.z * height_scale,
+                    )
+                } else {
+                    t_bind.bind_translation
+                }
+                locals.push(BonePose.new(target_trans, target_rot, t_bind.bind_scale))
+            }
+        }
+    }
+    Result.Ok(SkeletonPose { locals })
+}
+
+/// Morph target / blend-shape weight vector.
+struct MorphWeights : Clone, Debug {
+    weights: List<f32>,
+}
+
+MorphWeights {
+    fn new(weights: List<f32>): Result<MorphWeights, AnimationError> {
+        if weights.len() > MAX_MORPH_TARGETS {
+            return Result.Err(AnimationError.TooManyMorphTargets)
+        }
+        for w in weights.iter() {
+            if !(w.is_finite() && w >= 0.0 && w <= 1.0) {
+                return Result.Err(AnimationError.InvalidWeight)
+            }
+        }
+        Result.Ok(MorphWeights { weights })
+    }
+
+    fn zeros(count: usize): Result<MorphWeights, AnimationError> {
+        if count > MAX_MORPH_TARGETS {
+            return Result.Err(AnimationError.TooManyMorphTargets)
+        }
+        let mut weights: List<f32> = .new()
+        for _ in 0..count {
+            weights.push(0.0)
+        }
+        Result.Ok(MorphWeights { weights })
+    }
+
+    fn len(&self): usize {
+        self.weights.len()
+    }
+
+    fn get(&self, index: usize): Option<f32> {
+        match self.weights.get(index) {
+            Option.Some(v) => Option.Some(*v),
+            Option.None => Option.None,
+        }
+    }
+
+    fn set(&mut self, index: usize, value: f32): Result<(), AnimationError> {
+        if index >= self.weights.len() {
+            return Result.Err(AnimationError.MorphLengthMismatch)
+        }
+        if !(value.is_finite() && value >= 0.0 && value <= 1.0) {
+            return Result.Err(AnimationError.InvalidWeight)
+        }
+        self.weights[index] = value
+        Result.Ok(())
+    }
+
+    /// Evaluate named scalar morph tracks from `clip` onto a copy of `self`.
+    fn apply_clip(&self, clip: &AnimationClip, target_names: [String], time: f32): Result<
+        MorphWeights,
+        AnimationError,
+    > {
+        if target_names.len() != self.weights.len() {
+            return Result.Err(AnimationError.MorphLengthMismatch)
+        }
+        let mut out = self.weights.clone()
+        for i in 0..target_names.len() {
+            if let Option.Some(v) = clip.sample_scalar(target_names[i].as_str(), time) {
+                if !v.is_finite() {
+                    return Result.Err(AnimationError.InvalidWeight)
+                }
+                out[i] = v.clamp(0.0, 1.0)
+            }
+        }
+        Result.Ok(MorphWeights { weights: out })
+    }
+}
+
+/// Linearly blend two morph weight sets by `weight` in `[0, 1]`.
+fn blend_morph_weights(a: &MorphWeights, b: &MorphWeights, weight: f32): Result<MorphWeights, AnimationError> {
+    if !(weight.is_finite() && weight >= 0.0 && weight <= 1.0) {
+        return Result.Err(AnimationError.InvalidWeight)
+    }
+    if a.weights.len() != b.weights.len() {
+        return Result.Err(AnimationError.MorphLengthMismatch)
+    }
+    let mut weights: List<f32> = .new()
+    for i in 0..a.weights.len() {
+        let va = a.weights[i]
+        let vb = b.weights[i]
+        weights.push((va + (vb - va) * weight).clamp(0.0, 1.0))
+    }
+    Result.Ok(MorphWeights { weights })
+}
+
+/// Sample entry inside a 1D blend space.
+struct BlendSample1D : Copy, Clone, Debug {
+    position: f32,
+    pose_index: usize,
+}
+
+/// Resolved blend pair returned by `BlendSpace1D.evaluate`.
+struct BlendPair : Copy, Clone, Debug {
+    low_pose: usize,
+    high_pose: usize,
+    weight: f32,
+}
+
+/// 1D locomotion blend space sorted by parameter position.
+struct BlendSpace1D : Clone, Debug {
+    samples: List<BlendSample1D>,
+}
+
+BlendSpace1D {
+    fn new(samples: List<BlendSample1D>): Result<BlendSpace1D, AnimationError> {
+        if samples.is_empty() {
+            return Result.Err(AnimationError.EmptyBlendSpace)
+        }
+        if samples.len() > MAX_BLEND_SAMPLES {
+            return Result.Err(AnimationError.TooManyBlendSamples)
+        }
+        let mut sorted: List<BlendSample1D> = .new()
+        for s in samples.iter() {
+            if !s.position.is_finite() {
+                return Result.Err(AnimationError.NonFinite)
+            }
+            let mut idx: usize = sorted.len()
+            while idx > 0 && sorted[idx - 1].position > s.position {
+                idx = idx - 1
+            }
+            sorted.insert(idx, s)
+        }
+        Result.Ok(BlendSpace1D { samples: sorted })
+    }
+
+    fn evaluate(&self, parameter: f32): BlendPair {
+        let n = self.samples.len()
+        if !parameter.is_finite() || parameter <= self.samples[0].position {
+            return BlendPair {
+                low_pose: self.samples[0].pose_index,
+                high_pose: self.samples[0].pose_index,
+                weight: 0.0,
+            }
+        }
+        if parameter >= self.samples[n - 1].position {
+            return BlendPair {
+                low_pose: self.samples[n - 1].pose_index,
+                high_pose: self.samples[n - 1].pose_index,
+                weight: 0.0,
+            }
+        }
+        let mut hi: usize = 1
+        while hi < n && self.samples[hi].position < parameter {
+            hi = hi + 1
+        }
+        let lo = self.samples[hi - 1]
+        let up = self.samples[hi]
+        let span = up.position - lo.position
+        let w: f32 = if span <= 0.0 { 0.0 } else { ((parameter - lo.position) / span).clamp(0.0, 1.0) }
+        BlendPair { low_pose: lo.pose_index, high_pose: up.pose_index, weight: w }
+    }
+
+    fn blend_poses(&self, parameter: f32, poses: [SkeletonPose]): Result<SkeletonPose, AnimationError> {
+        let pair = self.evaluate(parameter)
+        if pair.low_pose >= poses.len() || pair.high_pose >= poses.len() {
+            return Result.Err(AnimationError.PoseLengthMismatch)
+        }
+        blend_poses(&poses[pair.low_pose], &poses[pair.high_pose], pair.weight, Option.None)
+    }
+}
+
+/// Extract root motion displacement between `prev_root` and `curr_root`,
+/// seamlessly spanning the loop seam when `wrapped` is true.
+fn extract_root_motion(prev_root: Vec3f, curr_root: Vec3f, wrapped: bool, start_root: Vec3f, end_root: Vec3f): Vec3f {
+    if wrapped {
+        vec3_add(vec3_sub(end_root, prev_root), vec3_sub(curr_root, start_root))
+    } else {
+        vec3_sub(curr_root, prev_root)
+    }
+}
+
+priv fn norm3_f64(v: [f64; 3]): f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+priv fn dot3_f64(a: [f64; 3], b: [f64; 3]): f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn sub3_f64(a: [f64; 3], b: [f64; 3]): [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn add3_f64(a: [f64; 3], b: [f64; 3]): [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn scale3_f64(a: [f64; 3], s: f64): [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn cross3_f64(a: [f64; 3], b: [f64; 3]): [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+priv fn orthogonal_unit_f64(dir: [f64; 3]): [f64; 3] {
+    let ref_axis = if dir[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }
+    let c = cross3_f64(ref_axis, dir)
+    let len = norm3_f64(c)
+    if len <= 1e-12 {
+        return [1.0, 0.0, 0.0]
+    }
+    scale3_f64(c, 1.0 / len)
+}
+
+priv fn to_vec3f(v: [f64; 3]): Vec3f {
+    Vec3f.new(v[0] as f32, v[1] as f32, v[2] as f32)
+}
+
+/// Analytical 2-bone inverse kinematics solver using the law of cosines in `f64`.
+/// Returns `(new_mid, new_tip)` preserving limb lengths, clamped cleanly when
+/// `target` is closer than `|l1 - l2|` or farther than `l1 + l2`.
+fn solve_two_bone_ik(root: Vec3f, mid: Vec3f, tip: Vec3f, target: Vec3f, pole: Vec3f): (Vec3f, Vec3f) {
+    if !(vec3_finite(root) && vec3_finite(mid) && vec3_finite(tip) && vec3_finite(target) && vec3_finite(pole)) {
+        return (Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(0.0, 0.0, 0.0))
+    }
+    let r = [root.x as f64, root.y as f64, root.z as f64]
+    let m = [mid.x as f64, mid.y as f64, mid.z as f64]
+    let t = [tip.x as f64, tip.y as f64, tip.z as f64]
+    let tgt = [target.x as f64, target.y as f64, target.z as f64]
+    let pl = [pole.x as f64, pole.y as f64, pole.z as f64]
+
+    let seg1 = sub3_f64(m, r)
+    let seg2 = sub3_f64(t, m)
+    let len_a = norm3_f64(seg1)
+    let len_b = norm3_f64(seg2)
+    if len_a <= 1e-9 || len_b <= 1e-9 {
+        return (mid, tip)
+    }
+
+    let to_target = sub3_f64(tgt, r)
+    let raw_dist = norm3_f64(to_target)
+    let dir = if raw_dist > 1e-9 {
+        scale3_f64(to_target, 1.0 / raw_dist)
+    } else {
+        let orig = sub3_f64(t, r)
+        let orig_len = norm3_f64(orig)
+        if orig_len > 1e-9 {
+            scale3_f64(orig, 1.0 / orig_len)
+        } else {
+            scale3_f64(seg1, 1.0 / len_a)
+        }
+    }
+
+    let max_reach = len_a + len_b
+    let min_reach = (len_a - len_b).abs()
+    let dist = raw_dist.clamp(min_reach, max_reach)
+
+    let cos_alpha = if dist <= 1e-9 {
+        1.0
+    } else {
+        ((len_a * len_a + dist * dist - len_b * len_b) / (2.0 * len_a * dist)).clamp(-1.0, 1.0)
+    }
+    let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt()
+
+    // Bend direction lies in the plane spanned by `dir` and `pole - root`.
+    let pole_vec = sub3_f64(pl, r)
+    let pole_proj = sub3_f64(pole_vec, scale3_f64(dir, dot3_f64(pole_vec, dir)))
+    let pole_len = norm3_f64(pole_proj)
+    let bend_dir = if pole_len > 1e-9 {
+        scale3_f64(pole_proj, 1.0 / pole_len)
+    } else {
+        let orig_proj = sub3_f64(seg1, scale3_f64(dir, dot3_f64(seg1, dir)))
+        let orig_len = norm3_f64(orig_proj)
+        if orig_len > 1e-9 {
+            scale3_f64(orig_proj, 1.0 / orig_len)
+        } else {
+            orthogonal_unit_f64(dir)
+        }
+    }
+
+    let new_mid = add3_f64(add3_f64(r, scale3_f64(dir, len_a * cos_alpha)), scale3_f64(bend_dir, len_a * sin_alpha))
+    let new_tip = add3_f64(r, scale3_f64(dir, dist))
+    let out_mid = to_vec3f(new_mid)
+    let out_tip = to_vec3f(new_tip)
+    if !(vec3_finite(out_mid) && vec3_finite(out_tip)) {
+        return (mid, tip)
+    }
+    (out_mid, out_tip)
+}

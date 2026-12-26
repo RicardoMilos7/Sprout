@@ -1,0 +1,315 @@
+//! Deterministic animation state machine with trigger-driven cross-fade
+//! transitions, priority ordering, any-state transitions, easing, and
+//! configurable mid-crossfade interruption handling.
+priv use curve.{EaseKind, evaluate_ease}
+priv use errors.{AnimationError, MAX_STATES, MAX_TRANSITIONS}
+
+/// Strategy when a new transition fires while another cross-fade is still active.
+enum InterruptionMode : Copy, Clone, Eq, Debug {
+    /// Make the current active state the new outgoing state immediately.
+    ReplaceActive,
+    /// If the active fade has progressed less than 50%, retain the dominant
+    /// outgoing state to prevent visual popping.
+    KeepDominant,
+}
+
+/// A named animation state referencing an external clip index.
+struct AnimState : Clone, Debug {
+    name: String,
+    clip_index: usize,
+    speed: f32,
+}
+
+AnimState {
+    fn new(name: String, clip_index: usize, speed: f32 = 1.0): Result<AnimState, AnimationError> {
+        if name.is_empty() {
+            return Result.Err(AnimationError.InvalidState)
+        }
+        if !(speed.is_finite() && speed >= 0.0) {
+            return Result.Err(AnimationError.InvalidDeltaTime)
+        }
+        Result.Ok(AnimState { name, clip_index, speed })
+    }
+}
+
+/// Directed transition activated by a named trigger with cross-fade duration.
+struct AnimTransition : Clone, Debug {
+    from: usize,
+    to: usize,
+    trigger: String,
+    crossfade_duration: f32,
+    ease: EaseKind,
+    priority: i32,
+    any_state: bool,
+}
+
+AnimTransition {
+    fn new(from: usize, to: usize, trigger: String, crossfade_duration: f32): Result<AnimTransition, AnimationError> {
+        if trigger.is_empty() {
+            return Result.Err(AnimationError.InvalidState)
+        }
+        if !(crossfade_duration.is_finite() && crossfade_duration >= 0.0) {
+            return Result.Err(AnimationError.InvalidCrossfade)
+        }
+        Result.Ok(AnimTransition {
+            from,
+            to,
+            trigger,
+            crossfade_duration,
+            ease: EaseKind.Linear,
+            priority: 0,
+            any_state: false,
+        })
+    }
+
+    fn from_any(to: usize, trigger: String, crossfade_duration: f32): Result<AnimTransition, AnimationError> {
+        let mut tr = AnimTransition.new(0, to, trigger, crossfade_duration)?
+        tr.any_state = true
+        Result.Ok(tr)
+    }
+
+    fn with_ease(self, ease: EaseKind): AnimTransition {
+        AnimTransition { ease, ..self }
+    }
+
+    fn with_priority(self, priority: i32): AnimTransition {
+        AnimTransition { priority, ..self }
+    }
+}
+
+/// Current blended sampling parameters produced by `AnimStateMachine.advance`.
+struct CrossfadeSnapshot : Copy, Clone, Debug {
+    active_state: usize,
+    previous_state: Option<usize>,
+    blend_weight: f32,
+    active_time: f32,
+    previous_time: f32,
+}
+
+/// Finite state machine managing clip playback times and cross-fades.
+struct AnimStateMachine : Clone, Debug {
+    states: List<AnimState>,
+    transitions: List<AnimTransition>,
+    active_state: usize,
+    active_time: f32,
+    previous_state: Option<usize>,
+    previous_time: f32,
+    fade_elapsed: f32,
+    fade_duration: f32,
+    fade_ease: EaseKind,
+    interruption_mode: InterruptionMode,
+    interruption_count: u64,
+    pending_triggers: List<String>,
+}
+
+AnimStateMachine {
+    fn new(initial_state: AnimState): AnimStateMachine {
+        let mut states: List<AnimState> = .new()
+        states.push(initial_state)
+        AnimStateMachine {
+            states,
+            transitions: .new(),
+            active_state: 0,
+            active_time: 0.0,
+            previous_state: Option.None,
+            previous_time: 0.0,
+            fade_elapsed: 0.0,
+            fade_duration: 0.0,
+            fade_ease: EaseKind.Linear,
+            interruption_mode: InterruptionMode.KeepDominant,
+            interruption_count: 0,
+            pending_triggers: .new(),
+        }
+    }
+
+    fn set_interruption_mode(&mut self, mode: InterruptionMode) {
+        self.interruption_mode = mode
+    }
+
+    fn add_state(&mut self, state: AnimState): Result<usize, AnimationError> {
+        if self.states.len() >= MAX_STATES {
+            return Result.Err(AnimationError.TooManyStates)
+        }
+        for s in self.states.iter() {
+            if s.name.as_str() == state.name.as_str() {
+                return Result.Err(AnimationError.DuplicateState)
+            }
+        }
+        let idx = self.states.len()
+        self.states.push(state)
+        Result.Ok(idx)
+    }
+
+    fn add_transition(&mut self, transition: AnimTransition): Result<(), AnimationError> {
+        if self.transitions.len() >= MAX_TRANSITIONS {
+            return Result.Err(AnimationError.TooManyTransitions)
+        }
+        if transition.to >= self.states.len() || (!transition.any_state && transition.from >= self.states.len()) {
+            return Result.Err(AnimationError.InvalidState)
+        }
+        if !(transition.crossfade_duration.is_finite() && transition.crossfade_duration >= 0.0) {
+            return Result.Err(AnimationError.InvalidCrossfade)
+        }
+        self.transitions.push(transition)
+        Result.Ok(())
+    }
+
+    fn find_state(&self, name: str): Option<usize> {
+        for i in 0..self.states.len() {
+            if self.states[i].name.as_str() == name {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn queue_trigger(&mut self, trigger: str) {
+        self.pending_triggers.push(String.from(trigger))
+    }
+
+    fn clear_triggers(&mut self) {
+        self.pending_triggers.clear()
+    }
+
+    priv fn start_transition(&mut self, to: usize, crossfade_duration: f32, ease: EaseKind) {
+        let was_transitioning = self.previous_state.is_some()
+        if was_transitioning {
+            self.interruption_count = self.interruption_count + 1
+        }
+        if crossfade_duration <= 0.0 {
+            self.previous_state = Option.None
+            self.previous_time = 0.0
+            self.fade_elapsed = 0.0
+            self.fade_duration = 0.0
+            self.fade_ease = ease
+        } else if was_transitioning
+            && self.interruption_mode == InterruptionMode.KeepDominant
+            && self.blend_weight() < 0.5 {
+            // Retain dominant outgoing state and restart fade duration toward `to`.
+            self.fade_elapsed = 0.0
+            self.fade_duration = crossfade_duration
+            self.fade_ease = ease
+        } else {
+            self.previous_state = Option.Some(self.active_state)
+            self.previous_time = self.active_time
+            self.fade_elapsed = 0.0
+            self.fade_duration = crossfade_duration
+            self.fade_ease = ease
+        }
+        self.active_state = to
+        self.active_time = 0.0
+    }
+
+    /// Immediately apply the highest-priority matching transition from `active_state`.
+    /// On priority ties, the earliest-registered transition wins deterministically.
+    fn trigger(&mut self, trigger: str): bool {
+        let mut best_idx: Option<usize> = Option.None
+        let mut best_priority: i32 = 0
+        for i in 0..self.transitions.len() {
+            let tr = &self.transitions[i]
+            let matches_state = tr.any_state || tr.from == self.active_state
+            if matches_state && tr.trigger.as_str() == trigger {
+                match best_idx {
+                    Option.None => {
+                        best_idx = Option.Some(i)
+                        best_priority = tr.priority
+                    }
+                    Option.Some(_) => {
+                        if tr.priority > best_priority {
+                            best_idx = Option.Some(i)
+                            best_priority = tr.priority
+                        }
+                    }
+                }
+            }
+        }
+        if let Option.Some(idx) = best_idx {
+            let tr = &self.transitions[idx]
+            self.start_transition(tr.to, tr.crossfade_duration, tr.ease)
+            return true
+        }
+        false
+    }
+
+    fn is_transitioning(&self): bool {
+        self.previous_state.is_some()
+    }
+
+    fn interruption_count(&self): u64 {
+        self.interruption_count
+    }
+
+    fn blend_weight(&self): f32 {
+        match self.previous_state {
+            Option.None => 1.0,
+            Option.Some(_) => {
+                if self.fade_duration <= 0.0 {
+                    1.0
+                } else {
+                    evaluate_ease(self.fade_ease, self.fade_elapsed / self.fade_duration)
+                }
+            }
+        }
+    }
+
+    fn active_state(&self): usize {
+        self.active_state
+    }
+
+    fn active_clip_index(&self): usize {
+        self.states[self.active_state].clip_index
+    }
+
+    fn previous_clip_index(&self): Option<usize> {
+        match self.previous_state {
+            Option.Some(prev) => Option.Some(self.states[prev].clip_index),
+            Option.None => Option.None,
+        }
+    }
+
+    fn active_state_name(&self): str {
+        self.states[self.active_state].name.as_str()
+    }
+
+    fn active_time(&self): f32 {
+        self.active_time
+    }
+
+    fn snapshot(&self): CrossfadeSnapshot {
+        CrossfadeSnapshot {
+            active_state: self.active_state,
+            previous_state: self.previous_state,
+            blend_weight: self.blend_weight(),
+            active_time: self.active_time,
+            previous_time: self.previous_time,
+        }
+    }
+
+    /// Consume pending triggers, advance active/previous clocks, and update cross-fade weight.
+    fn advance(&mut self, dt: f32): Result<CrossfadeSnapshot, AnimationError> {
+        if !(dt.is_finite() && dt >= 0.0) {
+            return Result.Err(AnimationError.InvalidDeltaTime)
+        }
+        if !self.pending_triggers.is_empty() {
+            let queued = self.pending_triggers.clone()
+            self.pending_triggers.clear()
+            for trig in queued.iter() {
+                if self.trigger(trig.as_str()) {
+                    break
+                }
+            }
+        }
+
+        self.active_time = self.active_time + dt * self.states[self.active_state].speed
+        if let Option.Some(prev) = self.previous_state {
+            self.previous_time = self.previous_time + dt * self.states[prev].speed
+            self.fade_elapsed = self.fade_elapsed + dt
+            if self.fade_duration <= 0.0 || self.fade_elapsed >= self.fade_duration {
+                self.previous_state = Option.None
+                self.previous_time = 0.0
+                self.fade_elapsed = self.fade_duration
+            }
+        }
+        Result.Ok(self.snapshot())
+    }
+}
