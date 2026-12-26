@@ -33,6 +33,7 @@ struct World {
     priv stores: List<Registered>,
     priv tables: List<Table>,
     priv resources: List<Registered>,
+    priv relations: Map<RuntimeHandle, Links>,
 }
 
 World {
@@ -46,7 +47,16 @@ World {
         let mut tables = List<Table>.new()
         tables.push(Table { keys: List<usize>.new(), ids: List<RuntimeHandle>.new() })
         Option.Some(
-            World { namespace, pool, cells: .new(), stable_to_live: .new(), stores: .new(), tables, resources: .new() },
+            World {
+                namespace,
+                pool,
+                cells: .new(),
+                stable_to_live: .new(),
+                stores: .new(),
+                tables,
+                resources: .new(),
+                relations: .new(),
+            },
         )
     }
 
@@ -259,8 +269,9 @@ World {
 
     /// Drop every owned component and unbind the durable ID. The returned ID
     /// can be stored in a cell/scene; reloading it produces a new runtime handle.
-    fn detach(&mut self, h: RuntimeHandle): Option<WorldId> {
+    priv fn detach_leaf(&mut self, h: RuntimeHandle): Option<WorldId> {
         let slot = self.pool.resolve(h)?
+        self.unlink(h)
         let at = self.cells[slot].unwrap()
         for i in 0..self.stores.len() {
             let dense_member = self.tables[at.table].has(i)
@@ -480,5 +491,148 @@ PreparedQuery<W, R, F> {
     }
     fn accesses(&self): AccessSet {
         WriteRead<W, R>.accesses()
+    }
+}
+
+/// Generation-qualified intrusive links keep detach/reparent bounded and do
+/// not allocate a Vec for every leaf. Siblings retain insertion order.
+priv struct Links : Copy, Clone {
+    parent: Option<RuntimeHandle>,
+    first: Option<RuntimeHandle>,
+    last: Option<RuntimeHandle>,
+    prev: Option<RuntimeHandle>,
+    next: Option<RuntimeHandle>,
+}
+Links {
+    priv fn empty(): Links {
+        Links { parent: .None, first: .None, last: .None, prev: .None, next: .None }
+    }
+}
+
+enum HierarchyError : Copy, Clone, Eq, Debug {
+    StaleChild,
+    StaleParent,
+    Cycle,
+}
+
+World {
+    priv fn location(&self, h: RuntimeHandle): Option<Location> {
+        self.cells[self.pool.resolve(h)?]
+    }
+    priv fn node_links(&self, h: RuntimeHandle): Links {
+        if let Option.Some(l) = self.relations.get(&h) {
+            return *l
+        }
+        Links.empty()
+    }
+    priv fn set_links(&mut self, h: RuntimeHandle, links: Links) {
+        if links.parent.is_none() && links.first.is_none() {
+            let _ = self.relations.remove(&h)
+        } else {
+            self.relations.insert(h, links)
+        }
+    }
+    fn parent(&self, h: RuntimeHandle): Option<RuntimeHandle> {
+        self.relations.get(&h)?.parent
+    }
+    fn first_child(&self, h: RuntimeHandle): Option<RuntimeHandle> {
+        self.relations.get(&h)?.first
+    }
+    fn next_sibling(&self, h: RuntimeHandle): Option<RuntimeHandle> {
+        self.relations.get(&h)?.next
+    }
+    /// Splice the node out of its sibling chain without changing its children.
+    priv fn unlink(&mut self, h: RuntimeHandle) {
+        let mut child = self.node_links(h)
+        let p = child.parent orelse return
+        let mut up = self.node_links(p)
+        if let Option.Some(prev) = child.prev {
+            let mut l = self.node_links(prev)
+            l.next = child.next
+            self.set_links(prev, l)
+        } else {
+            up.first = child.next
+        }
+        if let Option.Some(next) = child.next {
+            let mut l = self.node_links(next)
+            l.prev = child.prev
+            self.set_links(next, l)
+        } else {
+            up.last = child.prev
+        }
+        self.set_links(p, up)
+        child.parent = Option.None
+        child.prev = Option.None
+        child.next = Option.None
+        self.set_links(h, child)
+    }
+
+    /// Append to a parent's children, or detach to the root. Reject stale or
+    /// foreign handles and cycles atomically. Reassigning the same parent does
+    /// not reorder siblings. Call first_child/next_sibling to walk without allocation.
+    fn reparent(&mut self, child: RuntimeHandle, new_parent: Option<RuntimeHandle>): Result<(), HierarchyError> {
+        if self.location(child).is_none() {
+            return Result.Err(HierarchyError.StaleChild)
+        }
+        let old = self.node_links(child)
+        if let Option.Some(p) = new_parent {
+            if self.location(p).is_none() {
+                return Result.Err(HierarchyError.StaleParent)
+            }
+            if p == child {
+                return Result.Err(HierarchyError.Cycle)
+            }
+            if old.first.is_some() {
+                let mut ancestor = Option.Some(p)
+                while let Option.Some(a) = ancestor {
+                    if a == child {
+                        return Result.Err(HierarchyError.Cycle)
+                    }
+                    ancestor = self.parent(a)
+                }
+            }
+        }
+        if old.parent == new_parent {
+            return Result.Ok(())
+        }
+        self.unlink(child)
+        if let Option.Some(p) = new_parent {
+            let mut parent = self.node_links(p)
+            let mut current = self.node_links(child)
+            current.parent = new_parent
+            current.prev = parent.last
+            if let Option.Some(tail) = parent.last {
+                let mut previous = self.node_links(tail)
+                previous.next = Option.Some(child)
+                self.set_links(tail, previous)
+            } else {
+                parent.first = Option.Some(child)
+            }
+            parent.last = Option.Some(child)
+            self.set_links(p, parent)
+            self.set_links(child, current)
+        }
+        Result.Ok(())
+    }
+
+    /// Iterative child-first, insertion-ordered teardown (no recursive call
+    /// stack). Descendants are destroyed, siblings outside the subtree survive.
+    /// Persisted references use the stable ID; every removed handle becomes stale.
+    fn detach(&mut self, h: RuntimeHandle): Option<WorldId> {
+        let id = self.persistent_id(h)?
+        let mut cursor = h
+        loop {
+            let l = self.node_links(cursor)
+            if let Option.Some(c) = l.first {
+                cursor = c
+                continue
+            }
+            let _ = self.detach_leaf(cursor)
+            if cursor == h {
+                break
+            }
+            cursor = l.parent.unwrap()
+        }
+        Option.Some(id)
     }
 }

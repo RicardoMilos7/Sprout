@@ -1,4 +1,6 @@
 priv use sprout_core.{FixedClock, VariableClock}
+priv use sprout_ecs.{AccessSet, Commands}
+priv use sprout_schedule.{Plan, Schedule, ScheduleError}
 
 enum Phase : Copy, Clone, Eq, Debug {
     Enter,
@@ -15,7 +17,8 @@ enum AppRequest<S> : Copy, Clone, Eq, Debug {
     Stop,
 }
 
-error enum AppError : Copy, Clone, Eq, Debug {
+error enum AppError : Clone, Eq, Debug {
+    Schedule(ScheduleError) from "app schedule: {0}",
     InvalidClock "clock periods and catch-up limits must be positive",
     EmptyName "plugin and system names cannot be empty",
     DuplicatePlugin "a plugin with this name is already installed",
@@ -102,35 +105,46 @@ Plugin<M, I, S> where S: Copy + Eq {
     }
 }
 
-/// The executor receives the same ordered registry, input and frame metadata at
-/// every phase. Whole-model callbacks are exclusive; this contract does not
-/// pretend that arbitrary writes to the model can run concurrently.
-type Dispatcher<M, I, S> = FnMut([PhaseSystem<M, I, S>], &mut M, &I, AppFrame<S>): Result<AppRequest<S>, AppError>
+/// Every callback sees the same compiled dependency plan. Whole-model callbacks
+/// are declared exclusive: independent jobs belong in the typed scheduler.
+type Dispatcher<M, I, S> = FnMut(&Plan, [PhaseSystem<M, I, S>], &mut M, &I, AppFrame<S>): Result<
+    AppRequest<S>,
+    AppError,
+>
 
 fn dispatch_ordered<M, I, S>(
+    plan: &Plan,
     systems: [PhaseSystem<M, I, S>],
     model: &mut M,
     input: &I,
     frame: AppFrame<S>,
 ): Result<AppRequest<S>, AppError> where S: Copy + Eq {
     let mut pending: AppRequest<S> = .Keep
-    for system in systems {
-        if !system.matches(frame) {
-            continue
+    for stage in 0..plan.phase_count() {
+        for id in plan.systems_in(stage) {
+            let system = &systems[id]
+            if !system.matches(frame) {
+                continue
+            }
+            let request = system.run(model, input, frame)
+            if request == AppRequest<S>.Keep {
+                continue
+            }
+            if frame.phase == Phase.Enter || frame.phase == Phase.Exit {
+                return Result.Err(AppError.LifecycleRequest)
+            }
+            if pending != AppRequest<S>.Keep && pending != request {
+                return Result.Err(AppError.ConflictingRequests)
+            }
+            pending = request
         }
-        let request = system.run(model, input, frame)
-        if request == AppRequest<S>.Keep {
-            continue
-        }
-        if frame.phase == Phase.Enter || frame.phase == Phase.Exit {
-            return Result.Err(AppError.LifecycleRequest)
-        }
-        if pending != AppRequest<S>.Keep && pending != request {
-            return Result.Err(AppError.ConflictingRequests)
-        }
-        pending = request
     }
     Result.Ok(pending)
+}
+
+priv struct OrderEdge {
+    first: String,
+    next: String,
 }
 
 struct App<M, I, S> {
@@ -138,6 +152,9 @@ struct App<M, I, S> {
     priv state: S,
     priv plugins: List<String>,
     priv systems: List<PhaseSystem<M, I, S>>,
+    priv plan: Plan,
+    priv prepared: bool,
+    priv edges: List<OrderEdge>,
     priv dispatch: Dispatcher<M, I, S>,
     priv clock: FixedClock,
     priv variable: VariableClock,
@@ -152,14 +169,21 @@ App<M, I, S> where S: Copy + Eq {
     fn new(model: M, initial: S, step_ns: u64, max_steps: u32, max_variable_ns: u64): Result<App<M, I, S>, AppError> {
         let clock = FixedClock.new(step_ns, max_steps).ok_or(AppError.InvalidClock)?
         let variable = VariableClock.new(max_variable_ns).ok_or(AppError.InvalidClock)?
-        let dispatch: Dispatcher<M, I, S> = |systems: [PhaseSystem<M, I, S>], model: &mut M, input: &I, frame: AppFrame<
+        let dispatch: Dispatcher<M, I, S> = |plan: &Plan, systems: [PhaseSystem<
+            M,
+            I,
             S,
-        >|: Result<AppRequest<S>, AppError> { dispatch_ordered(systems, model, input, frame) }
+        >], model: &mut M, input: &I, frame: AppFrame<
+            S,
+        >|: Result<AppRequest<S>, AppError> { dispatch_ordered(plan, systems, model, input, frame) }
         Result.Ok(App<M, I, S> {
             model,
             state: initial,
             plugins: List<String>.new(),
             systems: List<PhaseSystem<M, I, S>>.new(),
+            plan: Schedule.new().compile()?,
+            prepared: false,
+            edges: List<OrderEdge>.new(),
             dispatch,
             clock,
             variable,
@@ -183,7 +207,7 @@ App<M, I, S> where S: Copy + Eq {
 
     /// Set one dispatcher for every lifecycle/update phase, before the first frame.
     fn set_dispatcher(&mut self, dispatch: Dispatcher<M, I, S>): Result<(), AppError> {
-        if self.started {
+        if self.prepared {
             return Result.Err(AppError.AlreadyStarted)
         }
         self.dispatch = dispatch
@@ -191,7 +215,7 @@ App<M, I, S> where S: Copy + Eq {
     }
 
     fn install(&mut self, plugin: Plugin<M, I, S>): Result<(), AppError> {
-        if self.started {
+        if self.prepared {
             return Result.Err(AppError.AlreadyStarted)
         }
         if plugin.name.is_empty() {
@@ -216,9 +240,53 @@ App<M, I, S> where S: Copy + Eq {
         Result.Ok(())
     }
 
+    /// Optional game-wide dependency, including across plugin boundaries.
+    /// Use registered names; prepare reports an unknown endpoint or a concrete cycle.
+    fn before(&mut self, first: str, next: str): Result<(), AppError> {
+        if self.prepared {
+            return Result.Err(AppError.AlreadyStarted)
+        }
+        if first.is_empty() || next.is_empty() {
+            return Result.Err(AppError.EmptyName)
+        }
+        self.edges.push(OrderEdge { first: first.to_string(), next: next.to_string() })
+        Result.Ok(())
+    }
+
+    /// Build the immutable schedule once, outside the frame loop. No game code
+    /// runs until the complete graph passes validation. A successful prepare
+    /// freezes registration; calling it again reuses the plan.
+    fn prepare(&mut self): Result<(), AppError> {
+        if self.prepared {
+            return Result.Ok(())
+        }
+        let mut schedule = Schedule.new()
+        for system in self.systems {
+            let mut access = AccessSet.new()
+            // The signature grants a mutable borrow of the whole user model.
+            // Treat it as structural access, never as an independent ECS job.
+            let _ = Commands.describe(&mut access)
+            let _ = schedule.add(system.name(), access)?
+        }
+        for edge in self.edges {
+            schedule.before(edge.first.as_str(), edge.next.as_str())?
+        }
+        self.plan = schedule.compile()?
+        self.prepared = true
+        Result.Ok(())
+    }
+
+    /// Inspect the same plan the dispatcher receives. None before preparation.
+    fn plan(&self): Option<&Plan> {
+        if !self.prepared {
+            return Option.None
+        }
+        Option.Some(&self.plan)
+    }
+
     priv fn phase(&mut self, phase: Phase, delta_ns: u64, input: &I): Result<AppRequest<S>, AppError> {
         let frame = AppFrame<S> { phase, state: self.state, frame: self.frame, tick: self.tick, delta_ns }
-        match (self.dispatch)(self.systems.as_slice(), &mut self.model, input, frame) {
+        match (self.dispatch)(&self.plan, self.systems.as_slice(), &mut self.model, input, frame) {
             Result.Ok(req) => Result.Ok(req),
             Result.Err(e) => {
                 self.running = false
@@ -261,6 +329,7 @@ App<M, I, S> where S: Copy + Eq {
             return Result.Err(AppError.Stopped)
         }
         if !self.started {
+            self.prepare()?
             self.started = true
             self.lifecycle(Phase.Enter, input)?
         }

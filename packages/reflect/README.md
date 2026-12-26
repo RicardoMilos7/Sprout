@@ -9,8 +9,8 @@ use std.serialize.{alias, default}
 use sprout_reflect.{Component, ComponentCodec, component}
 
 struct Vec2 : Serialize, Deserialize {
-    x: f32,
-    y: f32,
+    x: f64,
+    y: f64,
 }
 
 #[component("game.Motion", 2)]
@@ -23,16 +23,16 @@ struct Motion : Component, Serialize, Deserialize {
 
 Choose the qualified name deliberately. Renaming the Carrot struct or changing its module need not change its persistent identity. Changing `game.Motion` **does** change it. Versions start at 1. Add a field with a default or an old spelling as an alias when you need old files to remain readable. Changing a field's meaning requires an explicit application-level migration, not merely a higher version number.
 
-Run the [complete example](examples/motion.ct) from the repository root:
+Run the [complete example](../../games/reflect-demo/src/main.ct) from the repository root:
 
 ```sh
-carrot run packages/reflect --example motion
+carrot run games/reflect-demo --locked
 carrot test packages/reflect
 carrot test packages/reflect --release
 carrot test packages/reflect --target wasm32-browser  # Node, not browser UI
 ```
 
-It prints the field documentation, writes this version-2 scene record, then reads a genuine version-1 shape and reports `/value/translation -> /value/position`:
+The demo is a workspace package so it uses the real root lockfile even with official dependencies ([Carrot #2123](https://github.com/RicardoMilos7/carrot/issues/2123)). It prints the field documentation, writes this version-2 scene record, then reads a genuine version-1 shape and reports `/value/translation -> /value/position`:
 
 ```json
 {"type_id":"dcc931f88cc8abe9","component":"game.Motion","version":2,"value":{"position":{"x":1.25,"y":-3},"hidden":false}}
@@ -55,3 +55,5 @@ Create the registry with `let mut registry = SchemaRegistry.new()` from `sprout_
 * Untrusted component records are capped at 256 KiB, 32 JSON levels and 8,192 JSON nodes. Reflected types are limited to 16 nested edges. The package does not encode process-local references, function pointers, maps, custom serde wire adapters or payload enums. These require explicit persisted records; a guessed layout is worse than a rejected schema.
 * Fixed-size array **metadata** includes the real element type and extent. Native standard `Serialize`/`Deserialize` derives for `[T; N]` are not yet available ([Carrot #2122](https://github.com/RicardoMilos7/carrot/issues/2122)); prefer a named record with the exact fields or a validated list until then. No fixed-array wire format is silently substituted.
 * This is the component record/descriptor layer. It does not construct an editor, migrate arbitrary application logic, persist raw ECS entity handles or dispatch dynamic property writes. The receiving subsystem retains its typed storage and permission checks.
+
+**Browser floating-point boundary.** The portable example intentionally persists coordinates as `f64` on all targets. On the pinned Carrot revision, `f32.parse` and therefore JSON-to-`f32` cannot link on `wasm32-browser` (missing `strtof`). The [minimal probe](probes/browser_f32_parse.ct) passes natively and reproduces the upstream [Carrot #2124](https://github.com/RicardoMilos7/carrot/issues/2124) failure under Wasm; this is not a workaround in the compiler or a claim that `f32` browser deserialization works.
