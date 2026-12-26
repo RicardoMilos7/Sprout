@@ -49,3 +49,24 @@ trips on 2D and 3D point grids.
 The demo is a normal Carrot workspace package with an explicit path dependency,
 so its executable and external API tests share the committed workspace lock. This avoids [Carrot #2123](https://github.com/RicardoMilos7/carrot/issues/2123)
 without dropping locked-mode verification.
+## Affine composition timing
+
+`Transform3.times` now writes the column-major result directly without
+constructing a temporary vector per column. All four terms remain in the
+original order, preserving even signed zero; the finite affine validator
+still rejects overflow. The native oracle compares all 16 float bit patterns
+for 1,024 varied matrices, signed-zero inputs and overflow.
+
+Ten alternating CPU-0 pairs of `games/animation-bench --release`, 201
+measured frames per process, same pinned compiler and identical per-frame
+palette result. Compared against the preceding direct-TRS animation
+implementation: reusable p50 **34.492 → 31.828 µs** (7.7% lower), pooled
+p99 133.211 → 113.742 µs; nine of ten per-process medians were lower.
+Owning p50 36.335 → 34.927 µs. Shared VM, no production frame latency claim.
+
+[Raw timing pairs](bench/affine-compose-linux-2026-12-26.csv). Baseline:
+the earlier direct bone TRS checkpoint
+[60b69e2](https://github.com/RicardoMilos7/Sprout/commit/60b69e24d6fa7d0e694833bc7454dfa737e7026a),
+then this composition-only change. Build each with `carrot build
+games/animation-bench --release --locked` and alternate the resulting
+executables on the same logical CPU.
