@@ -105,7 +105,7 @@ def provenance(ci):
     return (ci["repository"].lower(), ci["commit"], str(ci["run_id"]), str(ci["attempt"]))
 
 
-def audit(directory, for_platform=None):
+def audit(directory, for_platform=None, *, pin=PIN):
     rows, sources = [], []
     for platform in ([for_platform] if for_platform else NATIVE):
         for profile in ("debug", "release"):
@@ -113,7 +113,7 @@ def audit(directory, for_platform=None):
             path = base / f"reload-{profile}.json"
             try:
                 report = read(path)
-                rows.append((platform, profile, *validate(report, platform, profile)))
+                rows.append((platform, profile, *validate(report, platform, profile, pin=pin)))
                 sources.append(report.get("ci"))
             except (OSError, KeyError, TypeError, ValueError, OverflowError) as err:
                 raise ValueError(f"{platform}/{profile}: {err}") from err

@@ -7,7 +7,12 @@ from pathlib import Path
 
 RELOAD = Path(__file__).resolve().parents[2] / "spikes" / "reload"
 sys.path.insert(0, str(RELOAD))
-from check_evidence import audit, validate  # noqa: E402
+from check_evidence import PIN, audit, validate  # noqa: E402
+
+# The immutable on-disk fixture came from an older verified toolchain. Test
+# the historical receipt without pretending it was produced by today's pin.
+FIXTURE_PIN = {"version": "0.12.1", "commit": "831b822ad5d169dc7203901125bfe1020b076fd0",
+               "llvm_series": "23.1"}
 
 
 class Gate(unittest.TestCase):
@@ -15,16 +20,26 @@ class Gate(unittest.TestCase):
         self.report = json.loads((RELOAD / "evidence/linux-x64-debug.json").read_text())
 
     def test_real_native_receipt_and_timing(self):
-        count, p50, p99 = validate(self.report, "linux-x64", "debug")
+        count, p50, p99 = validate(self.report, "linux-x64", "debug", pin=FIXTURE_PIN)
         self.assertEqual(count, 1000)
         self.assertLessEqual(p50, p99)
 
+    def test_production_gate_rejects_obsolete_compiler_receipt(self):
+        # If the pin advances, old historical evidence must not pass today's
+        # gate merely because it was used as a unit-test fixture.
+        current = {**PIN, "commit": "f" * 40}
+        with self.assertRaisesRegex(ValueError, "wrong compiler source or LLVM"):
+            validate(self.report, "linux-x64", "debug", pin=current)
+        if PIN["commit"] != FIXTURE_PIN["commit"]:
+            with self.assertRaisesRegex(ValueError, "wrong compiler source or LLVM"):
+                validate(self.report, "linux-x64", "debug")
+
     def test_cross_build_is_not_native(self):
         with self.assertRaisesRegex(ValueError, "wrong native OS"):
-            validate(self.report, "windows-x64-msvc", "debug")
+            validate(self.report, "windows-x64-msvc", "debug", pin=FIXTURE_PIN)
         self.report["carrot"] = self.report["carrot"].replace("x86_64-unknown-linux-gnu", "aarch64-apple-darwin")
         with self.assertRaisesRegex(ValueError, "wrong compiler host"):
-            validate(self.report, "linux-x64", "debug")
+            validate(self.report, "linux-x64", "debug", pin=FIXTURE_PIN)
 
     def test_wrong_version_short_run_and_shallowed_proof_rejected(self):
         patches = [
@@ -36,29 +51,29 @@ class Gate(unittest.TestCase):
         ]
         for key, value in patches:
             with self.subTest(key=key), self.assertRaises(ValueError):
-                validate({**self.report, key: value}, "linux-x64", "debug")
+                validate({**self.report, key: value}, "linux-x64", "debug", pin=FIXTURE_PIN)
 
     def test_differing_tail_cannot_hide_behind_green_summary(self):
         r = copy.deepcopy(self.report)
         for row in r["memory_samples"][-40:]:
             row["rss_kib"] += 64
         with self.assertRaisesRegex(ValueError, "summary disagrees"):
-            validate(r, "linux-x64", "debug")
+            validate(r, "linux-x64", "debug", pin=FIXTURE_PIN)
         s = r["memory_kib"]["rss_kib"]
         s.update(end=s["end"]+64, max=s["max"]+64,first_to_last_quarter_median_delta=64)
         with self.assertRaisesRegex(ValueError, "grew by"):
-            validate(r, "linux-x64", "debug")
+            validate(r, "linux-x64", "debug", pin=FIXTURE_PIN)
 
     def test_full_matrix_never_accepts_linux_only_or_one_profile(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t); linux = d/"reload-linux-x64"; linux.mkdir()
             (linux/"reload-debug.json").write_text(json.dumps(self.report))
             with self.assertRaisesRegex(ValueError,"missing report"):
-                audit(d)
+                audit(d, pin=FIXTURE_PIN)
             (linux/"reload-release.json").write_text((RELOAD/"evidence/linux-x64-release.json").read_text())
-            self.assertEqual(len(audit(linux,"linux-x64")),2)
+            self.assertEqual(len(audit(linux,"linux-x64", pin=FIXTURE_PIN)),2)
             with self.assertRaisesRegex(ValueError,"windows-x64-msvc"):
-                audit(d)
+                audit(d, pin=FIXTURE_PIN)
 
     def test_six_fixture_reports_require_one_actual_run_identity(self):
         # Synthetic OS headers exercise validator branches, not host evidence.
@@ -83,11 +98,11 @@ class Gate(unittest.TestCase):
                         for row in r["memory_samples"]:
                             del row["private_kib"]
                     (d/f"reload-{profile}.json").write_text(json.dumps(r))
-            self.assertEqual(len(audit(root)),6)
+            self.assertEqual(len(audit(root, pin=FIXTURE_PIN)),6)
             bad = root/"reload-macos-arm64"/"reload-release.json"
             r=json.loads(bad.read_text());r["ci"]["attempt"]="2";bad.write_text(json.dumps(r))
             with self.assertRaisesRegex(ValueError,"different runs"):
-                audit(root)
+                audit(root, pin=FIXTURE_PIN)
             r.pop("ci");bad.write_text(json.dumps(r))
             with self.assertRaisesRegex(ValueError,"missing hosted run"):
-                audit(root)
+                audit(root, pin=FIXTURE_PIN)
