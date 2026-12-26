@@ -85,7 +85,16 @@ def test(path):
         assert p.call(3, "scene.dispatch", create)["result"]["count"] == 1
         assert p.call(3, "scene.dispatch", dict(method="undo", params={}))["error"]["data"]["code"] == "duplicate_id"
         assert p.call(4, "scene.snapshot")["result"]["entity_count"] == 1
+        snapshot = p.call(8, "scene.snapshot")["result"]["snapshot"]
+        assert p.call(9, "scene.runtime_snapshot")["result"]["snapshot"] == snapshot
+        wrong = json.loads(snapshot)
+        wrong["world"] = "0000000000000002"
+        assert p.call(10, "scene.load", {"snapshot": json.dumps(wrong)})["error"]["data"]["code"] == "world_mismatch"
+        assert p.call(11, "scene.snapshot")["result"]["snapshot"] == snapshot
         assert p.call(5, "scene.dispatch", dict(method="undo", params={}))["result"]["count"] == 0
+        assert p.call(12, "scene.load", {"snapshot": snapshot})["result"]["entity_count"] == 1
+        assert p.call(13, "scene.snapshot")["result"]["snapshot"] == snapshot
+        assert p.call(14, "scene.schema", {"method": "create_entity"})["result"]["inputSchema"]["type"] == "object"
         assert p.call(6, "asset.validate_path", dict(path="nested/../CON.txt"))["error"]["code"] == -32003
         assert p.call(7, "asset.validate_path", dict(path="花/ré.png"))["result"]["path"].endswith("/花/ré.png")
         p.end()
@@ -103,6 +112,46 @@ def test(path):
         assert {"scene.snapshot", "scene.dispatch", "schema.describe"} <= names
         result = p.call("create", "tools/call", dict(name="scene.dispatch", arguments=create))["result"]
         assert not result["isError"] and json.loads(result["content"][0]["text"])["count"] == 1
+        # A real reflected level starts empty, defines a tile, paints cells,
+        # rejects a malformed edit atomically, and round-trips the journal.
+        def tool(n, name, args=None):
+            response = p.call(n, "tools/call", {"name": name, "arguments": args or {}})
+            assert "result" in response, response
+            inner = response["result"]
+            assert not inner["isError"], inner
+            return json.loads(inner["content"][0]["text"])
+        assert {"level.new", "level.dispatch", "level.schema", "level.snapshot",
+                "scene.runtime_snapshot", "editor3d.demo_replay"} <= names
+        assert tool("level-schema", "level.schema", {"method": "brush"})["inputSchema"]["type"] == "object"
+        config = dict(width=8, height=8, seed=7, grid={"kind": "Rect", "width": 16, "height": 16},
+                      atlas={"width": 64, "height": 64, "tile_w": 16, "tile_h": 16, "margin": 0, "gap": 0})
+        assert tool("level-new", "level.new", config)["layers"] == 1
+        tile = dict(id=1, terrain=0, frames=[2], frame_ticks=1, variations=[],
+                    rules=[], pivot={"x":0,"y":0}, collision=[])
+        assert tool("level-tile", "level.dispatch", {"method": "define_tile", "params": tile})["changed"] == 1
+        before = tool("level-before", "level.snapshot")["snapshot"]
+        brush = {"method": "brush", "params": {"layer": 1, "cells":[{"x":0,"y":1},{"x":1,"y":1}], "tile":1, "radius":0}}
+        changed = tool("level-brush", "level.dispatch", brush)
+        assert changed["changed"] == 2, changed
+        painted = tool("level-painted", "level.snapshot")["snapshot"]
+        assert painted != before
+        # Invalid edit is rejected without touching data or undo history.
+        brush["params"]["cells"] = [{"x":-1,"y":0}]
+        response = p.call("level-invalid", "tools/call", {"name":"level.dispatch", "arguments":brush})
+        assert response["error"]["data"]["code"] == "level_error", response
+        assert tool("level-still", "level.snapshot")["snapshot"] == painted
+        assert tool("level-undo", "level.dispatch", {"method":"undo","params":{}})["changed"] == 1
+        assert tool("level-restored", "level.snapshot")["snapshot"] == before
+        assert tool("level-redo", "level.dispatch", {"method":"redo","params":{}})["changed"] == 1
+        assert tool("level-reloaded", "level.load", {"snapshot": painted})["undo_count"] == 0
+        assert tool("level-roundtrip", "level.snapshot")["snapshot"] == painted
+        # Built-in 3D demo actually computes controller physics and culling.
+        replay_a = tool("replay-a", "editor3d.demo_replay")
+        replay_b = tool("replay-b", "editor3d.demo_replay")
+        assert replay_a == replay_b, (replay_a, replay_b)
+        assert replay_a["total_ticks"] > 0 and replay_a["max_visible_draws"] > 0
+        print("3D headless replay", replay_a)
+
         p.end()
     finally:
         p.kill()

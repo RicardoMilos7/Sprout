@@ -61,3 +61,26 @@ After building/installing the CLI, run the real subprocess regression:
 The harness generates a fresh token, tests responses before EOF, exercises
 both protocols, rejects unauthorized and duplicate requests and confirms
 that project sentinel files are untouched.
+
+### Real document and replay workflows
+
+- `scene.load` takes a complete snapshot string and replaces only the current
+  world's edit document after validation. It rejects Play states or another
+  world namespace; history is reset only by a successful load.
+- `scene.schema` has the exact reflected command metadata and corresponding
+  JSON Schema. `scene.component` reads a registered component using durable
+  entity ID, component name, type ID, and optional JSON Pointer.
+- `scene.runtime_snapshot` constructs a real ECS world from the active document
+  (including hierarchy and supported typed components), then captures its
+  authored projection. It is not a serialization of arbitrary live processes.
+- `level.new`, `level.load`, `level.snapshot`, `level.schema`, and
+  `level.dispatch` connect directly to `sprout_level2d.LevelSession`.
+  The level is separate from the ECS scene. Grid and atlas are explicit typed
+  objects; all edits, placement, terrain rules, flood fill and history use the
+  shared implementation, not a second editor. Remote levels admit up to
+  64×64 cells, eight layers and 128 undo entries; this is a transport-specific
+  budget, not the larger local authoring limit.
+- `editor3d.demo_replay` executes the real fixed courtyard replay using
+  authored-scene reloading, character controller and render queue culling;
+  returns replay checksum, position, grounded/wall ticks and visible draws.
+  It does not execute user scripts, accept arbitrary games or create screenshots.

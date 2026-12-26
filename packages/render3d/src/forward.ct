@@ -1,0 +1,374 @@
+//! Portable native/browser WebGPU forward rasterization. The CPU queue owns
+//! culling, sorting and instancing; this type actually uploads/draws it.
+priv use gpu.{
+    BindGroup,
+    Binding,
+    BlendMode,
+    Buffer,
+    BufferUsage,
+    Compare,
+    Device,
+    GpuError,
+    PipelineLayout,
+    Queue,
+    RenderConfig,
+    RenderPass,
+    RenderPipeline,
+    ShaderModule,
+    Texture,
+    TextureAlpha,
+    TextureFormat,
+    TextureUsage,
+    VertexAttribute,
+    VertexFormat,
+}
+
+priv use camera.Camera3d
+priv use lighting.{LightRig, MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SPOT_LIGHTS}
+priv use material.{AlphaMode, PbrMaterial}
+priv use mesh.GpuMesh
+priv use pipeline.{Render3dConfig, STAGE_A_WGSL}
+priv use scene.{INSTANCE_STRIDE_BYTES, RenderQueue}
+priv fn reject(message: str): GpuError {
+    GpuError { operation: "ForwardRenderer".to_string(), message: message.to_string() }
+}
+priv fn attachment(device: &Device, w: u32, h: u32): Result<Texture, GpuError> {
+    device.texture_with_usage(
+        w,
+        h,
+        TextureFormat.Depth24Plus,
+        TextureUsage.render_attachment().combine(TextureUsage.texture_binding()),
+    )
+}
+priv struct FlowImages {
+    encoded: Texture,
+    depth: Texture,
+}
+priv fn flow_images(device: &Device, w: u32, h: u32): Result<FlowImages, GpuError> {
+    let usage = TextureUsage
+        .render_attachment()
+        .combine(TextureUsage.texture_binding())
+        .combine(TextureUsage.copy_src())
+    Result.Ok(
+        FlowImages {
+            encoded: device.texture_with_usage(w, h, TextureFormat.Rgba8Unorm, usage, TextureAlpha.Straight)?,
+            depth: attachment(device, w, h)?,
+        },
+    )
+}
+priv fn build_pipe(device: &Device, shader: &ShaderModule, layout: &PipelineLayout, fragment: str, blend: bool): Result<
+    RenderPipeline,
+    GpuError,
+> {
+    let mut cfg = RenderConfig.new()
+    cfg.vertex_entry = "vs_main".to_string()
+    cfg.fragment_entry = fragment.to_string()
+    cfg.stride = 48
+    for i in 0..3 as u32 {
+        cfg.attributes.push(VertexAttribute.new(i, VertexFormat.Float32x4, i as u64 * 16))
+    }
+    cfg.depth = Option.Some(TextureFormat.Depth24Plus)
+    cfg.depth_write = !blend
+    cfg.compare = Compare.Less
+    cfg.blend = if blend { BlendMode.Premultiplied } else { BlendMode.Replace }
+    device.render_pipeline_with_layout(shader, &cfg, layout)
+}
+/// Target-UV delta (current minus previous). Quantization bound for values
+/// inside [-1,1] is 1/65534; anything larger saturates. Zero pairs are invalid.
+fn unpack_motion(r: u8, g: u8, b: u8, a: u8): Option<(f32, f32)> {
+    let x = r as u32 + (g as u32) * 256
+    let y = b as u32 + (a as u32) * 256
+    if x == 0 || y == 0 {
+        return Option.None
+    }
+    Option.Some(((x as i32 - 32768) as f32 / 32767.0, (y as i32 - 32768) as f32 / 32767.0))
+}
+struct ForwardStats : Copy, Clone, Debug {
+    instances: usize,
+    color_draws: usize,
+    motion_draws: usize,
+    uploaded_frame_bytes: usize,
+}
+struct ForwardRenderer {
+    priv settings: Render3dConfig,
+    priv max_instances: usize,
+    priv max_materials: usize,
+    priv color: Texture,
+    priv z: Texture,
+    priv motion: Option<FlowImages>,
+    priv solid: RenderPipeline,
+    priv blend: RenderPipeline,
+    priv flow: RenderPipeline,
+    priv group: BindGroup,
+    priv queue: Queue,
+    priv view: Buffer,
+    priv instances: Buffer,
+    priv materials: Buffer,
+    priv environment: Buffer,
+    priv sunlight: Buffer,
+    priv points: Buffer,
+    priv spots: Buffer,
+    priv meshes: List<GpuMesh>,
+    priv modes: List<AlphaMode>,
+}
+ForwardRenderer {
+    fn new(device: &Device, settings: Render3dConfig, max_instances: usize, max_materials: usize): Result<
+        ForwardRenderer,
+        GpuError,
+    > {
+        if !settings.validate() || settings.hdr_enabled {
+            return Result.Err(
+                reject("use Render3dConfig.portable: float HDR attachments unavailable on this provider API"),
+            )
+        }
+        if max_instances == 0 || max_instances > 1000000 || max_materials == 0 || max_materials > 65536 {
+            return Result.Err(reject("capacity outside supported bounds"))
+        }
+        let lim = device.limits().max_storage_buffer_binding_size
+        if max_instances as u64 * 144 > lim || max_materials as u64 * 48 > lim {
+            return Result.Err(reject("storage capacity exceeds device limit"))
+        }
+        let color = device.render_target(settings.width, settings.height)?
+        let z = attachment(device, settings.width, settings.height)?
+        let motion = if settings.motion_vectors_enabled {
+            Option.Some(flow_images(device, settings.width, settings.height)?)
+        } else {
+            Option.None
+        }
+        let view = device.buffer(160, BufferUsage.uniform())?
+        let instances = device.buffer(max_instances as u64 * 144, BufferUsage.storage())?
+        let materials = device.buffer(max_materials as u64 * 48, BufferUsage.storage())?
+        let environment = device.buffer(80, BufferUsage.uniform())?
+        let sunlight = device.buffer(MAX_DIRECTIONAL_LIGHTS as u64 * 32, BufferUsage.storage())?
+        let points = device.buffer(MAX_POINT_LIGHTS as u64 * 48, BufferUsage.storage())?
+        let spots = device.buffer(MAX_SPOT_LIGHTS as u64 * 64, BufferUsage.storage())?
+        let slots = [
+            Binding.new(0, .Uniform, .Graphics),
+            Binding.new(1, .ReadOnlyStorage, .Vertex),
+            Binding.new(2, .ReadOnlyStorage, .Fragment),
+            Binding.new(3, .Uniform, .Fragment),
+            Binding.new(4, .ReadOnlyStorage, .Fragment),
+            Binding.new(5, .ReadOnlyStorage, .Fragment),
+            Binding.new(6, .ReadOnlyStorage, .Fragment),
+        ]
+        let bindings = device.bind_group_layout(slots[0..7])?
+        let mut b = bindings.bindings()?
+        b.buffer(0, &view)?
+        b.buffer(1, &instances)?
+        b.buffer(2, &materials)?
+        b.buffer(3, &environment)?
+        b.buffer(4, &sunlight)?
+        b.buffer(5, &points)?
+        b.buffer(6, &spots)?
+        let group = b.finish()?
+        let layouts = [bindings]
+        let layout = device.pipeline_layout(layouts[0..1])?
+        let shader = device.shader(STAGE_A_WGSL)?
+        let solid = build_pipe(device, &shader, &layout, "fs_rgba8", false)?
+        let blend = build_pipe(device, &shader, &layout, "fs_rgba8", true)?
+        let flow = build_pipe(device, &shader, &layout, "fs_motion", false)?
+        let mut out = ForwardRenderer {
+            settings,
+            max_instances,
+            max_materials,
+            color,
+            z,
+            motion,
+            solid,
+            blend,
+            flow,
+            group,
+            queue: device.queue()?,
+            view,
+            instances,
+            materials,
+            environment,
+            sunlight,
+            points,
+            spots,
+            meshes: List<GpuMesh>.new(),
+            modes: List<AlphaMode>.with_capacity(max_materials),
+        }
+        out.set_lights(&LightRig.new())?
+        Result.Ok(out)
+    }
+    fn output(&self): &Texture {
+        &self.color
+    }
+    fn depth(&self): &Texture {
+        &self.z
+    }
+    fn motion_texture(&self): Option<&Texture> {
+        match self.motion {
+            Option.Some(v) => Option.Some(&v.encoded),
+            Option.None => Option.None,
+        }
+    }
+    /// Allocates every changed target first; on failure the previous size
+    /// stays usable. Vertex buffers, lights, materials and pipelines survive.
+    fn resize(&mut self, device: &Device, w: u32, h: u32): Result<(), GpuError> {
+        if w == self.settings.width && h == self.settings.height {
+            return Result.Ok(())
+        }
+        let mut cfg = self.settings
+        cfg.width = w
+        cfg.height = h
+        if !cfg.validate() {
+            return Result.Err(reject("invalid resize dimensions"))
+        }
+        let color = device.render_target(w, h)?
+        let z = attachment(device, w, h)?
+        let motion = if cfg.motion_vectors_enabled { Option.Some(flow_images(device, w, h)?) } else { Option.None }
+        self.color = color
+        self.z = z
+        self.motion = motion
+        self.settings = cfg
+        Result.Ok(())
+    }
+    fn add_mesh(&mut self, mesh: GpuMesh): Result<u32, GpuError> {
+        if self.meshes.len() >= 65536 {
+            return Result.Err(reject("mesh table full"))
+        }
+        let id = self.meshes.len() as u32
+        self.meshes.push(mesh)
+        Result.Ok(id)
+    }
+    fn add_material(&mut self, m: PbrMaterial): Result<u32, GpuError> {
+        if self.modes.len() >= self.max_materials {
+            return Result.Err(reject("material table full"))
+        }
+        let _ = m.validate().map_err(|e|: GpuError { reject(format("{e}").as_str()) })?
+        let id = self.modes.len() as u32
+        let packed = m.pack_f32()
+        self.queue.write_f32(&self.materials, id as u64 * 48, packed[0..12])?
+        self.modes.push(m.alpha_mode)
+        Result.Ok(id)
+    }
+    fn set_material(&mut self, id: u32, m: PbrMaterial): Result<(), GpuError> {
+        if id as usize >= self.modes.len() {
+            return Result.Err(reject("unknown material"))
+        }
+        let _ = m.validate().map_err(|e|: GpuError { reject(format("{e}").as_str()) })?
+        let packed = m.pack_f32()
+        self.queue.write_f32(&self.materials, id as u64 * 48, packed[0..12])?
+        self.modes[id as usize] = m.alpha_mode
+        Result.Ok(())
+    }
+    /// Do this on light changes, not for each draw. CPU packing validates
+    /// the complete rig; publish its counts AFTER uploading the light arrays.
+    fn set_lights(&mut self, rig: &LightRig): Result<(), GpuError> {
+        let p = rig.pack_uniforms().map_err(|e|: GpuError { reject(format("{e}").as_str()) })?
+        if !p.directional.is_empty() {
+            self.queue.write_f32(&self.sunlight, 0, p.directional.as_slice())?
+        }
+        if !p.points.is_empty() {
+            self.queue.write_f32(&self.points, 0, p.points.as_slice())?
+        }
+        if !p.spots.is_empty() {
+            self.queue.write_f32(&self.spots, 0, p.spots.as_slice())?
+        }
+        let mut h: [f32; 20] = [0.0; 20]
+        for i in 0..4 as usize {
+            h[i] = p.header[i]
+        }
+        for i in 0..16 as usize {
+            h[i + 4] = p.sky[i]
+        }
+        self.queue.write_f32(&self.environment, 0, h[0..20])
+    }
+    priv fn valid_ids(&self, mesh: u32, mat: u32, blend: bool): bool {
+        (mesh as usize) < self.meshes.len()
+            && (mat as usize) < self.modes.len()
+            && self.modes[mat as usize].is_transparent() == blend
+    }
+    priv fn submit(&self, pass: RenderPass, q: &RenderQueue, motion: bool): Result<(), GpuError> {
+        let mut p = pass
+        if !q.batches().is_empty() {
+            if motion {
+                p.set_pipeline(&self.flow)?
+            } else {
+                p.set_pipeline(&self.solid)?
+            }
+            p.set_bind_group(0, &self.group)?
+            for batch in q.batches() {
+                let mesh = &self.meshes[batch.mesh_id as usize]
+                p.set_vertex_buffer(mesh.buffer())?
+                p.draw(mesh.vertices(), batch.instance_count, 0, batch.first_instance)?
+            }
+        }
+        if !q.transparent().is_empty() {
+            if motion {
+                p.set_pipeline(&self.flow)?
+            } else {
+                p.set_pipeline(&self.blend)?
+            }
+            p.set_bind_group(0, &self.group)?
+            for item in q.transparent() {
+                let mesh = &self.meshes[item.mesh_id as usize]
+                p.set_vertex_buffer(mesh.buffer())?
+                p.draw(mesh.vertices(), 1, 0, item.instance_index)?
+            }
+        }
+        self.queue.submit(p.end()?.finish()?)
+    }
+    /// Returns only after both requested passes have been submitted, not
+    /// after GPU completion. No readback and no synchronous device fence.
+    fn draw(&self, device: &Device, camera: &Camera3d, q: &RenderQueue, clear: u32): Result<ForwardStats, GpuError> {
+        if q.instance_count() > self.max_instances {
+            return Result.Err(reject("scene queue exceeds instance capacity"))
+        }
+        for b in q.batches() {
+            if !self.valid_ids(b.mesh_id, b.material_id, false) {
+                return Result.Err(reject("invalid mesh/material or alpha mode in opaque queue"))
+            }
+        }
+        for d in q.transparent() {
+            if !self.valid_ids(d.mesh_id, d.material_id, true) {
+                return Result.Err(reject("invalid mesh/material or alpha mode in transparent queue"))
+            }
+        }
+        let mut cam: [f32; 40] = [0.0; 40]
+        let current = if self.settings.jitter_enabled { camera.clip() } else { camera.stable_clip() }
+        let previous = camera.previous_clip()
+        let c = current.column_major()
+        let p = previous.column_major()
+        for i in 0..16 as usize {
+            cam[i] = c[i]
+            cam[i + 16] = p[i]
+        }
+        let eye = camera.eye()
+        cam[32] = eye.x
+        cam[33] = eye.y
+        cam[34] = eye.z
+        cam[35] = 1.0
+        cam[36] = self.settings.exposure.exposure_scale()
+        cam[37] = self.settings.tonemap.as_u32() as f32
+        cam[38] = 0.0
+        cam[39] = if self.settings.motion_vectors_enabled { 1.0 } else { 0.0 }
+        self.queue.write_f32(&self.view, 0, cam[0..40])?
+        if q.instance_count() > 0 {
+            self.queue.write_f32(&self.instances, 0, q.instance_f32())?
+        }
+        self.submit(device.command_encoder()?.begin_render_depth(&self.color, &self.z, clear)?, q, false)?
+        let calls = q.batches().len() + q.transparent().len()
+        let mut motion_draws: usize = 0
+        if let Option.Some(img) = self.motion {
+            self.submit(device.command_encoder()?.begin_render_depth(&img.encoded, &img.depth, 0)?, q, true)?
+            motion_draws = calls
+        }
+        Result.Ok(
+            ForwardStats {
+                instances: q.instance_count(),
+                color_draws: calls,
+                motion_draws,
+                uploaded_frame_bytes: 160 + q.instance_count() * INSTANCE_STRIDE_BYTES,
+            },
+        )
+    }
+}
+test "signed RGBA8 motion packing preserves negative, zero, unit and invalid codes" {
+    assert_eq(unpack_motion(0, 128, 0, 128), Option.Some((0.0, 0.0)))?
+    assert_eq(unpack_motion(1, 0, 255, 255), Option.Some((-1.0, 1.0)))?
+    assert(unpack_motion(0, 0, 0, 128).is_none())?
+    assert(unpack_motion(255, 255, 0, 0).is_none())?
+}
