@@ -52,6 +52,10 @@ def main():
                                    cwd=ROOT, env=env, text=True).strip().splitlines()
     if demo != ["2D: (12, 7)", "3D: (3, 5, 1)"]:
         raise SystemExit(f"unexpected transform demo: {demo!r}")
+    playback = subprocess.check_output([exe, "run", "games/replay", "--locked", *release],
+                                       cwd=ROOT, env=env, text=True).strip()
+    if playback != "replay matched: fixed=8, updates=5, enter=2, exit=2, x=3, rng=1235366943":
+        raise SystemExit(f"unexpected headless replay: {playback!r}")
     if args.profile == "release" and not args.sanitize:
         run(exe, "test", "games/math-demo", "--lib", "--locked", "--release", "--max-heap-allocs", "0")
 

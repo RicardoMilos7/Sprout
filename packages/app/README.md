@@ -48,3 +48,9 @@ changes lobby → play and asserts two recordings reach the same complete state:
 carrot run games/replay --locked
 carrot test games/replay --lib --locked
 ```
+
+The native CI allocation gate runs the real app and its two gameplay plugins
+for 10,000 fixed/variable frames, against an identical initialized app that
+runs none. It fails on new allocations or bytes or on a missing counter.
+This measures the engine and these particular hooks, not arbitrary game code.
+Run it with `python3 scripts/frame_allocations.py` from the workspace.

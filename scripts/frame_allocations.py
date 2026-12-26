@@ -6,13 +6,14 @@ import subprocess
 from toolchain import ROOT, compiler
 
 
-def check():
-    exe, _ = compiler()
-    # BLOCKED(carrot#2120): the workspace -p path ignores --test selection.
-    cmd = [exe, "test", "packages/core", "--test", "frame_churn", "--release",
-           "--locked", "--format", "json", "--metrics"]
-    result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
-                            env=dict(os.environ, CARROT_NO_VERDICT_CACHE="1"))
+def check_case(exe, arguments, setup, hot, *, single_unit=False):
+    cmd = [exe, "test", *arguments, "--release", "--locked", "--format", "json", "--metrics"]
+    env = dict(os.environ, CARROT_NO_VERDICT_CACHE="1")
+    if single_unit:
+        # The pinned compiler omits allocator counters on some multi-unit test
+        # binaries. Instrument the same sources as one unit; never treat null as 0.
+        env.update(CARROT_CODEGEN_UNITS="1", CARROT_DIRECT_ARCHIVES="0")
+    result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env=env)
     if result.returncode:
         raise SystemExit(result.stderr + result.stdout)
     rows = {}
@@ -20,14 +21,22 @@ def check():
         event = json.loads(line)
         if event["event"] == "test_passed" and not event.get("cached", False):
             rows[event["name"]] = event["metrics"]
-    if set(rows) != {"reserved only", "reserved plus ten thousand frames"}:
+    if set(rows) != {setup, hot}:
         raise SystemExit("missing fresh metrics: " + result.stdout)
     for key in ("heap_allocs", "heap_bytes"):
-        before = rows["reserved only"][key]
-        after = rows["reserved plus ten thousand frames"][key]
+        before, after = rows[setup][key], rows[hot][key]
         if not isinstance(before, int) or before <= 0 or before != after:
-            raise SystemExit(f"{key}: setup={before}, setup+10k={after}; expected equal positive counters")
-        print(f"{key}: setup={before}, setup+10k={after}, extra=0")
+            raise SystemExit(f"{hot}: {key}: setup={before}, setup+10k={after}; expected equal positive counters")
+        print(f"{hot}: {key}: setup={before}, setup+10k={after}, extra=0")
+
+
+def check():
+    exe, _ = compiler()
+    # BLOCKED(carrot#2120): the workspace -p path ignores --test selection.
+    check_case(exe, ["packages/core", "--test", "frame_churn"],
+               "reserved only", "reserved plus ten thousand frames")
+    check_case(exe, ["games/replay", "replay hot loop", "--lib"],
+               "replay hot loop setup", "replay hot loop setup plus ten thousand frames", single_unit=True)
 
 
 if __name__ == "__main__":
