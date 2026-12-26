@@ -157,7 +157,7 @@ runtime ECS. Each individual command JSON is bounded to 4 KiB.
 ## Game scripts
 
 `sprout script new NAME --engine ROOT --json` creates a script package with
-`src/scripts.ct` and a `scene.json` that uses it. Edit `scripts.ct`, then:
+`src/scripts.ct` and a `scene.sprout.json` that uses it. Edit `scripts.ct`, then:
 
 ```sh
 sprout script list NAME --json   # scripts with their settings

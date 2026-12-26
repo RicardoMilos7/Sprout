@@ -45,7 +45,7 @@ sprout script run my_scripts --watch
 
 `new` creates a [script package](../packages/script/README.md) with a scene.
 `list` builds it and prints each script with its default settings. `run` plays
-`scene.json`, or `--scene FILE`, without a window: `--stick X,Y` and repeatable
+`scene.sprout.json`, or `--scene FILE`, without a window: `--stick X,Y` and repeatable
 `--hold ACTION` set the controls and `--seed` the random sequence. `--watch`
 plays in real time and swaps in the scripts when their sources change. The exit
 status is 1 if an error stopped a script. With `--json` every log line, reload

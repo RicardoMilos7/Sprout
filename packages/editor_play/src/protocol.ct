@@ -1,10 +1,12 @@
 //! Private one-request/one-reply protocol and actual fixed-step ECS preview.
-priv use std.serialize.deny_unknown_fields
+priv use std.serialize.{default, deny_unknown_fields}
 
 priv use json
 priv use sprout_commands.{Actor, MAX_SCENE_BYTES, Position, Session}
 priv use sprout_ecs.RuntimeHandle
 priv use sprout_scene.{SceneInstance, materialize}
+
+priv use scripted.{StageNews, serve_description, serve_scripts}
 
 const PREVIEW_CHILD_ARG: str = "--sprout-preview-child"
 const MAX_PREVIEW_FRAME: usize = 2 * MAX_SCENE_BYTES
@@ -21,6 +23,7 @@ error enum PlayError : Clone, Eq, Debug {
     State "preview action is not valid in this state",
     Timeout "preview child did not respond before the deadline",
     Exited "preview child exited unexpectedly",
+    Scripts "the scripts of this project cannot run",
 }
 
 enum PlayMode : Copy, Clone, Eq, Debug, Serialize, Deserialize {
@@ -170,11 +173,15 @@ struct Request : Clone, Serialize, Deserialize {
     frames: u32,
     x: f32,
     y: f32,
+    /// With "load": the script package to play the scene with.
+    #[default] scripts: Option<String>,
+    /// Actions held down, for scripts.
+    #[default] held: List<String>,
 }
 
 Request {
     fn command(seq: u32, op: str, frames: u32, x: f32, y: f32): Request {
-        Request { seq, op: op.to_string(), scene: .None, frames, x, y }
+        Request { seq, op: op.to_string(), scene: .None, frames, x, y, scripts: .None, held: .new() }
     }
 }
 
@@ -190,6 +197,7 @@ enum PlayFailureCode : Copy, Clone, Eq, Debug, Serialize, Deserialize {
     State,
     Timeout,
     Exited,
+    Scripts,
 }
 PlayFailureCode {
     fn from_error(e: PlayError): PlayFailureCode {
@@ -203,6 +211,7 @@ PlayFailureCode {
             PlayError.State => .State,
             PlayError.Timeout => .Timeout,
             PlayError.Exited => .Exited,
+            PlayError.Scripts => .Scripts,
         }
     }
     fn to_error(self): PlayError {
@@ -216,12 +225,13 @@ PlayFailureCode {
             .State => PlayError.State,
             .Timeout => PlayError.Timeout,
             .Exited => PlayError.Exited,
+            .Scripts => PlayError.Scripts,
         }
     }
 }
 
 #[deny_unknown_fields]
-struct Reply : Copy, Clone, Serialize, Deserialize, Debug {
+struct Reply : Clone, Serialize, Deserialize, Debug {
     seq: u32,
     mode: PlayMode,
     frame: u64,
@@ -230,9 +240,11 @@ struct Reply : Copy, Clone, Serialize, Deserialize, Debug {
     position: Position,
     profiler: PreviewProfiler,
     failure: Option<PlayFailureCode>,
+    /// What scripts did since the last reply. Never set for the plain preview.
+    #[default] news: Option<StageNews>,
 }
 
-priv fn reply_line<W: Write>(reply: Reply, out: &mut W): Result<(), PlayError> {
+fn reply_line<W: Write>(reply: Reply, out: &mut W): Result<(), PlayError> {
     let line = json.to_string(&reply).map_err(|_| PlayError.Protocol)?
     out.write_all(line.as_bytes()).map_err(|_| PlayError.Transport)?
     out.write_all("\n".as_bytes()).map_err(|_| PlayError.Transport)?
@@ -241,7 +253,7 @@ priv fn reply_line<W: Write>(reply: Reply, out: &mut W): Result<(), PlayError> {
 
 // The trusted parent never pipelines messages. Frame bounds are enforced
 // before UTF-8/JSON decoding; extra data before a reply is a protocol failure.
-priv fn read_request<R: Read>(source: &mut R, limit: usize): Result<Option<Request>, PlayError> {
+fn read_request<R: Read>(source: &mut R, limit: usize): Result<Option<Request>, PlayError> {
     let mut bytes = List<u8>.with_capacity(4096)
     let mut chunk = List<u8>.with_capacity(4096)
     loop {
@@ -458,6 +470,7 @@ PreviewRuntime {
             position: p,
             profiler: self.profiler,
             failure: .None,
+            news: .None,
         }
     }
 
@@ -515,7 +528,7 @@ PreviewRuntime {
         if self.mode == PlayMode.Stopped {
             return Result.Err(PlayError.State)
         }
-        if req.scene.is_some() {
+        if req.scene.is_some() || req.scripts.is_some() || !req.held.is_empty() {
             return Result.Err(PlayError.Protocol)
         }
         if req.op.as_str() != "input" && (req.x != 0.0 || req.y != 0.0) {
@@ -588,8 +601,14 @@ fn preview_child(): i32 {
 
 priv fn serve_preview<R: Read, W: Write>(input: &mut R, output: &mut W): Result<(), PlayError> {
     let first = read_request(input, MAX_PREVIEW_FRAME)? orelse return Result.Err(PlayError.Protocol)
+    if first.seq == 0 && first.op.as_str() == "describe" {
+        return serve_description(&first, output)
+    }
     if first.seq != 0 || first.op.as_str() != "load" || first.frames != 0 || first.x != 0.0 || first.y != 0.0 {
         return Result.Err(PlayError.Protocol)
+    }
+    if first.scripts.is_some() {
+        return serve_scripts(&first, input, output)
     }
     let snapshot = first.scene orelse return Result.Err(PlayError.Protocol)
     let mut preview = match PreviewRuntime.new(snapshot.as_str()) {
@@ -605,6 +624,7 @@ priv fn serve_preview<R: Read, W: Write>(input: &mut R, output: &mut W): Result<
                     position: Position.origin(),
                     profiler: PreviewProfiler.empty(),
                     failure: .Some(PlayFailureCode.from_error(e.clone())),
+                    news: .None,
                 },
                 output,
             )?

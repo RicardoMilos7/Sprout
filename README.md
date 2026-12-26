@@ -55,6 +55,8 @@ sprout script new my_scripts --engine path/to/Sprout
 sprout script run my_scripts --watch
 ```
 
+Or open the folder in Studio and press **Play**.
+
 [Script API](packages/script/README.md) · [Sample game](games/script-demo/README.md)
 
 ## Available packages

@@ -130,7 +130,7 @@ def check_demo(binary):
 
 
 def check_failures(binary, cwd):
-    scene = json.loads((DEMO / "scene.json").read_text())
+    scene = json.loads((DEMO / "scene.sprout.json").read_text())
     scene["scripts"][3]["script"] = {"name": "beetle", "settings": [{"name": "range", "value": "0"}]}
     scene["scripts"][4]["script"]["name"] = "gaet"
     bad = cwd / "bad.json"

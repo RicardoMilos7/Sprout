@@ -15,8 +15,13 @@ priv use protocol.{
     Reply,
     Request,
 }
+priv use scripted.{MAX_STAGE_REPLY, StageNews}
 
 const RESPONSE_TIMEOUT_MS: u64 = 10000
+/// How long Stop waits for the current frame before ending the child.
+priv const LEAVE_MS: u64 = 1000
+/// Loading scripts includes compiling them, possibly for the first time.
+priv const BUILD_TIMEOUT_MS: u64 = 180000
 
 /// Actual reported child state. "Starting" stays visible until materialized
 /// scene validation completes in the child process.
@@ -52,14 +57,30 @@ struct PlayHost {
     priv problem: Option<PlayError>,
     priv ended: Option<ChildExit>,
     priv requested_termination: bool,
+    priv scripted: bool,
+    // Stop was asked for while a reply was still due.
+    priv leaving: Option<time.Instant>,
+    // So was Pause.
+    priv pausing: bool,
+    priv news: List<StageNews>,
+    // Controls sent with every step of a scripted game.
+    priv stick: (f32, f32),
+    priv held: List<String>,
 }
 
-priv fn read_reply(out: &process.ChildStdout): Result<Reply, PlayError> {
+priv fn read_reply(out: &process.ChildStdout, scripted: bool): Result<Reply, PlayError> {
+    // Only scripts can send more than a fixed-size status.
+    let (limit, depth, nodes): (usize, usize, usize) = if scripted {
+        (MAX_STAGE_REPLY, 16, 4000000)
+    } else {
+        (MAX_REPLY_FRAME, 8, 64)
+    }
+    let piece: usize = if scripted { 65536 } else { 256 }
     let mut bytes = List<u8>.with_capacity(MAX_REPLY_FRAME)
-    let mut chunk = List<u8>.with_capacity(256)
+    let mut chunk = List<u8>.with_capacity(piece)
     loop {
         chunk.clear()
-        let n = out.read(&mut chunk, 256).map_err(|_| PlayError.Transport)?
+        let n = out.read(&mut chunk, piece).map_err(|_| PlayError.Transport)?
         if n == 0 {
             return Result.Err(PlayError.Exited)
         }
@@ -70,11 +91,11 @@ priv fn read_reply(out: &process.ChildStdout): Result<Reply, PlayError> {
                 }
                 let text = String.from_utf8(bytes).map_err(|_| PlayError.Protocol)?
                 let _ = json.Document
-                    .parse_with_limits(text.as_str(), json.Limits.new(MAX_REPLY_FRAME, 8, 64))
+                    .parse_with_limits(text.as_str(), json.Limits.new(limit, depth, nodes))
                     .map_err(|_| PlayError.Protocol)?
                 return json.from_str_strict_integers<Reply>(text.as_str()).map_err(|_| PlayError.Protocol)
             }
-            if bytes.len() == MAX_REPLY_FRAME {
+            if bytes.len() == limit {
                 return Result.Err(PlayError.Protocol)
             }
             bytes.push(b)
@@ -82,14 +103,17 @@ priv fn read_reply(out: &process.ChildStdout): Result<Reply, PlayError> {
     }
 }
 
-priv fn exchange(input: &process.ChildStdin, out: &process.ChildStdout, req: &Request): Result<Reply, PlayError> {
+priv fn exchange(input: &process.ChildStdin, out: &process.ChildStdout, req: &Request, scripted: bool): Result<
+    Reply,
+    PlayError,
+> {
     let text = json.to_string(req).map_err(|_| PlayError.Protocol)?
     if text.len() > MAX_PREVIEW_FRAME {
         return Result.Err(PlayError.InvalidScene)
     }
     input.write(text.as_str()).map_err(|_| PlayError.Transport)?
     input.write("\n").map_err(|_| PlayError.Transport)?
-    let reply = read_reply(out)?
+    let reply = read_reply(out, scripted)?
     if reply.seq != req.seq || !reply.position.valid() || (reply.mode == PlayMode.Failed) != reply.failure.is_some() {
         return Result.Err(PlayError.Protocol)
     }
@@ -101,9 +125,10 @@ priv fn bridge(
     output: process.ChildStdout,
     requests: Channel<Request>,
     replies: Channel<Result<Reply, PlayError>>,
+    scripted: bool,
 ) {
     while let Option.Some(req) = requests.recv() {
-        let result = exchange(&input, &output, &req)
+        let result = exchange(&input, &output, &req, scripted)
         let done = match result {
             Result.Ok(reply) => {
                 let final_reply = reply.failure.is_some() || req.op.as_str() == "stop"
@@ -125,7 +150,13 @@ priv fn bridge(
 PlayHost {
     /// Launch ONLY the current executable in its explicit child mode. The
     /// scene moves through private pipes, never argv or a filesystem path.
-    fn start(executable: str, canonical_scene: str): Result<PlayHost, PlayError> {
+    ///
+    /// `scripts` names the project's script package. The child then builds and
+    /// runs that code, so pass it only when the user asked to play.
+    fn start(executable: str, canonical_scene: str, scripts: Option<String> = Option.None): Result<
+        PlayHost,
+        PlayError,
+    > {
         if canonical_scene.len() > MAX_SCENE_BYTES {
             return Result.Err(PlayError.InvalidScene)
         }
@@ -158,9 +189,11 @@ PlayHost {
         let rx = requests.clone()
         let tx = responses.clone()
         let pid = child.id()
-        let worker = thread.spawn(|| bridge(input, output, rx, tx))
+        let scripted = scripts.is_some()
+        let worker = thread.spawn(|| bridge(input, output, rx, tx, scripted))
         let mut initial = Request.command(0, "load", 0, 0.0, 0.0)
         initial.scene = .Some(canonical_scene.to_string())
+        initial.scripts = scripts
         if requests.send(initial).is_err() {
             let _ = child.kill()
             let _ = child.wait()
@@ -188,6 +221,12 @@ PlayHost {
             problem: .None,
             ended: .None,
             requested_termination: false,
+            scripted,
+            leaving: .None,
+            pausing: false,
+            news: .new(),
+            stick: (0.0, 0.0),
+            held: .new(),
         })
     }
 
@@ -213,7 +252,13 @@ PlayHost {
             return Result.Err(PlayError.State)
         }
         let seq = self.seq + 1
-        match self.requests.try_send(Request.command(seq, op, frames, x, y)) {
+        let mut request = Request.command(seq, op, frames, x, y)
+        if self.scripted && frames > 0 {
+            request.x = self.stick.0
+            request.y = self.stick.1
+            request.held = self.held.clone()
+        }
+        match self.requests.try_send(request) {
             TrySend.Sent => {
                 self.seq = seq
                 self.pending = true
@@ -228,6 +273,11 @@ PlayHost {
     fn pause(&mut self): Result<(), PlayError> {
         if self.state.mode != PlayMode.Playing {
             return Result.Err(PlayError.State)
+        }
+        if self.pending {
+            // A step is in flight about half the time; pause right after it.
+            self.pausing = true
+            return Result.Ok(())
         }
         self.send("pause", 0, 0.0, 0.0)
     }
@@ -251,7 +301,31 @@ PlayHost {
             || y.abs() > 1.0 {
             return Result.Err(PlayError.State)
         }
+        if self.scripted {
+            self.stick = (x, y)
+            return Result.Ok(())
+        }
         self.send("input", 0, x, y)
+    }
+    /// Whether the project's scripts are playing the scene.
+    fn scripted(&self): bool {
+        self.scripted
+    }
+    /// Controls for the coming frames of a scripted game. Never waits.
+    fn control(&mut self, x: f32, y: f32, held: List<String>) {
+        self.stick = (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0))
+        self.held = held
+    }
+    /// What scripts did since the last call, oldest first.
+    fn take_news(&mut self): List<StageNews> {
+        mem.replace(&mut self.news, List<StageNews>.new())
+    }
+    priv fn patience(&self): u64 {
+        if self.scripted && self.state.mode == PlayMode.Starting {
+            BUILD_TIMEOUT_MS
+        } else {
+            RESPONSE_TIMEOUT_MS
+        }
     }
 
     /// Stop is always available, even during startup or a pending step.
@@ -259,6 +333,14 @@ PlayHost {
     /// polled asynchronously, to make closing the editor responsive.
     fn stop(&mut self): Result<(), PlayError> {
         if self.state.mode == PlayMode.Stopped || self.state.mode == PlayMode.Stopping {
+            return Result.Ok(())
+        }
+        if self.scripted
+            && self.pending
+            && (self.state.mode == PlayMode.Playing || self.state.mode == PlayMode.Paused) {
+            // Let the frame finish, so the child can remove its build.
+            self.leaving = .Some(time.Instant.now())
+            self.state.mode = .Stopping
             return Result.Ok(())
         }
         if self.state.mode == PlayMode.Failed || self.pending || self.state.mode == PlayMode.Starting {
@@ -308,11 +390,24 @@ PlayHost {
         if self.state.mode == PlayMode.Stopped {
             return self.state
         }
+        if let Option.Some(since) = self.leaving {
+            if self.pending && since.elapsed().as_millis() >= LEAVE_MS {
+                // A script that never returns.
+                self.leaving = .None
+                self.requests.close()
+                self.responses.close()
+                self.pending = false
+                if self.kill_child().is_err() {
+                    self.fail(PlayError.Transport)
+                }
+            }
+        }
         let mut received = false
         if self.state.mode != PlayMode.Failed {
             match self.responses.try_recv() {
                 TryRecv.Value(Result.Ok(r)) => {
                     received = true
+                    let failure = r.failure
                     if r.seq != self.seq || !self.pending {
                         self.fail(PlayError.Protocol)
                     } else {
@@ -326,8 +421,21 @@ PlayHost {
                             position: r.position,
                             profiler: r.profiler,
                         }
-                        if let Option.Some(failure) = r.failure {
+                        if let Option.Some(news) = r.news {
+                            self.news.push(news)
+                        }
+                        if let Option.Some(failure) = failure {
                             self.fail(failure.to_error())
+                        } else if self.pausing && self.leaving.is_none() {
+                            self.pausing = false
+                            if self.state.mode == PlayMode.Playing && self.send("pause", 0, 0.0, 0.0).is_err() {
+                                self.fail(PlayError.Transport)
+                            }
+                        } else if self.leaving.take().is_some() {
+                            self.state.mode = .Stopping
+                            if self.send("stop", 0, 0.0, 0.0).is_err() {
+                                self.fail(PlayError.Transport)
+                            }
                         }
                     }
                 }
@@ -355,7 +463,7 @@ PlayHost {
                     // structured failure. Give the pipe worker its response
                     // opportunity instead of replacing that reason with a
                     // generic Exited race.
-                    if self.pending && !received && self.sent_at.elapsed().as_millis() < RESPONSE_TIMEOUT_MS {
+                    if self.pending && !received && self.sent_at.elapsed().as_millis() < self.patience() {
                         return self.state
                     }
                     self.fail(PlayError.Exited)
@@ -365,7 +473,7 @@ PlayHost {
             Result.Err(_) => self.fail(PlayError.Transport),
             _ => {}
         }
-        if self.pending && self.sent_at.elapsed().as_millis() >= RESPONSE_TIMEOUT_MS {
+        if self.pending && self.sent_at.elapsed().as_millis() >= self.patience() {
             self.fail(PlayError.Timeout)
         }
         if self.state.mode != PlayMode.Playing {

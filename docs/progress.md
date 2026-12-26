@@ -11,9 +11,15 @@ run this yet.
   movement, spawning, messages, timers, controls, shared values and repeatable
   randomness. An error stops one script, not the game.
 - **Live edit:** `sprout script run --watch` rebuilds and swaps the code while the
-  game plays. An edit was running after about 1.1 s with other builds going at the
-  same time; the target is 1 s and the limit 3 s. State survives, no frame is
+  game plays. An edit to the sample was running after 1.0–1.1 s; the target is 1 s
+  and the limit 3 s. Inside this 80-member workspace, resolving dependencies adds
+  about 2 s to every build. State survives, no frame is
   lost, and a broken edit leaves the old code running.
+- **Studio:** Play runs the project's scripts in the isolated child and shows the
+  live objects in both scene panes, with keyboard controls, script logs and shared
+  values. The inspector attaches scripts and edits their settings.
+  `--script-capture` wins the sample game with key events and checks that the edit
+  scene is unchanged. Nobody has yet played it by hand in a window.
 - **Soak:** 1,000 swaps left private memory about 70 KiB above the first reading,
   flat over the last 400.
 - **Scenes:** the new `set_script` command stores a script and its settings per

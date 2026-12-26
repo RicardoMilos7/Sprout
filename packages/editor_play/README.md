@@ -21,20 +21,23 @@ On an explicit local Play action, call
 `PlayHost.start(env.current_exe().unwrap().as_str(), snapshot.as_str())`.
 The original canonical edit scene is copied through stdin (not a filename
 or argv), validated and materialized independently in the child. No arbitrary
-executable, project source, asset, script, shell or path is accepted.
+executable is accepted.
+
+Pass a script package as the third argument to play the scene with the project's
+own scripts, as described [below](#scripted-games).
 
 Call `poll()` in the UI update loop. It checks a bounded reply queue and
 nonblocking OS process status; a dedicated worker handles all pipe IO.
 Once materialized, the reply reports the real child PID, entity count,
 mode, elapsed fixed-step count and current preview position. The host
 schedules bounded 60 Hz preview ticks while Playing. `pause()`, `resume()`,
-`step(count)`, and `input(x,y)` become actual child commands; they may return
-`Busy` until the prior reply arrives. `stop()` remains available even
+`step(count)`, and `input(x,y)` become actual child commands. `pause()` waits for
+a step in flight; the others may return `Busy` until the prior reply arrives. `stop()` remains available even
 during startup, and uses graceful exit when idle or terminates an in-flight
 child. A ten-second deadline terminates an unresponsive child. Teardown
 reaps the child, then joins the pipe worker up to a bounded timeout.
 
-This is an isolated **sample preview**, not arbitrary project gameplay:
+Without a script package this is a **sample preview**, not project gameplay:
 its small fixed-step system moves the first enabled authored Actor (or
 the first authored entity) at two units per second in response to bounded
 move axes. No edit-scene mutation, renderer, game scripts or arbitrary
@@ -65,7 +68,28 @@ failure, and `PlayHost.child_exit()` gives the real OS exit code/signal,
 success flag and whether the host requested termination. The host drains
 the pipe-worker reply before substituting a generic exit error, so an
 immediate child exit does not hide a precise scene validation failure.
-No arbitrary child traceback, file path or secret is forwarded.
+Without scripts, no child traceback, file path or secret is forwarded.
+
+### Scripted games
+
+`PlayHost.start(exe, scene, Option.Some(folder))` makes the child build the
+package at `folder` and play the scene with it through
+[`sprout_script_host`](../script_host). `script_folder(root)` finds a project's
+package. `control(x, y, held)` sets the controls for the coming frames, and
+`take_news()` returns what scripts moved, spawned, removed and logged. Compiler
+output and script errors arrive as log lines. Source changes are swapped in while
+the game plays.
+
+`describe_scripts(folder)` lists a package's scripts and settings, also through a
+child process. Both run the project's code with the user's rights, so call them
+only when the user asks.
+
+Scripts should use `game.log`, not `println`: standard output carries the
+protocol, so printed text is not shown and could corrupt a reply.
+
+    sprout-preview-probe --scripts games/script-demo
+
+plays the sample game to a win in a real child.
 
 The native `check_child.py` regression additionally terminates the
 controlled preview child of the probe executable and verifies that the

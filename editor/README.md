@@ -174,6 +174,8 @@ carrot run editor/desktop --locked -- --project editor/demo --asset-capture stud
 
 # Spawn and control the actual isolated preview, then verify the edit scene stayed unchanged.
 carrot run editor/desktop --locked -- --project editor/demo --play-smoke
+# List, play and win the sample script game with key events, saving a picture of it running.
+carrot run editor/desktop --locked -- --project games/script-demo --script-capture play.png
 carrot test editor/desktop --locked
 
 # Requires a real window system (or a CI display). Succeeds only after both tabs present.
@@ -193,7 +195,7 @@ The threshold tolerates different GPU rasterizers. These are not
 FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
 
-The desktop package has 67 native tests. On Windows run them with
+The desktop package has 79 native tests. On Windows run them with
 `carrot test editor/desktop --release`: a few unoptimised widget tests need more
 than the 1 MB default stack there. The [profiling guide](desktop/bench/README.md)
 records real 10,000-entity interaction and idle receipts from an earlier
@@ -205,11 +207,27 @@ The `editor` library remains window-independent, with `EditorModel`, the shared
 command palette, prefab overrides, task queue and recovery model. Shipped game
 packages do not depend on the editor.
 
+### Scripts
+
+A project has scripts when it is a [script package](../packages/script/README.md)
+itself or contains one in a `scripts` folder. Studio builds and runs that code
+only when you press **Play** or **List scripts**, always in a child process.
+
+The inspector's **Script** card attaches a script to the selection and edits its
+settings. An empty setting uses the script's default, shown as the hint. While the
+game plays, both scene panes show where its objects are, log lines go to the
+console, and shared values such as a score appear in the status bar. Saving a
+script source swaps the new code into the running game. Stopping shows the edit
+scene again, unchanged.
+
+While playing, the arrows and WASD move the stick, Space is `jump`, Enter is
+`use`, Shift is `run`, and letters and digits are actions with their own names.
+Ctrl shortcuts, function keys and Escape stay with Studio.
+
 **Play** launches an isolated copy of the current executable and passes it the
-canonical scene over private pipes. It materializes the ECS snapshot and
-advances a fixed-step sample simulation. **Pause**, **Step**, **Resume** and
-**Stop** operate on that child, not on the edit scene. This preview does not
-execute arbitrary project scripts or a shell.
+canonical scene over private pipes. A project without scripts gets a fixed-step
+sample simulation that moves the first enabled Actor. **Pause**, **Step**,
+**Resume** and **Stop** operate on that child, not on the edit scene.
 
 Native host services route text caret positioning to IME, user-initiated
 clipboard copy/paste, system cursor changes and AccessKit actions when the

@@ -58,6 +58,10 @@ Each frame runs `start` for new scripts, then messages and timers, then
 `update`, then removals. Scripts run in entity order. The same seed, input and
 frame times give the same result.
 
+`stick` follows the arrows and WASD in Studio. There, Space is `jump`, Enter is
+`use`, Shift is `run`, and letters and digits are actions with their own names.
+Use `game.log` rather than `println`, which Studio cannot show.
+
 ## Testing without an engine
 
 `Stage` runs scripts headlessly: build a list of `Placement`s, call `tick`, and
