@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Actual preview-child wire regression with subprocess pipes."""
 import json
+import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -28,7 +30,16 @@ def expect_failure(payload, complete=True):
 
 expect_failure(b'{"seq":0}', complete=False)
 expect_failure(line(dict(base, seq=1)).rstrip())
-expect_failure(line(dict(base, scene="{}")).rstrip())
+# Parsed request carries a precise safe failure reply, not generic EOF.
+p = start()
+try:
+    p.stdin.write(line(dict(base, scene="{}")))
+    p.stdin.flush()
+    reply = json.loads(p.stdout.readline())
+    assert reply["seq"] == 0 and reply["mode"] == "Failed" and reply["failure"] == "InvalidScene", reply
+    assert p.wait(timeout=10) != 0
+finally:
+    if p.poll() is None: p.kill()
 # Invalid UTF-8 cannot become lossy valid JSON.
 expect_failure(b'{"seq":0,"op":"l\xffad"}')
 # Reject duplicate keys before decoding.
@@ -50,4 +61,20 @@ try:
     assert p.stdout.read() == b""
 finally:
     if p.poll() is None: p.kill()
-print("preview child strict UTF-8, malformed/duplicate/replayed messages and real EOF rejection verified")
+# Terminate a known child of this test probe, then verify the host reports
+# the actual unsuccessful OS exit rather than silently keeping Play alive.
+p = subprocess.Popen([exe,"--sprout-preview-crash-probe"],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+try:
+    q=queue.Queue()
+    thread=threading.Thread(target=lambda: q.put(p.stdout.readline()),daemon=True)
+    thread.start()
+    first=q.get(timeout=10)
+    assert first.startswith(b"preview-child-pid="), first
+    pid=int(first.split(b"=",1)[1])
+    assert pid > 0 and pid != p.pid
+    os.kill(pid, signal.SIGTERM)
+    assert p.wait(timeout=15)==0
+    assert b"observed unsuccessful child exit" in p.stdout.read()
+finally:
+    if p.poll() is None: p.kill(); p.wait()
+print("preview child strict UTF-8, malformed/duplicate/replayed messages, explicit invalid-scene diagnostic, real EOF and unexpected OS child exit verified")

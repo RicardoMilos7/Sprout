@@ -5,7 +5,16 @@ priv use std.channel.{Channel, TryRecv, TrySend}
 priv use json
 priv use sprout_commands.{MAX_SCENE_BYTES, Position}
 
-priv use protocol.{MAX_PREVIEW_FRAME, MAX_REPLY_FRAME, PREVIEW_CHILD_ARG, PlayError, PlayMode, Reply, Request}
+priv use protocol.{
+    MAX_PREVIEW_FRAME,
+    MAX_REPLY_FRAME,
+    PREVIEW_CHILD_ARG,
+    PlayError,
+    PlayMode,
+    PreviewProfiler,
+    Reply,
+    Request,
+}
 
 const RESPONSE_TIMEOUT_MS: u64 = 10000
 
@@ -18,6 +27,16 @@ struct PlayStatus : Copy, Clone, Debug {
     entity_count: u32,
     has_entity: bool,
     position: Position,
+    profiler: PreviewProfiler,
+}
+
+/// OS-reported terminal status; intent to terminate is separate from the
+/// exit code/signal actually observed by the parent.
+struct ChildExit : Copy, Clone, Debug {
+    code: Option<i32>,
+    signal: Option<i32>,
+    success: bool,
+    termination_requested: bool,
 }
 
 struct PlayHost {
@@ -31,6 +50,8 @@ struct PlayHost {
     priv sent_at: time.Instant,
     priv tick_at: time.Instant,
     priv problem: Option<PlayError>,
+    priv ended: Option<ChildExit>,
+    priv requested_termination: bool,
 }
 
 priv fn read_reply(out: &process.ChildStdout): Result<Reply, PlayError> {
@@ -69,7 +90,7 @@ priv fn exchange(input: &process.ChildStdin, out: &process.ChildStdout, req: &Re
     input.write(text.as_str()).map_err(|_| PlayError.Transport)?
     input.write("\n").map_err(|_| PlayError.Transport)?
     let reply = read_reply(out)?
-    if reply.seq != req.seq || !reply.position.valid() {
+    if reply.seq != req.seq || !reply.position.valid() || (reply.mode == PlayMode.Failed) != reply.failure.is_some() {
         return Result.Err(PlayError.Protocol)
     }
     Result.Ok(reply)
@@ -83,9 +104,16 @@ priv fn bridge(
 ) {
     while let Option.Some(req) = requests.recv() {
         let result = exchange(&input, &output, &req)
-        let done = result.is_err() || req.op.as_str() == "stop"
-        if !replies.send(result).is_ok() {
-            break
+        let done = match result {
+            Result.Ok(reply) => {
+                let final_reply = reply.failure.is_some() || req.op.as_str() == "stop"
+                let failed = replies.send(Result.Ok(reply)).is_err()
+                final_reply || failed
+            }
+            Result.Err(e) => {
+                let _ = replies.send(Result.Err(e))
+                true
+            }
         }
         if done {
             break
@@ -151,18 +179,25 @@ PlayHost {
                 entity_count: 0,
                 has_entity: false,
                 position: Position.origin(),
+                profiler: PreviewProfiler.empty(),
             },
             pending: true,
             seq: 0,
             sent_at: now,
             tick_at: now,
             problem: .None,
+            ended: .None,
+            requested_termination: false,
         })
     }
 
     fn status(&self): PlayStatus {
         self.state
     }
+    fn child_exit(&self): Option<ChildExit> {
+        self.ended
+    }
+
     fn failure(&self): Option<PlayError> {
         self.problem.clone()
     }
@@ -229,7 +264,7 @@ PlayHost {
         if self.state.mode == PlayMode.Failed || self.pending || self.state.mode == PlayMode.Starting {
             self.requests.close()
             self.responses.close()
-            self.child.kill().map_err(|_| PlayError.Transport)?
+            self.kill_child()?
             self.pending = false
         } else {
             self.send("stop", 0, 0.0, 0.0)?
@@ -238,13 +273,33 @@ PlayHost {
         Result.Ok(())
     }
 
+    priv fn record_exit(&mut self, status: process.ExitStatus) {
+        self.ended = .Some(
+            ChildExit {
+                code: status.code(),
+                signal: status.signal(),
+                success: status.success(),
+                termination_requested: self.requested_termination,
+            },
+        )
+    }
+
+    priv fn kill_child(&mut self): Result<(), PlayError> {
+        if let Option.Some(status) = self.child.try_wait().map_err(|_| PlayError.Transport)? {
+            self.record_exit(status)
+            return Result.Ok(())
+        }
+        self.requested_termination = true
+        self.child.kill().map_err(|_| PlayError.Transport)
+    }
+
     priv fn fail(&mut self, problem: PlayError) {
         self.problem = .Some(problem)
         self.state.mode = .Failed
         self.pending = false
         self.requests.close()
         self.responses.close()
-        let _ = self.child.kill()
+        let _ = self.kill_child()
     }
 
     // Poll never reads from a process pipe or waits for child/thread exit.
@@ -269,10 +324,18 @@ PlayHost {
                             entity_count: r.entity_count,
                             has_entity: r.has_entity,
                             position: r.position,
+                            profiler: r.profiler,
+                        }
+                        if let Option.Some(failure) = r.failure {
+                            self.fail(failure.to_error())
                         }
                     }
                 }
-                TryRecv.Value(Result.Err(e)) => self.fail(e),
+                TryRecv.Value(Result.Err(e)) => {
+                    if self.state.mode != PlayMode.Stopping {
+                        self.fail(e)
+                    }
+                }
                 TryRecv.Closed => {
                     if self.state.mode != PlayMode.Stopping && self.state.mode != PlayMode.Stopped {
                         self.fail(PlayError.Exited)
@@ -282,11 +345,19 @@ PlayHost {
             }
         }
         match self.child.try_wait() {
-            Result.Ok(.Some(_)) => {
+            Result.Ok(.Some(status)) => {
+                self.record_exit(status)
                 if self.state.mode == PlayMode.Stopping || self.state.mode == PlayMode.Stopped {
                     self.state.mode = .Stopped
                     self.pending = false
                 } else if self.state.mode != PlayMode.Failed {
+                    // The native child can exit immediately after sending a
+                    // structured failure. Give the pipe worker its response
+                    // opportunity instead of replacing that reason with a
+                    // generic Exited race.
+                    if self.pending && !received && self.sent_at.elapsed().as_millis() < RESPONSE_TIMEOUT_MS {
+                        return self.state
+                    }
                     self.fail(PlayError.Exited)
                 }
                 return self.state

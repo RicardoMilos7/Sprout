@@ -1,0 +1,661 @@
+//! Durable crash recovery for desktop project roots. Recovery never writes
+//! scene.sprout.json; a successful explicit save is acknowledged separately.
+//! All expensive encoding, filesystem and lock work may run on worker clones.
+priv use std.fs
+priv use std.fs.File
+priv use std.io.IoErrorKind
+priv use std.path.Path
+priv use std.serialize.deny_unknown_fields
+priv use std.sync.Mutex
+
+priv use crypto
+priv use crypto.Sha256
+priv use filelock.{FileLock, LockMode}
+priv use json
+priv use sprout_commands.{FrozenScene, MAX_SCENE_BYTES}
+priv use tempfile.TempFile
+priv use uuid.Uuid
+
+priv use model.EditorModel
+
+const RECOVERY_FILE: str = ".sprout-recovery.json"
+const RECOVERY_LOCK: str = ".sprout-recovery.lock"
+const RECOVERY_FORMAT: u32 = 1
+// Canonical scene text is UTF-8 JSON. Its escaping as a JSON string can
+// double its bytes. The fixed envelope is much smaller than the allowance.
+const MAX_RECOVERY_BYTES: usize = MAX_SCENE_BYTES * 2 + 4096
+
+error enum RecoveryError : Clone, Debug, Eq {
+    Io(String) "project recovery I/O: {0}",
+    Busy "another editor is accessing project recovery; retry shortly",
+    Invalid(String) "invalid project recovery: {0}",
+    TooLarge "recovery snapshot exceeds the project scene byte limit",
+    Changed "the recovery or saved scene changed; inspect it again",
+    PendingOtherSession "another editing session has unsaved recovery; explicitly restore or dismiss it first",
+    RevisionLimit "recovery submission counter or scene revision exhausted",
+}
+
+enum RecoveryStatus : Copy, Clone, Eq, Debug {
+    SameBase,
+    SavedSceneChanged,
+    AlreadySaved,
+}
+
+enum RecoveryPublishStatus : Copy, Clone, Eq, Debug {
+    Published,
+    Superseded,
+    AlreadySaved,
+}
+
+/// Digest the exact saved snapshot bytes, not its parsed/reformatted model.
+/// The save worker can compute this before dropping its owned snapshot.
+fn recovery_digest(text: str): String {
+    let hash = crypto.sha256(text.as_bytes())
+    encoding.hex_encode(hash.as_slice())
+}
+
+#[deny_unknown_fields]
+priv struct RecoveryRecord : Clone, Serialize, Deserialize {
+    version: u32,
+    session: String,
+    sequence: u64,
+    revision: u64,
+    timestamp_ms: u64,
+    retired: bool,
+    base_digest: Option<String>,
+    snapshot_digest: String,
+    snapshot: String,
+    receipt: String,
+}
+
+priv fn valid_hash(text: str): bool {
+    if text.len() != 64 {
+        return false
+    }
+    for b in text.as_bytes() {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn receipt_for(record: &RecoveryRecord): String {
+    let base = match record.base_digest {
+        Option.Some(v) => v.as_str(),
+        Option.None => "-",
+    }
+    // Fixed-width validated identifiers, unambiguous fields and a payload
+    // byte length. Check corruption of metadata as well as payload bytes.
+    let prefix = format(
+        "sprout-recovery\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        record.version,
+        record.session,
+        record.sequence,
+        record.revision,
+        record.timestamp_ms,
+        record.retired,
+        base,
+        record.snapshot_digest,
+        record.snapshot.len(),
+    )
+    let mut sha = Sha256.new()
+    sha.update(prefix.as_bytes())
+    sha.update(record.snapshot.as_bytes())
+    let digest = sha.finish()
+    encoding.hex_encode(digest.as_slice())
+}
+
+priv fn valid_record(record: &RecoveryRecord): bool {
+    if record.version != RECOVERY_FORMAT
+        || !valid_hash(record.snapshot_digest.as_str())
+        || !valid_hash(record.receipt.as_str())
+        || record.snapshot.len() > MAX_SCENE_BYTES {
+        return false
+    }
+    let id = Uuid.parse(record.session.as_str()).ok() orelse return false
+    if id.is_nil() || format("{id}") != record.session {
+        return false
+    }
+    if let Option.Some(d) = record.base_digest {
+        if !valid_hash(d.as_str()) {
+            return false
+        }
+    }
+    if record.retired {
+        if record.revision != 0 || record.timestamp_ms != 0 || !record.snapshot.is_empty() {
+            return false
+        }
+    } else if record.sequence == 0
+        || record.revision == 0
+        || record.revision >= u64.MAX - 1
+        || record.snapshot.is_empty() {
+        return false
+    }
+    recovery_digest(record.snapshot.as_str()) == record.snapshot_digest && receipt_for(record) == record.receipt
+}
+
+priv fn make_record(
+    session: str,
+    sequence: u64,
+    revision: u64,
+    timestamp_ms: u64,
+    base_digest: Option<String>,
+    snapshot: String,
+    retired: bool,
+): RecoveryRecord {
+    let mut record = RecoveryRecord {
+        version: RECOVERY_FORMAT,
+        session: session.to_string(),
+        sequence,
+        revision,
+        timestamp_ms,
+        retired,
+        base_digest,
+        snapshot_digest: recovery_digest(snapshot.as_str()),
+        snapshot,
+        receipt: String.new(),
+    }
+    record.receipt = receipt_for(&record)
+    record
+}
+
+/// A candidate shown by the UI. Its opaque receipt authorizes only this
+/// exact snapshot at the observed saved-file fingerprint, not later edits.
+struct RecoveryCandidate : Clone {
+    priv record: RecoveryRecord,
+    priv observed_saved: Option<String>,
+    priv disposition: RecoveryStatus,
+}
+RecoveryCandidate {
+    fn revision(&self): u64 {
+        self.record.revision
+    }
+    fn timestamp_ms(&self): u64 {
+        self.record.timestamp_ms
+    }
+    fn status(&self): RecoveryStatus {
+        self.disposition
+    }
+    fn byte_len(&self): usize {
+        self.record.snapshot.len()
+    }
+}
+
+struct RecoveryReceipt : Clone, Debug {
+    priv revision_value: u64,
+    priv submission: u64,
+    priv outcome: RecoveryPublishStatus,
+}
+RecoveryReceipt {
+    fn revision(&self): u64 {
+        self.revision_value
+    }
+    fn sequence(&self): u64 {
+        self.submission
+    }
+    fn status(&self): RecoveryPublishStatus {
+        self.outcome
+    }
+}
+
+/// Submission watermark copied with an explicit save. The worker must also
+/// report the digest of the bytes it actually atomically published.
+struct RecoverySaveMark : Clone {
+    priv session: String,
+    priv revision_value: u64,
+    priv through: u64,
+    priv adopted: Option<String>,
+}
+RecoverySaveMark {
+    fn revision(&self): u64 {
+        self.revision_value
+    }
+}
+
+priv struct State {
+    baseline: Option<String>,
+    next: u64,
+    retired_through: u64,
+    /// A foreign record this session saw retired/already saved at open, or
+    /// explicitly restored. The record's checksum must still match exactly.
+    adopted: Option<String>,
+    /// Last journal checksum written/observed by the authority. Detect an
+    /// unexpected manual deletion rather than resurrecting the old recovery.
+    observed: Option<String>,
+}
+
+/// Reusable public project service. Clones share a tiny in-memory authority
+/// and revision counters, not scene snapshots. The mutex only protects
+/// these small values and is never held while reading or writing files.
+struct ProjectRecovery : Clone {
+    priv root: String,
+    priv session: String,
+    priv state: Shared<Mutex<State>>,
+}
+
+RecoveryRecord {
+    priv fn status(&self, saved: &Option<String>): RecoveryStatus {
+        if let Option.Some(d) = *saved {
+            if d == self.snapshot_digest {
+                return RecoveryStatus.AlreadySaved
+            }
+        }
+        if *saved == self.base_digest {
+            RecoveryStatus.SameBase
+        } else {
+            RecoveryStatus.SavedSceneChanged
+        }
+    }
+}
+
+priv fn regular(path: str, missing: bool): Result<bool, RecoveryError> {
+    let meta = match fs.metadata(path) {
+        Result.Ok(m) => m,
+        Result.Err(e) => {
+            if missing && e.kind() == IoErrorKind.NotFound {
+                return Result.Ok(false)
+            }
+            return Result.Err(RecoveryError.Io(format("{e}")))
+        }
+    }
+    if !meta.is_file() || meta.is_symlink() {
+        return Result.Err(RecoveryError.Invalid("fixed project path is not a regular file".to_string()))
+    }
+    // Also reject links on targets whose metadata follows a link. This is a
+    // normal local-project guard, not a sandbox against races by hostile OS
+    // processes (the underlying portable File API opens paths).
+    let resolved = fs.canonicalize(path).map_err(|e| RecoveryError.Io(format("{e}")))?
+    if resolved.as_str() != path {
+        return Result.Err(RecoveryError.Invalid("fixed project path resolves elsewhere".to_string()))
+    }
+    Result.Ok(true)
+}
+
+priv fn bounded_bytes(path: str, cap: usize): Result<Option<List<u8>>, RecoveryError> {
+    if !regular(path, true)? {
+        return Result.Ok(Option.None)
+    }
+    let meta = fs.metadata(path).map_err(|e| RecoveryError.Io(format("{e}")))?
+    if meta.size > cap as u64 {
+        return Result.Err(RecoveryError.TooLarge)
+    }
+    let mut file = File.open(path).map_err(|e| RecoveryError.Io(format("{e}")))?
+    let mut bytes = List<u8>.new()
+    loop {
+        let room = (cap + 1 - bytes.len()).min(65536)
+        let got = file.read(&mut bytes, room).map_err(|e| RecoveryError.Io(format("{e}")))?
+        if bytes.len() > cap {
+            return Result.Err(RecoveryError.TooLarge)
+        }
+        if got == 0 {
+            break
+        }
+    }
+    Result.Ok(Option.Some(bytes))
+}
+
+ProjectRecovery {
+    /// The project root is explicit and canonicalized once. A missing saved
+    /// scene (the generated starter) has a distinct baseline from an empty
+    /// file. Corrupt recovery is surfaced by inspect and is never overwritten.
+    fn open(root: str): Result<ProjectRecovery, RecoveryError> {
+        let root = fs.canonicalize(root).map_err(|e| RecoveryError.Io(format("{e}")))?
+        if !fs.metadata(root.as_str()).map_err(|e| RecoveryError.Io(format("{e}")))?.is_dir() {
+            return Result.Err(RecoveryError.Invalid("project root must be a directory".to_string()))
+        }
+        let service = ProjectRecovery {
+            root,
+            session: format("{}", Uuid.v4()),
+            state: Shared.new(
+                Mutex.new(
+                    State {
+                        baseline: Option.None,
+                        next: 1,
+                        retired_through: 0,
+                        adopted: Option.None,
+                        observed: Option.None,
+                    },
+                ),
+            ),
+        }
+        let saved = service.saved_digest()?
+        let maybe = service.read_record()
+        let mut observed: Option<String> = Option.None
+        let mut adopted: Option<String> = Option.None
+        if let Result.Ok(Option.Some(record)) = maybe {
+            observed = Option.Some(record.receipt.clone())
+            if record.retired || record.status(&saved) == RecoveryStatus.AlreadySaved {
+                adopted = Option.Some(record.receipt)
+            }
+        }
+        service.state.get().lock(|s| {
+                s.baseline = saved.clone()
+                s.observed = observed.clone()
+                s.adopted = adopted.clone()
+            })
+        Result.Ok(service)
+    }
+
+    priv fn path(&self, name: str): String {
+        Path.new(self.root.as_str()).join(name).as_str().to_string()
+    }
+    priv fn exclusive(&self): Result<FileLock, RecoveryError> {
+        let path = self.path(RECOVERY_LOCK)
+        let _ = regular(path.as_str(), true)?
+        let maybe = FileLock.try_lock(path.as_str(), LockMode.Exclusive).map_err(|e| RecoveryError.Io(format("{e}")))?
+        maybe.ok_or(RecoveryError.Busy)
+    }
+    priv fn saved_digest(&self): Result<Option<String>, RecoveryError> {
+        let bytes = bounded_bytes(self.path("scene.sprout.json").as_str(), MAX_SCENE_BYTES)?
+        match bytes {
+            Option.None => Result.Ok(Option.None),
+            Option.Some(raw) => {
+                let hash = crypto.sha256(raw.as_slice())
+                Result.Ok(Option.Some(encoding.hex_encode(hash.as_slice())))
+            }
+        }
+    }
+    priv fn read_record(&self): Result<Option<RecoveryRecord>, RecoveryError> {
+        let bytes = bounded_bytes(self.path(RECOVERY_FILE).as_str(), MAX_RECOVERY_BYTES)?
+        let Option.Some(raw) = bytes else {
+            return Result.Ok(Option.None)
+        }
+        let text = encoding
+            .from_utf8(raw.as_slice())
+            .map_err(|_| RecoveryError.Invalid("journal is not UTF-8".to_string()))?
+        let record = json
+            .from_str_strict_integers<RecoveryRecord>(text.as_str())
+            .map_err(|e| RecoveryError.Invalid(format("{e}")))?
+        if !valid_record(&record) {
+            return Result.Err(RecoveryError.Invalid("journal receipt, schema or payload is invalid".to_string()))
+        }
+        Result.Ok(Option.Some(record))
+    }
+    priv fn write_record(&self, record: &RecoveryRecord): Result<(), RecoveryError> {
+        let path = self.path(RECOVERY_FILE)
+        let _ = regular(path.as_str(), true)?
+        let encoded = json.to_string(record).map_err(|e| RecoveryError.Invalid(format("{e}")))?
+        if encoded.len() > MAX_RECOVERY_BYTES {
+            return Result.Err(RecoveryError.TooLarge)
+        }
+        let mut pending = TempFile.new_in(self.root.as_str()).map_err(|e| RecoveryError.Io(format("{e}")))?
+        pending.write_all(encoded.as_bytes()).map_err(|e| RecoveryError.Io(format("{e}")))?
+        // tempfile syncs before a same-filesystem atomic replace. No saved
+        // authored scene or layout filename is ever passed to this method.
+        pending.persist_closed(path.as_str()).map_err(|e| RecoveryError.Io(format("{e}")))
+    }
+
+    fn inspect(&self): Result<Option<RecoveryCandidate>, RecoveryError> {
+        let maybe = self.read_record()?
+        let Option.Some(record) = maybe else {
+            return Result.Ok(Option.None)
+        }
+        if record.retired {
+            return Result.Ok(Option.None)
+        }
+        // Check the scene schema before advertising a restore candidate.
+        let _ = EditorModel.open_snapshot(record.snapshot.as_str()).map_err(|e| RecoveryError.Invalid(e.message))?
+        let saved = self.saved_digest()?
+        let disposition = record.status(&saved)
+        Result.Ok(Option.Some(RecoveryCandidate { record, observed_saved: saved, disposition }))
+    }
+
+    priv fn verify_candidate(&self, candidate: &RecoveryCandidate): Result<RecoveryRecord, RecoveryError> {
+        let record = self.read_record()?.ok_or(RecoveryError.Changed)?
+        if record.retired
+            || record.receipt != candidate.record.receipt
+            || self.saved_digest()? != candidate.observed_saved {
+            return Result.Err(RecoveryError.Changed)
+        }
+        Result.Ok(record)
+    }
+
+    /// Verify and decode a chosen candidate off the UI thread, but defer
+    /// adoption until the receiver claims the resulting model exactly once.
+    fn prepare_restore(&self, candidate: &RecoveryCandidate): Result<RecoveryRestore, RecoveryError> {
+        let guard = self.exclusive()?
+        let record = self.verify_candidate(candidate)?
+        if candidate.status() == RecoveryStatus.AlreadySaved {
+            return Result.Err(RecoveryError.Changed)
+        }
+        let model = EditorModel
+            .open_recovered_snapshot(record.snapshot.as_str(), record.revision)
+            .map_err(|e| RecoveryError.Invalid(e.message))?
+        drop(guard)
+        Result.Ok(
+            RecoveryRestore {
+                project: (*self).clone(),
+                receipt: record.receipt,
+                model: Shared.new(Mutex.new(Option.Some(model))),
+            },
+        )
+    }
+
+    /// Synchronous convenience for headless clients. A UI uses
+    /// `prepare_restore` on a worker and `take` on the delivery thread.
+    /// Keep the durable recovery until explicit save or dismissal.
+    fn restore(&self, candidate: &RecoveryCandidate): Result<EditorModel, RecoveryError> {
+        self.prepare_restore(candidate)?.take().ok_or(RecoveryError.Changed)
+    }
+
+    /// Explicit dismissal atomically writes a compact tombstone. A delayed
+    /// worker from the same session cannot recreate a dismissed submission;
+    /// another session cannot write across a receipt it never observed.
+    fn dismiss(&self, candidate: &RecoveryCandidate): Result<(), RecoveryError> {
+        let guard = self.exclusive()?
+        let _ = self.verify_candidate(candidate)?
+        let (through, base) = self.state.get().lock(|s| (s.next - 1, s.baseline.clone()))
+        let record = make_record(self.session.as_str(), through, 0, 0, base, String.new(), true)
+        self.write_record(&record)?
+        self.state.get().lock(|s| {
+                s.retired_through = s.retired_through.max(through)
+                s.adopted = Option.Some(record.receipt.clone())
+                s.observed = Option.Some(record.receipt.clone())
+            })
+        drop(guard)
+        Result.Ok(())
+    }
+
+    /// Freeze only durable command records on the owner thread. The returned
+    /// receipt owns its data, is Send, and can operate on a background worker.
+    /// Sequence tracks submission order, even when Undo revisits revision 1.
+    fn prepare_frozen(&self, model: &EditorModel, timestamp_ms: u64): Result<Option<RecoveryWrite>, RecoveryError> {
+        if !model.dirty() {
+            return Result.Ok(Option.None)
+        }
+        let revision = model.version()
+        if revision == 0 || revision >= u64.MAX - 1 {
+            return Result.Err(RecoveryError.RevisionLimit)
+        }
+        let reserved = self.state
+            .get()
+            .lock(|s|: Option<(u64, Option<String>)> {
+                if s.next == u64.MAX {
+                    return Option.None
+                }
+                let seq = s.next
+                s.next += 1
+                Option.Some((seq, s.baseline.clone()))
+            })
+            .ok_or(RecoveryError.RevisionLimit)?
+        Result.Ok(
+            Option.Some(
+                RecoveryWrite {
+                    project: (*self).clone(),
+                    sequence: reserved.0,
+                    base_digest: reserved.1,
+                    revision,
+                    timestamp_ms,
+                    frozen: model.scene().freeze(),
+                },
+            ),
+        )
+    }
+
+    /// Capture with an explicit save submission. The UI can carry this small
+    /// mark through its async save effect without cloning a scene again.
+    fn save_mark(&self, revision: u64): RecoverySaveMark {
+        let (through, adopted) = self.state.get().lock(|s| (s.next - 1, s.adopted.clone()))
+        RecoverySaveMark { session: self.session.clone(), revision_value: revision, through, adopted }
+    }
+
+    /// Acknowledge only a successful explicit scene write whose exact digest
+    /// still matches disk. Retire older captured work; preserve a newer dirty
+    /// revision regardless of numeric undo/redo revision ordering.
+    fn acknowledge_saved(&self, mark: RecoverySaveMark, digest: str): Result<(), RecoveryError> {
+        if mark.session != self.session || mark.revision_value == 0 || !valid_hash(digest) {
+            return Result.Err(RecoveryError.Changed)
+        }
+        let guard = self.exclusive()?
+        let actual = self.saved_digest()?
+        if actual != Option.Some(digest.to_string()) {
+            return Result.Err(RecoveryError.Changed)
+        }
+        let existing = self.read_record()?
+        let previous = self.state.get().lock(|s| s.baseline.clone())
+        let mut retire = false
+        match existing {
+            Option.None => { retire = true }
+            Option.Some(r) => {
+                retire = if r.session == self.session {
+                    r.sequence <= mark.through
+                } else {
+                    mark.adopted == Option.Some(r.receipt.clone())
+                }
+                if !retire
+                    && r.session == self.session
+                    && !r.retired
+                    && r.sequence > mark.through
+                    && r.base_digest == previous {
+                    let rebased = make_record(
+                        self.session.as_str(),
+                        r.sequence,
+                        r.revision,
+                        r.timestamp_ms,
+                        actual.clone(),
+                        r.snapshot,
+                        false,
+                    )
+                    self.write_record(&rebased)?
+                    self.state.get().lock(|s| {
+                            s.observed = Option.Some(rebased.receipt.clone())
+                            s.adopted = Option.Some(rebased.receipt.clone())
+                        })
+                }
+            }
+        }
+        if retire {
+            let record = make_record(self.session.as_str(), mark.through, 0, 0, actual.clone(), String.new(), true)
+            self.write_record(&record)?
+            self.state.get().lock(|s| {
+                    s.observed = Option.Some(record.receipt.clone())
+                    s.adopted = Option.Some(record.receipt.clone())
+                })
+        }
+        self.state.get().lock(|s| {
+                s.baseline = actual.clone()
+                s.retired_through = s.retired_through.max(mark.through)
+            })
+        drop(guard)
+        Result.Ok(())
+    }
+}
+
+/// Owned pending autosave. Serialization and publish happen off the UI
+/// thread. It carries the precise submitted revision, not a mutable model.
+struct RecoveryWrite {
+    priv project: ProjectRecovery,
+    priv sequence: u64,
+    priv base_digest: Option<String>,
+    priv revision: u64,
+    priv timestamp_ms: u64,
+    priv frozen: FrozenScene,
+}
+RecoveryWrite {
+    fn revision(&self): u64 {
+        self.revision
+    }
+    fn sequence(&self): u64 {
+        self.sequence
+    }
+    fn publish(self): Result<RecoveryReceipt, RecoveryError> {
+        let snapshot = self.frozen.encode().map_err(|e| RecoveryError.Invalid(e.message))?
+        if snapshot.len() > MAX_SCENE_BYTES {
+            return Result.Err(RecoveryError.TooLarge)
+        }
+        let project = self.project
+        let guard = project.exclusive()?
+        let (retired, adopted, observed, baseline) = project.state
+            .get()
+            .lock(
+                |s| (s.retired_through, s.adopted.clone(), s.observed.clone(), s.baseline.clone()),
+            )
+        let mut receipt = RecoveryReceipt {
+            revision_value: self.revision,
+            submission: self.sequence,
+            outcome: RecoveryPublishStatus.Superseded,
+        }
+        if self.sequence <= retired {
+            return Result.Ok(receipt)
+        }
+        let existing = project.read_record()?
+        if let Option.Some(r) = existing {
+            if r.session == project.session {
+                if self.sequence <= r.sequence {
+                    return Result.Ok(receipt)
+                }
+            } else if adopted != Option.Some(r.receipt.clone()) {
+                return Result.Err(RecoveryError.PendingOtherSession)
+            }
+        } else if observed.is_some() {
+            // A manual delete or replaced project must not resurrect stale
+            // bytes through an old queued writer.
+            return Result.Err(RecoveryError.Changed)
+        }
+        let saved = project.saved_digest()?
+        let base = if saved == baseline { baseline } else { self.base_digest }
+        let digest = recovery_digest(snapshot.as_str())
+        let record = if saved == Option.Some(digest) {
+            receipt.outcome = RecoveryPublishStatus.AlreadySaved
+            make_record(project.session.as_str(), self.sequence, 0, 0, saved, String.new(), true)
+        } else {
+            receipt.outcome = RecoveryPublishStatus.Published
+            make_record(
+                project.session.as_str(),
+                self.sequence,
+                self.revision,
+                self.timestamp_ms,
+                base,
+                snapshot,
+                false,
+            )
+        }
+        project.write_record(&record)?
+        project.state.get().lock(|s| {
+                s.observed = Option.Some(record.receipt.clone())
+                s.adopted = Option.Some(record.receipt.clone())
+            })
+        drop(guard)
+        Result.Ok(receipt)
+    }
+}
+
+/// Cloneable message payload for an asynchronous restore. The resolved model
+/// is owned and taken by exactly one receiver; stale copies do not make
+/// another editable world. Claiming adopts only the captured opaque receipt.
+struct RecoveryRestore : Clone {
+    priv project: ProjectRecovery,
+    priv receipt: String,
+    priv model: Shared<Mutex<Option<EditorModel>>>,
+}
+RecoveryRestore {
+    fn take(&self): Option<EditorModel> {
+        let model = self.model.get().lock(|s| std.mem.take(s))?
+        self.project.state.get().lock(|s| {
+                s.adopted = Option.Some(self.receipt.clone())
+                s.observed = Option.Some(self.receipt.clone())
+            })
+        Option.Some(model)
+    }
+}

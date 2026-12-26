@@ -49,3 +49,25 @@ Native Linux validates real scene materialization, pause, input, 60 exact
 steps, resumed ticks, graceful shutdown, restart isolation, cancellation
 during startup and rejection of an arbitrary executable. Windows/macOS
 execution remains a hosted/native check.
+
+### Actual profiler and isolated-child failure diagnostics
+
+The child returns the actual measured step profile in each bounded reply;
+`PlayHost.status().profiler` exposes accepted/rejected commands, stepped
+frames, last/total/max step nanoseconds, and dropped journal events. These
+are runtime measurements, not inferred frame timings or deterministic
+replay data.
+
+A parsed invalid scene/request produces a typed child failure code; the
+host distinguishes it from malformed transport, an unexpected process
+exit, timeout, or launch failure. `PlayHost.failure()` exposes the
+failure, and `PlayHost.child_exit()` gives the real OS exit code/signal,
+success flag and whether the host requested termination. The host drains
+the pipe-worker reply before substituting a generic exit error, so an
+immediate child exit does not hide a precise scene validation failure.
+No arbitrary child traceback, file path or secret is forwarded.
+
+The native `check_child.py` regression additionally terminates the
+controlled preview child of the probe executable and verifies that the
+parent detects its unsuccessful OS termination. This is separate from
+graceful stop, startup cancellation and an invalid-scene response.

@@ -1,0 +1,243 @@
+//! Real filesystem/restart tests. No mocks of atomic replacement or lock
+//! exclusion; the canonical authored scene is checked after every conflict.
+priv use std.fs
+priv use std.thread
+
+priv use filelock.{FileLock, LockMode}
+priv use sprout_commands.Position
+priv use tempfile.TempDir
+
+priv use authoring.{create_actor, starter_scene}
+priv use model.EditorModel
+priv use recovery.{
+    ProjectRecovery,
+    RECOVERY_FILE,
+    RECOVERY_LOCK,
+    RecoveryError,
+    RecoveryPublishStatus,
+    RecoveryStatus,
+    recovery_digest,
+}
+
+priv fn edit(model: &mut EditorModel, name: str) {
+    let _ = create_actor(model, name, Option.None, Position.origin()).unwrap()
+}
+priv fn save(dir: &TempDir, text: str) {
+    fs.write(dir.join("scene.sprout.json").as_str(), text.as_bytes()).unwrap()
+}
+priv fn saved(dir: &TempDir): String {
+    io.read_to_string(dir.join("scene.sprout.json").as_str()).unwrap()
+}
+
+test "recovery open and inspect are read-only; worker freeze persists exact dirty scene across restart" {
+    let dir = TempDir.new().unwrap()
+    let mut model = starter_scene().unwrap()
+    let service = ProjectRecovery.open(dir.path()).unwrap()
+    assert(service.inspect().unwrap().is_none())?
+    assert(service.prepare_frozen(&model, 1).unwrap().is_none())?
+    assert(!fs.exists(dir.join(RECOVERY_FILE).as_str()))?
+    assert(!fs.exists(dir.join(RECOVERY_LOCK).as_str()))?
+    edit(&mut model, "Uncommitted seedling")
+    let expected = model.snapshot().unwrap()
+    let write = service.prepare_frozen(&model, 1234).unwrap().unwrap()
+    let submitted = model.version()
+    // Freeze must not capture a later mutable scene or revision.
+    edit(&mut model, "Later unsaved change")
+    let result = thread.spawn(|| write.publish()).join().unwrap()
+    assert_eq(result.revision(), submitted)?
+    assert_eq(result.status(), RecoveryPublishStatus.Published)?
+    assert(!fs.exists(dir.join("scene.sprout.json").as_str()))?
+    let again = ProjectRecovery.open(dir.path()).unwrap()
+    let c = again.inspect().unwrap().unwrap()
+    assert_eq(c.timestamp_ms(), 1234)?
+    assert_eq(c.status(), RecoveryStatus.SameBase)?
+    assert_eq(c.revision(), submitted)?
+    // Cloneable one-shot restore payload passes through a real OS thread.
+    let worker = again.clone()
+    let payload = thread.spawn(|| worker.prepare_restore(&c)).join().unwrap()
+    let duplicate = payload.clone()
+    let recovered = payload.take().unwrap()
+    assert(duplicate.take().is_none())?
+    assert(recovered.dirty())?
+    assert_eq(recovered.version(), submitted)?
+    assert_eq(recovered.snapshot().unwrap(), expected)?
+    // Recovery remains until an explicit save. The canonical file is not
+    // created by restore, even though its model appears in Studio.
+    assert(again.inspect().unwrap().is_some())?
+    assert(!fs.exists(dir.join("scene.sprout.json").as_str()))?
+    let mark = again.save_mark(recovered.version())
+    save(&dir, expected.as_str())
+    again.acknowledge_saved(mark, recovery_digest(expected.as_str()).as_str()).unwrap()
+    assert(again.inspect().unwrap().is_none())?
+    assert_eq(saved(&dir), expected)?
+    assert(ProjectRecovery.open(dir.path()).unwrap().inspect().unwrap().is_none())?
+}
+
+test "submission order rejects reversed callbacks across clones and permits undo to lower revisions" {
+    let dir = TempDir.new().unwrap()
+    let service = ProjectRecovery.open(dir.path()).unwrap()
+    let mut model = starter_scene().unwrap()
+    edit(&mut model, "First")
+    let first = service.prepare_frozen(&model, 100).unwrap().unwrap()
+    let a = model.version()
+    edit(&mut model, "Second")
+    let second_service = service.clone()
+    let second = second_service.prepare_frozen(&model, 200).unwrap().unwrap()
+    assert(second.sequence() > first.sequence())?
+    assert_eq(second.publish().unwrap().status(), RecoveryPublishStatus.Published)?
+    assert_eq(first.publish().unwrap().status(), RecoveryPublishStatus.Superseded)?
+    let c = service.inspect().unwrap().unwrap()
+    assert_eq(c.revision(), model.version())?
+    model.dispatch("undo", r#"{}"#).unwrap()
+    assert_eq(model.version(), a)?
+    let undo = service.prepare_frozen(&model, 300).unwrap().unwrap()
+    assert_eq(undo.publish().unwrap().status(), RecoveryPublishStatus.Published)?
+    let latest = service.inspect().unwrap().unwrap()
+    assert_eq(latest.revision(), a)?
+    assert_eq(latest.timestamp_ms(), 300)?
+    assert(service.restore(&c).is_err())?
+    assert(service.dismiss(&c).is_err())?
+}
+
+test "older explicit save preserves newer autosave and updates known base" {
+    let dir = TempDir.new().unwrap()
+    let mut model = starter_scene().unwrap()
+    save(&dir, model.snapshot().unwrap().as_str())
+    let service = ProjectRecovery.open(dir.path()).unwrap()
+    edit(&mut model, "Saved first edit")
+    let first_text = model.snapshot().unwrap()
+    let earlier = service.prepare_frozen(&model, 100).unwrap().unwrap()
+    let mark = service.save_mark(model.version())
+    edit(&mut model, "Newer dirty edit")
+    let later_text = model.snapshot().unwrap()
+    let newer = service.prepare_frozen(&model, 200).unwrap().unwrap()
+    newer.publish().unwrap()
+    save(&dir, first_text.as_str())
+    service.acknowledge_saved(mark, recovery_digest(first_text.as_str()).as_str()).unwrap()
+    assert_eq(earlier.publish().unwrap().status(), RecoveryPublishStatus.Superseded)?
+    let latest = service.inspect().unwrap().unwrap()
+    assert_eq(latest.status(), RecoveryStatus.SameBase)?
+    assert_eq(service.restore(&latest).unwrap().snapshot().unwrap(), later_text)?
+    assert_eq(saved(&dir), first_text)?
+}
+
+test "dismiss tombstone never resurrects queued work and a new process cannot overwrite unresolved recovery" {
+    let dir = TempDir.new().unwrap()
+    let mut model = starter_scene().unwrap()
+    let a = ProjectRecovery.open(dir.path()).unwrap()
+    edit(&mut model, "Pending")
+    a.prepare_frozen(&model, 1).unwrap().unwrap().publish().unwrap()
+    edit(&mut model, "Queued but not written")
+    let queued = a.prepare_frozen(&model, 2).unwrap().unwrap()
+    let b = ProjectRecovery.open(dir.path()).unwrap()
+    let attempted = b.prepare_frozen(&model, 3).unwrap().unwrap().publish()
+    assert_eq(attempted.unwrap_err(), RecoveryError.PendingOtherSession)?
+    let c = a.inspect().unwrap().unwrap()
+    a.dismiss(&c).unwrap()
+    assert_eq(queued.publish().unwrap().status(), RecoveryPublishStatus.Superseded)?
+    assert(a.inspect().unwrap().is_none())?
+    // An authority opened before the new tombstone is stale. A fresh launch
+    // explicitly observes the tombstone and may publish new edits.
+    assert(b.prepare_frozen(&model, 4).unwrap().unwrap().publish().is_err())?
+    let fresh = ProjectRecovery.open(dir.path()).unwrap()
+    assert_eq(
+        fresh.prepare_frozen(&model, 5).unwrap().unwrap().publish().unwrap().status(),
+        RecoveryPublishStatus.Published,
+    )?
+    assert(a.prepare_frozen(&model, 6).unwrap().unwrap().publish().is_err())?
+    assert(!fs.exists(dir.join("scene.sprout.json").as_str()))?
+}
+
+test "changed authored scene requires fresh explicit recovery inspection and never gets overwritten" {
+    let dir = TempDir.new().unwrap()
+    let mut original = starter_scene().unwrap()
+    save(&dir, original.snapshot().unwrap().as_str())
+    let service = ProjectRecovery.open(dir.path()).unwrap()
+    edit(&mut original, "Recover me")
+    service.prepare_frozen(&original, 10).unwrap().unwrap().publish().unwrap()
+    let first = service.inspect().unwrap().unwrap()
+    assert_eq(first.status(), RecoveryStatus.SameBase)?
+    let mut external = starter_scene().unwrap()
+    edit(&mut external, "Externally saved newer project")
+    let external_text = external.snapshot().unwrap()
+    save(&dir, external_text.as_str())
+    assert(service.restore(&first).is_err())?
+    assert(service.dismiss(&first).is_err())?
+    let fresh = service.inspect().unwrap().unwrap()
+    assert_eq(fresh.status(), RecoveryStatus.SavedSceneChanged)?
+    let recovered = service.restore(&fresh).unwrap()
+    assert(recovered.dirty())?
+    assert_eq(saved(&dir), external_text)?
+    let mark = service.save_mark(recovered.version())
+    assert(service.acknowledge_saved(mark, recovery_digest(recovered.snapshot().unwrap().as_str()).as_str()).is_err())?
+    assert(service.inspect().unwrap().is_some())?
+}
+
+test "recovery detects malformed content, checksum damage, busy lock and oversized records without overwriting authored scene" {
+    let dir = TempDir.new().unwrap()
+    let mut model = starter_scene().unwrap()
+    let original = model.snapshot().unwrap()
+    save(&dir, original.as_str())
+    let journal = dir.join(RECOVERY_FILE)
+    fs.write(journal.as_str(), "not json".as_bytes()).unwrap()
+    let service = ProjectRecovery.open(dir.path()).unwrap()
+    assert(service.inspect().is_err())?
+    edit(&mut model, "Dirty")
+    assert(service.prepare_frozen(&model, 1).unwrap().unwrap().publish().is_err())?
+    assert_eq(io.read_to_string(journal.as_str()).unwrap().as_str(), "not json")?
+    fs.remove_file(journal.as_str()).unwrap()
+    let service = ProjectRecovery.open(dir.path()).unwrap()
+    let locked = FileLock.lock(dir.join(RECOVERY_LOCK).as_str(), LockMode.Exclusive).unwrap()
+    let e = service.prepare_frozen(&model, 2).unwrap().unwrap().publish().unwrap_err()
+    assert_eq(e, RecoveryError.Busy)?
+    drop(locked)
+    service.prepare_frozen(&model, 3).unwrap().unwrap().publish().unwrap()
+    let valid = io.read_to_string(journal.as_str()).unwrap()
+    let corrupted = valid.replace("Dirty", "Dirtx")
+    assert(corrupted != valid)?
+    fs.write(journal.as_str(), corrupted.as_bytes()).unwrap()
+    assert(service.inspect().is_err())?
+    assert(service.prepare_frozen(&model, 4).unwrap().unwrap().publish().is_err())?
+    assert_eq(io.read_to_string(journal.as_str()).unwrap(), corrupted)?
+    // Directory at the fixed filename is an invalid/non-writable endpoint;
+    // no recursive removal, fallback file, or silent failure is permitted.
+    fs.remove_file(journal.as_str()).unwrap()
+    fs.create_dir(journal.as_str()).unwrap()
+    assert(service.inspect().is_err())?
+    assert(service.prepare_frozen(&model, 5).unwrap().unwrap().publish().is_err())?
+    assert(fs.metadata(journal.as_str()).unwrap().is_dir())?
+    assert_eq(saved(&dir), original)?
+}
+
+test "recovery size cap and read permission denial are reported without touching saved bytes" {
+    let dir = TempDir.new().unwrap()
+    let mut model = starter_scene().unwrap()
+    let original = model.snapshot().unwrap()
+    save(&dir, original.as_str())
+    let journal = dir.join(RECOVERY_FILE)
+    let mut oversized = fs.File.create(journal.as_str()).unwrap()
+    // Sparse file: check size before parser allocation or any scene decode.
+    oversized.set_len((sprout_commands.MAX_SCENE_BYTES * 2 + 4097) as u64).unwrap()
+    drop(oversized)
+    let service = ProjectRecovery.open(dir.path()).unwrap()
+    let problem = service.inspect().err().unwrap()
+    assert_eq(problem, RecoveryError.TooLarge)?
+    edit(&mut model, "Dirty after bad sidecar")
+    assert_eq(service.prepare_frozen(&model, 1).unwrap().unwrap().publish().unwrap_err(), RecoveryError.TooLarge)?
+    assert_eq(fs.metadata(journal.as_str()).unwrap().size, (sprout_commands.MAX_SCENE_BYTES * 2 + 4097) as u64)?
+    fs.remove_file(journal.as_str()).unwrap()
+    let service = ProjectRecovery.open(dir.path()).unwrap()
+    service.prepare_frozen(&model, 2).unwrap().unwrap().publish().unwrap()
+    let bytes = fs.read(journal.as_str()).unwrap()
+    if target.os != target.Os.Windows {
+        fs.set_permissions(journal.as_str(), 0).unwrap()
+        let problem = service.inspect().err()
+        let failed_write = service.prepare_frozen(&model, 3).unwrap().unwrap().publish()
+        // Always restore permissions before test assertions/cleanup.
+        fs.set_permissions(journal.as_str(), 0o600).unwrap()
+        assert(problem.is_some())?
+        assert(failed_write.is_err())?
+        assert_eq(fs.read(journal.as_str()).unwrap(), bytes)?
+    }
+    assert_eq(saved(&dir), original)?
+}
