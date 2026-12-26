@@ -51,3 +51,13 @@ Open a gate to see its deliverables, their dependencies and their individual acc
 | [M14 · World and asset streaming, budgets and LOD (#52)](https://github.com/RicardoMilos7/Sprout/issues/52) | 4 | Cross a large world without hitches or exceeding budgets. |
 | [M9 · Networking (#57)](https://github.com/RicardoMilos7/Sprout/issues/57) | 1 | Two players remain playable with 150 ms latency and 5% loss. |
 | [M10 · Web/mobile export (#59)](https://github.com/RicardoMilos7/Sprout/issues/59) | 2 | Run exported games in a browser, on Android and on iOS. |
+| [M11 · Version control, sequencer, graphs and debugging (#62)](https://github.com/RicardoMilos7/Sprout/issues/62) | 4 | Ship a cutscene and a seeded generated level. |
+| [M12 · Accessibility, templates, crash reports and telemetry (#67)](https://github.com/RicardoMilos7/Sprout/issues/67) | 4 | Build every template; send nothing before consent. |
+| [M13 · Optional ray tracing and temporal upscaling (#72)](https://github.com/RicardoMilos7/Sprout/issues/72) | 2 | Keep raster working; measure quality and latency. |
+| [M15 · Virtualized geometry, GI and anti-aliasing (#75)](https://github.com/RicardoMilos7/Sprout/issues/75) | 3 | Measure quality and cost against reference scenes. |
+| [M16 · Effects, characters, world sim and adaptive audio (#79)](https://github.com/RicardoMilos7/Sprout/issues/79) | 4 | Run a combined showcase within frame and memory budgets. |
+| [M17 · Advanced AI, vehicles and ragdolls (#84)](https://github.com/RicardoMilos7/Sprout/issues/84) | 3 | Play a level with squads, a crowd and drivable vehicles. |
+| [M18 · Distributed builds and automated playtesting (#88)](https://github.com/RicardoMilos7/Sprout/issues/88) | 2 | Demonstrate a faster cached rebuild and nightly bot replays. |
+| [M19 · Localization, signed patching and DLC (#91)](https://github.com/RicardoMilos7/Sprout/issues/91) | 4 | Ship a delta patch and a content pack in a second language. |
+
+**Before publishing 1.0:** confirm the [newcomer and agent acceptance test](https://github.com/RicardoMilos7/Sprout/issues/95) passes, required targets have actual run evidence, all budgets are reported, and known limitations are documented.

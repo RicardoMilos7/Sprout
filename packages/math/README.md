@@ -34,14 +34,18 @@ with two f32 components. None of the transform operations allocates.
 ## Run it
 
 ```sh
-carrot run packages/math --example move_points
+carrot run games/math-demo --locked
 # 2D: (12, 7)
 # 3D: (3, 5, 1)
-carrot test packages/math --test affine
-carrot test packages/math --test affine --release --max-heap-allocs 0
+carrot test games/math-demo --lib --locked
+carrot test games/math-demo --lib --locked --release --max-heap-allocs 0
 ```
 
-[The complete example](examples/move_points.ct) imports only `sprout_math`.
+[The complete example](../../games/math-demo/src/main.ct) imports only `sprout_math`.
 Tests cover CPU/shader matrix orientation, parent-child order, translation vs
 directions, normalized/invalid axes, degenerate bases, and inverse round
 trips on 2D and 3D point grids.
+
+The demo is a normal Carrot workspace package with an explicit path dependency,
+so its executable and external API tests share the committed workspace lock. This avoids [Carrot #2123](https://github.com/RicardoMilos7/carrot/issues/2123)
+without dropping locked-mode verification.

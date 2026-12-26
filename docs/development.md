@@ -58,7 +58,7 @@ carrot test . --workspace --release
 carrot run packages/core --example fixed_clock
 ```
 
-Workspace members are discovered under `packages/*`. Standalone capability
+Workspace members are discovered under `packages/*` and `games/*`. Standalone capability
 spikes live under `spikes/` and have their own acceptance criteria; a green core
 test is not a GPU, device, scripting or physics verification. Keep real
 device and native execution evidence separate from cross-compilation.

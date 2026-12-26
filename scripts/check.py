@@ -38,6 +38,7 @@ def main():
     if args.profile == "release" and not args.sanitize:
         # A named integration suite cannot silently turn green due to a typo in
         # a substring filter, and does not constrain future unrelated core APIs.
+        # BLOCKED(carrot#2120): -p at a virtual root ignores --test selection.
         run(exe, "test", "packages/core", "--test", "fixed_clock_alloc",
             "--locked", "--release", "--max-heap-allocs", "0")
         run(sys.executable, ROOT / "scripts/frame_allocations.py")
@@ -47,6 +48,12 @@ def main():
     if actual != "ticks 3; dropped 2; remainder 3000000 ns":
         raise SystemExit(f"unexpected fixed_clock result: {actual!r}")
     print(actual)
+    demo = subprocess.check_output([exe, "run", "games/math-demo", "--locked", *release],
+                                   cwd=ROOT, env=env, text=True).strip().splitlines()
+    if demo != ["2D: (12, 7)", "3D: (3, 5, 1)"]:
+        raise SystemExit(f"unexpected transform demo: {demo!r}")
+    if args.profile == "release" and not args.sanitize:
+        run(exe, "test", "games/math-demo", "--lib", "--locked", "--release", "--max-heap-allocs", "0")
 
 
 if __name__ == "__main__":

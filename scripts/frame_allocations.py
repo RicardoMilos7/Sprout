@@ -8,6 +8,7 @@ from toolchain import ROOT, compiler
 
 def check():
     exe, _ = compiler()
+    # BLOCKED(carrot#2120): the workspace -p path ignores --test selection.
     cmd = [exe, "test", "packages/core", "--test", "frame_churn", "--release",
            "--locked", "--format", "json", "--metrics"]
     result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,

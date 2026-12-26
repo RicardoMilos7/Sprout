@@ -18,3 +18,10 @@ carrot run packages/core --example fixed_clock
 ```
 
 [Core source](packages/core/src/clock.ct) · [Runnable example](packages/core/examples/fixed_clock.ct) · [Development setup](docs/development.md)
+
+## Available packages
+
+- [Core](packages/core/README.md): fixed and variable updates, checked runtime
+  handles, persistent world IDs and bounded per-frame storage.
+- [Math](packages/math/README.md): right-handed 2D and 3D affine transforms,
+  checked inversion and the [runnable headless demo](games/math-demo/src/main.ct).
