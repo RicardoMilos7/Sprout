@@ -32,7 +32,10 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     let dims=vec3u(c.dims.xyz);let cell=id.x;if cell>=dims.x*dims.y*dims.z{return;}
     let z=cell/(dims.x*dims.y);let y=(cell/dims.x)%dims.y;let x=cell%dims.x;
     let window=c.viewport.xy;let tile=c.dims.w;
-    let lo=vec2f(f32(x),f32(y))*tile/window;let hi=min((vec2f(f32(x),f32(y))+1.0)*tile/window,vec2f(1));
+    // Optionally expand the stable camera edges outwards, including beyond
+    // the outer viewport, to cover every raster displacement in the guard.
+    let g=c.counts.w;let lo=(vec2f(f32(x),f32(y))*tile-g)/window;
+    let hi=(min((vec2f(f32(x),f32(y))+1.0)*tile,window)+g)/window;
     let xmin=2.0*lo.x-1.0;let xmax=2.0*hi.x-1.0;let ymax=1.0-2.0*lo.y;let ymin=1.0-2.0*hi.y;
     let t=transpose(c.clip);
     let planes=array<vec4f,4>(t[0]-xmin*t[3], xmax*t[3]-t[0],t[1]-ymin*t[3],ymax*t[3]-t[1]);
