@@ -133,6 +133,8 @@ def main():
         # MCP handshake, live scene/level mutations and repeated replay.
         subprocess.run([sys.executable, ROOT / "packages/remote/tests/check_stdio.py", binary],
                        check=True, cwd=ROOT, env=env)
+        subprocess.run([sys.executable, ROOT / "packages/remote/tests/check_loopback.py", binary],
+                       check=True, cwd=ROOT, env=env)
     print("Sprout CLI: schema, scene round-trip, batch replay, rejected inputs, scaffold, build/run/test and failure exit passed.")
 
 

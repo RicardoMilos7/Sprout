@@ -85,6 +85,9 @@ def test(path):
         assert p.call(3, "scene.dispatch", create)["result"]["count"] == 1
         assert p.call(3, "scene.dispatch", dict(method="undo", params={}))["error"]["data"]["code"] == "duplicate_id"
         assert p.call(4, "scene.snapshot")["result"]["entity_count"] == 1
+        p.send({"jsonrpc":"2.0","id":4.0,"method":"scene.dispatch","params":{"auth_token":TOKEN,"method":"undo","params":{}}})
+        assert p.reply()["error"]["data"]["code"] == "invalid_id"
+
         snapshot = p.call(8, "scene.snapshot")["result"]["snapshot"]
         assert p.call(9, "scene.runtime_snapshot")["result"]["snapshot"] == snapshot
         wrong = json.loads(snapshot)
@@ -96,6 +99,7 @@ def test(path):
         assert p.call(13, "scene.snapshot")["result"]["snapshot"] == snapshot
         assert p.call(14, "scene.schema", {"method": "create_entity"})["result"]["inputSchema"]["type"] == "object"
         assert p.call(6, "asset.validate_path", dict(path="nested/../CON.txt"))["error"]["code"] == -32003
+        assert p.call(15, "asset.validate_path", dict(path="COM¹.txt"))["error"]["code"] == -32003
         assert p.call(7, "asset.validate_path", dict(path="花/ré.png"))["result"]["path"].endswith("/花/ré.png")
         p.end()
     finally:
@@ -138,7 +142,7 @@ def test(path):
         # Invalid edit is rejected without touching data or undo history.
         brush["params"]["cells"] = [{"x":-1,"y":0}]
         response = p.call("level-invalid", "tools/call", {"name":"level.dispatch", "arguments":brush})
-        assert response["error"]["data"]["code"] == "level_error", response
+        assert response["result"]["isError"] and json.loads(response["result"]["content"][0]["text"])["code"] == "level_error", response
         assert tool("level-still", "level.snapshot")["snapshot"] == painted
         assert tool("level-undo", "level.dispatch", {"method":"undo","params":{}})["changed"] == 1
         assert tool("level-restored", "level.snapshot")["snapshot"] == before
@@ -162,7 +166,7 @@ def test(path):
         assert json.loads(spawned)["objects"][0]["id"] == int(object_id,16)
         invalid = dict(id=object_id,position=[4,5,6],half_extents=[0,1,2],yaw_deg=1)
         response = p.call("3d-invalid","tools/call",{"name":"editor3d.dispatch","arguments":{"method":"transform","params":invalid}})
-        assert response["error"]["data"]["code"] == "editor3d_error"
+        assert response["result"]["isError"] and json.loads(response["result"]["content"][0]["text"])["code"] == "editor3d_error"
         assert tool("3d-intact","editor3d.snapshot")["snapshot"] == spawned
         transform = dict(invalid,half_extents=[2,2,3])
         tool("3d-transform","editor3d.dispatch",{"method":"transform","params":transform})
@@ -181,7 +185,7 @@ def test(path):
         bad_load = json.loads(edited)
         bad_load["terrain"]["width"] = 2**64-1
         response = p.call("3d-load-bad","tools/call",{"name":"editor3d.load","arguments":{"snapshot":json.dumps(bad_load)}})
-        assert response["error"]["data"]["code"] == "editor3d_error"
+        assert response["result"]["isError"] and json.loads(response["result"]["content"][0]["text"])["code"] == "editor3d_error"
         assert tool("3d-after-bad","editor3d.snapshot")["snapshot"] == edited
         assert tool("3d-load","editor3d.load",{"snapshot":edited})["undo_count"] == 0
         assert tool("3d-roundtrip","editor3d.snapshot")["snapshot"] == edited

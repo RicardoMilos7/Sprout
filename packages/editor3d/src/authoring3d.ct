@@ -26,12 +26,14 @@ const SCENE_SCHEMA_VERSION: u32 = 1
 const DEG_TO_RAD: f32 = 3.141592653589793 / 180.0
 const RAMP_STEP_COUNT: usize = 8
 const STAIRS_STEP_COUNT: usize = 6
+const MAX_TERRAIN_CELLS: usize = 1048576
+const MAX_SCATTER_OBJECTS: usize = 16384
 
 /// Errors returned by 3D scene authoring, terrain, scatter, and serialization.
 error enum Authoring3dError : Clone, Eq, Debug {
     NonFinite "authoring parameter must be finite",
     InvalidBounds "object half-extents must be finite and strictly positive",
-    InvalidTerrain "terrain dimensions and cell size must be positive and finite",
+    InvalidTerrain "terrain must have a finite representable footprint and at most 1048576 cells",
     InvalidBrush "terrain brush radius and strength must be positive and finite",
     InvalidScatter "scatter rule bounds, count, spacing, and slope must be valid",
     InvalidMaterial(String) "invalid PBR material: {0}",
@@ -191,40 +193,67 @@ struct TerrainGrid : Clone {
     heights: List<f32>,
 }
 
+/// Check geometry before multiplying dimensions or allocating any storage.
+/// The final adjacent sample must remain distinguishable in f32 world space.
+priv fn terrain_cells(width: usize, depth: usize, cell: f32, ox: f32, oz: f32): Option<usize> {
+    if width < 2
+        || depth < 2
+        || depth > MAX_TERRAIN_CELLS
+        || width > MAX_TERRAIN_CELLS / depth
+        || !cell.is_finite()
+        || cell <= 0.0
+        || !ox.is_finite()
+        || !oz.is_finite() {
+        return Option.None
+    }
+    let x_end = ox + (width - 1) as f32 * cell
+    let z_end = oz + (depth - 1) as f32 * cell
+    if !x_end.is_finite()
+        || !z_end.is_finite()
+        || ox + cell <= ox
+        || oz + cell <= oz
+        || x_end <= ox + (width - 2) as f32 * cell
+        || z_end <= oz + (depth - 2) as f32 * cell {
+        return Option.None
+    }
+    Option.Some(width * depth)
+}
+
+/// Restrict a brush to a conservative index rectangle, including adjacent
+/// vertices around rounding boundaries. Distance testing still decides the
+/// exact affected set in the original deterministic row-major order.
+priv fn brush_span(center: f32, radius: f32, origin: f32, cell: f32, len: usize): (usize, usize) {
+    let c = center as f64
+    let r = radius as f64
+    let o = origin as f64
+    let step = cell as f64
+    let max = (len - 1) as f64
+    let lo = (((c - r - o) / step).floor() - 2.0).clamp(0.0, max) as usize
+    let hi = (((c + r - o) / step).ceil() + 2.0).clamp(0.0, max) as usize
+    (lo, hi)
+}
+
 TerrainGrid {
-    fn new(
-        width: usize,
-        depth: usize,
-        cell_size: f32,
-        origin_x: f32 = 0.0,
-        origin_z: f32 = 0.0,
-    ): Result<TerrainGrid, Authoring3dError> {
-        if width < 2 || depth < 2 || !cell_size.is_finite() || cell_size <= 0.0 {
-            return Result.Err(Authoring3dError.InvalidTerrain)
-        }
-        if !origin_x.is_finite() || !origin_z.is_finite() {
-            return Result.Err(Authoring3dError.NonFinite)
-        }
-        let total = width * depth
-        let mut heights = List<f32>.with_capacity(total)
+    fn new(width: usize, depth: usize, cell_size: f32, origin_x: f32 = 0.0, origin_z: f32 = 0.0): Result<
+        TerrainGrid,
+        Authoring3dError,
+    > {
+        let total = terrain_cells(width, depth, cell_size, origin_x, origin_z).ok_or(Authoring3dError.InvalidTerrain)?
+        let mut heights = List<f32>.try_with_capacity(total).map_err(|_| Authoring3dError.InvalidTerrain)?
         for _ in 0..total {
             heights.push(0.0)
         }
         Result.Ok(TerrainGrid { width, depth, cell_size, origin_x, origin_z, heights })
     }
-
     fn default(): TerrainGrid {
         TerrainGrid.new(17, 17, 2.0, -16.0, -16.0).unwrap()
     }
-
+    priv fn valid_shape(&self): bool {
+        terrain_cells(self.width, self.depth, self.cell_size, self.origin_x, self.origin_z) ==
+            Option.Some(self.heights.len())
+    }
     fn validate(&self): Result<(), Authoring3dError> {
-        if self.width < 2
-            || self.depth < 2
-            || !self.cell_size.is_finite()
-            || self.cell_size <= 0.0
-            || !self.origin_x.is_finite()
-            || !self.origin_z.is_finite()
-            || self.heights.len() != self.width * self.depth {
+        if !self.valid_shape() {
             return Result.Err(Authoring3dError.InvalidTerrain)
         }
         for h in self.heights.iter() {
@@ -240,7 +269,7 @@ TerrainGrid {
     }
 
     fn height_at(&self, gx: usize, gz: usize): Option<f32> {
-        if gx >= self.width || gz >= self.depth {
+        if !self.valid_shape() || gx >= self.width || gz >= self.depth {
             return Option.None
         }
         Option.Some(self.heights[self.index(gx, gz)])
@@ -256,6 +285,9 @@ TerrainGrid {
 
     /// Bilinear height sample clamped to the terrain grid footprint.
     fn sample_height(&self, x: f32, z: f32): f32 {
+        if !self.valid_shape() || !x.is_finite() || !z.is_finite() {
+            return f32.NAN
+        }
         let max_x = (self.width - 1) as f32
         let max_z = (self.depth - 1) as f32
         let fx = ((x - self.origin_x) / self.cell_size).clamp(0.0, max_x)
@@ -272,7 +304,15 @@ TerrainGrid {
         let h11 = self.heights[self.index(x1, z1)]
         let a = h00 + (h10 - h00) * tx
         let b = h01 + (h11 - h01) * tx
-        a + (b - a) * tz
+        let ordinary = a + (b - a) * tz
+        if ordinary.is_finite() {
+            return ordinary
+        }
+        // A bilinear combination of finite heights remains finite even when
+        // subtracting opposite large f32 values would overflow.
+        let ax = h00 as f64 * (1.0 - tx as f64) + h10 as f64 * tx as f64
+        let bx = h01 as f64 * (1.0 - tx as f64) + h11 as f64 * tx as f64
+        (ax * (1.0 - tz as f64) + bx * tz as f64) as f32
     }
 
     /// Approximate slope angle in degrees at `(x, z)` using central finite differences.
@@ -284,62 +324,101 @@ TerrainGrid {
         grad.atan() * (180.0 / 3.141592653589793)
     }
 
-    /// Apply `stroke` deterministically and return `(index, old_height)` pairs
-    /// for every modified vertex so undo restores bit-exact prior state.
+    /// Compute sparse new heights against the untouched source, then commit
+    /// once all affected cells and allocation of undo storage have succeeded.
+    /// A failed stroke never mutates terrain or history, even after an earlier
+    /// vertex would have been successfully updated. No full-grid clone.
     fn apply_brush(&mut self, stroke: TerrainBrushStroke): Result<List<(usize, f32)>, Authoring3dError> {
         stroke.validate()?
-        let source = self.heights.clone()
-        let mut changed: List<(usize, f32)> = .new()
+        if !self.valid_shape() {
+            return Result.Err(Authoring3dError.InvalidTerrain)
+        }
+        let mut staged: List<(usize, f32)> = .new()
         let r = stroke.radius
-        for gz in 0..self.depth {
+        let (xlo, xhi) = brush_span(stroke.center_x, r, self.origin_x, self.cell_size, self.width)
+        let (zlo, zhi) = brush_span(stroke.center_z, r, self.origin_z, self.cell_size, self.depth)
+        for gz in zlo..=zhi {
             let wz = self.cell_world_z(gz)
             let dz = wz - stroke.center_z
-            for gx in 0..self.width {
+            for gx in xlo..=xhi {
                 let wx = self.cell_world_x(gx)
                 let dx = wx - stroke.center_x
-                let dist = (dx * dx + dz * dz).sqrt()
-                if dist > r {
-                    continue
+                let ordinary = (dx * dx + dz * dz).sqrt()
+                // Preserve normal-range f32 results (including replay bits).
+                // Wide fallback is essential for finite large world coords.
+                let weight = if ordinary.is_finite() {
+                    if ordinary > r {
+                        continue
+                    }
+                    let falloff = (1.0 - ordinary / r).max(0.0)
+                    falloff * falloff
+                } else {
+                    let wx = wx as f64 - stroke.center_x as f64
+                    let wz = wz as f64 - stroke.center_z as f64
+                    let dist = (wx * wx + wz * wz).sqrt()
+                    if dist > r as f64 {
+                        continue
+                    }
+                    let frac = (1.0 - dist / r as f64).max(0.0)
+                    (frac * frac) as f32
                 }
                 let idx = self.index(gx, gz)
-                let old_h = source[idx]
-                // Smooth radial falloff: 1 at center, 0 at radius edge.
-                let falloff = (1.0 - dist / r).max(0.0)
-                let weight = falloff * falloff
-                let next_h = match stroke.brush {
-                    TerrainBrush.Raise => old_h + stroke.strength * weight,
-                    TerrainBrush.Lower => old_h - stroke.strength * weight,
+                let old = self.heights[idx]
+                if !old.is_finite() {
+                    return Result.Err(Authoring3dError.NonFinite)
+                }
+                let t = (stroke.strength * weight).clamp(0.0, 1.0)
+                let raw = match stroke.brush {
+                    TerrainBrush.Raise => old + stroke.strength * weight,
+                    TerrainBrush.Lower => old - stroke.strength * weight,
                     TerrainBrush.Flatten => {
-                        let t = (stroke.strength * weight).clamp(0.0, 1.0)
-                        old_h + (stroke.target_height - old_h) * t
+                        let v = old + (stroke.target_height - old) * t
+                        if v.is_finite() {
+                            v
+                        } else {
+                            (old as f64 * (1.0 - t as f64) + stroke.target_height as f64 * t as f64) as f32
+                        }
                     }
                     TerrainBrush.Smooth => {
                         let mut sum: f32 = 0.0
+                        let mut wide: f64 = 0.0
                         let mut count: f32 = 0.0
-                        let x_lo = if gx > 0 { gx - 1 } else { 0 }
-                        let x_hi = (gx + 1).min(self.width - 1)
-                        let z_lo = if gz > 0 { gz - 1 } else { 0 }
-                        let z_hi = (gz + 1).min(self.depth - 1)
-                        for nz in z_lo..=z_hi {
-                            for nx in x_lo..=x_hi {
-                                sum = sum + source[self.index(nx, nz)]
-                                count = count + 1.0
+                        for nz in gz.saturating_sub(1)..=(gz + 1).min(self.depth - 1) {
+                            for nx in gx.saturating_sub(1)..=(gx + 1).min(self.width - 1) {
+                                let h = self.heights[self.index(nx, nz)]
+                                if !h.is_finite() {
+                                    return Result.Err(Authoring3dError.NonFinite)
+                                }
+                                sum += h
+                                wide += h as f64
+                                count += 1.0
                             }
                         }
-                        let avg = sum / count
-                        let t = (stroke.strength * weight).clamp(0.0, 1.0)
-                        old_h + (avg - old_h) * t
+                        let avg = if sum.is_finite() { sum / count } else { (wide / count as f64) as f32 }
+                        let v = old + (avg - old) * t
+                        if v.is_finite() {
+                            v
+                        } else {
+                            (old as f64 * (1.0 - t as f64) + avg as f64 * t as f64) as f32
+                        }
                     }
                 }
-                let canon = canon_zero(next_h)
+                let canon = canon_zero(raw)
                 if !canon.is_finite() {
                     return Result.Err(Authoring3dError.NonFinite)
                 }
-                if canon != old_h {
-                    changed.push((idx, old_h))
-                    self.heights[idx] = canon
+                if canon != old {
+                    staged.try_reserve(1).map_err(|_| Authoring3dError.InvalidTerrain)?
+                    staged.push((idx, canon))
                 }
             }
+        }
+        let mut changed = List<(usize, f32)>
+            .try_with_capacity(staged.len())
+            .map_err(|_| Authoring3dError.InvalidTerrain)?
+        for (idx, value) in staged.into_iter() {
+            changed.push((idx, self.heights[idx]))
+            self.heights[idx] = value
         }
         Result.Ok(changed)
     }
@@ -389,6 +468,10 @@ fn generate_scatter_objects(
     terrain: &TerrainGrid,
     first_id: u64,
 ): Result<List<SceneObject3d>, Authoring3dError> {
+    terrain.validate()?
+    if rule.count > MAX_SCATTER_OBJECTS || first_id == 0 || rule.count.saturating_sub(1) as u64 > u64.MAX - first_id {
+        return Result.Err(Authoring3dError.InvalidScatter)
+    }
     if !(
         rule.min_x.is_finite()
             && rule.max_x.is_finite()
@@ -402,6 +485,8 @@ fn generate_scatter_objects(
     }
     if rule.min_x >= rule.max_x
         || rule.min_z >= rule.max_z
+        || !(rule.max_x - rule.min_x).is_finite()
+        || !(rule.max_z - rule.min_z).is_finite()
         || rule.min_spacing < 0.0
         || rule.max_slope_deg < 0.0
         || rule.max_slope_deg > 90.0
@@ -415,7 +500,7 @@ fn generate_scatter_objects(
     let mut rng = rule.seed
     let mut out: List<SceneObject3d> = .new()
     let max_attempts = rule.count.saturating_mul(24).max(24)
-    let min_d2 = rule.min_spacing * rule.min_spacing
+    let min_d2 = rule.min_spacing as f64 * rule.min_spacing as f64
 
     for _ in 0..max_attempts {
         if out.len() >= rule.count {
@@ -430,8 +515,8 @@ fn generate_scatter_objects(
         let mut too_close = false
         if rule.min_spacing > 0.0 {
             for existing in out.iter() {
-                let dx = existing.position.x - x
-                let dz = existing.position.z - z
+                let dx = existing.position.x as f64 - x as f64
+                let dz = existing.position.z as f64 - z as f64
                 if dx * dx + dz * dz < min_d2 {
                     too_close = true
                     break
@@ -444,7 +529,7 @@ fn generate_scatter_objects(
         let ground_y = terrain.sample_height(x, z)
         let count_now = out.len()
         let id = first_id + (count_now as u64)
-        out.push(SceneObject3d {
+        let object = SceneObject3d {
             id,
             name: format("{rule.name}_{count_now}"),
             kind: rule.kind,
@@ -453,7 +538,9 @@ fn generate_scatter_objects(
             yaw_deg: yaw,
             material: rule.material,
             is_solid: rule.is_solid,
-        })
+        }
+        object.validate()?
+        out.push(object)
     }
     Result.Ok(out)
 }

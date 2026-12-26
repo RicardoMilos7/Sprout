@@ -22,13 +22,18 @@ priv use gpu.{
     VertexAttribute,
     VertexFormat,
 }
+priv use sprout_math.Vec3f
 
 priv use camera.Camera3d
+priv use cascades.DirectionalCascades
 priv use lighting.{LightRig, MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SPOT_LIGHTS}
+priv use lighting.CascadeConfig
 priv use material.{AlphaMode, PbrMaterial}
 priv use mesh.GpuMesh
 priv use pipeline.{Render3dConfig, STAGE_A_WGSL}
 priv use scene.{INSTANCE_STRIDE_BYTES, OpaqueBatch, RenderQueue, RetainedCommands, TransparentDraw}
+priv use scene.DrawInstance
+priv use shadows.{ShadowStats, SunShadows, sample_layout}
 priv fn reject(message: str): GpuError {
     GpuError { operation: "ForwardRenderer".to_string(), message: message.to_string() }
 }
@@ -116,6 +121,10 @@ struct ForwardRenderer {
     priv meshes: List<GpuMesh>,
     priv modes: List<AlphaMode>,
     priv resident: Option<ResidentScene>,
+    priv sun: SunShadows,
+    priv directions: [Vec3f; 4],
+    priv casts: [bool; 4],
+    priv dir_count: usize,
 }
 ForwardRenderer {
     fn new(device: &Device, settings: Render3dConfig, max_instances: usize, max_materials: usize): Result<
@@ -167,8 +176,10 @@ ForwardRenderer {
         b.buffer(5, &points)?
         b.buffer(6, &spots)?
         let group = b.finish()?
-        let layouts = [bindings]
-        let layout = device.pipeline_layout(layouts[0..1])?
+        let sl = sample_layout(device)?
+        let sun = SunShadows.new(device, &sl, &instances, &materials)?
+        let layouts = [bindings, sl]
+        let layout = device.pipeline_layout(layouts[0..2])?
         let shader = device.shader(STAGE_A_WGSL)?
         let solid = build_pipe(device, &shader, &layout, "fs_rgba8", false)?
         let blend = build_pipe(device, &shader, &layout, "fs_rgba8", true)?
@@ -195,6 +206,10 @@ ForwardRenderer {
             meshes: List<GpuMesh>.new(),
             modes: List<AlphaMode>.with_capacity(max_materials),
             resident: Option.None,
+            sun,
+            directions: [Vec3f.new(0.0, 0.0, 0.0); 4],
+            casts: [false; 4],
+            dir_count: 0,
         }
         out.set_lights(&LightRig.new())?
         Result.Ok(out)
@@ -238,6 +253,7 @@ ForwardRenderer {
         self.z = z
         self.motion = motion
         self.settings = cfg
+        self.sun.invalidate()
         self.resident = Option.None
         Result.Ok(())
     }
@@ -272,6 +288,9 @@ ForwardRenderer {
         if self.modes[id as usize].is_transparent() != m.alpha_mode.is_transparent() {
             self.resident = Option.None
         }
+        if self.modes[id as usize] != m.alpha_mode || m.alpha_mode == AlphaMode.Mask {
+            self.sun.invalidate()
+        }
         self.modes[id as usize] = m.alpha_mode
         Result.Ok(())
     }
@@ -295,8 +314,71 @@ ForwardRenderer {
         for i in 0..16 as usize {
             h[i + 4] = p.sky[i]
         }
-        self.queue.write_f32(&self.environment, 0, h[0..20])
+        self.queue.write_f32(&self.environment, 0, h[0..20])?
+        let dirs = rig.directional_lights()
+        if let Option.Some(i) = self.sun.active_light() {
+            if i >= dirs.len() {
+                self.sun.invalidate()
+            } else {
+                let v = dirs[i].direction
+                let old = self.directions[i]
+                if !dirs[i].casts_shadow || v.x != old.x || v.y != old.y || v.z != old.z {
+                    self.sun.invalidate()
+                }
+            }
+        }
+        self.dir_count = dirs.len()
+        for i in 0..dirs.len() {
+            self.directions[i] = dirs[i].direction
+            self.casts[i] = dirs[i].casts_shadow
+        }
+        Result.Ok(())
     }
+    /// Rebuild one directional light's cascade atlas from all potential world
+    /// casters, not just the camera-visible list. Changes to a caster transform
+    /// require refresh. Other lights and unshadowed paths remain independent.
+    fn update_sun_shadows(
+        &mut self,
+        device: &Device,
+        camera: &Camera3d,
+        sun_index: usize,
+        instances: [DrawInstance],
+        cfg: CascadeConfig,
+        caster_reach: f32 = 20.0,
+        normalized_bias: f32 = 0.001,
+    ): Result<ShadowStats, GpuError> {
+        if sun_index >= self.dir_count || !self.casts[sun_index] {
+            return Result.Err(reject("directional light is missing or not marked as casting shadows"))
+        }
+        if instances.len() > self.max_instances {
+            return Result.Err(reject("caster input exceeds capacity"))
+        }
+        let split = DirectionalCascades
+            .fit(camera, self.directions[sun_index], cfg, caster_reach)
+            .map_err(|e|: GpuError { reject(format("{e}").as_str()) })?
+        let q = RenderQueue.casters(camera, instances)
+        self.validate_queue(&q)?
+        if q.instance_count() > 0 {
+            self.queue.write_f32(&self.instances, 0, q.instance_f32())?
+        }
+        let l = self.solid.bind_group_layout(1)?
+        self.sun.render(
+            device,
+            &l,
+            camera,
+            cfg,
+            &split,
+            sun_index,
+            normalized_bias,
+            q.batches(),
+            &self.meshes,
+            q.instance_count(),
+        )
+    }
+    fn clear_sun_shadows(&mut self) {
+        self.sun.invalidate()
+    }
+
     priv fn valid_ids(&self, mesh: u32, mat: u32, blend: bool): bool {
         (mesh as usize) < self.meshes.len()
             && (mat as usize) < self.modes.len()
@@ -308,6 +390,7 @@ ForwardRenderer {
         batches: [OpaqueBatch],
         transparent: [TransparentDraw],
         group: &BindGroup,
+        shadow_group: &BindGroup,
         motion: bool,
     ): Result<(), GpuError> {
         let mut p = pass
@@ -318,6 +401,7 @@ ForwardRenderer {
                 p.set_pipeline(&self.solid)?
             }
             p.set_bind_group(0, group)?
+            p.set_bind_group(1, shadow_group)?
             for batch in batches {
                 let mesh = &self.meshes[batch.mesh_id as usize]
                 p.set_vertex_buffer(mesh.buffer())?
@@ -331,6 +415,7 @@ ForwardRenderer {
                 p.set_pipeline(&self.blend)?
             }
             p.set_bind_group(0, group)?
+            p.set_bind_group(1, shadow_group)?
             for item in transparent {
                 let mesh = &self.meshes[item.mesh_id as usize]
                 p.set_vertex_buffer(mesh.buffer())?
@@ -474,11 +559,13 @@ ForwardRenderer {
         cam[40] = jitter[0]
         cam[41] = jitter[1]
         self.queue.write_f32(&self.view, 0, cam[0..44])?
+        let shadow_group = self.sun.sampled(camera)
         self.submit(
             device.command_encoder()?.begin_render_depth(&self.color, &self.z, clear)?,
             batches,
             transparent,
             group,
+            shadow_group,
             false,
         )?
         let calls = batches.len() + transparent.len()
@@ -489,6 +576,7 @@ ForwardRenderer {
                 batches,
                 transparent,
                 group,
+                shadow_group,
                 true,
             )?
             motion_draws = calls

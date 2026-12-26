@@ -114,3 +114,33 @@ background load; not a controlled latency or universality claim. The algorithm
 instead reduces the ambiguous intersection search structurally and passes an
 independent top-view separating-axis oracle on 801 rotated boxes, as well as
 near/far clipping, edge-only and enclosed-volume tests.
+
+### Bounded atomic terrain strokes
+
+Terrain creation validates the complete footprint, rejects dimensions whose
+product exceeds 1,048,576 cells before multiplying/allocating, and refuses
+collapsed or nonfinite world coordinates. Sculpting stages only affected
+vertices in a conservative brush rectangle, reads untouched source heights
+for smoothing, and commits only after every new height and undo delta can be
+represented. On a failure (including an overflow at a later vertex), both
+the entire terrain and the undo/redo history stay unchanged. Local brush work
+no longer clones or scans the entire heightfield. Extreme but finite height
+interpolation falls back to wide arithmetic when ordinary f32 subtraction
+would overflow, preserving ordinary-range replay results. Scatter validates
+the terrain, rejects overflowing ID ranges and unbounded counts, and checks
+the generated material/bounds/transforms.
+
+CPU diagnostic, same pinned Linux toolchain/VM and original workload:
+64 localized radius-2.5 brush strokes on a 512×512 grid, including grid
+construction and an assertion of all 1,344 edited vertices. Thirty measured
+samples in Release:
+
+| Method | Median | p99 (nearest rank) |
+| --- | ---: | ---: |
+| Prior full clone and scan | 31.469 ms | 35.998 ms |
+| Sparse atomic plan | 0.396 ms | 0.988 ms |
+
+[Raw benchmark batches and exact compiler/host receipt](../../benches/baselines/terrain-sparse-brush-linux.json).
+This scenario is about **79.6×** faster by median; shared VM background
+load was not isolated. A brush affecting the whole grid has different costs,
+and these are not physical GPU frame measurements.

@@ -1,0 +1,216 @@
+//! Single directional light, one to four PSSM cascades. The actual depth
+//! atlas is drawn in one encoder/pass with separate tile viewport/scissor,
+//! then sampled by the forward lighting shader with tile-clamped 3x3 PCF.
+priv use gpu.{
+    BindGroup,
+    BindGroupLayout,
+    Binding,
+    Buffer,
+    BufferUsage,
+    Compare,
+    Device,
+    GpuError,
+    RenderConfig,
+    RenderPipeline,
+    Texture,
+    TextureFormat,
+    TextureUsage,
+    VertexAttribute,
+}
+
+priv use camera.Camera3d
+priv use cascades.DirectionalCascades
+priv use lighting.CascadeConfig
+priv use mesh.GpuMesh
+priv use scene.{OpaqueBatch, ViewStamp}
+
+priv fn problem(m: str): GpuError {
+    GpuError { operation: "DirectionalShadows".to_string(), message: m.to_string() }
+}
+fn sample_layout(device: &Device): Result<BindGroupLayout, GpuError> {
+    let slots = [Binding.new(0, .Uniform, .Fragment), Binding.new(1, .DepthTexture, .Fragment)]
+    device.bind_group_layout(slots[0..2])
+}
+priv fn read_group(layout: &BindGroupLayout, params: &Buffer, image: &Texture): Result<BindGroup, GpuError> {
+    let mut b = layout.bindings()?
+    b.buffer(0, params)?
+    b.texture(1, &image.view()?)?
+    b.finish()
+}
+priv fn atlas_depth(device: &Device, w: u32, h: u32): Result<Texture, GpuError> {
+    device.texture_with_usage(
+        w,
+        h,
+        TextureFormat.Depth24Plus,
+        TextureUsage.render_attachment().combine(TextureUsage.texture_binding()),
+    )
+}
+priv struct Tile {
+    params: Buffer,
+    group: BindGroup,
+}
+priv struct Atlas {
+    color: Texture,
+    z: Texture,
+    size: u32,
+    rows: u32,
+    cols: u32,
+    sample: BindGroup,
+}
+struct ShadowStats : Copy, Clone, Debug {
+    cascades: usize,
+    caster_instances: usize,
+    draws: usize,
+    atlas_width: u32,
+    atlas_height: u32,
+}
+struct SunShadows {
+    priv pipe: RenderPipeline,
+    priv tiles: List<Tile>,
+    priv params: Buffer,
+    priv fallback: BindGroup,
+    priv image: Option<Atlas>,
+    priv stamp: Option<ViewStamp>,
+    priv index: usize,
+}
+SunShadows {
+    fn new(device: &Device, layout: &BindGroupLayout, instances: &Buffer, materials: &Buffer): Result<
+        SunShadows,
+        GpuError,
+    > {
+        // WebGPU zero-initializes the fallback params/texture; count zero
+        // selects full directional visibility without looking up any depth.
+        let empty = device.buffer(304, BufferUsage.uniform())?
+        let fallback = read_group(layout, &empty, &atlas_depth(device, 1, 1)?)?
+        let params = device.buffer(304, BufferUsage.uniform())?
+        let shader = device.shader(embed("caster.wgsl"))?
+        let mut cfg = RenderConfig.new()
+        cfg.stride = 48
+        cfg.attributes.push(VertexAttribute.new(0, .Float32x4, 0))
+        cfg.attributes.push(VertexAttribute.new(2, .Float32x4, 32))
+        cfg.depth = Option.Some(.Depth24Plus)
+        cfg.compare = Compare.Less
+        cfg.depth_write = true
+        let pipe = device.render_pipeline(&shader, &cfg)?
+        let l = pipe.bind_group_layout(0)?
+        let mut tiles = List<Tile>.with_capacity(4)
+        for _ in 0..4 {
+            let item = device.buffer(64, BufferUsage.uniform())?
+            let mut bind = l.bindings()?
+            bind.buffer(0, &item)?
+            bind.buffer(1, instances)?
+            bind.buffer(2, materials)?
+            tiles.push(Tile { params: item, group: bind.finish()? })
+        }
+        Result.Ok(SunShadows { pipe, tiles, params, fallback, image: Option.None, stamp: Option.None, index: 0 })
+    }
+    fn invalidate(&mut self) {
+        self.stamp = Option.None
+    }
+    fn active_light(&self): Option<usize> {
+        if self.stamp.is_some() {
+            Option.Some(self.index)
+        } else {
+            Option.None
+        }
+    }
+    fn sampled(&self, camera: &Camera3d): &BindGroup {
+        if let Option.Some(stamp) = self.stamp {
+            if stamp.matches_stable(camera) {
+                if let Option.Some(a) = self.image {
+                    return &a.sample
+                }
+            }
+        }
+        &self.fallback
+    }
+    fn render(
+        &mut self,
+        device: &Device,
+        layout: &BindGroupLayout,
+        camera: &Camera3d,
+        config: CascadeConfig,
+        split: &DirectionalCascades,
+        index: usize,
+        bias: f32,
+        batches: [OpaqueBatch],
+        meshes: &List<GpuMesh>,
+        count: usize,
+    ): Result<ShadowStats, GpuError> {
+        if !bias.is_finite() || bias < 0.0 || bias > 0.05 {
+            return Result.Err(problem("receiver bias must be normalized in 0..=0.05"))
+        }
+        let n = split.len()
+        let cols: u32 = if n == 1 { 1 } else { 2 }
+        let rows: u32 = if n <= 2 { 1 } else { 2 }
+        let sz = config.shadow_map_size
+        let w = sz * cols
+        let h = sz * rows
+        let lim = device.limits().max_texture_dimension_2d
+        if w > lim || h > lim || w as u64 * h as u64 > 16777216 {
+            return Result.Err(problem("shadow atlas exceeds device limit or 16M-texel budget"))
+        }
+        let replace = match self.image {
+            Option.None => true,
+            Option.Some(a) => a.size != sz || a.cols != cols || a.rows != rows,
+        }
+        self.invalidate()
+        if replace {
+            let color = device.render_target(w, h)?
+            let z = atlas_depth(device, w, h)?
+            let sample = read_group(layout, &self.params, &z)?
+            self.image = Option.Some(Atlas { color, z, size: sz, rows, cols, sample })
+        }
+        let a = match self.image {
+            Option.Some(value) => &value,
+            Option.None => return Result.Err(problem("missing shadow targets")),
+        }
+        let queue = device.queue()?
+        let mut v: [f32; 76] = [0.0; 76]
+        for c in 0..n {
+            let mat = split.matrix(c).unwrap()
+            let raw = mat.column_major()
+            queue.write_f32(&self.tiles[c].params, 0, raw)?
+            for i in 0..16 as usize {
+                v[c * 16 + i] = raw[i]
+            }
+            v[64 + c] = split.far(c).unwrap()
+        }
+        let f = camera.forward()
+        v[68] = f.x
+        v[69] = f.y
+        v[70] = f.z
+        v[71] = config.near
+        v[72] = n as f32
+        v[73] = index as f32
+        v[74] = bias
+        v[75] = sz as f32
+        queue.write_f32(&self.params, 0, v[0..76])?
+        let mut pass = device.command_encoder()?.begin_render_depth(&a.color, &a.z, 0)?
+        pass.set_pipeline(&self.pipe)?
+        for c in 0..n {
+            let x = (c as u32 % cols) * sz
+            let y = (c as u32 / cols) * sz
+            pass.set_viewport(x as f32, y as f32, sz as f32, sz as f32)?
+            pass.set_scissor(x, y, sz, sz)?
+            pass.set_bind_group(0, &self.tiles[c].group)?
+            for b in batches {
+                let mesh = &meshes[b.mesh_id as usize]
+                pass.set_vertex_buffer(mesh.buffer())?
+                pass.draw(mesh.vertices(), b.instance_count, 0, b.first_instance)?
+            }
+        }
+        queue.submit(pass.end()?.finish()?)?
+        self.stamp = Option.Some(ViewStamp.stable(camera))
+        self.index = index
+        Result.Ok(
+            ShadowStats {
+                cascades: n,
+                caster_instances: count,
+                draws: n * batches.len(),
+                atlas_width: w,
+                atlas_height: h,
+            },
+        )
+    }
+}

@@ -1,9 +1,10 @@
 # `sprout_remote`
 
 Authenticated headless JSON-RPC 2.0 and private MCP stdio tools over
-`sprout_commands`. Disabled by default: neither this package nor
-`sprout remote` opens a TCP/HTTP listener. Loopback settings are validated
-but are metadata only.
+`sprout_commands`. Disabled by default: private stdin/stdout is the default
+transport. An explicit `--enable --listen` starts a single-client numeric
+loopback-only TCP listener for raw authenticated JSON-RPC. No HTTP, public
+interface, remote MCP or implicit network service is provided.
 
 ## Interactive transport
 
@@ -28,10 +29,30 @@ and `notifications/initialized`, then `tools/list` and `tools/call`. This
 adapter supports the 2024-11-05 MCP wire version. It is not a network
 server, and does not promise newer MCP protocol revisions.
 
-The formerly documented `--token`, `--request` and nonzero `--port` flags
-are rejected: argv is neither a private credential store nor a safe
-interactive transport. Startup and transport errors go to stderr, not
-MCP stdout.
+The formerly documented `--token` and `--request` flags are rejected:
+argv is neither a private credential store nor a safe interactive transport.
+A nonzero port is valid only with explicit `--listen`. Startup and transport
+errors go to stderr, not MCP stdout. MCP tool execution errors return
+`isError: true` with the structured diagnostic in their text content.
+
+## Explicit local socket
+
+    sprout remote --enable --listen --host 127.0.0.1 --port 0 --project-root /absolute/project/path
+
+Supply the same owner-issued `SPROUT_REMOTE_TOKEN` in the environment.
+Only literal 127.0.0.1, ::1, or localhost (mapped to 127.0.0.1 without DNS)
+are admitted. The process prints its actual numeric bound endpoint to
+stderr, accepts exactly one loopback peer, closes the listening socket,
+and processes LF-delimited raw JSON-RPC. Every request needs a matching
+`params.auth_token`; MCP is deliberately disabled on the socket. Native
+cooperative waits enforce a 30-second accept budget, 15-second read idle
+timeout, 5-second write timeout and ten-minute session lifetime, in
+addition to the shared frame/request/rate limits. This is a private
+localhost control channel, not TLS, and must not be forwarded or exposed
+via a proxy; use stdio if other local users should not access the port.
+Each fresh CLI session starts with a fresh document. Run the native check:
+
+    python3 packages/remote/tests/check_loopback.py /path/to/sprout
 
 ## Bounds and capabilities
 

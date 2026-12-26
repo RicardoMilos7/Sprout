@@ -133,7 +133,9 @@ runtime ECS. Each individual command JSON is bounded to 4 KiB.
 
 Headless remote automation is implemented in `sprout_remote` and exposed via
 `sprout remote`. It is **disabled by default** and runs over private stdin/stdout;
-it opens no network listener. The trusted launcher sets `SPROUT_REMOTE_TOKEN`
+it opens no network listener by default. Explicit `--enable --listen --port N` permits one
+authenticated loopback-only RPC client with bounded deadlines. It does not expose
+MCP over TCP or accept wildcard/remote addresses. The trusted launcher sets `SPROUT_REMOTE_TOKEN`
 to a random 16–128 byte secret. Never put credentials in argv, version control,
 logs or model prompts.
 

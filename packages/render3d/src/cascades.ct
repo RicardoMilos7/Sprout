@@ -1,0 +1,193 @@
+//! Practical camera-distance cascade splits fitted to the actual clip matrix.
+//! Coordinates are right handed, +Y up, camera forward -Z, depth in [0,1].
+//! Fits include extra upstream caster depth, stable radius and texel snapping.
+priv use sprout_math.{GraphicsMathError, Mat4f, Vec3f}
+
+priv use camera.Camera3d
+priv use lighting.CascadeConfig
+
+priv fn cross3(a: [f64; 3], b: [f64; 3]): [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+priv fn dot3(a: [f64; 3], b: [f64; 3]): f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+/// Intersect the two clip-space side planes with a plane at camera depth d.
+/// This works for perspective, off-center and orthographic matrices without
+/// confusing nonlinear device depth with distance in world units.
+fn split_corner(camera: &Camera3d, nx: f32, ny: f32, d: f32): Result<Vec3f, GraphicsMathError> {
+    if !d.is_finite() || d <= 0.0 || !nx.is_finite() || !ny.is_finite() {
+        return Result.Err(.InvalidFrustum)
+    }
+    let clip = camera.stable_clip()
+    let m = clip.column_major()
+    let mut a: [f64; 3] = [0.0; 3]
+    let mut b: [f64; 3] = [0.0; 3]
+    for i in 0..3 as usize {
+        a[i] = m[4 * i] as f64 - nx as f64 * m[4 * i + 3] as f64
+        b[i] = m[4 * i + 1] as f64 - ny as f64 * m[4 * i + 3] as f64
+    }
+    let f = camera.forward()
+    let e = camera.eye()
+    let c = [f.x as f64, f.y as f64, f.z as f64]
+    let r = [
+        nx as f64 * m[15] as f64 - m[12] as f64,
+        ny as f64 * m[15] as f64 - m[13] as f64,
+        d as f64 + dot3(c, [e.x as f64, e.y as f64, e.z as f64]),
+    ]
+    let bc = cross3(b, c)
+    let ca = cross3(c, a)
+    let ab = cross3(a, b)
+    let det = dot3(a, bc)
+    let scale = (dot3(a, a) * dot3(b, b) * dot3(c, c)).sqrt()
+    if !scale.is_finite() || scale <= 0.0 || det.abs() <= 1e-12 * scale {
+        return Result.Err(.InvalidFrustum)
+    }
+    let mut v: [f32; 3] = [0.0; 3]
+    for i in 0..3 as usize {
+        v[i] = ((r[0] * bc[i] + r[1] * ca[i] + r[2] * ab[i]) / det) as f32
+        if !v[i].is_finite() {
+            return Result.Err(.OutOfRange)
+        }
+    }
+    Result.Ok(Vec3f.new(v[0], v[1], v[2]))
+}
+struct DirectionalCascades {
+    priv matrices: [Mat4f; 4],
+    priv upper: [f32; 4],
+    priv count: usize,
+    priv near: f32,
+}
+DirectionalCascades {
+    /// 'direction' points from the light toward the scene. The caller sets
+    /// upstream caster reach in world units, not normalized device depth.
+    fn fit(camera: &Camera3d, direction: Vec3f, config: CascadeConfig, caster_reach: f32): Result<
+        DirectionalCascades,
+        GraphicsMathError,
+    > {
+        let splits = config
+            .compute_cascade_splits()
+            .map_err(|_|: GraphicsMathError { GraphicsMathError.InvalidFrustum })?
+        if !caster_reach.is_finite() || caster_reach < 0.0 {
+            return Result.Err(.InvalidFrustum)
+        }
+        let dir = direction.normalized().ok_or(GraphicsMathError.DegenerateView)?
+        let guide = if dir.y.abs() > 0.95 { Vec3f.new(1.0, 0.0, 0.0) } else { Vec3f.new(0.0, 1.0, 0.0) }
+        let right = dir.cross(&guide).normalized().ok_or(GraphicsMathError.DegenerateView)?
+        let up = right.cross(&dir).normalized().ok_or(GraphicsMathError.DegenerateView)?
+        let mut out = DirectionalCascades {
+            matrices: [Mat4f.identity(); 4],
+            upper: [0.0; 4],
+            near: config.near,
+            count: config.cascade_count,
+        }
+        for c in 0..config.cascade_count {
+            let mut corners: [Vec3f; 8] = [Vec3f.new(0.0, 0.0, 0.0); 8]
+            let mut mid: [f64; 3] = [0.0; 3]
+            for i in 0..8 as usize {
+                let v = split_corner(
+                    camera,
+                    if i % 2 == 0 { -1.0 } else { 1.0 },
+                    if (i / 2) % 2 == 0 { -1.0 } else { 1.0 },
+                    splits[c + i / 4],
+                )?
+                corners[i] = v
+                mid[0] += v.x as f64 / 8.0
+                mid[1] += v.y as f64 / 8.0
+                mid[2] += v.z as f64 / 8.0
+            }
+            let mut r: f64 = 0.0
+            for v in corners {
+                let d = [v.x as f64 - mid[0], v.y as f64 - mid[1], v.z as f64 - mid[2]]
+                r = r.max(dot3(d, d).sqrt())
+            }
+            // Stable sphere extent does not "breathe" as the camera rotates.
+            // One filtered-texel guard also absorbs the center snapping error.
+            let radius = (r * 16.0).ceil() / 16.0
+            let half = (radius * (config.shadow_map_size as f64) / (config.shadow_map_size as f64 - 2.0)) as f32
+            if !half.is_finite() || half <= 0.0 {
+                return Result.Err(.InvalidFrustum)
+            }
+            let step = 2.0 * half as f64 / config.shadow_map_size as f64
+            let rx = [right.x as f64, right.y as f64, right.z as f64]
+            let uy = [up.x as f64, up.y as f64, up.z as f64]
+            let cx = dot3(rx, mid)
+            let cy = dot3(uy, mid)
+            let dx = (cx / step).round() * step - cx
+            let dy = (cy / step).round() * step - cy
+            for i in 0..3 as usize {
+                mid[i] += rx[i] * dx + uy[i] * dy
+            }
+            let center = Vec3f.new(mid[0] as f32, mid[1] as f32, mid[2] as f32)
+            let back = half + caster_reach + 1.0
+            let eye = Vec3f.new(center.x - dir.x * back, center.y - dir.y * back, center.z - dir.z * back)
+            let look = Mat4f.look_at_rh(eye, center, up)?
+            let proj = Mat4f.orthographic_rh(-half, half, -half, half, 0.0, back + half + 1.0)?
+            out.matrices[c] = proj.times(&look)
+            out.upper[c] = splits[c + 1]
+        }
+        Result.Ok(out)
+    }
+    fn len(&self): usize {
+        self.count
+    }
+    fn matrix(&self, index: usize): Option<&Mat4f> {
+        if index >= self.count {
+            Option.None
+        } else {
+            Option.Some(&self.matrices[index])
+        }
+    }
+    fn far(&self, index: usize): Option<f32> {
+        if index >= self.count {
+            Option.None
+        } else {
+            Option.Some(self.upper[index])
+        }
+    }
+    fn choose(&self, depth: f32): Option<usize> {
+        if !depth.is_finite() || depth < self.near {
+            return Option.None
+        }
+        for i in 0..self.count {
+            if depth <= self.upper[i] {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+}
+test "light-space fits cover all perspective and orthographic receiver corners and split boundaries" {
+    let eye = Vec3f.new(3.0, 5.0, 8.0)
+    let at = Vec3f.new(0.0, 0.5, 0.0)
+    let up = Vec3f.new(0.0, 1.0, 0.0)
+    for mode in 0..2 {
+        let proj = if mode == 0 {
+            Mat4f.perspective_rh(1.1, 1.61, 0.1, 60.0)?
+        } else {
+            Mat4f.orthographic_rh(-4.3, 2.1, -3.0, 5.0, 0.1, 60.0)?
+        }
+        let mut camera = Camera3d.look_at(eye, at, up, proj)?
+        assert(camera.set_jitter(0.4, -0.5, 640, 480))?
+        let cfg = CascadeConfig { cascade_count: 4, near: 0.1, far: 60.0, split_lambda: 0.8, shadow_map_size: 256 }
+        let fitted = DirectionalCascades.fit(&camera, Vec3f.new(0.4, -0.9, 0.1), cfg, 12.0)?
+        let mut lo = 0.1 as f32
+        for c in 0..4 as usize {
+            let hi = fitted.far(c).unwrap()
+            assert_eq(fitted.choose(hi), Option.Some(c))?
+            for i in 0..8 as usize {
+                let v = split_corner(
+                    &camera,
+                    if i % 2 == 0 { -1.0 } else { 1.0 },
+                    if (i / 2) % 2 == 0 { -1.0 } else { 1.0 },
+                    if i < 4 { lo } else { hi },
+                )?
+                let l = fitted.matrix(c).unwrap().transform([v.x, v.y, v.z, 1.0])
+                assert(l[0].abs() <= 1.00001 && l[1].abs() <= 1.00001 && l[2] >= 0.0 && l[2] <= 1.00001)?
+            }
+            lo = hi
+        }
+        assert(fitted.choose(-1.0).is_none() && fitted.choose(61.0).is_none() && fitted.matrix(4).is_none())?
+        assert(DirectionalCascades.fit(&camera, Vec3f.new(0.0, 0.0, 0.0), cfg, 4.0).is_err())?
+    }
+}
