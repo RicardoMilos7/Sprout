@@ -1,10 +1,26 @@
 //! Versioned typed edit scene and inverse-command journal. Edits validate before
 //! mutation; undo/redo store only changed records, not entire scene copies.
-priv use std.serialize.deny_unknown_fields
+priv use std.serialize.{default, deny_unknown_fields}
 
 priv use json
 priv use sprout_core.WorldId
-priv use sprout_reflect.{ComponentSchema, component, component_schema}
+priv use sprout_reflect.{ComponentSchema, SchemaRegistry, component, component_schema}
+
+priv use builtin.{
+    Actor,
+    AddComponent,
+    ComponentAddress,
+    SetProperty,
+    StoredActor,
+    builtin_registry,
+    check_address,
+    checked_envelope,
+    document_for,
+    make_actor,
+    migrate_record,
+    property_address,
+}
+priv use component_edit.PropertyChange
 
 /// Limits apply to hostile edit-scene input, not runtime ECS capacities.
 const MAX_SCENE_BYTES: usize = 8388608
@@ -83,6 +99,12 @@ enum Command : Clone, Debug {
     Rename(Rename),
     Reparent(Reparent),
     SetPosition(SetPosition),
+    AddComponent(AddComponent),
+    RemoveComponent(ComponentAddress),
+    SetProperty(SetProperty),
+    // Journal only, not decoded from transport commands. Always checks address
+    // and current value before restoring the selected property.
+    RestoreProperty(PropertyChange, bool),
 }
 
 #[deny_unknown_fields]
@@ -90,12 +112,14 @@ priv struct Snapshot : Clone, Serialize, Deserialize {
     version: u32,
     world: String,
     entities: List<Entity>,
+    #[default] components: List<StoredActor>,
 }
 
 /// A session owns one edit scene. Saving serializes state, not runtime handles
 /// or journal history. Restore a checkpoint with `from_snapshot`.
 struct Session {
     priv scene: Snapshot,
+    priv registry: SchemaRegistry,
     priv undo_stack: List<Command>,
     priv redo_stack: List<Command>,
 }
@@ -231,7 +255,7 @@ Snapshot {
 
     /// Apply exactly one validated edit and return its inverse. Operations
     /// that fail have not written a byte of the scene or either journal.
-    priv fn edit(&mut self, cmd: Command): Result<Command, CommandError> {
+    priv fn edit(&mut self, registry: &SchemaRegistry, cmd: Command): Result<Command, CommandError> {
         match cmd {
             Command.Create(e) => {
                 self.validate_entity(&e)?
@@ -271,6 +295,16 @@ Snapshot {
                         }
                     }
                 }
+                if self.component_location(r.id.as_str()).1 {
+                    return Result.Err(
+                        make_error(
+                            "has_components",
+                            "/id",
+                            "entity still owns a component",
+                            "remove its components first",
+                        ),
+                    )
+                }
                 Result.Ok(Command.Create(self.entities.remove(i)))
             }
             Command.Rename(r) => {
@@ -294,6 +328,51 @@ Snapshot {
                 self.entities[i].position = r.position
                 Result.Ok(Command.SetPosition(SetPosition { id: r.id, position: before }))
             }
+            Command.AddComponent(r) => {
+                let owner = self.stable(r.address.id.as_str())?
+                check_address(registry, &r.address)?
+                let (i, found) = self.component_location(r.address.id.as_str())
+                if found {
+                    return Result.Err(
+                        make_error(
+                            "duplicate_component",
+                            "/address",
+                            "component already exists on the entity",
+                            "edit its properties",
+                        ),
+                    )
+                }
+                let record = make_actor(owner, registry, &r.value)?
+                let id = r.address.id.clone()
+                self.components.insert(i, StoredActor { entity: id, record })
+                Result.Ok(Command.RemoveComponent(r.address))
+            }
+            Command.RemoveComponent(address) => {
+                let (_, i) = self.component_index(registry, &address)?
+                let stored = self.components.remove(i)
+                Result.Ok(Command.AddComponent(AddComponent { address, value: stored.record.value }))
+            }
+            Command.SetProperty(request) => {
+                let (owner, i) = self.component_index(registry, &request.address)?
+                let mut doc = document_for(owner, registry, &self.components[i].record)?
+                let change = doc.replace(request.path.as_str(), request.value_json.as_str())?
+                let candidate = checked_envelope(&doc)?
+                self.components[i].record = candidate
+                Result.Ok(Command.RestoreProperty(change, true))
+            }
+            Command.RestoreProperty(change, backwards) => {
+                let address = property_address(&change)
+                let (owner, i) = self.component_index(registry, &address)?
+                let mut doc = document_for(owner, registry, &self.components[i].record)?
+                if backwards {
+                    doc.undo(&change)?
+                } else {
+                    doc.redo(&change)?
+                }
+                let candidate = checked_envelope(&doc)?
+                self.components[i].record = candidate
+                Result.Ok(Command.RestoreProperty(change, !backwards))
+            }
         }
     }
 }
@@ -309,27 +388,28 @@ Session {
     fn new(world: str): Result<Session, CommandError> {
         validate_id(world, "/world")?
         Result.Ok(Session {
-            scene: Snapshot { version: 1, world: world.to_string(), entities: .new() },
+            scene: Snapshot { version: 2, world: world.to_string(), entities: .new(), components: .new() },
+            registry: builtin_registry()?,
             undo_stack: .new(),
             redo_stack: .new(),
         })
     }
 
     fn from_snapshot(text: str): Result<Session, CommandError> {
-        let _ = json.Document
-            .parse_with_limits(text, json.Limits.new(MAX_SCENE_BYTES, 16, 100000))
+        let document = json.Document
+            .parse_with_limits(text, json.Limits.new(MAX_SCENE_BYTES, 32, 262144))
             .map_err(|e| make_error("invalid_json", "/", format("{}", e).as_str(), "supply bounded UTF-8 scene JSON"))?
-        let scene = json
+        let mut scene = json
             .from_str_strict_integers<Snapshot>(text)
             .map_err(
                 |e| make_error(
                     "invalid_scene",
                     "/",
                     format("{}", e).as_str(),
-                    "use the documented version 1 scene shape",
+                    "use the documented version 1 or 2 scene shape",
                 ),
             )?
-        if scene.version != 1 {
+        if scene.version != 1 && scene.version != 2 {
             return Result.Err(
                 make_error(
                     "scene_version",
@@ -356,7 +436,75 @@ Session {
         for e in scene.entities.iter() {
             scene.validate_entity(&e)?
         }
-        Result.Ok(Session { scene, undo_stack: .new(), redo_stack: .new() })
+        let registry = builtin_registry()?
+        let raw_components = document.root().get("components")
+        if scene.version == 1 {
+            if raw_components.is_some() {
+                return Result.Err(
+                    make_error(
+                        "scene_version",
+                        "/components",
+                        "version 1 does not contain components",
+                        "use version 2 to persist components",
+                    ),
+                )
+            }
+            scene.version = 2
+        } else {
+            let raw =
+                raw_components
+                orelse return Result.Err(
+                    make_error(
+                        "invalid_scene",
+                        "/components",
+                        "version 2 requires components",
+                        "supply the component array",
+                    ),
+                )
+            match raw {
+                json.Value.Array(records) => {
+                    if records.len() != scene.components.len() || records.len() > scene.entities.len() {
+                        return Result.Err(
+                            make_error(
+                                "scene_limit",
+                                "/components",
+                                "too many component records",
+                                "use one registered Actor per entity",
+                            ),
+                        )
+                    }
+                    for i in 0..records.len() {
+                        let entity = scene.components[i].entity.clone()
+                        if i > 0 && scene.components[i - 1].entity.as_str() >= entity.as_str() {
+                            return Result.Err(
+                                make_error(
+                                    "scene_order",
+                                    "/components",
+                                    "duplicate or out-of-order component owner",
+                                    "sort unique owner IDs",
+                                ),
+                            )
+                        }
+                        let owner = scene.stable(entity.as_str())?
+                        let record =
+                            records[i].get("record")
+                            orelse return Result.Err(
+                                make_error(
+                                    "invalid_scene",
+                                    "/components/record",
+                                    "missing record",
+                                    "use a versioned component record",
+                                ),
+                            )
+                        scene.components[i].record = migrate_record(owner, &registry, &record)?
+                    }
+                }
+                _ => return Result.Err(
+                    make_error("invalid_scene", "/components", "expected an array", "use a component array"),
+                ),
+            }
+        }
+        Result.Ok(Session { scene, registry, undo_stack: .new(), redo_stack: .new() })
     }
 
     fn count(&self): usize {
@@ -377,8 +525,7 @@ Session {
     /// Translate a scene identity to the ECS stable identity; never to an
     /// ephemeral RuntimeHandle. Missing/deleted entities do not resolve.
     fn world_id(&self, id: str): Result<WorldId, CommandError> {
-        let _ = self.scene.index(id)?
-        Result.Ok(WorldId.new(number(self.scene.world.as_str()).unwrap(), number(id).unwrap()).unwrap())
+        self.scene.stable(id)
     }
 
     /// Stable text order independent of the order in which entities arrived.
@@ -389,7 +536,7 @@ Session {
     }
 
     fn execute(&mut self, cmd: Command): Result<(), CommandError> {
-        let inverse = self.scene.edit(cmd)?
+        let inverse = self.scene.edit(&self.registry, cmd)?
         self.undo_stack.push(inverse)
         self.redo_stack.clear()
         Result.Ok(())
@@ -399,7 +546,7 @@ Session {
         let cmd =
             self.undo_stack.last()
             orelse return Result.Err(make_error("empty_undo", "/", "nothing to undo", "apply an edit first"))
-        let inverse = self.scene.edit((*cmd).clone())?
+        let inverse = self.scene.edit(&self.registry, (*cmd).clone())?
         let _ = self.undo_stack.pop()
         self.redo_stack.push(inverse)
         Result.Ok(())
@@ -409,7 +556,7 @@ Session {
         let cmd =
             self.redo_stack.last()
             orelse return Result.Err(make_error("empty_redo", "/", "nothing to redo", "undo an edit first"))
-        let inverse = self.scene.edit((*cmd).clone())?
+        let inverse = self.scene.edit(&self.registry, (*cmd).clone())?
         let _ = self.redo_stack.pop()
         self.undo_stack.push(inverse)
         Result.Ok(())
@@ -443,6 +590,9 @@ fn command_schema(name: str): Result<ComponentSchema, CommandError> {
         "rename_entity" => component_schema<Rename>(),
         "reparent_entity" => component_schema<Reparent>(),
         "set_position" => component_schema<SetPosition>(),
+        "add_component" => component_schema<AddComponent>(),
+        "remove_component" => component_schema<ComponentAddress>(),
+        "set_property" => component_schema<SetProperty>(),
         "undo" | "redo" => component_schema<History>(),
         _ => return Result.Err(unknown(name)),
     }
@@ -466,6 +616,9 @@ fn decode_command(name: str, text: str): Result<Command, CommandError> {
         "rename_entity" => Result.Ok(Command.Rename(decode<Rename>(text)?)),
         "reparent_entity" => Result.Ok(Command.Reparent(decode<Reparent>(text)?)),
         "set_position" => Result.Ok(Command.SetPosition(decode<SetPosition>(text)?)),
+        "add_component" => Result.Ok(Command.AddComponent(decode<AddComponent>(text)?)),
+        "remove_component" => Result.Ok(Command.RemoveComponent(decode<ComponentAddress>(text)?)),
+        "set_property" => Result.Ok(Command.SetProperty(decode<SetProperty>(text)?)),
         _ => Result.Err(unknown(name)),
     }
 }
@@ -474,8 +627,19 @@ fn decode_command(name: str, text: str): Result<Command, CommandError> {
 priv struct History : Deserialize {}
 
 /// Discover every edit/journal operation implemented by the shared command layer.
-fn command_names(): [str; 7] {
-    ["create_entity", "delete_entity", "rename_entity", "reparent_entity", "set_position", "undo", "redo"]
+fn command_names(): [str; 10] {
+    [
+        "create_entity",
+        "delete_entity",
+        "rename_entity",
+        "reparent_entity",
+        "set_position",
+        "add_component",
+        "remove_component",
+        "set_property",
+        "undo",
+        "redo",
+    ]
 }
 
 Session {
@@ -495,5 +659,68 @@ Session {
         } else {
             self.execute(decode_command(method, params)?)
         }
+    }
+}
+
+Snapshot {
+    priv fn stable(&self, id: str): Result<WorldId, CommandError> {
+        let _ = self.index(id)?
+        Result.Ok(WorldId.new(number(self.world.as_str()).unwrap(), number(id).unwrap()).unwrap())
+    }
+
+    // One concrete built-in component per entity in v2. Stable order is by
+    // owner ID. New registered kinds can extend the ordered key (owner, type).
+    priv fn component_location(&self, id: str): (usize, bool) {
+        let mut lo: usize = 0
+        let mut hi = self.components.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if self.components[mid].entity.as_str() < id {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        (lo, lo < self.components.len() && self.components[lo].entity.as_str() == id)
+    }
+
+    priv fn component_index(&self, registry: &SchemaRegistry, address: &ComponentAddress): Result<
+        (WorldId, usize),
+        CommandError,
+    > {
+        let owner = self.stable(address.id.as_str())?
+        check_address(registry, address)?
+        let (i, found) = self.component_location(address.id.as_str())
+        if !found {
+            return Result.Err(
+                make_error(
+                    "missing_component",
+                    "/address",
+                    "registered component is not attached",
+                    "add the component first",
+                ),
+            )
+        }
+        Result.Ok((owner, i))
+    }
+}
+
+Session {
+    /// Read a component value through its typed codec and RFC 6901 pointer.
+    /// No path ever denotes a file. An empty pointer means the whole value.
+    fn read_component(&self, address: &ComponentAddress, path: str): Result<String, CommandError> {
+        let (owner, i) = self.scene.component_index(&self.registry, address)?
+        let doc = document_for(owner, &self.registry, &self.scene.components[i].record)?
+        doc.read(path)
+    }
+
+    fn actor(&self, address: &ComponentAddress): Result<Actor, CommandError> {
+        let (_, i) = self.scene.component_index(&self.registry, address)?
+        Result.Ok(self.scene.components[i].record.value.clone())
+    }
+
+    /// The stable canonical order gives deterministic downstream ECS import.
+    fn entities(&self): List<Entity> {
+        self.scene.entities.clone()
     }
 }

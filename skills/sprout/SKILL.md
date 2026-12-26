@@ -81,3 +81,46 @@ demonstrated by the source and tests at the current revision.
 The command workflow above is exercised by `scripts/check_cli.py`. GUI,
 asset import, export, the remote API and game scene playback are later gates;
 a CLI scaffold or state-edit test is not a proof of those systems.
+
+## Versioned component workflow (implemented)
+
+The current authoring scene supports one concrete registered `sprout.Actor`
+record per entity. To derive its exact type ID from the running CLI and edit
+it without handwritten identifiers, use a subprocess argument array. From
+the project created above (after producing `edited.json`), this Python
+example invokes the Carrot CLI only; Python is not part of the engine:
+
+```python
+import json
+import subprocess
+from pathlib import Path
+
+def call(*args, scene=None):
+    proc = subprocess.run(["sprout", *args, "--json"], input=scene,
+                          capture_output=True, check=True)
+    return proc.stdout
+
+schema = json.loads(call("query", "component-schema", "sprout.Actor"))
+address = {"id": "0000000000000002", "component": schema["name"],
+           "type_id": schema["id"]}
+actor = {"health": 100, "enabled": True, "label": "Fern", "tags": ["plant"]}
+snapshot = call(
+    "edit", "add_component", json.dumps({"address": address, "value": actor}),
+    "set_property", json.dumps({"address": address, "path": "/health",
+                               "value_json": "75"}),
+    "undo", "{}", "redo", "{}", scene=Path("edited.json").read_bytes(),
+)
+assert json.loads(call(
+    "query", "component", address["id"], "--component", address["component"],
+    "--type-id", address["type_id"], "--path", "/health", scene=snapshot,
+)) == 75
+Path("with_actor.json").write_bytes(snapshot)
+```
+
+The snapshot stores an actual nested record with type ID, name, version and
+typed fields. Older version-1 scenes and compatible version-1 Actor records
+migrate on load; malformed or future records are rejected. `value_json`
+contains the JSON text of exactly one replacement value. Property paths are
+RFC 6901 relative to the value; they can never access the envelope or a file.
+Component edits, create/delete and undo/redo share a single journal and
+validation path.

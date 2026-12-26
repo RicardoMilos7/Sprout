@@ -23,7 +23,8 @@ command succeeds. Undo and redo apply inside that session. To persist, validate
 the exit code before replacing the old snapshot. Never redirect output back to
 the input file; ordinary shells truncate it before Sprout starts.
 
-`sprout query commands`, `query schema METHOD` and `query scene` discover
+`sprout query commands`, `query schema METHOD`, `query components`,
+`query component-schema NAME`, and `query scene` discover
 and validate the current headless scene API. Errors are structured with
 `--json`. Explicit local `build`, `run` and `test` call the installed
 Carrot in the current project with fixed arguments and optional `--release`.
@@ -34,3 +35,9 @@ Native desktop authoring only for now. `import` and `export` deliberately
 return exit status 3 and an unsupported diagnostic until their respective
 asset/export systems land. The scaffold's `scene.json` is separate from the
 headless runnable core example; it is not a rendered game yet.
+
+The registered component example `sprout.Actor` has a real versioned type
+descriptor. Use `sprout query component-schema sprout.Actor --json` to get its
+exact ID, then `sprout query component ENTITY --component sprout.Actor
+--type-id ID --path /health --json < scene.json` to query an attached value.
+The agent quickstart includes the corresponding add and edit operations.

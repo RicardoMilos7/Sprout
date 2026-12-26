@@ -40,7 +40,8 @@ def main():
         assert b"create" in invoke("--help", machine=False)
         methods = json.loads(invoke("query", "commands"))
         assert set(methods) == {"create_entity", "delete_entity", "rename_entity",
-                                "reparent_entity", "set_position", "undo", "redo"}
+                                "reparent_entity", "set_position", "add_component",
+                                "remove_component", "set_property", "undo", "redo"}
         for method in methods:
             schema = json.loads(invoke("query", "schema", method))
             assert schema["shape"]["kind"] == "record", schema
@@ -55,6 +56,46 @@ def main():
         assert after == invoke("edit", *pairs, data=orig)
         assert json.loads(after)["entities"][0]["name"] == "Fern"
         assert after == invoke("query", "scene", data=after)
+        # Registered components are discoverable from their concrete codec,
+        # serialized as nested versioned records and address-checked by ID.
+        assert json.loads(invoke("query", "components")) == ["sprout.Actor"]
+        actor_schema = json.loads(invoke("query", "component-schema", "sprout.Actor"))
+        assert actor_schema["version"] == 2
+        type_id = actor_schema["id"]
+        address = {"id": world, "component": "sprout.Actor", "type_id": type_id}
+        actor = {"health": 100, "enabled": True, "label": "Fern", "tags": ["plant"]}
+        add = ("add_component", json.dumps({"address": address, "value": actor}))
+        edit = ("set_property", json.dumps({"address": address, "path": "/health", "value_json": "4294967295"}))
+        with_actor = invoke("edit", *add, *edit, "undo", "{}", "redo", "{}", data=after)
+        record = json.loads(with_actor)["components"][0]
+        assert record["entity"] == world
+        assert record["record"]["component"] == "sprout.Actor"
+        assert record["record"]["version"] == 2
+        assert record["record"]["value"]["health"] == 4294967295
+        assert with_actor == invoke("query", "scene", data=with_actor)
+        component_args = ("query", "component", world, "--component", "sprout.Actor", "--type-id", type_id)
+        assert json.loads(invoke(*component_args, "--path", "/health", data=with_actor)) == 4294967295
+        assert json.loads(invoke(*component_args, "--path", "/tags/0", data=with_actor)) == "plant"
+        assert json.loads(invoke(*component_args, data=with_actor))["label"] == "Fern"
+        for path in ["/version", "/tags/00", "/../file", "/tags/~2"]:
+            err = json.loads(invoke(*component_args, "--path", path, data=with_actor, expected=1))
+            assert err["code"].startswith("property_"), err
+        bad = ("set_property", json.dumps({"address": address, "path": "/health", "value_json": "4294967296"}))
+        assert json.loads(invoke("edit", *bad, data=with_actor, expected=1))["code"] == "component_value"
+        assert json.loads(invoke("edit", "delete_entity", json.dumps({"id": world}),
+                                 data=with_actor, expected=1))["code"] == "has_components"
+        detached = invoke("edit", "remove_component", json.dumps(address), data=with_actor)
+        assert json.loads(detached)["components"] == []
+        # v1 world container and v1 actor alias migrate to canonical v2.
+        legacy = json.dumps({"version": 1, "world": world, "entities": []}).encode()
+        assert json.loads(invoke("query", "scene", data=legacy))["version"] == 2
+        old_actor = json.loads(with_actor)
+        old_actor["components"][0]["record"]["version"] = 1
+        value = old_actor["components"][0]["record"]["value"]
+        value["hp"] = value.pop("health")
+        assert with_actor == invoke("query", "scene", data=json.dumps(old_actor).encode())
+        value["health"] = 17
+        assert json.loads(invoke("query", "scene", data=json.dumps(old_actor).encode(), expected=1))["code"] in {"component_value", "invalid_scene"}
         assert json.loads(invoke("edit", *pairs, "delete_entity",
                                  '{"id":"ffffffffffffffff"}', data=orig, expected=1))["code"] == "missing_entity"
         assert json.loads(invoke("edit", "rename_entity",

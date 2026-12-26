@@ -1,0 +1,363 @@
+priv use std.sync.Shared
+
+priv use sprout_core.{RuntimeHandle, SlotPool}
+
+priv use identity.{AssetError, AssetId, Digest, MAX_ASSETS, Sidecar}
+priv use source.{Artifact, Source, cache_key, import_payload}
+
+/// Clone this handle to pin its asset (and its transitive dependencies). Drop
+/// releases the reference automatically. It is not a serialized asset identity.
+struct AssetHandle : Clone {
+    priv owner: RuntimeHandle,
+    priv slot: usize,
+    priv stable: AssetId,
+    priv pin: Shared<u8>,
+}
+AssetHandle {
+    fn id(&self): AssetId {
+        self.stable
+    }
+}
+
+priv struct Row : Clone {
+    meta: Sidecar,
+    path: String,
+    hash: Digest,
+    key: Digest,
+    live: Option<Shared<Artifact>>,
+}
+Row {
+    fn artifact(&self): Option<&Artifact> {
+        match self.live {
+            Option.Some(art) => Option.Some(art.get()),
+            Option.None => Option.None,
+        }
+    }
+}
+
+struct ImportReport : Copy, Clone, Eq, Debug {
+    /// Input payload decoders executed (not counting dependent rekeys).
+    decoded: usize,
+    /// Input payloads served by identical content, importer and dependencies.
+    cache_hits: usize,
+    /// Unedited records invalidated transitively.
+    dependent_rekeys: usize,
+    /// Resident cooked bytes. Snapshots held by callers may outlive eviction.
+    resident: usize,
+}
+
+struct Prepared {
+    priv owner: RuntimeHandle,
+    priv revision: u64,
+    priv rows: List<Row>,
+    priv index: Map<AssetId, usize>,
+    priv report: ImportReport,
+    priv new_pins: List<Shared<u8>>,
+}
+
+/// Single-owner catalog. All expensive hashing/decoding/planning can be done
+/// against an owned snapshot on a worker. Atomic publication rejects obsolete work.
+struct AssetStore {
+    priv owner: RuntimeHandle,
+    priv revision: u64,
+    priv budget: usize,
+    priv used: usize,
+    priv rows: List<Row>,
+    priv index: Map<AssetId, usize>,
+    priv pins: List<Shared<u8>>,
+}
+AssetStore {
+    fn new(byte_budget: usize): Result<AssetStore, AssetError> {
+        if byte_budget == 0 {
+            return Result.Err(AssetError.Limit)
+        }
+        let mut pool = SlotPool.new(1).ok_or(AssetError.Limit)?
+        let owner = pool.allocate().ok_or(AssetError.Limit)?
+        Result.Ok(
+            AssetStore {
+                owner,
+                revision: 0,
+                budget: byte_budget,
+                pins: List<Shared<u8>>.with_capacity(MAX_ASSETS),
+                used: 0,
+                rows: List<Row>.new(),
+                index: Map<AssetId, usize>.new(),
+            },
+        )
+    }
+    fn len(&self): usize {
+        self.rows.len()
+    }
+    fn resident_bytes(&self): usize {
+        self.used
+    }
+    fn generation(&self): u64 {
+        self.revision
+    }
+    fn meta(&self, id: AssetId): Option<&Sidecar> {
+        let i = self.index.get(&id)?
+        Option.Some(&self.rows[*i].meta)
+    }
+    fn path(&self, id: AssetId): Option<str> {
+        let i = self.index.get(&id)?
+        Option.Some(self.rows[*i].path.as_str())
+    }
+    fn acquire(&self, id: AssetId): Result<AssetHandle, AssetError> {
+        let at = *self.index.get(&id).ok_or(AssetError.Missing)?
+        let row = &self.rows[at]
+        if row.live.is_none() {
+            return Result.Err(AssetError.Missing)
+        }
+        Result.Ok(AssetHandle { owner: self.owner, slot: at, stable: id, pin: self.pins[at].clone() })
+    }
+    /// Constant-time resident lookup. It never queues IO, locks, decodes or allocates.
+    fn get(&self, handle: &AssetHandle): Option<&Artifact> {
+        if handle.owner != self.owner || handle.slot >= self.rows.len() {
+            return Option.None
+        }
+        let row = &self.rows[handle.slot]
+        if row.meta.id() != handle.id() {
+            return Option.None
+        }
+        row.artifact()
+    }
+    /// Explicit old-version snapshot; cloning it never copies the bytes.
+    fn snapshot(&self, handle: &AssetHandle): Option<Artifact> {
+        let art = self.get(handle)?
+        Option.Some((*art).clone())
+    }
+    fn relocate(&mut self, id: AssetId, path: str): Result<(), AssetError> {
+        if path.is_empty() || path.len() > 4096 || path.as_bytes().contains(&0) {
+            return Result.Err(AssetError.BadMetadata)
+        }
+        let at = *self.index.get(&id).ok_or(AssetError.Missing)?
+        for i in 0..self.rows.len() {
+            if i != at && self.rows[i].path.as_str() == path {
+                return Result.Err(AssetError.Duplicate)
+            }
+        }
+        if self.rows[at].path.as_str() != path {
+            if self.revision == u64.MAX {
+                return Result.Err(AssetError.Limit)
+            }
+            self.rows[at].path = path.to_string()
+            self.revision += 1
+        }
+        Result.Ok(())
+    }
+    /// Convenience for tools. Use prepare/publish or the loading worker for frames.
+    fn import(&mut self, source: Source): Result<ImportReport, AssetError> {
+        let mut sources = List<Source>.with_capacity(1)
+        sources.push(source)
+        let built = self.prepare(sources.as_slice())?
+        self.publish(built)
+    }
+    /// Capture inert metadata and shared immutable bytes to give a worker. It
+    /// does not count as a game handle and cannot pin unused assets against eviction.
+    fn capture(&self): ImportBase {
+        ImportBase {
+            owner: self.owner,
+            revision: self.revision,
+            budget: self.budget,
+            rows: self.rows.clone(),
+            index: self.index.clone(),
+        }
+    }
+
+    fn prepare(&self, inputs: [Source]): Result<Prepared, AssetError> {
+        self.capture().prepare(inputs)
+    }
+
+    /// Publish all validated changes as a unit. A stale/corrupt build does not
+    /// overwrite newer good bytes, duplicate handles or partially apply changes.
+    fn publish(&mut self, built: Prepared): Result<ImportReport, AssetError> {
+        if built.owner != self.owner || built.revision != self.revision {
+            return Result.Err(AssetError.Stale)
+        }
+        let report = built.report
+        for pin in built.new_pins.into_iter() {
+            self.pins.push(pin)
+        }
+        self.rows = built.rows
+        self.index = built.index
+        self.used = report.resident
+        self.revision += 1
+        Result.Ok(report)
+    }
+    /// Reclaim payloads not reachable from a live handle. Metadata survives
+    /// eviction
+    /// a later import can make the same persisted ID resident again.
+    fn evict_unused(&mut self): Result<usize, AssetError> {
+        if self.revision == u64.MAX {
+            return Result.Err(AssetError.Limit)
+        }
+        let mut keep = List<bool>.new()
+        keep.resize(self.rows.len(), false)
+        let mut work = List<usize>.new()
+        for i in 0..self.rows.len() {
+            if self.pins[i].strong_count() > 1 {
+                keep[i] = true
+                work.push(i)
+            }
+        }
+        while !work.is_empty() {
+            let i = work.pop().unwrap()
+            for dep in self.rows[i].meta.dependencies() {
+                let j = *self.index.get(&dep).ok_or(AssetError.Missing)?
+                if !keep[j] {
+                    keep[j] = true
+                    work.push(j)
+                }
+            }
+        }
+        let mut released: usize = 0
+        for i in 0..self.rows.len() {
+            if keep[i] {
+                continue
+            }
+            if let Option.Some(art) = self.rows[i].artifact() {
+                released += art.bytes().len()
+                self.rows[i].live = Option.None
+            }
+        }
+        self.used -= released
+        self.revision += 1
+        Result.Ok(released)
+    }
+}
+
+/// Immutable transactional input for background preparation. Capturing a revision
+/// is explicit; publishing any result from a stale revision is rejected.
+struct ImportBase {
+    priv owner: RuntimeHandle,
+    priv revision: u64,
+    priv budget: usize,
+    priv rows: List<Row>,
+    priv index: Map<AssetId, usize>,
+}
+ImportBase {
+    fn prepare(self, inputs: [Source]): Result<Prepared, AssetError> {
+        if inputs.len() > MAX_ASSETS || self.revision == u64.MAX {
+            return Result.Err(AssetError.Limit)
+        }
+        let original_count = self.rows.len()
+        let mut rows = self.rows
+        let mut index = self.index
+        let mut incoming = Map<AssetId, usize>.new()
+        for i in 0..inputs.len() {
+            let item = &inputs[i]
+            let id = item.meta.id()
+            if incoming.contains_key(&id) {
+                return Result.Err(AssetError.Duplicate)
+            }
+            incoming.insert(id, i)
+            let found = index.get(&id)
+            let mut slot = rows.len()
+            match found {
+                Option.Some(existing) => {
+                    slot = *existing
+                    // An accidental copy of another asset's sidecar cannot silently
+                    // steal its ID. Moves must be acknowledged with relocate().
+                    if rows[slot].path.as_str() != item.path.as_str() {
+                        return Result.Err(AssetError.Duplicate)
+                    }
+                }
+                Option.None => {
+                    if slot >= MAX_ASSETS {
+                        return Result.Err(AssetError.Limit)
+                    }
+                    for row in rows {
+                        if row.path.as_str() == item.path.as_str() {
+                            return Result.Err(AssetError.Duplicate)
+                        }
+                    }
+                    index.insert(id, slot)
+                    rows.push(
+                        Row {
+                            meta: item.meta.clone(),
+                            path: item.path.clone(),
+                            hash: item.source_hash(),
+                            key: item.source_hash(),
+                            live: Option.None,
+                        },
+                    )
+                }
+            }
+            rows[slot].meta = item.meta.clone()
+            rows[slot].hash = item.source_hash()
+        }
+        let mut done = List<bool>.new()
+        done.resize(rows.len(), false)
+        let mut left = rows.len()
+        let mut report = ImportReport { decoded: 0, cache_hits: 0, dependent_rekeys: 0, resident: 0 }
+        // Each record processes only after every dependency. No recursive DFS
+        // or unbounded stack on hostile input; a pass with no progress is a cycle.
+        while left > 0 {
+            let before = left
+            for i in 0..rows.len() {
+                if done[i] {
+                    continue
+                }
+                let mut ready = true
+                let mut keys = List<Digest>.new()
+                for dep in rows[i].meta.dependencies() {
+                    let d = *index.get(&dep).ok_or(AssetError.Missing)?
+                    if !done[d] {
+                        ready = false
+                        break
+                    }
+                    keys.push(rows[d].key)
+                }
+                if !ready {
+                    continue
+                }
+                let key = cache_key(&rows[i].meta, rows[i].hash, keys.as_slice())?
+                let requested = incoming.get(&rows[i].meta.id())
+                let current = rows[i].artifact()
+                let identical = match current {
+                    Option.Some(old) => old.key() == key,
+                    Option.None => false,
+                }
+                match requested {
+                    Option.Some(pos) => {
+                        if identical {
+                            report.cache_hits += 1
+                        } else {
+                            let payload = import_payload(&inputs[*pos])?
+                            let updated = Artifact.new(rows[i].meta.kind(), key, payload)
+                            rows[i].live = Option.Some(Shared.new(updated))
+                            report.decoded += 1
+                        }
+                    }
+                    Option.None => {
+                        if rows[i].key != key {
+                            if let Option.Some(previous) = rows[i].artifact() {
+                                let updated = previous.rekey(key)
+                                rows[i].live = Option.Some(Shared.new(updated))
+                            }
+                            report.dependent_rekeys += 1
+                        }
+                    }
+                }
+                rows[i].key = key
+                if let Option.Some(art) = rows[i].artifact() {
+                    let size = art.bytes().len()
+                    if size > self.budget - report.resident {
+                        return Result.Err(AssetError.Limit)
+                    }
+                    report.resident += size
+                }
+                done[i] = true
+                left -= 1
+            }
+            if before == left {
+                return Result.Err(AssetError.Cycle)
+            }
+        }
+        let mut new_pins = List<Shared<u8>>.with_capacity(rows.len() - original_count)
+        for _ in original_count..rows.len() {
+            new_pins.push(Shared.new(0 as u8))
+        }
+        Result.Ok(Prepared { new_pins, owner: self.owner, revision: self.revision, rows, index, report })
+    }
+}
