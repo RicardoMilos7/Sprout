@@ -1,0 +1,220 @@
+//! Domain-separated packet authentication (HMAC-SHA256 truncated to 16 bytes)
+//! and 64-packet sliding-window replay protection.
+//!
+//! Sealed wire frame layout (bounded by `MAX_PACKET_BYTES`):
+//! - bytes `0..8`:                  `nonce` (`u64`, little-endian)
+//! - bytes `8..len - MAC_BYTES`:    `payload` (0..=`MAX_AUTH_PAYLOAD_BYTES`)
+//! - bytes `len - MAC_BYTES..len`:  `tag` (first `MAC_BYTES` bytes of HMAC-SHA256)
+//!
+//! MAC input:
+//! `AUTH_DOMAIN_TAG || session_id (u64 LE) || nonce (u64 LE) || payload_len (u32 LE) || payload`
+priv use crypto.{HashAlg, constant_time_eq, hmac}
+
+priv use packet.{MAX_PACKET_BYTES, push_u32_le, push_u64_le, read_u64_le}
+
+/// Truncated HMAC-SHA256 authentication tag size in bytes (128-bit security).
+const MAC_BYTES: usize = 16
+/// Fixed nonce prefix size in bytes (`u64` little-endian).
+const AUTH_NONCE_BYTES: usize = 8
+/// Total per-packet authentication overhead (`nonce` + `tag`).
+const AUTH_OVERHEAD_BYTES: usize = AUTH_NONCE_BYTES + MAC_BYTES
+/// Maximum payload bytes that fit inside one `MAX_PACKET_BYTES` authenticated frame.
+const MAX_AUTH_PAYLOAD_BYTES: usize = MAX_PACKET_BYTES - AUTH_OVERHEAD_BYTES
+/// Minimum accepted symmetric session key length in bytes (128 bits; 32 bytes recommended).
+const MIN_KEY_BYTES: usize = 16
+/// Width of the sliding replay-protection window in packets.
+const REPLAY_WINDOW_SIZE: u64 = 64
+
+priv const AUTH_DOMAIN_TAG: str = "SPROUT-NET-PKT-AUTH-V1\0"
+
+/// Error returned when configuring packet authentication or sealing/opening a frame.
+error enum AuthError : Copy, Clone, Eq, Debug {
+    InvalidKey "authentication key must be at least MIN_KEY_BYTES bytes",
+    InvalidMac "packet authentication tag verification failed",
+    ReplayDetected "packet nonce was already received or is outside the replay window",
+    TruncatedPacket "authenticated packet frame is shorter than AUTH_OVERHEAD_BYTES",
+    OversizedPacket "authenticated packet frame or payload exceeds MAX_PACKET_BYTES",
+}
+
+/// 64-packet sliding-window replay filter for monotonically increasing `u64` nonces.
+///
+/// Allows out-of-order delivery within `REPLAY_WINDOW_SIZE` packets of the highest
+/// authenticated nonce while rejecting duplicates and nonces older than the window.
+struct ReplayWindow : Copy, Clone, Eq, Debug {
+    priv initialized: bool,
+    priv highest_nonce: u64,
+    priv bitmap: u64,
+}
+
+ReplayWindow {
+    /// Create an empty replay window accepting any initial nonce.
+    fn new(): ReplayWindow {
+        ReplayWindow {
+            initialized: false,
+            highest_nonce: 0,
+            bitmap: 0,
+        }
+    }
+
+    /// Return the highest nonce accepted so far, if any packet has been accepted.
+    fn highest(&self): Option<u64> {
+        if self.initialized {
+            Option.Some(self.highest_nonce)
+        } else {
+            Option.None
+        }
+    }
+
+    /// Check whether `nonce` would be accepted without mutating window state.
+    ///
+    /// Call before MAC verification so forged packets cannot advance the window.
+    fn check(&self, nonce: u64): Result<(), AuthError> {
+        if !self.initialized || nonce > self.highest_nonce {
+            return Result.Ok(())
+        }
+        let diff = self.highest_nonce - nonce
+        if diff >= REPLAY_WINDOW_SIZE {
+            return Result.Err(AuthError.ReplayDetected)
+        }
+        let mask: u64 = (1 as u64) << (diff as u32)
+        if (self.bitmap & mask) != 0 {
+            return Result.Err(AuthError.ReplayDetected)
+        }
+        Result.Ok(())
+    }
+
+    /// Record `nonce` in the window, rejecting duplicates and too-old nonces.
+    fn accept(&mut self, nonce: u64): Result<(), AuthError> {
+        if !self.initialized {
+            self.initialized = true
+            self.highest_nonce = nonce
+            self.bitmap = 1
+            return Result.Ok(())
+        }
+        if nonce > self.highest_nonce {
+            let diff = nonce - self.highest_nonce
+            if diff >= REPLAY_WINDOW_SIZE {
+                self.bitmap = 1
+            } else {
+                self.bitmap = (self.bitmap << (diff as u32)) | 1
+            }
+            self.highest_nonce = nonce
+            return Result.Ok(())
+        }
+        let diff = self.highest_nonce - nonce
+        if diff >= REPLAY_WINDOW_SIZE {
+            return Result.Err(AuthError.ReplayDetected)
+        }
+        let mask: u64 = (1 as u64) << (diff as u32)
+        if (self.bitmap & mask) != 0 {
+            return Result.Err(AuthError.ReplayDetected)
+        }
+        self.bitmap = self.bitmap | mask
+        Result.Ok(())
+    }
+
+    /// Clear all seen nonces and return to the initial state.
+    fn reset(&mut self) {
+        self.initialized = false
+        self.highest_nonce = 0
+        self.bitmap = 0
+    }
+}
+
+/// Session-bound packet authenticator using truncated HMAC-SHA256 and a 64-packet
+/// sliding-window replay filter.
+struct PacketAuthenticator : Clone, Debug {
+    priv session_id: u64,
+    priv key: List<u8>,
+    priv replay: ReplayWindow,
+}
+
+PacketAuthenticator {
+    /// Construct an authenticator bound to `session_id` and symmetric `key`.
+    ///
+    /// Rejects keys shorter than `MIN_KEY_BYTES` (16 bytes); 32-byte keys are recommended.
+    fn new(session_id: u64, key: [u8]): Result<PacketAuthenticator, AuthError> {
+        if key.len() < MIN_KEY_BYTES {
+            return Result.Err(AuthError.InvalidKey)
+        }
+        Result.Ok(
+            PacketAuthenticator {
+                session_id,
+                key: key.to_list(),
+                replay: ReplayWindow.new(),
+            },
+        )
+    }
+
+    /// Return the session identifier domain-bound into every MAC.
+    fn session_id(&self): u64 {
+        self.session_id
+    }
+
+    /// Borrow the underlying receive-side replay window.
+    fn replay_window(&self): &ReplayWindow {
+        &self.replay
+    }
+
+    /// Clear the receive-side replay window state.
+    fn reset_replay(&mut self) {
+        self.replay.reset()
+    }
+
+    priv fn compute_tag(&self, nonce: u64, payload: [u8]): List<u8> {
+        let domain = AUTH_DOMAIN_TAG.as_bytes()
+        let mut mac_input = List<u8>.with_capacity(domain.len() + 20 + payload.len())
+        mac_input.extend_from_slice(domain)
+        push_u64_le(&mut mac_input, self.session_id)
+        push_u64_le(&mut mac_input, nonce)
+        push_u32_le(&mut mac_input, payload.len() as u32)
+        mac_input.extend_from_slice(payload)
+        let mut tag = hmac(HashAlg.Sha256, self.key.as_slice(), mac_input.as_slice())
+        tag.truncate(MAC_BYTES)
+        tag
+    }
+
+    /// Frame and authenticate `payload` under `nonce`, producing `[nonce][payload][tag]`.
+    ///
+    /// Does not modify the receive-side replay window.
+    fn seal_packet(&self, nonce: u64, payload: [u8]): Result<List<u8>, AuthError> {
+        if payload.len() > MAX_AUTH_PAYLOAD_BYTES {
+            return Result.Err(AuthError.OversizedPacket)
+        }
+        let tag = self.compute_tag(nonce, payload)
+        let mut frame = List<u8>.with_capacity(AUTH_OVERHEAD_BYTES + payload.len())
+        push_u64_le(&mut frame, nonce)
+        frame.extend_from_slice(payload)
+        frame.extend_from_slice(tag.as_slice())
+        Result.Ok(frame)
+    }
+
+    /// Verify framing, replay window, and constant-time HMAC-SHA256 tag for `frame`.
+    ///
+    /// The replay window is only updated after MAC verification succeeds so forged
+    /// packets cannot advance the window.
+    fn open_packet(&mut self, frame: [u8]): Result<(u64, List<u8>), AuthError> {
+        if frame.len() < AUTH_OVERHEAD_BYTES {
+            return Result.Err(AuthError.TruncatedPacket)
+        }
+        if frame.len() > MAX_PACKET_BYTES {
+            return Result.Err(AuthError.OversizedPacket)
+        }
+        let nonce = read_u64_le(frame, 0) orelse return Result.Err(AuthError.TruncatedPacket)
+        let payload_end = frame.len() - MAC_BYTES
+        let payload = frame[AUTH_NONCE_BYTES..payload_end]
+        let received_tag = frame[payload_end..frame.len()]
+
+        // Cheap read-only replay filter before HMAC work.
+        self.replay.check(nonce)?
+
+        let expected_tag = self.compute_tag(nonce, payload)
+        if !constant_time_eq(expected_tag.as_slice(), received_tag) {
+            return Result.Err(AuthError.InvalidMac)
+        }
+
+        // Commit nonce only after authentication passes.
+        self.replay.accept(nonce)?
+        Result.Ok((nonce, payload.to_list()))
+    }
+}

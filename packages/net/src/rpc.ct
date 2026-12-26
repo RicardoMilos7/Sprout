@@ -1,0 +1,308 @@
+//! Typed binary RPC schema registry, bounded framing, and direction enforcement.
+//!
+//! Wire frame layout (bounded by `MAX_RPC_PAYLOAD_BYTES`):
+//! - bytes `0..2`: `rpc_id` (`u16`, little-endian)
+//! - byte `2`:     `arg_count` (`u8`, 0..=`MAX_RPC_ARGS`)
+//! - byte `3`:     `wire_version` (`u8`, currently `RPC_WIRE_VERSION`)
+//! - repeated `arg_count` times:
+//!   - byte `0`:   `arg_kind` (`1`=Bool, `2`=Int, `3`=Float, `4`=Str)
+//!   - value:
+//!     - Bool:  1 byte (`0` or `1`)
+//!     - Int:   8 bytes (`i64`, two's-complement little-endian)
+//!     - Float: 8 bytes (`f64`, IEEE-754 little-endian bit pattern)
+//!     - Str:   2 bytes (`len` LE `u16`) + `len` UTF-8 bytes
+priv use packet.{MAX_PAYLOAD_BYTES, push_u16_le, push_u64_le, read_u16_le, read_u64_le, read_u8_checked}
+
+/// Fixed RPC frame header size in bytes.
+const RPC_HEADER_BYTES: usize = 4
+/// Supported RPC binary framing version.
+const RPC_WIRE_VERSION: u8 = 1
+/// Maximum permitted RPC frame size (fits inside a single `MAX_PACKET_BYTES` payload).
+const MAX_RPC_PAYLOAD_BYTES: usize = MAX_PAYLOAD_BYTES
+/// Maximum number of arguments allowed on a single RPC descriptor.
+const MAX_RPC_ARGS: usize = 32
+/// Maximum byte length allowed for a single string RPC argument.
+const MAX_RPC_STRING_BYTES: usize = 1024
+
+priv const ARG_TAG_BOOL: u8 = 1
+priv const ARG_TAG_INT: u8 = 2
+priv const ARG_TAG_FLOAT: u8 = 3
+priv const ARG_TAG_STR: u8 = 4
+
+/// Permitted sender direction for an RPC schema.
+enum RpcDirection : Copy, Clone, Eq, Debug {
+    ClientToServer,
+    ServerToClient,
+    Bidirectional,
+}
+
+RpcDirection {
+    /// Returns whether a call originating from `origin` is allowed under this policy.
+    fn allows(self, origin: RpcDirection): bool {
+        match (self, origin) {
+            (RpcDirection.Bidirectional, _) => true,
+            (RpcDirection.ClientToServer, RpcDirection.ClientToServer) => true,
+            (RpcDirection.ServerToClient, RpcDirection.ServerToClient) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Transport reliability hint associated with an RPC schema.
+enum RpcReliability : Copy, Clone, Eq, Debug {
+    ReliableOrdered,
+    Unreliable,
+}
+
+/// Failure returned when registering, encoding, or decoding a typed RPC call.
+error enum RpcError : Copy, Clone, Eq, Debug {
+    UnknownRpc "RPC identifier is not registered",
+    DirectionViolation "RPC call is not permitted from the given sender direction",
+    PayloadTooLarge "RPC frame or string argument exceeds configured payload limit",
+    MalformedArgs "RPC arguments or frame failed schema, type, or bounds validation",
+    DuplicateId "an RPC descriptor with this identifier is already registered",
+}
+
+/// Type discriminator for an RPC schema parameter.
+enum RpcArgKind : Copy, Clone, Eq, Debug {
+    Bool,
+    Int,
+    Float,
+    Str,
+}
+
+priv fn kind_to_tag(kind: RpcArgKind): u8 {
+    match kind {
+        RpcArgKind.Bool => ARG_TAG_BOOL,
+        RpcArgKind.Int => ARG_TAG_INT,
+        RpcArgKind.Float => ARG_TAG_FLOAT,
+        RpcArgKind.Str => ARG_TAG_STR,
+    }
+}
+
+priv fn tag_to_kind(tag: u8): Result<RpcArgKind, RpcError> {
+    if tag == ARG_TAG_BOOL {
+        Result.Ok(RpcArgKind.Bool)
+    } else if tag == ARG_TAG_INT {
+        Result.Ok(RpcArgKind.Int)
+    } else if tag == ARG_TAG_FLOAT {
+        Result.Ok(RpcArgKind.Float)
+    } else if tag == ARG_TAG_STR {
+        Result.Ok(RpcArgKind.Str)
+    } else {
+        Result.Err(RpcError.MalformedArgs)
+    }
+}
+
+/// Dynamically typed argument value carried inside a framed RPC call.
+enum RpcArg : Clone, Debug {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+RpcArg {
+    /// Return the schema kind corresponding to this argument value.
+    fn kind(&self): RpcArgKind {
+        match *self {
+            RpcArg.Bool(_) => RpcArgKind.Bool,
+            RpcArg.Int(_) => RpcArgKind.Int,
+            RpcArg.Float(_) => RpcArgKind.Float,
+            RpcArg.Str(_) => RpcArgKind.Str,
+        }
+    }
+}
+
+/// Schema definition registered for a typed game RPC.
+struct RpcDescriptor : Clone, Eq, Debug {
+    id: u16,
+    name: String,
+    direction: RpcDirection,
+    reliability: RpcReliability,
+    arg_types: List<RpcArgKind>,
+}
+
+/// Registry of typed RPC schemas enforcing unique IDs, exact argument types,
+/// bounded payload sizes, and sender direction policies.
+struct RpcRegistry : Clone, Debug {
+    priv descriptors: Map<u16, RpcDescriptor>,
+    priv max_payload_bytes: usize,
+}
+
+RpcRegistry {
+    /// Create an empty registry with the default `MAX_RPC_PAYLOAD_BYTES` budget.
+    fn new(): RpcRegistry {
+        RpcRegistry {
+            descriptors: Map<u16, RpcDescriptor>.new(),
+            max_payload_bytes: MAX_RPC_PAYLOAD_BYTES,
+        }
+    }
+
+    /// Create an empty registry with a custom payload limit (clamped to `MAX_RPC_PAYLOAD_BYTES`).
+    fn with_max_payload(max_payload_bytes: usize): RpcRegistry {
+        let bounded = if max_payload_bytes > MAX_RPC_PAYLOAD_BYTES { MAX_RPC_PAYLOAD_BYTES } else { max_payload_bytes }
+        RpcRegistry {
+            descriptors: Map<u16, RpcDescriptor>.new(),
+            max_payload_bytes: bounded,
+        }
+    }
+
+    /// Register a typed RPC schema, rejecting duplicate IDs and oversized argument lists.
+    fn register(&mut self, descriptor: RpcDescriptor): Result<(), RpcError> {
+        if descriptor.arg_types.len() > MAX_RPC_ARGS {
+            return Result.Err(RpcError.MalformedArgs)
+        }
+        if self.descriptors.contains_key(&descriptor.id) {
+            return Result.Err(RpcError.DuplicateId)
+        }
+        self.descriptors.insert(descriptor.id, descriptor)
+        Result.Ok(())
+    }
+
+    /// Look up a registered descriptor by its wire identifier.
+    fn get(&self, id: u16): Option<&RpcDescriptor> {
+        self.descriptors.get(&id)
+    }
+
+    /// Number of registered RPC descriptors.
+    fn len(&self): usize {
+        self.descriptors.len()
+    }
+
+    /// Returns whether no RPC descriptors are registered.
+    fn is_empty(&self): bool {
+        self.descriptors.is_empty()
+    }
+
+    /// Encode and validate a typed RPC call originating from `origin`.
+    fn encode_rpc_call(&self, id: u16, origin: RpcDirection, args: [RpcArg]): Result<List<u8>, RpcError> {
+        let desc = self.descriptors.get(&id) orelse return Result.Err(RpcError.UnknownRpc)
+        if !desc.direction.allows(origin) {
+            return Result.Err(RpcError.DirectionViolation)
+        }
+        if args.len() != desc.arg_types.len() {
+            return Result.Err(RpcError.MalformedArgs)
+        }
+
+        let mut out = List<u8>.with_capacity(RPC_HEADER_BYTES + args.len() * 9)
+        push_u16_le(&mut out, id)
+        out.push(args.len() as u8)
+        out.push(RPC_WIRE_VERSION)
+
+        let mut i: usize = 0
+        while i < args.len() {
+            let expected_kind = desc.arg_types[i]
+            let arg = &args[i]
+            if arg.kind() != expected_kind {
+                return Result.Err(RpcError.MalformedArgs)
+            }
+            out.push(kind_to_tag(expected_kind))
+            match *arg {
+                RpcArg.Bool(v) => { out.push(if v { 1 } else { 0 }) }
+                RpcArg.Int(v) => { push_u64_le(&mut out, v as u64) }
+                RpcArg.Float(v) => { push_u64_le(&mut out, v.to_bits()) }
+                RpcArg.Str(s) => {
+                    let bytes = s.as_bytes()
+                    if bytes.len() > MAX_RPC_STRING_BYTES || bytes.len() > 0xFFFF {
+                        return Result.Err(RpcError.PayloadTooLarge)
+                    }
+                    push_u16_le(&mut out, bytes.len() as u16)
+                    out.extend_from_slice(bytes)
+                }
+            }
+            if out.len() > self.max_payload_bytes {
+                return Result.Err(RpcError.PayloadTooLarge)
+            }
+            i += 1
+        }
+        Result.Ok(out)
+    }
+
+    /// Decode and validate an untrusted RPC frame received from `origin`.
+    ///
+    /// Rejects oversized frames, unknown IDs, direction violations, truncated/trailing
+    /// bytes, invalid bool tags, invalid UTF-8 strings, and argument count/type mismatches.
+    fn decode_rpc_call(&self, origin: RpcDirection, frame: [u8]): Result<(u16, List<RpcArg>), RpcError> {
+        if frame.len() > self.max_payload_bytes {
+            return Result.Err(RpcError.PayloadTooLarge)
+        }
+        if frame.len() < RPC_HEADER_BYTES {
+            return Result.Err(RpcError.MalformedArgs)
+        }
+        let id = read_u16_le(frame, 0) orelse return Result.Err(RpcError.MalformedArgs)
+        let arg_count = read_u8_checked(frame, 2) orelse return Result.Err(RpcError.MalformedArgs)
+        let version = read_u8_checked(frame, 3) orelse return Result.Err(RpcError.MalformedArgs)
+        if version != RPC_WIRE_VERSION {
+            return Result.Err(RpcError.MalformedArgs)
+        }
+
+        let desc = self.descriptors.get(&id) orelse return Result.Err(RpcError.UnknownRpc)
+        if !desc.direction.allows(origin) {
+            return Result.Err(RpcError.DirectionViolation)
+        }
+        if (arg_count as usize) != desc.arg_types.len() {
+            return Result.Err(RpcError.MalformedArgs)
+        }
+
+        let mut offset: usize = RPC_HEADER_BYTES
+        let mut args = List<RpcArg>.with_capacity(desc.arg_types.len())
+        let mut i: usize = 0
+        while i < desc.arg_types.len() {
+            let expected_kind = desc.arg_types[i]
+            let tag = read_u8_checked(frame, offset) orelse return Result.Err(RpcError.MalformedArgs)
+            offset += 1
+            let decoded_kind = tag_to_kind(tag)?
+            if decoded_kind != expected_kind {
+                return Result.Err(RpcError.MalformedArgs)
+            }
+            match expected_kind {
+                RpcArgKind.Bool => {
+                    let b = read_u8_checked(frame, offset) orelse return Result.Err(RpcError.MalformedArgs)
+                    offset += 1
+                    if b == 0 {
+                        args.push(RpcArg.Bool(false))
+                    } else if b == 1 {
+                        args.push(RpcArg.Bool(true))
+                    } else {
+                        return Result.Err(RpcError.MalformedArgs)
+                    }
+                }
+                RpcArgKind.Int => {
+                    let raw = read_u64_le(frame, offset) orelse return Result.Err(RpcError.MalformedArgs)
+                    offset += 8
+                    args.push(RpcArg.Int(raw as i64))
+                }
+                RpcArgKind.Float => {
+                    let bits = read_u64_le(frame, offset) orelse return Result.Err(RpcError.MalformedArgs)
+                    offset += 8
+                    args.push(RpcArg.Float(f64.from_bits(bits)))
+                }
+                RpcArgKind.Str => {
+                    let str_len = read_u16_le(frame, offset) orelse return Result.Err(RpcError.MalformedArgs)
+                    offset += 2
+                    let len_usize = str_len as usize
+                    if len_usize > MAX_RPC_STRING_BYTES {
+                        return Result.Err(RpcError.PayloadTooLarge)
+                    }
+                    if offset + len_usize > frame.len() {
+                        return Result.Err(RpcError.MalformedArgs)
+                    }
+                    let slice = frame[offset..offset + len_usize]
+                    offset += len_usize
+                    let text = match from_utf8(slice) {
+                        Result.Ok(s) => s,
+                        Result.Err(_) => return Result.Err(RpcError.MalformedArgs),
+                    }
+                    args.push(RpcArg.Str(text))
+                }
+            }
+            i += 1
+        }
+
+        if offset != frame.len() {
+            return Result.Err(RpcError.MalformedArgs)
+        }
+        Result.Ok((id, args))
+    }
+}

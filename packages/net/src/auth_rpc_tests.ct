@@ -1,0 +1,381 @@
+priv use auth.{AUTH_OVERHEAD_BYTES, AuthError, MAC_BYTES, MAX_AUTH_PAYLOAD_BYTES, PacketAuthenticator, ReplayWindow}
+priv use rpc.{
+    MAX_RPC_PAYLOAD_BYTES,
+    RPC_HEADER_BYTES,
+    RPC_WIRE_VERSION,
+    RpcArg,
+    RpcArgKind,
+    RpcDescriptor,
+    RpcDirection,
+    RpcError,
+    RpcRegistry,
+    RpcReliability,
+}
+
+priv fn make_key(seed: u8, len: usize): List<u8> {
+    let mut key = List<u8>.with_capacity(len)
+    let mut i: usize = 0
+    while i < len {
+        key.push(seed.wrapping_add((i as u8).wrapping_mul(17)))
+        i += 1
+    }
+    key
+}
+
+priv fn build_rpc_registry(): RpcRegistry {
+    let mut reg = RpcRegistry.new()
+    reg
+        .register(
+            RpcDescriptor {
+                id: 1,
+                name: String.from("fire_weapon"),
+                direction: RpcDirection.ClientToServer,
+                reliability: RpcReliability.ReliableOrdered,
+                arg_types: List<RpcArgKind>.from([
+                    RpcArgKind.Bool,
+                    RpcArgKind.Int,
+                    RpcArgKind.Float,
+                    RpcArgKind.Str,
+                ]),
+            },
+        )
+        .unwrap()
+    reg
+        .register(
+            RpcDescriptor {
+                id: 2,
+                name: String.from("spawn_fx"),
+                direction: RpcDirection.ServerToClient,
+                reliability: RpcReliability.Unreliable,
+                arg_types: List<RpcArgKind>.from([RpcArgKind.Int, RpcArgKind.Float]),
+            },
+        )
+        .unwrap()
+    reg
+        .register(
+            RpcDescriptor {
+                id: 3,
+                name: String.from("chat_ping"),
+                direction: RpcDirection.Bidirectional,
+                reliability: RpcReliability.ReliableOrdered,
+                arg_types: List<RpcArgKind>.from([RpcArgKind.Str]),
+            },
+        )
+        .unwrap()
+    reg
+}
+
+test "auth seal and open round-trip including empty payload" {
+    let key = make_key(0x42, 32)
+    let sender = PacketAuthenticator.new(0x0102030405060708, key.as_slice()).unwrap()
+    let mut receiver = PacketAuthenticator.new(0x0102030405060708, key.as_slice()).unwrap()
+
+    let payload = "sprout-state-delta".as_bytes()
+    let frame = sender.seal_packet(1, payload).unwrap()
+    assert_eq(frame.len(), AUTH_OVERHEAD_BYTES + payload.len())?
+    assert_eq(MAC_BYTES, 16)?
+
+    let (nonce, decoded) = receiver.open_packet(frame.as_slice()).unwrap()
+    assert_eq(nonce, 1 as u64)?
+    assert_eq(decoded, payload.to_list())?
+
+    let empty_frame = sender.seal_packet(2, "".as_bytes()).unwrap()
+    assert_eq(empty_frame.len(), AUTH_OVERHEAD_BYTES)?
+    let (empty_nonce, empty_decoded) = receiver.open_packet(empty_frame.as_slice()).unwrap()
+    assert_eq(empty_nonce, 2 as u64)?
+    assert_eq(empty_decoded.len(), 0)?
+}
+
+test "auth rejects short keys and oversized payloads/frames" {
+    let short_key = make_key(1, 15)
+    assert_eq(PacketAuthenticator.new(1, short_key.as_slice()).err(), Option.Some(AuthError.InvalidKey))?
+    assert_eq(PacketAuthenticator.new(1, "".as_bytes()).err(), Option.Some(AuthError.InvalidKey))?
+
+    let key = make_key(7, 32)
+    let mut auth = PacketAuthenticator.new(99, key.as_slice()).unwrap()
+    let mut too_big = List<u8>.new()
+    let mut i: usize = 0
+    while i <= MAX_AUTH_PAYLOAD_BYTES {
+        too_big.push(0xAA)
+        i += 1
+    }
+    assert_eq(auth.seal_packet(1, too_big.as_slice()).err(), Option.Some(AuthError.OversizedPacket))?
+
+    let mut truncated = List<u8>.new()
+    i = 0
+    while i < AUTH_OVERHEAD_BYTES - 1 {
+        truncated.push(0)
+        i += 1
+    }
+    assert_eq(auth.open_packet(truncated.as_slice()).err(), Option.Some(AuthError.TruncatedPacket))?
+    too_big.extend_from_slice(make_key(3, AUTH_OVERHEAD_BYTES).as_slice())
+    assert_eq(auth.open_packet(too_big.as_slice()).err(), Option.Some(AuthError.OversizedPacket))?
+}
+
+test "auth rejects single-bit tamper, wrong key, and wrong session without advancing window" {
+    let key_a = make_key(0x11, 32)
+    let key_b = make_key(0x22, 32)
+    let sender = PacketAuthenticator.new(100, key_a.as_slice()).unwrap()
+    let mut receiver = PacketAuthenticator.new(100, key_a.as_slice()).unwrap()
+    let mut wrong_key = PacketAuthenticator.new(100, key_b.as_slice()).unwrap()
+    let mut wrong_session = PacketAuthenticator.new(101, key_a.as_slice()).unwrap()
+
+    let frame = sender.seal_packet(500, "hello world".as_bytes()).unwrap()
+
+    // Flip a single bit in the nonce, payload, and tag respectively.
+    let mut i: usize = 0
+    while i < frame.len() {
+        let mut tampered = frame.clone()
+        tampered[i] = tampered[i] ^ 0x01
+        assert_eq(receiver.open_packet(tampered.as_slice()).err(), Option.Some(AuthError.InvalidMac))?
+        i += 1
+    }
+    // Forged packets must not advance the replay window.
+    assert_eq(receiver.replay_window().highest(), Option.None)?
+
+    assert_eq(wrong_key.open_packet(frame.as_slice()).err(), Option.Some(AuthError.InvalidMac))?
+    assert_eq(wrong_session.open_packet(frame.as_slice()).err(), Option.Some(AuthError.InvalidMac))?
+
+    // Authentic frame is still accepted afterwards.
+    let (nonce, decoded) = receiver.open_packet(frame.as_slice()).unwrap()
+    assert_eq(nonce, 500 as u64)?
+    assert_eq(decoded, "hello world".as_bytes().to_list())?
+}
+
+test "replay window rejects duplicates and too-old nonces while accepting out-of-order within 64" {
+    let key = make_key(0x55, 32)
+    let sender = PacketAuthenticator.new(7, key.as_slice()).unwrap()
+    let mut receiver = PacketAuthenticator.new(7, key.as_slice()).unwrap()
+
+    let f100 = sender.seal_packet(100, "p100".as_bytes()).unwrap()
+    let f163 = sender.seal_packet(163, "p163".as_bytes()).unwrap()
+    let f120 = sender.seal_packet(120, "p120".as_bytes()).unwrap()
+    let f164 = sender.seal_packet(164, "p164".as_bytes()).unwrap()
+    let f99 = sender.seal_packet(99, "p99".as_bytes()).unwrap()
+
+    assert(receiver.open_packet(f100.as_slice()).is_ok())?
+    // Exact duplicate rejected.
+    assert_eq(receiver.open_packet(f100.as_slice()).err(), Option.Some(AuthError.ReplayDetected))?
+
+    // Advance highest nonce to 163; 100 is at offset 63 (still inside 64-window), 120 is unseen.
+    assert(receiver.open_packet(f163.as_slice()).is_ok())?
+    assert_eq(receiver.open_packet(f100.as_slice()).err(), Option.Some(AuthError.ReplayDetected))?
+    assert(receiver.open_packet(f120.as_slice()).is_ok())?
+    assert_eq(receiver.open_packet(f120.as_slice()).err(), Option.Some(AuthError.ReplayDetected))?
+
+    // Advance to 164; 100 falls out (offset 64) and 99 is too old.
+    assert(receiver.open_packet(f164.as_slice()).is_ok())?
+    assert_eq(receiver.open_packet(f100.as_slice()).err(), Option.Some(AuthError.ReplayDetected))?
+    assert_eq(receiver.open_packet(f99.as_slice()).err(), Option.Some(AuthError.ReplayDetected))?
+
+    // Direct unit check on ReplayWindow boundary: offset 63 accepted, 64 rejected.
+    let mut win = ReplayWindow.new()
+    assert(win.accept(200).is_ok())?
+    assert(win.accept(137).is_ok())?
+    assert_eq(win.accept(136).err(), Option.Some(AuthError.ReplayDetected))?
+    assert_eq(win.accept(137).err(), Option.Some(AuthError.ReplayDetected))?
+}
+
+test "rpc registry rejects duplicate ids and round-trips typed args" {
+    let mut reg = build_rpc_registry()
+    assert_eq(reg.len(), 3)?
+    let dup = reg.register(
+        RpcDescriptor {
+            id: 1,
+            name: String.from("duplicate"),
+            direction: RpcDirection.Bidirectional,
+            reliability: RpcReliability.Unreliable,
+            arg_types: List<RpcArgKind>.new(),
+        },
+    )
+    assert_eq(dup.err(), Option.Some(RpcError.DuplicateId))?
+
+    let call_args = List<RpcArg>.from([
+        RpcArg.Bool(true),
+        RpcArg.Int(-4294967299),
+        RpcArg.Float(3.141592653589793),
+        RpcArg.Str(String.from("laser-rifle")),
+    ])
+    let frame = reg.encode_rpc_call(1, RpcDirection.ClientToServer, call_args.as_slice()).unwrap()
+    let (decoded_id, decoded_args) = reg.decode_rpc_call(RpcDirection.ClientToServer, frame.as_slice()).unwrap()
+    assert_eq(decoded_id, 1 as u16)?
+    assert_eq(decoded_args.len(), 4)?
+
+    let expected_int: i64 = -4294967299
+    match decoded_args[0] {
+        RpcArg.Bool(v) => assert(v)?,
+        _ => panic("expected Bool"),
+    }
+    match decoded_args[1] {
+        RpcArg.Int(v) => assert_eq(v, expected_int)?,
+        _ => panic("expected Int"),
+    }
+    match decoded_args[2] {
+        RpcArg.Float(v) => assert_eq(v.to_bits(), (3.141592653589793).to_bits())?,
+        _ => panic("expected Float"),
+    }
+    match decoded_args[3] {
+        RpcArg.Str(s) => assert_eq(s.as_str(), "laser-rifle")?,
+        _ => panic("expected Str"),
+    }
+
+    // Bidirectional RPC allowed from both sides.
+    let ping = reg
+        .encode_rpc_call(3, RpcDirection.ServerToClient, List<RpcArg>.from([RpcArg.Str(String.from("hi"))]).as_slice())
+        .unwrap()
+    assert(reg.decode_rpc_call(RpcDirection.ServerToClient, ping.as_slice()).is_ok())?
+    assert(reg.decode_rpc_call(RpcDirection.ClientToServer, ping.as_slice()).is_ok())?
+}
+
+test "rpc enforces direction, arg types, unknown id, and payload bounds" {
+    let reg = build_rpc_registry()
+
+    // ServerToClient-only RPC rejected when sent/received from client.
+    let fx_args = List<RpcArg>.from([RpcArg.Int(7), RpcArg.Float(1.5)])
+    assert_eq(
+        reg.encode_rpc_call(2, RpcDirection.ClientToServer, fx_args.as_slice()).err(),
+        Option.Some(RpcError.DirectionViolation),
+    )?
+    let valid_fx = reg.encode_rpc_call(2, RpcDirection.ServerToClient, fx_args.as_slice()).unwrap()
+    assert_eq(
+        reg.decode_rpc_call(RpcDirection.ClientToServer, valid_fx.as_slice()).err(),
+        Option.Some(RpcError.DirectionViolation),
+    )?
+
+    // ClientToServer-only RPC rejected when coming from server.
+    let fire_wrong = List<RpcArg>.from([
+        RpcArg.Int(1),
+        RpcArg.Int(2),
+        RpcArg.Float(3.0),
+        RpcArg.Str(String.from("bad")),
+    ])
+    assert_eq(
+        reg.encode_rpc_call(1, RpcDirection.ClientToServer, fire_wrong.as_slice()).err(),
+        Option.Some(RpcError.MalformedArgs),
+    )?
+    // Arg count mismatch.
+    assert_eq(
+        reg.encode_rpc_call(2, RpcDirection.ServerToClient, List<RpcArg>.from([RpcArg.Int(7)]).as_slice()).err(),
+        Option.Some(RpcError.MalformedArgs),
+    )?
+
+    // Unknown RPC ID on encode and decode.
+    assert_eq(
+        reg.encode_rpc_call(999, RpcDirection.ClientToServer, List<RpcArg>.new().as_slice()).err(),
+        Option.Some(RpcError.UnknownRpc),
+    )?
+    let unknown_frame = List<u8>.from([0xE7, 0x03, 0, RPC_WIRE_VERSION])
+    assert_eq(
+        reg.decode_rpc_call(RpcDirection.ClientToServer, unknown_frame.as_slice()).err(),
+        Option.Some(RpcError.UnknownRpc),
+    )?
+
+    // Bounded registry rejects oversized payloads.
+    let mut small = RpcRegistry.with_max_payload(RPC_HEADER_BYTES + 4)
+    small
+        .register(
+            RpcDescriptor {
+                id: 10,
+                name: String.from("say"),
+                direction: RpcDirection.Bidirectional,
+                reliability: RpcReliability.ReliableOrdered,
+                arg_types: List<RpcArgKind>.from([RpcArgKind.Str]),
+            },
+        )
+        .unwrap()
+    assert_eq(
+        small
+            .encode_rpc_call(
+                10,
+                RpcDirection.ClientToServer,
+                List<RpcArg>.from([RpcArg.Str(String.from("abcdef"))]).as_slice(),
+            )
+            .err(),
+        Option.Some(RpcError.PayloadTooLarge),
+    )?
+    let mut oversized = List<u8>.new()
+    let mut i: usize = 0
+    while i <= MAX_RPC_PAYLOAD_BYTES {
+        oversized.push(0)
+        i += 1
+    }
+    assert_eq(
+        reg.decode_rpc_call(RpcDirection.ClientToServer, oversized.as_slice()).err(),
+        Option.Some(RpcError.PayloadTooLarge),
+    )?
+}
+
+test "rpc decoder never panics on truncated, trailing, invalid-bool, invalid-tag, or invalid-utf8 bytes" {
+    let reg = build_rpc_registry()
+    let valid_fire = reg
+        .encode_rpc_call(
+            1,
+            RpcDirection.ClientToServer,
+            List<RpcArg>.from([
+                    RpcArg.Bool(false),
+                    RpcArg.Int(42),
+                    RpcArg.Float(2.5),
+                    RpcArg.Str(String.from("ok")),
+                ]).as_slice(),
+        )
+        .unwrap()
+
+    // Every strict prefix must cleanly fail with MalformedArgs.
+    let mut len: usize = 0
+    while len < valid_fire.len() {
+        assert_eq(
+            reg.decode_rpc_call(RpcDirection.ClientToServer, valid_fire.as_slice()[0..len]).err(),
+            Option.Some(RpcError.MalformedArgs),
+        )?
+        len += 1
+    }
+
+    // Trailing byte rejected.
+    let mut trailing = valid_fire.clone()
+    trailing.push(0xFF)
+    assert_eq(
+        reg.decode_rpc_call(RpcDirection.ClientToServer, trailing.as_slice()).err(),
+        Option.Some(RpcError.MalformedArgs),
+    )?
+
+    // Wrong wire version rejected.
+    let mut bad_ver = valid_fire.clone()
+    bad_ver[3] = 99
+    assert_eq(
+        reg.decode_rpc_call(RpcDirection.ClientToServer, bad_ver.as_slice()).err(),
+        Option.Some(RpcError.MalformedArgs),
+    )?
+
+    // Invalid arg kind tag rejected.
+    let mut bad_tag = valid_fire.clone()
+    bad_tag[RPC_HEADER_BYTES] = 99
+    assert_eq(
+        reg.decode_rpc_call(RpcDirection.ClientToServer, bad_tag.as_slice()).err(),
+        Option.Some(RpcError.MalformedArgs),
+    )?
+
+    // Invalid bool value (2) rejected.
+    let mut bad_bool = valid_fire
+    bad_bool[RPC_HEADER_BYTES + 1] = 2
+    assert_eq(
+        reg.decode_rpc_call(RpcDirection.ClientToServer, bad_bool.as_slice()).err(),
+        Option.Some(RpcError.MalformedArgs),
+    )?
+
+    // Invalid UTF-8 string bytes rejected.
+    let bad_utf8 = List<u8>.from([
+        3,
+        0,
+        1,
+        RPC_WIRE_VERSION,
+        4,
+        2,
+        0,
+        0xFF,
+        0xFE,
+    ])
+    assert_eq(
+        reg.decode_rpc_call(RpcDirection.ClientToServer, bad_utf8.as_slice()).err(),
+        Option.Some(RpcError.MalformedArgs),
+    )?
+}
