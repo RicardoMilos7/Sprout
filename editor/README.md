@@ -8,13 +8,15 @@
 
 ![Settings open from the top bar: theme, accent, lighting, shadows, grid and editing steps](studio-settings.png)
 
+![The right-click menu that turns panels on and off](studio-panels.png)
+
 ![The Daylight theme with outdoor lighting](studio-light.png)
 
 ![Compact 720×600 workspace with every panel reachable through tabs](studio-compact.png)
 
 ![Compact Assets workspace with the real garden-plan texture and filtered catalog](studio-assets.png)
 
-These are captures of the actual executable, not mock-ups. The first four are
+These are captures of the actual executable, not mock-ups. The first five are
 GPU frames: Sprout's scene and Radish's widgets on one device. The compact and
 tile captures use the software path. None of them is a performance claim.
 

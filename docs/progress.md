@@ -19,6 +19,9 @@ The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each se
   the scene, and the tile map is a tab below it.
 - Every panel closes from its tab. A right-click menu on the tabs turns panels
   on and off. New projects start with only Assets and Console below the scene.
+- Fixed a rare hang where Pause stayed disabled during a preview: each play
+  command had started another polling timer. 2,634 parallel play smoke runs
+  passed afterwards; 7 of 870 failed before.
 - Physics packages on Windows link the static MSVC runtime that Carrot uses;
   their tests failed to link before.
 - Checked on Windows 11 with a Radeon RX 7800 XT: 71 desktop tests in release
