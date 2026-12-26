@@ -1,0 +1,308 @@
+//! One edit path for UI, CLI and automation. Construct/reject each delta in
+//! full before applying any write. Cells and large layer buffers are not cloned
+//! for undo; history owns the touched indices and their old values only.
+priv use std.serialize.deny_unknown_fields
+
+priv use sprout_reflect.component
+
+priv use lattice.{LevelError, Pixel}
+priv use model.{LayerStyle, LayoutSpec, LevelData, LevelLayer, MAX_TOTAL_CELLS, TileDef, neighbor, neighbor_count}
+#[deny_unknown_fields, component("sprout.level.Brush", 1)]
+struct Brush : Clone, Serialize, Deserialize, Debug {
+    layer: u32,
+    cells: List<Pixel>,
+    tile: u32,
+    radius: u32,
+}
+#[deny_unknown_fields, component("sprout.level.Stamp", 1)]
+struct Stamp : Clone, Serialize, Deserialize, Debug {
+    layer: u32,
+    origin: Pixel,
+    width: u32,
+    height: u32,
+    tiles: List<u32>,
+    transparent: bool,
+}
+#[deny_unknown_fields, component("sprout.level.Flood", 1)]
+struct Flood : Copy, Clone, Serialize, Deserialize, Debug {
+    layer: u32,
+    at: Pixel,
+    tile: u32,
+}
+enum LevelEdit : Clone, Debug {
+    Brush(Brush),
+    Stamp(Stamp),
+    Flood(Flood),
+    DefineTile(TileDef),
+    PutLayer(LayerStyle),
+    SetLayout(LayoutSpec),
+}
+priv struct CellValue : Copy, Clone {
+    at: usize,
+    value: u32,
+}
+priv enum Mutation {
+    Cells(u32, List<CellValue>),
+    Tile(u32, Option<TileDef>),
+    Layer(u32, Option<LayerStyle>),
+    Layout(LayoutSpec),
+}
+struct LevelSession {
+    priv data: LevelData,
+    priv backward: List<Mutation>,
+    priv forward: List<Mutation>,
+}
+priv fn blanks(n: usize): List<bool> {
+    let mut b = List<bool>.with_capacity(n)
+    for _ in 0..n {
+        b.push(false)
+    }
+    b
+}
+LevelSession {
+    fn new(data: LevelData): Result<LevelSession, LevelError> {
+        data.validate()?
+        Result.Ok(LevelSession { data, backward: .new(), forward: .new() })
+    }
+    fn level(&self): &LevelData {
+        &self.data
+    }
+    fn undo_count(&self): usize {
+        self.backward.len()
+    }
+    fn redo_count(&self): usize {
+        self.forward.len()
+    }
+    priv fn valid_tile(&self, id: u32): bool {
+        id == 0 || self.data.tile_index(id).is_some()
+    }
+    priv fn editable(&self, layer: u32): Result<usize, LevelError> {
+        let i = self.data.layer_index(layer) orelse return Result.Err(LevelError.Missing)
+        if self.data.layers[i].style.locked {
+            return Result.Err(LevelError.Locked)
+        }
+        Result.Ok(i)
+    }
+    /// Inverse operations can never be submitted by a transport. They apply
+    /// in strict LIFO order to this exclusively-owned document. A fresh load
+    /// never restores either history stack.
+    priv fn install(&mut self, op: Mutation): Mutation {
+        match op {
+            .Cells(layer, values) => {
+                let li = self.data.layer_index(layer).unwrap()
+                let mut inverse = values
+                for i in 0..inverse.len() {
+                    let p = inverse[i]
+                    let old = self.data.layers[li].cells[p.at]
+                    self.data.layers[li].cells[p.at] = p.value
+                    inverse[i].value = old
+                }
+                Mutation.Cells(layer, inverse)
+            }
+            .Tile(id, next) => {
+                let mut before: Option<TileDef> = .None
+                if let .Some(ix) = self.data.tile_index(id) {
+                    before = Option.Some(self.data.palette.remove(ix))
+                }
+                if let .Some(t) = next {
+                    let mut i: usize = 0
+                    while i < self.data.palette.len() && self.data.palette[i].id < id {
+                        i += 1
+                    }
+                    self.data.palette.insert(i, t)
+                }
+                Mutation.Tile(id, before)
+            }
+            .Layer(id, next) => {
+                let existing = self.data.layer_index(id)
+                let mut before: Option<LayerStyle> = .None
+                if let .Some(i) = existing {
+                    before = Option.Some(self.data.layers[i].style.clone())
+                    if let .Some(s) = next {
+                        self.data.layers[i].style = s
+                    } else {
+                        let _ = self.data.layers.remove(i)
+                    }
+                } else if let .Some(s) = next {
+                    let mut i: usize = 0
+                    while i < self.data.layers.len() && self.data.layers[i].style.id < id {
+                        i += 1
+                    }
+                    let n = (self.data.width * self.data.height) as usize
+                    let mut cells = List<u32>.with_capacity(n)
+                    for _ in 0..n {
+                        cells.push(0)
+                    }
+                    self.data.layers.insert(i, LevelLayer { style: s, cells })
+                }
+                Mutation.Layer(id, before)
+            }
+            .Layout(next) => {
+                let previous = self.data.layout.clone()
+                self.data.layout = next
+                Mutation.Layout(previous)
+            }
+        }
+    }
+    priv fn record(&mut self, op: Mutation, count: usize): usize {
+        let inverse = self.install(op)
+        self.backward.push(inverse)
+        self.forward.clear()
+        count
+    }
+    priv fn cells(&mut self, layer: u32, set: List<CellValue>): usize {
+        let count = set.len()
+        if count == 0 {
+            return 0
+        }
+        self.record(Mutation.Cells(layer, set), count)
+    }
+    fn execute(&mut self, edit: LevelEdit): Result<usize, LevelError> {
+        match edit {
+            .DefineTile(t) => {
+                t.validate(self.data.atlas, self.data.grid.kind)?
+                let id = t.id
+                if let .Some(i) = self.data.tile_index(id) {
+                    if self.data.palette[i] == t {
+                        return Result.Ok(0)
+                    }
+                } else if self.data.palette.len() >= 1024 {
+                    return Result.Err(LevelError.Bounds)
+                }
+                Result.Ok(self.record(Mutation.Tile(id, Option.Some(t)), 1))
+            }
+            .PutLayer(s) => {
+                if !s.valid() {
+                    return Result.Err(LevelError.Bounds)
+                }
+                let id = s.id
+                if let .Some(i) = self.data.layer_index(id) {
+                    if self.data.layers[i].style == s {
+                        return Result.Ok(0)
+                    }
+                } else if self.data.layers.len() >= 16
+                    || (self.data.layers.len() + 1) * (self.data.width * self.data.height) as usize > MAX_TOTAL_CELLS {
+                    return Result.Err(LevelError.Bounds)
+                }
+                Result.Ok(self.record(Mutation.Layer(id, Option.Some(s)), 1))
+            }
+            .SetLayout(l) => {
+                l.validate()?
+                if self.data.layout == l {
+                    return Result.Ok(0)
+                }
+                Result.Ok(self.record(Mutation.Layout(l), 1))
+            }
+            .Brush(b) => self.brush(b),
+            .Flood(f) => self.flood(f),
+            .Stamp(s) => self.stamp(s),
+        }
+    }
+    fn undo(&mut self): Result<(), LevelError> {
+        let op = self.backward.pop() orelse return Result.Err(LevelError.History)
+        let inverse = self.install(op)
+        self.forward.push(inverse)
+        Result.Ok(())
+    }
+    fn redo(&mut self): Result<(), LevelError> {
+        let op = self.forward.pop() orelse return Result.Err(LevelError.History)
+        let inverse = self.install(op)
+        self.backward.push(inverse)
+        Result.Ok(())
+    }
+    priv fn brush(&mut self, b: Brush): Result<usize, LevelError> {
+        let layer = self.editable(b.layer)?
+        if !self.valid_tile(b.tile) || b.cells.is_empty() || b.cells.len() > 2048 || b.radius > 16 {
+            return Result.Err(LevelError.Bounds)
+        }
+        let n = self.data.layers[layer].cells.len()
+        let mut marked = blanks(n)
+        let r = b.radius as i32
+        for c in b.cells.iter() {
+            if self.data.index(c).is_none() {
+                return Result.Err(LevelError.Bounds)
+            }
+            // Footprint clips to the level; a brush centre outside never does.
+            for y in c.y - r..c.y + r + 1 {
+                for x in c.x - r..c.x + r + 1 {
+                    if let .Some(i) = self.data.index(Pixel.at(x, y)) {
+                        marked[i] = true
+                    }
+                }
+            }
+        }
+        let mut out = List<CellValue>.new()
+        for i in 0..n {
+            if marked[i] && self.data.layers[layer].cells[i] != b.tile {
+                out.push(CellValue { at: i, value: b.tile })
+            }
+        }
+        Result.Ok(self.cells(b.layer, out))
+    }
+    priv fn flood(&mut self, f: Flood): Result<usize, LevelError> {
+        let ly = self.editable(f.layer)?
+        let start = self.data.index(f.at) orelse return Result.Err(LevelError.Bounds)
+        if !self.valid_tile(f.tile) {
+            return Result.Err(LevelError.Missing)
+        }
+        let old = self.data.layers[ly].cells[start]
+        if old == f.tile {
+            return Result.Ok(0)
+        }
+        let n = self.data.layers[ly].cells.len()
+        let mut marks = blanks(n)
+        let mut queue = List<usize>.new()
+        queue.push(start)
+        marks[start] = true
+        let mut pos: usize = 0
+        let mut out = List<CellValue>.new()
+        let width = self.data.width as usize
+        let kind = self.data.grid.kind
+        while pos < queue.len() {
+            let at = queue[pos]
+            pos += 1
+            out.push(CellValue { at, value: f.tile })
+            let c = Pixel.at((at % width) as i32, (at / width) as i32)
+            for k in 0..neighbor_count(kind) {
+                if let .Some(next) = self.data.index(neighbor(kind, c, k)) {
+                    if !marks[next] && self.data.layers[ly].cells[next] == old {
+                        marks[next] = true
+                        queue.push(next)
+                    }
+                }
+            }
+        }
+        Result.Ok(self.cells(f.layer, out))
+    }
+    priv fn stamp(&mut self, s: Stamp): Result<usize, LevelError> {
+        let ly = self.editable(s.layer)?
+        if s.width == 0
+            || s.height == 0
+            || s.width > 64
+            || s.height > 64
+            || s.tiles.len() != (s.width * s.height) as usize
+            || self.data.index(s.origin).is_none() {
+            return Result.Err(LevelError.Bounds)
+        }
+        if s.origin.x as u32 + s.width > self.data.width || s.origin.y as u32 + s.height > self.data.height {
+            return Result.Err(LevelError.Bounds)
+        }
+        let mut out = List<CellValue>.new()
+        for y in 0..s.height {
+            for x in 0..s.width {
+                let value = s.tiles[(y * s.width + x) as usize]
+                if !self.valid_tile(value) {
+                    return Result.Err(LevelError.Missing)
+                }
+                if s.transparent && value == 0 {
+                    continue
+                }
+                let i = ((s.origin.y as u32 + y) * self.data.width + s.origin.x as u32 + x) as usize
+                if self.data.layers[ly].cells[i] != value {
+                    out.push(CellValue { at: i, value })
+                }
+            }
+        }
+        Result.Ok(self.cells(s.layer, out))
+    }
+}
