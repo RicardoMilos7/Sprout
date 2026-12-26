@@ -1,0 +1,344 @@
+//! AI perception (sight cone, hearing attenuation, damage stimuli) and decaying target memory.
+use sprout_math.Vec3f
+
+use errors.AiError
+
+const MAX_MEMORY_RECORDS: usize = 64
+const PI_F32: f32 = 3.1415927
+
+enum StimulusKind : Copy, Clone, Eq, Debug {
+    Sight,
+    Sound,
+    Damage,
+}
+
+struct SensorConfig : Copy, Clone, Debug {
+    sight_range: f32,
+    sight_half_angle_rad: f32,
+    hearing_range: f32,
+    memory_duration_sec: f32,
+    decay_rate: f32,
+}
+
+SensorConfig {
+    fn default(): SensorConfig {
+        SensorConfig {
+            sight_range: 30.0,
+            sight_half_angle_rad: 0.7853982,
+            hearing_range: 20.0,
+            memory_duration_sec: 10.0,
+            decay_rate: 0.1,
+        }
+    }
+
+    fn validate(&self): Result<(), AiError> {
+        if !(
+            self.sight_range.is_finite()
+                && self.sight_half_angle_rad.is_finite()
+                && self.hearing_range.is_finite()
+                && self.memory_duration_sec.is_finite()
+                && self.decay_rate.is_finite()
+        ) {
+            return Result.Err(AiError.NonFinite)
+        }
+        if self.sight_range < 0.0
+            || self.sight_half_angle_rad < 0.0
+            || self.sight_half_angle_rad > PI_F32
+            || self.hearing_range < 0.0
+            || self.memory_duration_sec < 0.0
+            || self.decay_rate < 0.0 {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        Result.Ok(())
+    }
+}
+
+struct MemoryRecord : Copy, Clone, Debug {
+    target_id: u64,
+    last_known_pos: Vec3f,
+    confidence: f32,
+    age_sec: f32,
+    kind: StimulusKind,
+}
+
+priv fn vec3_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn vec3_sub(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn vec3_len(v: Vec3f): f32 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+priv fn clamp_unit(v: f32): f32 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0.0
+    }
+    if v >= 1.0 {
+        return 1.0
+    }
+    v
+}
+
+priv fn better_threat(candidate: MemoryRecord, current: MemoryRecord): bool {
+    match candidate.confidence.total_cmp(current.confidence) {
+        Ordering.Greater => true,
+        Ordering.Less => false,
+        Ordering.Equal => match candidate.age_sec.total_cmp(current.age_sec) {
+            Ordering.Less => true,
+            Ordering.Greater => false,
+            Ordering.Equal => candidate.target_id < current.target_id,
+        }
+    }
+}
+
+struct PerceptionAgent : Clone, Debug {
+    config: SensorConfig,
+    position: Vec3f,
+    forward: Vec3f,
+    priv memories: List<MemoryRecord>,
+}
+
+PerceptionAgent {
+    fn new(config: SensorConfig, position: Vec3f, forward: Vec3f): Result<PerceptionAgent, AiError> {
+        config.validate()?
+        if !vec3_finite(position) || !vec3_finite(forward) {
+            return Result.Err(AiError.NonFinite)
+        }
+        let unit_fwd = forward.normalized() orelse return Result.Err(AiError.InvalidArgument)
+        Result.Ok(PerceptionAgent {
+            config,
+            position,
+            forward: unit_fwd,
+            memories: List<MemoryRecord>.new(),
+        })
+    }
+
+    fn set_pose(&mut self, position: Vec3f, forward: Vec3f): Result<(), AiError> {
+        if !vec3_finite(position) || !vec3_finite(forward) {
+            return Result.Err(AiError.NonFinite)
+        }
+        let unit_fwd = forward.normalized() orelse return Result.Err(AiError.InvalidArgument)
+        self.position = position
+        self.forward = unit_fwd
+        Result.Ok(())
+    }
+
+    fn evaluate_sight(
+        &mut self,
+        target_id: u64,
+        target_pos: Vec3f,
+        has_los: bool,
+    ): Option<MemoryRecord> {
+        if !has_los || !vec3_finite(target_pos) || self.config.sight_range <= 0.0 {
+            return Option.None
+        }
+        let delta = vec3_sub(target_pos, self.position)
+        let dist = vec3_len(delta)
+        if !dist.is_finite() || dist > self.config.sight_range {
+            return Option.None
+        }
+        if dist > 1e-5 {
+            let dir = delta.normalized() orelse return Option.None
+            let cos_angle = self.forward.dot(&dir)
+            let min_cos = self.config.sight_half_angle_rad.cos()
+            if !cos_angle.is_finite() || cos_angle < min_cos {
+                return Option.None
+            }
+        }
+        let dist_ratio = clamp_unit(dist / self.config.sight_range)
+        let confidence = clamp_unit(1.0 - 0.35 * dist_ratio)
+        let rec = MemoryRecord {
+            target_id,
+            last_known_pos: target_pos,
+            confidence,
+            age_sec: 0.0,
+            kind: StimulusKind.Sight,
+        }
+        self.upsert_memory_internal(rec, true)
+        Option.Some(rec)
+    }
+
+    fn evaluate_sound(
+        &mut self,
+        target_id: u64,
+        source_pos: Vec3f,
+        loudness: f32,
+    ): Option<MemoryRecord> {
+        if !vec3_finite(source_pos) || !loudness.is_finite() || loudness <= 0.0 || self.config.hearing_range <= 0.0 {
+            return Option.None
+        }
+        let delta = vec3_sub(source_pos, self.position)
+        let dist = vec3_len(delta)
+        let effective_range = self.config.hearing_range * loudness
+        if !dist.is_finite() || !effective_range.is_finite() || effective_range <= 0.0 {
+            return Option.None
+        }
+        if dist >= effective_range {
+            return Option.None
+        }
+        let confidence = clamp_unit(1.0 - (dist / effective_range))
+        if confidence <= 0.0 {
+            return Option.None
+        }
+        let rec = MemoryRecord {
+            target_id,
+            last_known_pos: source_pos,
+            confidence,
+            age_sec: 0.0,
+            kind: StimulusKind.Sound,
+        }
+        self.upsert_memory_internal(rec, false)
+        Option.Some(rec)
+    }
+
+    fn register_damage(
+        &mut self,
+        attacker_id: u64,
+        attacker_pos: Vec3f,
+        intensity: f32,
+    ): Option<MemoryRecord> {
+        if !vec3_finite(attacker_pos) || !intensity.is_finite() || intensity <= 0.0 {
+            return Option.None
+        }
+        let confidence = clamp_unit(if intensity < 0.2 { 0.2 } else { intensity })
+        let rec = MemoryRecord {
+            target_id: attacker_id,
+            last_known_pos: attacker_pos,
+            confidence,
+            age_sec: 0.0,
+            kind: StimulusKind.Damage,
+        }
+        self.upsert_memory_internal(rec, true)
+        Option.Some(rec)
+    }
+
+    fn upsert_shared_intel(&mut self, record: MemoryRecord) {
+        if !vec3_finite(record.last_known_pos)
+            || !record.confidence.is_finite()
+            || !record.age_sec.is_finite()
+            || record.confidence <= 0.0
+            || record.age_sec >= self.config.memory_duration_sec {
+            return
+        }
+        let sanitized = MemoryRecord {
+            target_id: record.target_id,
+            last_known_pos: record.last_known_pos,
+            confidence: clamp_unit(record.confidence),
+            age_sec: if record.age_sec < 0.0 { 0.0 } else { record.age_sec },
+            kind: record.kind,
+        }
+        self.upsert_memory_internal(sanitized, false)
+    }
+
+    priv fn upsert_memory_internal(&mut self, record: MemoryRecord, force_refresh: bool) {
+        let mut i: usize = 0
+        while i < self.memories.len() {
+            if self.memories[i].target_id == record.target_id {
+                let existing = self.memories[i]
+                let take_new =
+                    force_refresh || record.confidence >= existing.confidence || existing.age_sec > record.age_sec
+                if take_new {
+                    self.memories[i] = record
+                }
+                return
+            }
+            i = i + 1
+        }
+        if self.memories.len() >= MAX_MEMORY_RECORDS {
+            // Evict weakest/oldest memory deterministically.
+            let mut drop_idx: usize = 0
+            let mut k: usize = 1
+            while k < self.memories.len() {
+                if better_threat(self.memories[drop_idx], self.memories[k]) {
+                    drop_idx = k
+                }
+                k = k + 1
+            }
+            if better_threat(self.memories[drop_idx], record) {
+                return
+            }
+            self.memories[drop_idx] = record
+            return
+        }
+        self.memories.push(record)
+    }
+
+    fn update(&mut self, dt: f32): Result<(), AiError> {
+        if !dt.is_finite() {
+            return Result.Err(AiError.NonFinite)
+        }
+        if dt < 0.0 {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        let max_age = self.config.memory_duration_sec
+        let decay = self.config.decay_rate * dt
+        let mut kept: List<MemoryRecord> = .new()
+        for m in self.memories.iter() {
+            let age = m.age_sec + dt
+            let conf = m.confidence - decay
+            if conf > 0.0 && age < max_age {
+                kept.push(MemoryRecord {
+                    target_id: m.target_id,
+                    last_known_pos: m.last_known_pos,
+                    confidence: conf,
+                    age_sec: age,
+                    kind: m.kind,
+                })
+            }
+        }
+        self.memories = kept
+        Result.Ok(())
+    }
+
+    fn memory_for(&self, target_id: u64): Option<MemoryRecord> {
+        for m in self.memories.iter() {
+            if m.target_id == target_id {
+                return Option.Some(m)
+            }
+        }
+        Option.None
+    }
+
+    fn memories(&self): [MemoryRecord] {
+        self.memories.as_slice()
+    }
+
+    fn memory_count(&self): usize {
+        self.memories.len()
+    }
+
+    fn highest_confidence_threat(&self): Option<MemoryRecord> {
+        if self.memories.is_empty() {
+            return Option.None
+        }
+        let mut best = self.memories[0]
+        let mut i: usize = 1
+        while i < self.memories.len() {
+            if better_threat(self.memories[i], best) {
+                best = self.memories[i]
+            }
+            i = i + 1
+        }
+        Option.Some(best)
+    }
+
+    fn forget(&mut self, target_id: u64): bool {
+        let mut i: usize = 0
+        while i < self.memories.len() {
+            if self.memories[i].target_id == target_id {
+                let _ = self.memories.remove(i)
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    fn clear_memories(&mut self) {
+        self.memories.clear()
+    }
+}

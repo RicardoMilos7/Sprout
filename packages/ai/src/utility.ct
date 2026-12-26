@@ -1,0 +1,290 @@
+//! Utility AI scoring with response curves, compensated geometric mean,
+//! inertia bonus to prevent oscillation, and deterministic tie-breaking.
+use blackboard.{BbValue, Blackboard}
+use errors.AiError
+
+enum ResponseCurve : Copy, Clone, Debug {
+    Linear,
+    Quadratic(f32),
+    Logistic(f32, f32),
+    Step(f32),
+}
+
+priv fn clamp01_f32(x: f32): f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0
+    }
+    if x >= 1.0 {
+        return 1.0
+    }
+    x
+}
+
+priv fn clamp01_f64(x: f64): f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0
+    }
+    if x >= 1.0 {
+        return 1.0
+    }
+    x
+}
+
+fn evaluate_curve(curve: ResponseCurve, x: f32): f32 {
+    let t = clamp01_f32(x)
+    let raw: f64 = match curve {
+        ResponseCurve.Linear => t as f64,
+        ResponseCurve.Quadratic(exp) => {
+            if !exp.is_finite() || exp < 0.0 {
+                return 0.0
+            }
+            if exp == 0.0 {
+                1.0
+            } else {
+                (t as f64).powf(exp as f64)
+            }
+        }
+        ResponseCurve.Logistic(steepness, midpoint) => {
+            if !steepness.is_finite() || !midpoint.is_finite() {
+                return 0.0
+            }
+            let z = -(steepness as f64) * ((t as f64) - (midpoint as f64))
+            // Guard exp overflow deterministically.
+            if z > 80.0 {
+                0.0
+            } else if z < -80.0 {
+                1.0
+            } else {
+                1.0 / (1.0 + z.exp())
+            }
+        }
+        ResponseCurve.Step(threshold) => {
+            if !threshold.is_finite() {
+                return 0.0
+            }
+            if t >= threshold {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+    clamp01_f32(clamp01_f64(raw) as f32)
+}
+
+struct UtilityConsideration : Clone, Debug {
+    input_key: String,
+    min_input: f64,
+    max_input: f64,
+    curve: ResponseCurve,
+    weight: f32,
+}
+
+UtilityConsideration {
+    fn new(
+        input_key: str,
+        min_input: f64,
+        max_input: f64,
+        curve: ResponseCurve,
+        weight: f32 = 1.0,
+    ): Result<UtilityConsideration, AiError> {
+        if input_key.is_empty() {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        if !min_input.is_finite() || !max_input.is_finite() || !weight.is_finite() {
+            return Result.Err(AiError.NonFinite)
+        }
+        if weight < 0.0 {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        Result.Ok(UtilityConsideration {
+            input_key: String.from(input_key),
+            min_input,
+            max_input,
+            curve,
+            weight,
+        })
+    }
+
+    fn evaluate(&self, bb: &Blackboard): f32 {
+        let raw_val = match bb.get(self.input_key) {
+            Option.Some(v) => match *v {
+                BbValue.Float(f) => f,
+                BbValue.Int(i) => i as f64,
+                BbValue.Bool(b) => if b { 1.0 } else { 0.0 }
+                _ => return 0.0,
+            }
+            Option.None => return 0.0,
+        }
+        if !raw_val.is_finite() {
+            return 0.0
+        }
+        let span = self.max_input - self.min_input
+        if span == 0.0 || !span.is_finite() {
+            return 0.0
+        }
+        let norm = clamp01_f64((raw_val - self.min_input) / span) as f32
+        evaluate_curve(self.curve, norm)
+    }
+}
+
+struct UtilityAction : Clone, Debug {
+    name: String,
+    considerations: List<UtilityConsideration>,
+    inertia_bonus: f32,
+}
+
+UtilityAction {
+    fn new(
+        name: str,
+        considerations: List<UtilityConsideration>,
+        inertia_bonus: f32 = 0.0,
+    ): Result<UtilityAction, AiError> {
+        if name.is_empty() {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        if !inertia_bonus.is_finite() {
+            return Result.Err(AiError.NonFinite)
+        }
+        if inertia_bonus < 0.0 {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        for c in considerations.iter() {
+            if c.input_key.is_empty() || c.weight < 0.0 {
+                return Result.Err(AiError.InvalidArgument)
+            }
+            if !c.min_input.is_finite() || !c.max_input.is_finite() || !c.weight.is_finite() {
+                return Result.Err(AiError.NonFinite)
+            }
+        }
+        Result.Ok(UtilityAction { name: String.from(name), considerations, inertia_bonus })
+    }
+
+    fn score(&self, bb: &Blackboard, is_current: bool): UtilityDecision {
+        let mut weighted_log_sum: f64 = 0.0
+        let mut weight_sum: f64 = 0.0
+        let mut vetoed = false
+        for c in self.considerations.iter() {
+            let w = c.weight as f64
+            if w <= 0.0 || !w.is_finite() {
+                continue
+            }
+            let s = c.evaluate(bb) as f64
+            if s <= 0.0 || !s.is_finite() {
+                vetoed = true
+                break
+            }
+            weighted_log_sum = weighted_log_sum + w * s.ln()
+            weight_sum = weight_sum + w
+        }
+        let raw_score: f32 = if vetoed || weight_sum <= 0.0 {
+            0.0
+        } else {
+            let geom = (weighted_log_sum / weight_sum).exp()
+            clamp01_f32(clamp01_f64(geom) as f32)
+        }
+        // Only apply inertia bonus when the action is still viable (raw_score > 0).
+        let used_inertia = is_current && raw_score > 0.0 && self.inertia_bonus > 0.0
+        let final_score: f32 = if used_inertia {
+            let candidate = raw_score + self.inertia_bonus
+            if candidate.is_finite() {
+                candidate
+            } else {
+                raw_score
+            }
+        } else {
+            raw_score
+        }
+        UtilityDecision {
+            action_name: self.name.clone(),
+            score: final_score,
+            raw_score,
+            used_inertia,
+        }
+    }
+}
+
+struct UtilityDecision : Clone, Debug {
+    action_name: String,
+    score: f32,
+    raw_score: f32,
+    used_inertia: bool,
+}
+
+struct UtilityBrain : Clone, Debug {
+    priv actions: List<UtilityAction>,
+}
+
+UtilityBrain {
+    fn new(): UtilityBrain {
+        UtilityBrain { actions: List<UtilityAction>.new() }
+    }
+
+    fn len(&self): usize {
+        self.actions.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.actions.is_empty()
+    }
+
+    fn add_action(&mut self, action: UtilityAction): Result<(), AiError> {
+        if action.name.is_empty() || action.inertia_bonus < 0.0 {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        if !action.inertia_bonus.is_finite() {
+            return Result.Err(AiError.NonFinite)
+        }
+        for existing in self.actions.iter() {
+            if existing.name == action.name {
+                return Result.Err(AiError.DuplicateEntry)
+            }
+        }
+        self.actions.push(action)
+        Result.Ok(())
+    }
+
+    fn score_all(&self, bb: &Blackboard, current_action: Option<str>): List<UtilityDecision> {
+        let mut decisions: List<UtilityDecision> = .new()
+        for action in self.actions.iter() {
+            let is_current = match current_action {
+                Option.Some(name) => action.name == name,
+                Option.None => false,
+            }
+            decisions.push(action.score(bb, is_current))
+        }
+        // Highest score first; ties break lexicographically by action name ascending.
+        decisions.sort_by(|a: &UtilityDecision, b: &UtilityDecision|: Ordering {
+            b.score.total_cmp(a.score).then(a.action_name.cmp(&b.action_name))
+        })
+        decisions
+    }
+
+    fn choose(&self, bb: &Blackboard, current_action: Option<str>): Option<UtilityDecision> {
+        let mut best: Option<UtilityDecision> = Option.None
+        for action in self.actions.iter() {
+            let is_current = match current_action {
+                Option.Some(name) => action.name == name,
+                Option.None => false,
+            }
+            let d = action.score(bb, is_current)
+            best = match best {
+                Option.None => Option.Some(d),
+                Option.Some(prev) => {
+                    let ord = d.score.total_cmp(prev.score)
+                    let replace = match ord {
+                        Ordering.Greater => true,
+                        Ordering.Equal => d.action_name.cmp(&prev.action_name) == Ordering.Less,
+                        Ordering.Less => false,
+                    }
+                    if replace {
+                        Option.Some(d)
+                    } else {
+                        Option.Some(prev)
+                    }
+                }
+            }
+        }
+        best
+    }
+}

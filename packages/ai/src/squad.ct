@@ -1,0 +1,571 @@
+//! Squad coordination (roles, shared intel, exclusive cover slots) and
+//! starvation-free time-sliced AI scheduling under a strict per-frame budget.
+use sprout_math.Vec3f
+
+use errors.AiError
+use perception.{MAX_MEMORY_RECORDS, MemoryRecord, PerceptionAgent}
+
+enum TacticalRole : Copy, Clone, Eq, Debug {
+    Leader,
+    Flanker,
+    Suppressor,
+    Support,
+}
+
+struct CoverSlot : Copy, Clone, Debug {
+    id: u32,
+    position: Vec3f,
+    reserved_by: Option<u64>,
+}
+
+struct SquadMember : Copy, Clone, Debug {
+    agent_id: u64,
+    role: TacticalRole,
+    alive: bool,
+}
+
+priv fn vec3_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn dist_sq(a: Vec3f, b: Vec3f): f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn role_by_index(idx: usize): TacticalRole {
+    match idx % 4 {
+        0 => TacticalRole.Leader,
+        1 => TacticalRole.Flanker,
+        2 => TacticalRole.Suppressor,
+        _ => TacticalRole.Support,
+    }
+}
+
+priv fn role_index(role: TacticalRole): usize {
+    match role {
+        TacticalRole.Leader => 0,
+        TacticalRole.Flanker => 1,
+        TacticalRole.Suppressor => 2,
+        TacticalRole.Support => 3,
+    }
+}
+
+struct SquadCoordinator : Clone, Debug {
+    priv members: List<SquadMember>,
+    priv cover_slots: List<CoverSlot>,
+    priv shared_intel: List<MemoryRecord>,
+    priv min_share_confidence: f32,
+}
+
+SquadCoordinator {
+    fn new(min_share_confidence: f32 = 0.5): Result<SquadCoordinator, AiError> {
+        if !min_share_confidence.is_finite() {
+            return Result.Err(AiError.NonFinite)
+        }
+        if min_share_confidence < 0.0 || min_share_confidence > 1.0 {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        Result.Ok(SquadCoordinator {
+            members: List<SquadMember>.new(),
+            cover_slots: List<CoverSlot>.new(),
+            shared_intel: List<MemoryRecord>.new(),
+            min_share_confidence,
+        })
+    }
+
+    priv fn pick_next_role(&self): TacticalRole {
+        let mut counts = [0 as usize; 4]
+        for m in self.members.iter() {
+            if m.alive {
+                let idx = role_index(m.role)
+                counts[idx] = counts[idx] + 1
+            }
+        }
+        let mut best_idx: usize = 0
+        let mut i: usize = 1
+        while i < 4 {
+            if counts[i] < counts[best_idx] {
+                best_idx = i
+            }
+            i = i + 1
+        }
+        role_by_index(best_idx)
+    }
+
+    fn add_member(&mut self, agent_id: u64): Result<TacticalRole, AiError> {
+        for m in self.members.iter() {
+            if m.agent_id == agent_id {
+                return Result.Err(AiError.DuplicateEntry)
+            }
+        }
+        let role = self.pick_next_role()
+        self.members.push(SquadMember { agent_id, role, alive: true })
+        Result.Ok(role)
+    }
+
+    fn remove_member(&mut self, agent_id: u64): bool {
+        let mut i: usize = 0
+        while i < self.members.len() {
+            if self.members[i].agent_id == agent_id {
+                let _ = self.members.remove(i)
+                let _ = self.release_cover(agent_id)
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    fn mark_dead(&mut self, agent_id: u64): bool {
+        let mut i: usize = 0
+        while i < self.members.len() {
+            if self.members[i].agent_id == agent_id {
+                self.members[i].alive = false
+                let _ = self.release_cover(agent_id)
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    fn role_of(&self, agent_id: u64): Option<TacticalRole> {
+        for m in self.members.iter() {
+            if m.agent_id == agent_id {
+                return Option.Some(m.role)
+            }
+        }
+        Option.None
+    }
+
+    fn member_count(&self): usize {
+        self.members.len()
+    }
+
+    fn alive_count(&self): usize {
+        let mut count: usize = 0
+        for m in self.members.iter() {
+            if m.alive {
+                count = count + 1
+            }
+        }
+        count
+    }
+
+    fn reassign_roles(&mut self) {
+        let mut alive_ids: List<u64> = .new()
+        for m in self.members.iter() {
+            if m.alive {
+                alive_ids.push(m.agent_id)
+            }
+        }
+        alive_ids.sort()
+        let mut k: usize = 0
+        while k < alive_ids.len() {
+            let aid = alive_ids[k]
+            let role = role_by_index(k)
+            let mut i: usize = 0
+            while i < self.members.len() {
+                if self.members[i].agent_id == aid {
+                    self.members[i].role = role
+                    break
+                }
+                i = i + 1
+            }
+            k = k + 1
+        }
+    }
+
+    priv fn is_alive_member(&self, agent_id: u64): bool {
+        for m in self.members.iter() {
+            if m.agent_id == agent_id {
+                return m.alive
+            }
+        }
+        false
+    }
+
+    fn add_cover_slot(&mut self, id: u32, position: Vec3f): Result<(), AiError> {
+        if !vec3_finite(position) {
+            return Result.Err(AiError.NonFinite)
+        }
+        for slot in self.cover_slots.iter() {
+            if slot.id == id {
+                return Result.Err(AiError.DuplicateEntry)
+            }
+        }
+        self.cover_slots.push(CoverSlot { id, position, reserved_by: Option.None })
+        Result.Ok(())
+    }
+
+    fn reserve_cover(&mut self, agent_id: u64, slot_id: u32): Result<CoverSlot, AiError> {
+        if !self.is_alive_member(agent_id) {
+            return Result.Err(AiError.AgentNotAlive)
+        }
+        let mut target_idx: Option<usize> = Option.None
+        let mut i: usize = 0
+        while i < self.cover_slots.len() {
+            if self.cover_slots[i].id == slot_id {
+                target_idx = Option.Some(i)
+                break
+            }
+            i = i + 1
+        }
+        let idx = target_idx orelse return Result.Err(AiError.NotFound)
+        match self.cover_slots[idx].reserved_by {
+            Option.Some(owner) if owner != agent_id => { return Result.Err(AiError.SlotOccupied) }
+            Option.Some(_) => { return Result.Ok(self.cover_slots[idx]) }
+            Option.None => {}
+        }
+        // Release any previous slot held by this agent so reservations stay exclusive 1:1.
+        let _ = self.release_cover(agent_id)
+        self.cover_slots[idx].reserved_by = Option.Some(agent_id)
+        Result.Ok(self.cover_slots[idx])
+    }
+
+    fn reserve_nearest_cover(&mut self, agent_id: u64, from_pos: Vec3f): Option<CoverSlot> {
+        if !self.is_alive_member(agent_id) || !vec3_finite(from_pos) {
+            return Option.None
+        }
+        let mut best_idx: Option<usize> = Option.None
+        let mut best_d2: f32 = 0.0
+        let mut i: usize = 0
+        while i < self.cover_slots.len() {
+            let slot = self.cover_slots[i]
+            let free = match slot.reserved_by {
+                Option.None => true,
+                Option.Some(owner) => owner == agent_id,
+            }
+            if free {
+                let d2 = dist_sq(slot.position, from_pos)
+                if d2.is_finite() {
+                    let take = match best_idx {
+                        Option.None => true,
+                        Option.Some(bi) => match d2.total_cmp(best_d2) {
+                            Ordering.Less => true,
+                            Ordering.Equal => slot.id < self.cover_slots[bi].id,
+                            Ordering.Greater => false,
+                        }
+                    }
+                    if take {
+                        best_idx = Option.Some(i)
+                        best_d2 = d2
+                    }
+                }
+            }
+            i = i + 1
+        }
+        let idx = best_idx orelse return Option.None
+        let _ = self.release_cover(agent_id)
+        self.cover_slots[idx].reserved_by = Option.Some(agent_id)
+        Option.Some(self.cover_slots[idx])
+    }
+
+    fn release_cover(&mut self, agent_id: u64): u32 {
+        let mut released: u32 = 0
+        let mut i: usize = 0
+        while i < self.cover_slots.len() {
+            match self.cover_slots[i].reserved_by {
+                Option.Some(owner) if owner == agent_id => {
+                    self.cover_slots[i].reserved_by = Option.None
+                    released = released + 1
+                }
+                _ => {}
+            }
+            i = i + 1
+        }
+        released
+    }
+
+    fn cover_slot(&self, slot_id: u32): Option<CoverSlot> {
+        for slot in self.cover_slots.iter() {
+            if slot.id == slot_id {
+                return Option.Some(slot)
+            }
+        }
+        Option.None
+    }
+
+    fn cover_slots(&self): [CoverSlot] {
+        self.cover_slots.as_slice()
+    }
+
+    fn report_intel(&mut self, reporter_id: u64, record: MemoryRecord): bool {
+        if !self.is_alive_member(reporter_id) {
+            return false
+        }
+        if !vec3_finite(record.last_known_pos) || !record.confidence.is_finite() || !record.age_sec.is_finite() {
+            return false
+        }
+        if record.confidence < self.min_share_confidence {
+            return false
+        }
+        let mut i: usize = 0
+        while i < self.shared_intel.len() {
+            if self.shared_intel[i].target_id == record.target_id {
+                if record.confidence >= self.shared_intel[i].confidence {
+                    self.shared_intel[i] = record
+                }
+                return true
+            }
+            i = i + 1
+        }
+        if self.shared_intel.len() >= MAX_MEMORY_RECORDS {
+            let mut drop_idx: usize = 0
+            let mut k: usize = 1
+            while k < self.shared_intel.len() {
+                if self.shared_intel[k].confidence < self.shared_intel[drop_idx].confidence {
+                    drop_idx = k
+                }
+                k = k + 1
+            }
+            if self.shared_intel[drop_idx].confidence >= record.confidence {
+                return false
+            }
+            self.shared_intel[drop_idx] = record
+            return true
+        }
+        self.shared_intel.push(record)
+        true
+    }
+
+    fn broadcast_intel(&self, recipient: &mut PerceptionAgent) {
+        for rec in self.shared_intel.iter() {
+            recipient.upsert_shared_intel(rec)
+        }
+    }
+
+    fn shared_intel(&self): [MemoryRecord] {
+        self.shared_intel.as_slice()
+    }
+
+    fn update_intel(&mut self, dt: f32, decay_rate: f32, max_age_sec: f32): Result<(), AiError> {
+        if !dt.is_finite() || !decay_rate.is_finite() || !max_age_sec.is_finite() {
+            return Result.Err(AiError.NonFinite)
+        }
+        if dt < 0.0 || decay_rate < 0.0 || max_age_sec < 0.0 {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        let mut kept: List<MemoryRecord> = .new()
+        for rec in self.shared_intel.iter() {
+            let age = rec.age_sec + dt
+            let conf = rec.confidence - decay_rate * dt
+            if conf > 0.0 && age < max_age_sec {
+                kept.push(MemoryRecord {
+                    target_id: rec.target_id,
+                    last_known_pos: rec.last_known_pos,
+                    confidence: conf,
+                    age_sec: age,
+                    kind: rec.kind,
+                })
+            }
+        }
+        self.shared_intel = kept
+        Result.Ok(())
+    }
+}
+
+enum AiPriority : Copy, Clone, Eq, Debug {
+    Combat,
+    Alert,
+    Idle,
+}
+
+struct ScheduledAgent : Copy, Clone, Debug {
+    agent_id: u64,
+    priority: AiPriority,
+    last_tick_frame: u64,
+    wait_frames: u64,
+}
+
+struct TimeSlicedAiScheduler : Clone, Debug {
+    priv max_agents_per_frame: usize,
+    priv starvation_threshold: u64,
+    priv frame: u64,
+    priv agents: List<ScheduledAgent>,
+    priv cursor_combat: usize,
+    priv cursor_alert: usize,
+    priv cursor_idle: usize,
+}
+
+TimeSlicedAiScheduler {
+    fn new(
+        max_agents_per_frame: usize,
+        starvation_threshold: u64 = 16,
+    ): Result<TimeSlicedAiScheduler, AiError> {
+        if max_agents_per_frame == 0 {
+            return Result.Err(AiError.InvalidArgument)
+        }
+        Result.Ok(TimeSlicedAiScheduler {
+            max_agents_per_frame,
+            starvation_threshold,
+            frame: 0,
+            agents: List<ScheduledAgent>.new(),
+            cursor_combat: 0,
+            cursor_alert: 0,
+            cursor_idle: 0,
+        })
+    }
+
+    fn budget(&self): usize {
+        self.max_agents_per_frame
+    }
+
+    fn frame(&self): u64 {
+        self.frame
+    }
+
+    fn len(&self): usize {
+        self.agents.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.agents.is_empty()
+    }
+
+    fn register(&mut self, agent_id: u64, priority: AiPriority): Result<(), AiError> {
+        for a in self.agents.iter() {
+            if a.agent_id == agent_id {
+                return Result.Err(AiError.DuplicateEntry)
+            }
+        }
+        self.agents.push(ScheduledAgent { agent_id, priority, last_tick_frame: 0, wait_frames: 0 })
+        Result.Ok(())
+    }
+
+    fn unregister(&mut self, agent_id: u64): bool {
+        let mut i: usize = 0
+        while i < self.agents.len() {
+            if self.agents[i].agent_id == agent_id {
+                let _ = self.agents.remove(i)
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    fn set_priority(&mut self, agent_id: u64, priority: AiPriority): bool {
+        let mut i: usize = 0
+        while i < self.agents.len() {
+            if self.agents[i].agent_id == agent_id {
+                self.agents[i].priority = priority
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    fn agent_state(&self, agent_id: u64): Option<ScheduledAgent> {
+        for a in self.agents.iter() {
+            if a.agent_id == agent_id {
+                return Option.Some(a)
+            }
+        }
+        Option.None
+    }
+
+    priv fn pick_tier_round_robin(
+        &self,
+        tier_indices: [usize],
+        cursor: &mut usize,
+        chosen_flags: &mut List<bool>,
+        out: &mut List<u64>,
+        limit: usize,
+    ) {
+        let count = tier_indices.len()
+        if count == 0 || out.len() >= limit {
+            return
+        }
+        let start = *cursor % count
+        let mut step: usize = 0
+        let mut last_visited = start
+        while step < count && out.len() < limit {
+            let pos = (start + step) % count
+            last_visited = pos
+            let agent_idx = tier_indices[pos]
+            if !chosen_flags[agent_idx] {
+                chosen_flags[agent_idx] = true
+                out.push(self.agents[agent_idx].agent_id)
+            }
+            step = step + 1
+        }
+        *cursor = (last_visited + 1) % count
+    }
+
+    fn next_batch(&mut self): List<u64> {
+        self.frame = self.frame + 1
+        let n = self.agents.len()
+        if n == 0 {
+            return List<u64>.new()
+        }
+        let limit = if self.max_agents_per_frame < n { self.max_agents_per_frame } else { n }
+        let mut chosen_flags: List<bool> = .new()
+        let mut starving: List<usize> = .new()
+        let mut combat: List<usize> = .new()
+        let mut alert: List<usize> = .new()
+        let mut idle: List<usize> = .new()
+
+        let mut i: usize = 0
+        while i < n {
+            self.agents[i].wait_frames = self.agents[i].wait_frames + 1
+            chosen_flags.push(false)
+            if self.starvation_threshold > 0 && self.agents[i].wait_frames >= self.starvation_threshold {
+                starving.push(i)
+            }
+            match self.agents[i].priority {
+                AiPriority.Combat => combat.push(i),
+                AiPriority.Alert => alert.push(i),
+                AiPriority.Idle => idle.push(i),
+            }
+            i = i + 1
+        }
+
+        // Phase 1: anti-starvation promotion (oldest waiter first, tie by smallest agent_id).
+        starving.sort_by(|a: &usize, b: &usize|: Ordering {
+            self
+                .agents[*b]
+                .wait_frames
+                .cmp(&self.agents[*a].wait_frames)
+                .then(
+                    self.agents[*a].agent_id.cmp(&self.agents[*b].agent_id),
+                )
+        })
+        let mut batch: List<u64> = .new()
+        for idx in starving.iter() {
+            if batch.len() >= limit {
+                break
+            }
+            if !chosen_flags[idx] {
+                chosen_flags[idx] = true
+                batch.push(self.agents[idx].agent_id)
+            }
+        }
+
+        // Phase 2: priority-tiered round-robin for remaining budget.
+        let mut cc = self.cursor_combat
+        let mut ca = self.cursor_alert
+        let mut ci = self.cursor_idle
+        self.pick_tier_round_robin(combat.as_slice(), &mut cc, &mut chosen_flags, &mut batch, limit)
+        self.pick_tier_round_robin(alert.as_slice(), &mut ca, &mut chosen_flags, &mut batch, limit)
+        self.pick_tier_round_robin(idle.as_slice(), &mut ci, &mut chosen_flags, &mut batch, limit)
+        self.cursor_combat = cc
+        self.cursor_alert = ca
+        self.cursor_idle = ci
+
+        // Update bookkeeping for selected agents.
+        i = 0
+        while i < n {
+            if chosen_flags[i] {
+                self.agents[i].last_tick_frame = self.frame
+                self.agents[i].wait_frames = 0
+            }
+            i = i + 1
+        }
+        batch
+    }
+}
