@@ -1,6 +1,6 @@
 ---
 name: sprout
-description: Use Sprout's pinned Carrot toolchain and local CLI to scaffold a headless game, inspect a reflected command schema, edit and replay an authoring scene, and run tests.
+description: Use Sprout's pinned Carrot toolchain and local CLI to scaffold a headless game, inspect reflected command schemas, edit and replay scenes, cook explicit asset packs, export native or browser builds, and run tests.
 ---
 
 # Sprout: agent quickstart
@@ -74,13 +74,38 @@ demonstrated by the source and tests at the current revision.
    status object. Without it, child output is inherited.
 
 6. Current exits: 0 success, 1 scene/IO/compiler failure, 2 usage error,
-   3 unimplemented import/export. Do not retry an unsupported feature as
+   3 unsupported feature or target. Do not retry an unsupported feature as
    though it were available. Respect scene input limits listed in
    [sprout_commands](../../packages/commands/README.md).
 
-The command workflow above is exercised by `scripts/check_cli.py`. GUI,
-asset import, export, the remote API and game scene playback are later gates;
-a CLI scaffold or state-edit test is not a proof of those systems.
+The command workflow above is exercised by `scripts/check_cli.py`. A CLI
+scaffold or state-edit test is not a proof of all renderer, GUI, deployment,
+or game-scene playback capabilities. Check the corresponding runtime tests.
+
+## Cook asset packs and export existing games
+
+From the engine checkout, the original game projects provide these tested
+examples (the output name must not already exist in its project root):
+
+```sh
+sprout import --json --project-root games/pong-desktop \
+  --output court.spk src/art/court.srg
+sprout export desktop --project-root games/pong --output pong-release.zip
+sprout export web --project-root games/sprites-web \
+  --file verify.mjs --output web-release.zip
+```
+
+`import` requires explicit project-relative assets with existing adjacent
+`.sproutmeta` sidecars and their full dependency closure; it cooks and verifies
+a real SPK1 pack. `export` builds the existing project using the trusted
+pinned compiler, locked/offline release options, and validates a ZIP with
+entry checksums. Desktop uses the current supported host. Web uses the game's
+own `index.html`, generated `sprout.mjs`/`sprout.wasm`, and explicit `--file`
+resources; choose verified existing packs with repeatable `--asset-pack`.
+Both commands refuse overwrites and out-of-root files. Android/iOS and
+cross-desktop SDK export remain unsupported. See [the CLI guide](../../cli/README.md)
+for exact path/size limits and the independent execution tests, not just
+archive creation. Never include a credential as an exported resource.
 
 ## Versioned component workflow (implemented)
 
