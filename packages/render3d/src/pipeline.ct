@@ -432,19 +432,31 @@ fn addr(i:i32,n:i32,mode:u32)->i32{
     if mode==2u{let m=2*n;let p=((i%m)+m)%m;return select(p,m-p-1,p>=n);}
     return clamp(i,0,n-1);
 }
-fn color_at(p:vec2i,n:vec2i,wrap:vec2u)->vec4f{
-    let t=textureLoad(base_map,vec2i(addr(p.x,n.x,wrap.x),addr(p.y,n.y,wrap.y)),0);
+fn color_at(p:vec2i,n:vec2i,wrap:vec2u,level:u32)->vec4f{
+    let t=textureLoad(base_map,vec2i(addr(p.x,n.x,wrap.x),addr(p.y,n.y,wrap.y)),i32(level));
     let lin=select(pow((t.rgb+0.055)/1.055,vec3f(2.4)),t.rgb/12.92,t.rgb<=vec3f(0.04045));
     return vec4f(lin,t.a);
 }
-fn material_map(uv:vec2f)->vec4f{
-    if map_options.w<0.5{return vec4f(1.0);}
-    let n=vec2i(textureDimensions(base_map));let wrap=vec2u(map_options.xy);
-    let p=vec2f(fold_uv(uv.x,wrap.x),fold_uv(uv.y,wrap.y))*vec2f(n);
-    if map_options.z<0.5{return color_at(vec2i(floor(p)),n,wrap);}
+fn map_level(uv:vec2f,wrap:vec2u,level:u32,linear:bool)->vec4f{
+    let n=vec2i(textureDimensions(base_map,level));let p=uv*vec2f(n);
+    if !linear {return color_at(vec2i(floor(p)),n,wrap,level);}
     let s=p-0.5;let o=vec2i(floor(s));let f=fract(s);
-    return mix(mix(color_at(o,n,wrap),color_at(o+vec2i(1,0),n,wrap),f.x),
-        mix(color_at(o+vec2i(0,1),n,wrap),color_at(o+vec2i(1,1),n,wrap),f.x),f.y);
+    return mix(mix(color_at(o,n,wrap,level),color_at(o+vec2i(1,0),n,wrap,level),f.x),
+        mix(color_at(o+vec2i(0,1),n,wrap,level),color_at(o+vec2i(1,1),n,wrap,level),f.x),f.y);
+}
+fn material_map(uv:vec2f,dx:vec2f,dy:vec2f)->vec4f{
+    if map_options.w<0.5{return vec4f(1.0);}
+    let wrap=vec2u(map_options.xy);let fuv=vec2f(fold_uv(uv.x,wrap.x),fold_uv(uv.y,wrap.y));
+    let linear=map_options.z>=0.5;let last=textureNumLevels(base_map)-1u;
+    if last==0u {return map_level(fuv,wrap,0u,linear);}
+    // Compute derivatives from unfolded UVs: the high-frequency footprint
+    // must not collapse at a wrap seam or be inferred after a fragment kill.
+    let extent=vec2f(textureDimensions(base_map));let vx=dx*extent;let vy=dy*extent;
+    let lod=clamp(0.5*log2(max(1.0,max(dot(vx,vx),dot(vy,vy)))),0.0,f32(last));
+    if !linear {return map_level(fuv,wrap,u32(floor(lod+0.5)),false);}
+    let lo=u32(floor(lod));let one=map_level(fuv,wrap,lo,true);let t=fract(lod);
+    if lo==last || t<=1e-6 {return one;}
+    return mix(one,map_level(fuv,wrap,lo+1u,true),t);
 }
 
 // Same module and map decoding as the forward and motion paths. A single
@@ -458,8 +470,8 @@ struct CasterOut { @builtin(position) position:vec4f, @location(0) @interpolate(
     return out;
 }
 @fragment fn fs_caster(v:CasterOut,@builtin(front_facing) front:bool)->@location(0)vec4f {
-    let m=materials[v.mat];
-    if (!front && m.params.w<0.5) || m.params.z>1.5 || (m.params.z>0.5 && m.base_color.a*v.alpha*material_map(v.uv).a<m.params.y) {discard;}
+    let m=materials[v.mat];let dx=dpdx(v.uv);let dy=dpdy(v.uv);
+    if (!front && m.params.w<0.5) || m.params.z>1.5 || (m.params.z>0.5 && m.base_color.a*v.alpha*material_map(v.uv,dx,dy).a<m.params.y) {discard;}
     return vec4f(0.0);
 }
 
@@ -505,15 +517,70 @@ struct SkyVertex { @builtin(position) clip:vec4f, @location(0) direction:vec3f }
         // Keep atan2 defined at both poles.
         let lon=atan2(dir.x,select(-dir.z,1.0,abs(dir.x)+abs(dir.z)<1e-10));
         let lat=acos(clamp(dir.y,-1.0,1.0));
-        rgb=material_map(vec2f(0.5+lon/(2.0*PI),lat/PI)).rgb;
+        let uv=vec2f(0.5+lon/(2.0*PI),lat/PI);let dx=dpdx(uv);let dy=dpdy(uv);
+        // Longitudes differing by a full turn are neighbors, not a huge
+        // footprint. Preserve latitude derivatives for the clamped pole.
+        rgb=material_map(uv,vec2f(dx.x-round(dx.x),dx.y),vec2f(dy.x-round(dy.x),dy.y)).rgb;
     }
     return vec4f(encode_display_color(exposed_color(rgb)),1.0);
 }
 
+// Only the lit forward entries use group 3 bindings 1/2. The shadow caster
+// has a separate pipeline with its cascade matrix at group 3 binding 0.
+struct ClusterSettings {clip:mat4x4f,eye_near:vec4f,facing_far:vec4f,dims:vec4f,viewport:vec4f,counts:vec4f};
+@group(3) @binding(1) var<uniform> cluster:ClusterSettings;
+@group(3) @binding(2) var<storage,read> cluster_ids:array<u32>;
+fn point_brdf(i:u32,pos:vec3f,n:vec3f,v:vec3f,albedo:vec3f,metallic:f32,roughness:f32)->vec3f {
+    let pl=point_lights[i];
+        let delta = pl.pos_range.xyz - pos;
+        let dist = length(delta);
+        let range = pl.pos_range.w;
+        if (dist > 1e-5 && dist < range) {
+            let l = delta / dist;
+            let r_norm = dist / range;
+            let window = clamp(1.0 - r_norm * r_norm * r_norm * r_norm, 0.0, 1.0);
+            let atten = (window * window) / max(dist * dist, 1e-4);
+            let radiance = pl.color_intensity.rgb * pl.color_intensity.w * atten;
+            return cook_torrance_brdf(n, v, l, albedo, metallic, roughness, radiance);
+        }
+    return vec3f(0.0);
+}
+fn spot_brdf(i:u32,pos:vec3f,n:vec3f,v:vec3f,albedo:vec3f,metallic:f32,roughness:f32)->vec3f {
+    let sl=spot_lights[i];
+        let delta = sl.pos_range.xyz - pos;
+        let dist = length(delta);
+        let range = sl.pos_range.w;
+        if (dist > 1e-5 && dist < range) {
+            let l = delta / dist;
+            let cos_theta = dot(-l, normalize(sl.dir_inner_cos.xyz));
+            let inner_cos = sl.dir_inner_cos.w;
+            let outer_cos = sl.color_outer_cos.w;
+            let cone = clamp((cos_theta - outer_cos) / max(inner_cos - outer_cos, 1e-4), 0.0, 1.0);
+            let r_norm = dist / range;
+            let window = clamp(1.0 - r_norm * r_norm * r_norm * r_norm, 0.0, 1.0);
+            let atten = cone * cone * (window * window) / max(dist * dist, 1e-4);
+            let radiance = sl.color_outer_cos.rgb * sl.intensity_flags.x * atten;
+            return cook_torrance_brdf(n, v, l, albedo, metallic, roughness, radiance);
+        }
+    return vec3f(0.0);
+}
+
+// Out-of-volume and saturated cells use the untruncated reference loops.
+// Returning the byte-equivalent source order keeps even blend sums stable.
+fn light_bin(px:vec2f,pos:vec3f)->u32 {
+    if cluster.viewport.w<0.5 {return 0xffffffffu;}
+    let depth=dot(pos-cluster.eye_near.xyz,cluster.facing_far.xyz);
+    if !(depth>=cluster.eye_near.w && depth<=cluster.facing_far.w) {return 0xffffffffu;}
+    let n=vec3u(cluster.dims.xyz);let tile=cluster.dims.w;
+    let xy=min(vec2u(max(px,vec2f(0.0))/tile),n.xy-vec2u(1));
+    let z=u32(clamp(floor(log2(depth/cluster.eye_near.w)*f32(n.z)/cluster.counts.z),0.0,f32(n.z-1u)));
+    let start=((z*n.y+xy.y)*n.x+xy.x)*(u32(cluster.viewport.z)+1u);
+    return select(start,0xffffffffu,cluster_ids[start]==0xffffffffu);
+}
 fn shade(in: VertexOutput, is_front: bool) -> FragmentOutput {
     let mat = materials[in.material_id];
     let alpha_mode = u32(max(mat.params.z, 0.0));
-    let base = mat.base_color * in.vertex_color * material_map(in.uv);
+    let base = mat.base_color * in.vertex_color * material_map(in.uv,dpdx(in.uv),dpdy(in.uv));
     if ((!is_front && mat.params.w < 0.5) || (alpha_mode == 1u && base.a < mat.params.y) || (alpha_mode == 2u && base.a <= 0.0)) {
         discard;
     }
@@ -537,39 +604,16 @@ fn shade(in: VertexOutput, is_front: bool) -> FragmentOutput {
         lo += cook_torrance_brdf(n, v, l, albedo, metallic, roughness, radiance);
     }
 
-    let point_count = u32(max(light_env.counts.y, 0.0));
-    for (var i = 0u; i < point_count; i += 1u) {
-        let pl = point_lights[i];
-        let delta = pl.pos_range.xyz - in.world_pos;
-        let dist = length(delta);
-        let range = pl.pos_range.w;
-        if (dist > 1e-5 && dist < range) {
-            let l = delta / dist;
-            let r_norm = dist / range;
-            let window = clamp(1.0 - r_norm * r_norm * r_norm * r_norm, 0.0, 1.0);
-            let atten = (window * window) / max(dist * dist, 1e-4);
-            let radiance = pl.color_intensity.rgb * pl.color_intensity.w * atten;
-            lo += cook_torrance_brdf(n, v, l, albedo, metallic, roughness, radiance);
-        }
-    }
-
-    let spot_count = u32(max(light_env.counts.z, 0.0));
-    for (var i = 0u; i < spot_count; i += 1u) {
-        let sl = spot_lights[i];
-        let delta = sl.pos_range.xyz - in.world_pos;
-        let dist = length(delta);
-        let range = sl.pos_range.w;
-        if (dist > 1e-5 && dist < range) {
-            let l = delta / dist;
-            let cos_theta = dot(-l, normalize(sl.dir_inner_cos.xyz));
-            let inner_cos = sl.dir_inner_cos.w;
-            let outer_cos = sl.color_outer_cos.w;
-            let cone = clamp((cos_theta - outer_cos) / max(inner_cos - outer_cos, 1e-4), 0.0, 1.0);
-            let r_norm = dist / range;
-            let window = clamp(1.0 - r_norm * r_norm * r_norm * r_norm, 0.0, 1.0);
-            let atten = cone * cone * (window * window) / max(dist * dist, 1e-4);
-            let radiance = sl.color_outer_cos.rgb * sl.intensity_flags.x * atten;
-            lo += cook_torrance_brdf(n, v, l, albedo, metallic, roughness, radiance);
+    let bin=light_bin(in.clip_pos.xy,in.world_pos);
+    if bin==0xffffffffu {
+        let pc=u32(max(light_env.counts.y,0.0));let sc=u32(max(light_env.counts.z,0.0));
+        for(var i=0u;i<pc;i++){lo+=point_brdf(i,in.world_pos,n,v,albedo,metallic,roughness);}
+        for(var i=0u;i<sc;i++){lo+=spot_brdf(i,in.world_pos,n,v,albedo,metallic,roughness);}
+    } else {
+        let used=cluster_ids[bin];
+        for(var k=0u;k<used;k++){let id=cluster_ids[bin+1u+k];
+            if (id & 0x80000000u)==0u {lo+=point_brdf(id,in.world_pos,n,v,albedo,metallic,roughness);}
+            else {lo+=spot_brdf(id & 0x7fffffffu,in.world_pos,n,v,albedo,metallic,roughness);}
         }
     }
 
@@ -608,7 +652,7 @@ fn fs_rgba8(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
 @fragment
 fn fs_motion(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let mat = materials[in.material_id];
-    let alpha = mat.base_color.a * in.vertex_color.a * material_map(in.uv).a;
+    let alpha = mat.base_color.a * in.vertex_color.a * material_map(in.uv,dpdx(in.uv),dpdy(in.uv)).a;
     if ((!front && mat.params.w < 0.5) || (mat.params.z == 1.0 && alpha < mat.params.y) || (mat.params.z == 2.0 && alpha <= 0.0)) {discard;}
     if(in.curr_clip.w<=1e-5 || in.prev_clip.w<=1e-5){return vec4f(0.0);}
     let uv=(in.curr_clip.xy/in.curr_clip.w-in.prev_clip.xy/in.prev_clip.w)*vec2f(0.5,-0.5);

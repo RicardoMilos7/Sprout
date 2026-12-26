@@ -91,7 +91,7 @@ let tex = device.rgba_texture(image.width, image.height, image.pixels)?
 renderer.set_base_color_map(&device, material, &tex, MapOptions.linear())?
 ```
 
-The optional map uses straight RGBA8; RGB is decoded from sRGB before filtering and lighting, while alpha remains linear. `MapOptions.nearest()` clamps both axes; `linear()` repeats and bilinearly filters. Set `u` and `v` independently to `.ClampToEdge`, `.Repeat`, or `.MirrorRepeat`. These sample LOD 0 (no mip chain or anisotropy). A map is uploaded upon creation, not per draw. `clear_base_color_map(material)?` restores the material factor alone. Color, motion, and masked sun-shadow passes share the same UV/alpha semantics.
+The optional map uses straight RGBA8; RGB is decoded from sRGB before filtering and lighting, while alpha remains linear. `MapOptions.nearest()` clamps both axes; `linear()` repeats and bilinearly filters. Set `u` and `v` independently to `.ClampToEdge`, `.Repeat`, or `.MirrorRepeat`. Single-level textures sample LOD 0; a populated `device.rgba_mip_chain` uses screen-space UV gradients for nearest-level nearest filtering or trilinear filtering in **linear light**. Upload every intended level with `device.update_rgba_mip`; the renderer does not invent missing mips or claim anisotropic filtering. Panorama longitude derivatives follow the short arc across the wrap seam. A map is uploaded upon creation, not per draw. `clear_base_color_map(material)?` restores the material factor alone. Color, motion, and masked sun-shadow passes share the same UV/alpha semantics.
 
 **Importer boundary:** the pinned official glTF loader exposes SMH1 positions and base colors only, so that path derives geometric normals and does not infer authored UVs. Automatic import of textured glTF awaits [Carrot #2129](https://github.com/RicardoMilos7/carrot/issues/2129); see the [two-file reproduction](../../spikes/gltf-materials/). The [actual GPU test](../../games/mesh-demo/) exercises authored attributes + an independently cooked, original PNG without claiming the richer GLB imported. Float HDR and physical performance remain separate gates.
 
@@ -126,3 +126,18 @@ renderer.clear_sky_background()
 ```
 
 The optional background draws one far-depth triangle **after opaque geometry and before transparency**, with no depth writes. It reconstructs viewing rays from the actual projection (including off-center or orthographic views), responds to camera rotation and raster jitter, and has no translation parallax. In a panorama `-Z` is the horizontal center, `+X` the three-quarter meridian, `+Z` the wrap seam; `+Y` is the top pole. U repeats and V clamps; the default filter blends texels in linear light. Both sky modes share the scene's exposure and tone-map. Sky pixels have invalid motion so the portable temporal resolver displays current sky, rather than inventing object motion at infinity. A sky panorama is a **background**, not a substitute for reflection probes, image-based lighting, a floating HDR attachment, or physical GPU evidence.
+
+### Optional clustered forward lighting
+
+By default the fragment shader evaluates every registered local light. For spatially sparse light rigs, build a camera-specific GPU index instead:
+
+```carrot
+renderer.set_lights(&rig)?
+let grid = renderer.update_light_clusters(&device, &camera, ClusterConfig.default())?
+let visible = RenderQueue.build(&camera, instances)
+let _ = renderer.draw(&device, &camera, &visible, 0x182338ff)?
+```
+
+The compute shader intersects each tile and logarithmic depth slice with conservative world-space point/spot range spheres using the actual jittered projection. The fragment shader then evaluates the **original** PBR functions in original source order for just those candidates. Directional lights remain global. The default is 32-pixel tiles, 16 slices from 0.1–250 view-space units and up to 40 candidates per cell. Tune `tile_pixels`, `depth_slices`, `near`, `far` and `lights_per_cell` for the scene. The checked table is bounded by the device storage limit, 262,144 cells, and 16 MiB. `grid.index_bytes` is the index allocation required, not total renderer VRAM.
+
+**Correctness takes priority over occupancy:** a full cell evaluates *every* light instead of dropping contributions; so do fragments outside the specified depth range. The table can be reused across frames and moving mesh instances. Rebuild after a camera, jitter, viewport or light-rig change; drawing before rebuilding uses the uncropped reference path automatically. `clear_light_clusters()` opts out. Optional `read_light_cluster_census(&device)?` reads only four counters for inspection (normal and overflowing cells, retained local-light indices, largest normal occupancy). Leave synchronous readback outside the frame loop. Dense full-screen lights may not benefit; compare build cost as well as steady-state draw time.

@@ -47,3 +47,17 @@ This separate workload fills a 1920×1080 camera with 10,000 imported triangle i
 [Software reference run](benchmarks/lavapipe-shadow1080p.json), release Carrot `857d02a0`, four llvmpipe workers: cached atlas p50/p99 completed frame **99.165/354.043 ms**, fully refreshed **121.334/267.711 ms**. Both completed 12 warmup + 100 measured frames and passed all 20,000 final visibility samples. These individual, noisy software trials **do not meet 60 FPS**; repeat on the named physical reference system.
 
 The skybox probe compares all 4,096 pixels against independent view-ray and color references for six scene/camera configurations: procedural gradient+sun, an equirectangular panorama, translation without parallax, two rotations including the longitude seam, and an off-center orthographic camera. All background motion codes must remain invalid. Another 2×4,064 probes check opaque depth and transparent-over-sky blending against the actual sky before adding a mesh.
+
+The mip oracle populates three GPU mip levels with distinguishable colors, checking 5×4,096 color and motion samples at level 0/1/2, halfway between 1 and 2, and an alpha-zero nonzero mip. A two-level panorama uses a deliberately wrong-color lower mip and a longitude seam *inside* a 2-pixel derivative quad: every pixel must stay on the correct level.
+
+### Clustered forward+ equivalence and timing
+
+The normal GPU gate checks a sloped, genuinely illuminated receiver against exhaustive point/spot shading. It changes camera projection and jitter, forces overflowing cells and an out-of-range depth slab, and checks that camera/rig changes cannot use stale bins. Benchmark the same 544 real finite lights (512 points, 32 spots), 131×97 color target, geometry and material on each path:
+
+```sh
+SPROUT_CLUSTERS_BENCH=40 SPROUT_CLUSTER_POLICY=all carrot run games/mesh-demo --release --locked
+SPROUT_CLUSTERS_BENCH=40 SPROUT_CLUSTER_POLICY=clustered carrot run games/mesh-demo --release --locked
+SPROUT_CLUSTERS_BENCH=40 SPROUT_CLUSTER_POLICY=rebuild carrot run games/mesh-demo --release --locked
+```
+
+`all` is the exhaustive fragment path, `clustered` reuses a static GPU grid, and `rebuild` also times a new compute dispatch each frame. Each run performs 10 warmups; each timed frame is completion-fenced, and the final full RGBA image is compared with an actual reference render outside the timer. The statistics table explicitly excludes overflowed cells from its retained-index count because their shading instead uses all lights.

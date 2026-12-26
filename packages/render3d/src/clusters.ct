@@ -1,0 +1,257 @@
+//! Bounded forward+ light bins built on the GPU. Unsupported views, stale
+//! lights, depth ranges and full bins fall back to the exact all-light path.
+priv use gpu.{BindGroup, BindGroupLayout, Binding, Buffer, BufferUsage, ComputePipeline, Device, GpuError, MapMode}
+
+priv use camera.Camera3d
+priv use scene.ViewStamp
+priv fn bad(s: str): GpuError {
+    GpuError { operation: "LightClusters".to_string(), message: s.to_string() }
+}
+
+struct ClusterConfig : Copy, Clone, Debug {
+    tile_pixels: u32,
+    depth_slices: u32,
+    lights_per_cell: u32,
+    near: f32,
+    far: f32,
+}
+struct ClusterLayout : Copy, Clone, Debug {
+    columns: u32,
+    rows: u32,
+    slices: u32,
+    cells: u32,
+    lights_per_cell: u32,
+    index_bytes: u64,
+}
+ClusterConfig {
+    fn default(): ClusterConfig {
+        ClusterConfig { tile_pixels: 32, depth_slices: 16, lights_per_cell: 40, near: 0.1, far: 250.0 }
+    }
+    fn layout(&self, width: u32, height: u32, device_limit: u64): Result<ClusterLayout, GpuError> {
+        if width == 0
+            || height == 0
+            || width > 16384
+            || height > 16384
+            || self.tile_pixels < 8
+            || self.tile_pixels > 256
+            || self.depth_slices == 0
+            || self.depth_slices > 64
+            || self.lights_per_cell == 0
+            || self.lights_per_cell > 256
+            || !self.near.is_finite()
+            || !self.far.is_finite()
+            || self.near < 0.00001
+            || self.far <= self.near * 1.0001
+            || self.far > 1000000000.0 {
+            return Result.Err(bad("invalid viewport, tile/slice/capacity or finite positive depth range"))
+        }
+        let x = (width + self.tile_pixels - 1) / self.tile_pixels
+        let y = (height + self.tile_pixels - 1) / self.tile_pixels
+        let n = x as u64 * y as u64 * self.depth_slices as u64
+        let bytes = n * (self.lights_per_cell as u64 + 1) * 4
+        if n > 262144 || bytes > 16777216 || bytes > device_limit {
+            return Result.Err(bad("cluster table exceeds 262144 cells, 16 MiB, or device storage limit"))
+        }
+        Result.Ok(
+            ClusterLayout {
+                columns: x,
+                rows: y,
+                slices: self.depth_slices,
+                cells: n as u32,
+                lights_per_cell: self.lights_per_cell,
+                index_bytes: bytes,
+            },
+        )
+    }
+}
+/// Optional explicit diagnostics: no mapping or CPU readback during drawing.
+struct ClusterCensus : Copy, Clone, Debug {
+    normal_cells: u32,
+    overflow_cells: u32,
+    retained_indices: u32,
+    peak_normal_lights: u32,
+}
+fn cluster_layout(device: &Device): Result<BindGroupLayout, GpuError> {
+    let a = [Binding.new(1, .Uniform, .Fragment), Binding.new(2, .ReadOnlyStorage, .Fragment)]
+    device.bind_group_layout(a[0..2])
+}
+priv fn read_group(layout: &BindGroupLayout, params: &Buffer, data: &Buffer): Result<BindGroup, GpuError> {
+    let mut b = layout.bindings()?
+    b.buffer(1, params)?
+    b.buffer(2, data)?
+    b.finish()
+}
+priv struct Slots {
+    params: Buffer,
+    data: Buffer,
+    stats: Buffer,
+    reader: BindGroup,
+    writer: BindGroup,
+}
+priv fn allocate(
+    device: &Device,
+    layout: &BindGroupLayout,
+    pipe: &ComputePipeline,
+    points: &Buffer,
+    spots: &Buffer,
+    size: u64,
+): Result<Slots, GpuError> {
+    let params = device.buffer(144, BufferUsage.uniform())?
+    let data = device.buffer(size, BufferUsage.storage())?
+    let stats = device.buffer(16, BufferUsage.storage())?
+    let reader = read_group(layout, &params, &data)?
+    let mut w = pipe.bind_group_layout(0)?.bindings()?
+    w.buffer(0, &params)?
+    w.buffer(1, points)?
+    w.buffer(2, spots)?
+    w.buffer(3, &data)?
+    w.buffer(4, &stats)?
+    Result.Ok(Slots { params, data, stats, reader, writer: w.finish()? })
+}
+struct LightClusters {
+    priv fallback: BindGroup,
+    priv pipe: Option<ComputePipeline>,
+    priv res: Option<Slots>,
+    priv stamp: Option<ViewStamp>,
+}
+LightClusters {
+    fn new(device: &Device, layout: &BindGroupLayout): Result<LightClusters, GpuError> {
+        // WebGPU zero-initializes the fallback uniform: viewport.w==0
+        // selects full lights before any potentially invalid table lookup.
+        let z = device.buffer(144, BufferUsage.uniform())?
+        let data = device.buffer(4, BufferUsage.storage())?
+        Result.Ok(
+            LightClusters {
+                fallback: read_group(layout, &z, &data)?,
+                pipe: Option.None,
+                res: Option.None,
+                stamp: Option.None,
+            },
+        )
+    }
+    fn invalidate(&mut self) {
+        self.stamp = Option.None
+    }
+    fn applies(&self, camera: &Camera3d): bool {
+        if let Option.Some(stamp) = self.stamp {
+            return stamp.matches(camera)
+        }
+        false
+    }
+    fn sampled(&self, camera: &Camera3d): &BindGroup {
+        if self.applies(camera) {
+            if let Option.Some(r) = self.res {
+                return &r.reader
+            }
+        }
+        &self.fallback
+    }
+    fn build(
+        &mut self,
+        device: &Device,
+        layout: &BindGroupLayout,
+        camera: &Camera3d,
+        width: u32,
+        height: u32,
+        points: &Buffer,
+        spots: &Buffer,
+        point_count: usize,
+        spot_count: usize,
+        cfg: ClusterConfig,
+    ): Result<ClusterLayout, GpuError> {
+        let shape = cfg.layout(width, height, device.limits().max_storage_buffer_binding_size)?
+        if self.pipe.is_none() {
+            self.pipe = Option.Some(device.compute_pipeline(&device.shader(embed("cluster.wgsl"))?)?)
+        }
+        let pipeline = match self.pipe {
+            Option.Some(p) => &p,
+            Option.None => return Result.Err(bad("cluster compute pipeline missing")),
+        }
+        let fits = match self.res {
+            Option.Some(r) => r.data.size() >= shape.index_bytes,
+            Option.None => false,
+        }
+        if !fits {
+            self.res = Option.Some(allocate(device, layout, pipeline, points, spots, shape.index_bytes)?)
+        }
+        let r = match self.res {
+            Option.Some(value) => &value,
+            Option.None => return Result.Err(bad("cluster buffers missing")),
+        }
+        self.stamp = Option.None
+        let c = camera.clip()
+        let m = c.column_major()
+        let e = camera.eye()
+        let f = camera.forward()
+        let mut h: [f32; 36] = [0.0; 36]
+        for i in 0..16 as usize {
+            h[i] = m[i]
+        }
+        h[16] = e.x
+        h[17] = e.y
+        h[18] = e.z
+        h[19] = cfg.near
+        h[20] = f.x
+        h[21] = f.y
+        h[22] = f.z
+        h[23] = cfg.far
+        h[24] = shape.columns as f32
+        h[25] = shape.rows as f32
+        h[26] = shape.slices as f32
+        h[27] = cfg.tile_pixels as f32
+        h[28] = width as f32
+        h[29] = height as f32
+        h[30] = cfg.lights_per_cell as f32
+        h[31] = 1.0
+        h[32] = point_count as f32
+        h[33] = spot_count as f32
+        h[34] = (cfg.far / cfg.near).log2()
+        let q = device.queue()?
+        q.write_f32(&r.params, 0, h[0..36])?
+        let zero: [u32; 4] = [0; 4]
+        q.write_u32(&r.stats, 0, zero[0..4])?
+        let mut p = device.command_encoder()?.begin_compute()?
+        p.set_pipeline(pipeline)?
+        p.set_bind_group(0, &r.writer)?
+        p.dispatch((shape.cells + 63) / 64)?
+        q.submit(p.end()?.finish()?)?
+        self.stamp = Option.Some(ViewStamp.from_camera(camera))
+        Result.Ok(shape)
+    }
+    fn census(&self, device: &Device): Result<ClusterCensus, GpuError> {
+        if self.stamp.is_none() {
+            return Result.Err(bad("no current cluster grid"))
+        }
+        let r = match self.res {
+            Option.Some(value) => &value,
+            Option.None => return Result.Err(bad("no cluster buffers")),
+        }
+        let mut stage = device.buffer(16, BufferUsage.readback())?
+        let mut encoder = device.command_encoder()?
+        encoder.copy_buffer(&r.stats, 0, &stage, 0, 16)?
+        device.queue()?.submit(encoder.finish()?)?
+        stage.map_async(MapMode.Read)?
+        let words = stage.mapped_u32()
+        let result = ClusterCensus {
+            normal_cells: words[0],
+            overflow_cells: words[1],
+            retained_indices: words[2],
+            peak_normal_lights: words[3],
+        }
+        stage.unmap()?
+        Result.Ok(result)
+    }
+}
+test "partial edge tiles and all storage bounds are explicit" {
+    let mut c = ClusterConfig.default()
+    c.tile_pixels = 16
+    c.depth_slices = 4
+    c.lights_per_cell = 9
+    let s = c.layout(49, 31, 10000000)?
+    assert_eq((s.columns, s.rows, s.cells), (4 as u32, 2 as u32, 32 as u32))?
+    assert_eq(s.index_bytes, 1280 as u64)?
+    assert(c.layout(49, 31, 1279).is_err())?
+    assert(c.layout(16384, 16384, u64.MAX).is_err())?
+    c.near = f32.NAN
+    assert(c.layout(10, 10, u64.MAX).is_err())?
+}
