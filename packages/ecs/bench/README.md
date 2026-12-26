@@ -47,6 +47,10 @@ type-checked, not timed or executed here.
 
 ## Dense migration and selective joins (Carrot `857d02a`)
 
+The legacy-filter replay checks SHA-256 for both source inputs and the rebuilt
+intermediate, so the documented comparison does not rely on an unpublished
+branch or a deprecated release asset.
+
 These are different workloads from `move_100k`. Linux x86-64 native release,
 AMD EPYC 9V74, LLVM 23.1.8, kernel 6.18.64, one CPU (8) on a shared VM.
 Cross-target type checking is **not** native performance evidence. Times below
@@ -112,9 +116,12 @@ carrot build packages/ecs --locked --release --example structural_churn -o "$out
 python3 packages/ecs/bench/compare_churn.py --before "$out/churn-before" --after "$out/churn-after" \
   --before-rev "$(git -C "$out/base" rev-parse HEAD)" --after-rev "$(git rev-parse HEAD)" --out "$out/churn.json"
 
-# First revision containing run_from<T>, before the ordered-filter fast path:
-first=$(git log -1 --format=%H --fixed-strings --grep='Drive selected ECS queries from packed sparse members')
+# Main may combine the sparse API and planner into one published commit.
+# Retain its sparse API, but restore the exact measured pre-planner filter.
+first=$(git log --reverse --format=%H -S 'fn run_from<T>' -- packages/ecs/src/world.ct | head -1)
 git worktree add --detach "$out/first-sparse" "$first"
+python3 packages/ecs/bench/replay_ordered_baseline.py "$first" > "$out/pre-planner.ct"
+cp "$out/pre-planner.ct" "$out/first-sparse/packages/ecs/src/world.ct"
 carrot build "$out/first-sparse/packages/ecs" --locked --release --example sparse_selection -o "$out/selected-before"
 carrot build packages/ecs --locked --release --example sparse_selection -o "$out/selected-after"
 python3 packages/ecs/bench/compare_selection.py --before "$out/selected-before" --after "$out/selected-after" \
