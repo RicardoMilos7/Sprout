@@ -70,3 +70,12 @@ The [contact-click demo](../../games/audio-demo) generates original nonmusical P
 On the pinned Linux x64 build, Release one-block and 1,000-block probes both took **24 heap allocations / 5,217 bytes including identical setup**: zero additional heap events or bytes for 16,000 frames. The gate submits controls, writes the stream, and mixes four filtered/routed clip voices and one stream. These are allocation metrics, not all-platform timing guarantees. Three tests explicitly require native threads (refill/cancel, concurrent FIFO, paced Null/simulated removal); browser Wasm passes the portable PCM tests and does not claim to run those three.
 
 The test suite does not prove a physical speaker worked or a real device was unplugged. Mobile native output is **BLOCKED(carrot#2118)** on the [pinned Carrot backend](https://github.com/RicardoMilos7/carrot/issues/2118): keep the explicit OS sinks and physical-device checklist in the [platform spike](../../spikes/platforms), not an implicit silent backend.
+
+### What was actually exercised on this pin
+
+| Target | Observed |
+| --- | --- |
+| Linux x64 | All 13 tests passed in Debug and Release. The 13 entries also ran in real Clang-instrumented ASan+UBSan and TSan binaries, including the 4,096-command cross-thread FIFO. LSan was disabled only for the local ASan dispatcher because this host disallows process inspection; this is not a leak-sanitizer pass. |
+| Browser | 10 portable tests passed in both profiles in actual browser-target Wasm/Node (3 native-only skips). Pinned headless Chrome 159 additionally rendered the release example's 1,024 stereo frames through Web Audio and confirmed the independent channel/rebound/silence oracle. |
+| Windows x64/ARM64; macOS ARM64 | The complete native example emitted x64/ARM64 COFF or ARM64 Mach-O objects respectively. SDK linking, physical speaker playback and real device removal were not exercised on this Linux host. |
+| Linux system sink | The explicit official Null backend ran real callback threads. A separate local PulseAudio monitor attempt stopped at an OS denial creating the isolated UNIX socket, before playback; it is **not** counted as a device pass. |
