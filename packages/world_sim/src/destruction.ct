@@ -1,0 +1,341 @@
+//! Bounded object destruction with deterministic fracturing, velocity-scattered
+//! debris shards, ground bounce/sleep physics, and strict shard budget eviction.
+use sprout_math.Vec3f
+
+const GRAVITY: f32 = 9.80665
+const DEBRIS_MAX_DT: f32 = 0.1
+const DEBRIS_SUBSTEP_DT: f32 = 1.0 / 60.0
+const GROUND_RESTITUTION: f32 = 0.28
+const GROUND_FRICTION: f32 = 0.68
+const SLEEP_SPEED_THRESHOLD: f32 = 0.15
+const AIR_DAMPING: f32 = 0.35
+
+priv fn vec3_is_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn vec3_len(v: Vec3f): f32 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+/// Deterministic xorshift64 mixer returning a float in `[-1.0, 1.0]`.
+priv fn det_signed_unit(seed: u64): f32 {
+    let fallback: u64 = 0x9E3779B97F4A7C15
+    let mut x: u64 = if seed == 0 { fallback } else { seed }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    let bucket = (x & 0xFFFF) as f32
+    (bucket / 32767.5) - 1.0
+}
+
+/// A destructible world prop tracking remaining structural integrity.
+struct DestructibleObject : Copy, Clone, Debug {
+    id: u64,
+    position: Vec3f,
+    integrity: f32,
+    fracture_threshold: f32,
+    shard_count: u32,
+    fractured: bool,
+}
+
+DestructibleObject {
+    fn new(
+        id: u64,
+        position: Vec3f,
+        integrity: f32,
+        fracture_threshold: f32,
+        shard_count: u32,
+    ): DestructibleObject {
+        DestructibleObject {
+            id,
+            position: if vec3_is_finite(position) { position } else { Vec3f.new(0.0, 0.0, 0.0) },
+            integrity: if integrity.is_finite() && integrity >= 0.0 { integrity } else { 0.0 },
+            fracture_threshold: if fracture_threshold.is_finite() && fracture_threshold > 0.0 {
+                fracture_threshold
+            } else {
+                1.0
+            },
+            shard_count,
+            fractured: false,
+        }
+    }
+}
+
+/// A single bounded debris fragment simulated under gravity and ground bounce.
+struct DebrisShard : Copy, Clone, Debug {
+    id: u64,
+    position: Vec3f,
+    velocity: Vec3f,
+    age_sec: f32,
+    max_lifetime_sec: f32,
+    sleeping: bool,
+}
+
+DebrisShard {
+    fn is_expired(&self): bool {
+        self.age_sec >= self.max_lifetime_sec
+    }
+
+    fn is_finite(&self): bool {
+        vec3_is_finite(self.position) && vec3_is_finite(self.velocity) && self.age_sec.is_finite()
+    }
+}
+
+/// Hard simulation limits enforced by `DestructionWorld`.
+struct DebrisBudget : Copy, Clone, Debug {
+    max_shards: usize,
+    max_lifetime_sec: f32,
+    ground_y: f32,
+}
+
+DebrisBudget {
+    fn new(max_shards: usize, max_lifetime_sec: f32, ground_y: f32): DebrisBudget {
+        DebrisBudget {
+            max_shards,
+            max_lifetime_sec: if max_lifetime_sec.is_finite() && max_lifetime_sec > 0.0 {
+                max_lifetime_sec
+            } else {
+                5.0
+            },
+            ground_y: if ground_y.is_finite() { ground_y } else { 0.0 },
+        }
+    }
+}
+
+/// Manages destructible objects and a strictly bounded pool of debris shards.
+struct DestructionWorld : Clone, Debug {
+    objects: List<DestructibleObject>,
+    shards: List<DebrisShard>,
+    budget: DebrisBudget,
+    priv next_shard_id: u64,
+    priv evicted_total: u64,
+    priv fractured_total: u64,
+}
+
+DestructionWorld {
+    fn new(budget: DebrisBudget): DestructionWorld {
+        DestructionWorld {
+            objects: List<DestructibleObject>.new(),
+            shards: List<DebrisShard>.new(),
+            budget,
+            next_shard_id: 1,
+            evicted_total: 0,
+            fractured_total: 0,
+        }
+    }
+
+    fn add_object(&mut self, obj: DestructibleObject) {
+        self.objects.push(obj)
+    }
+
+    fn get_object(&self, id: u64): Option<DestructibleObject> {
+        for obj in self.objects.iter() {
+            if obj.id == id {
+                return Option.Some(obj)
+            }
+        }
+        Option.None
+    }
+
+    fn live_shards(&self): usize {
+        self.shards.len()
+    }
+
+    fn evicted_count(&self): u64 {
+        self.evicted_total
+    }
+
+    fn fractured_count(&self): u64 {
+        self.fractured_total
+    }
+
+    /// Applies an impact impulse to `object_id`.
+    /// Fractures once when `integrity <= 0` or `|impulse| >= fracture_threshold`,
+    /// spawning deterministic debris shards strictly within `budget.max_shards`.
+    fn apply_impact(&mut self, object_id: u64, impact_point: Vec3f, impulse: Vec3f): bool {
+        if !vec3_is_finite(impact_point) || !vec3_is_finite(impulse) {
+            return false
+        }
+        let mag = vec3_len(impulse)
+        if !mag.is_finite() || mag <= 0.0 {
+            return false
+        }
+
+        let mut target_idx: Option<usize> = Option.None
+        let obj_count = self.objects.len()
+        for i in 0..obj_count {
+            if self.objects[i].id == object_id {
+                target_idx = Option.Some(i)
+                break
+            }
+        }
+
+        let idx = match target_idx {
+            Option.Some(i) => i,
+            Option.None => return false,
+        }
+
+        let mut obj = self.objects[idx]
+        if obj.fractured {
+            return false
+        }
+
+        obj.integrity = (obj.integrity - mag).max(0.0)
+        if obj.integrity > 0.0 && mag < obj.fracture_threshold {
+            self.objects[idx] = obj
+            return false
+        }
+
+        obj.fractured = true
+        self.objects[idx] = obj
+        self.fractured_total = self.fractured_total + 1
+
+        // Spawn bounded velocity-scattered debris shards deterministically.
+        let shard_count = obj.shard_count
+        let inv_mag = 1.0 / mag
+        let dir_x = impulse.x * inv_mag
+        let dir_y = impulse.y * inv_mag
+        let dir_z = impulse.z * inv_mag
+        let base_speed = (mag * 0.45).min(18.0).max(1.5)
+
+        for s in 0..shard_count {
+            if self.budget.max_shards == 0 {
+                self.evicted_total = self.evicted_total + 1
+                continue
+            }
+            while self.shards.len() >= self.budget.max_shards {
+                self.evict_one()
+            }
+
+            let shard_id = self.next_shard_id
+            self.next_shard_id = self.next_shard_id + 1
+
+            let seed_base = (object_id ^ (shard_id * 0xBF58476D)) ^ ((s as u64) * 0x94D049BB)
+            let jx = det_signed_unit(seed_base + 1)
+            let jy = det_signed_unit(seed_base + 2)
+            let jz = det_signed_unit(seed_base + 3)
+            let ox = det_signed_unit(seed_base + 4) * 0.25
+            let oy = det_signed_unit(seed_base + 5).abs() * 0.25
+            let oz = det_signed_unit(seed_base + 6) * 0.25
+
+            let pos = Vec3f.new(
+                impact_point.x + (obj.position.x - impact_point.x) * 0.35 + ox,
+                (impact_point.y + (obj.position.y - impact_point.y) * 0.35 + oy).max(self.budget.ground_y),
+                impact_point.z + (obj.position.z - impact_point.z) * 0.35 + oz,
+            )
+            let vel = Vec3f.new(
+                dir_x * base_speed + jx * (base_speed * 0.65),
+                (dir_y * base_speed + jy.abs() * (base_speed * 0.55) + 1.2).max(0.5),
+                dir_z * base_speed + jz * (base_speed * 0.65),
+            )
+
+            self.shards.push(DebrisShard {
+                id: shard_id,
+                position: pos,
+                velocity: vel,
+                age_sec: 0.0,
+                max_lifetime_sec: self.budget.max_lifetime_sec,
+                sleeping: false,
+            })
+        }
+
+        true
+    }
+
+    /// Advances shard physics, ground bounces, sleep transitions, lifetime expiry,
+    /// and strict budget enforcement.
+    fn step(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return
+        }
+        let total_dt = dt.min(DEBRIS_MAX_DT)
+        let steps_f = (total_dt / DEBRIS_SUBSTEP_DT).ceil()
+        let steps = if steps_f < 1.0 { 1 } else { steps_f as i32 }
+        let sub_dt = total_dt / (steps as f32)
+        let damp = 1.0 / (1.0 + AIR_DAMPING * sub_dt)
+        let ground_y = self.budget.ground_y
+
+        let mut i: usize = 0
+        while i < self.shards.len() {
+            let mut shard = self.shards[i]
+            shard.age_sec = shard.age_sec + total_dt
+
+            if shard.is_expired() || shard.age_sec >= self.budget.max_lifetime_sec {
+                self.shards.swap_remove(i)
+                continue
+            }
+
+            if !shard.sleeping {
+                for _ in 0..steps {
+                    let mut vx = shard.velocity.x * damp
+                    let mut vy = (shard.velocity.y - GRAVITY * sub_dt) * damp
+                    let mut vz = shard.velocity.z * damp
+
+                    let px = shard.position.x + vx * sub_dt
+                    let mut py = shard.position.y + vy * sub_dt
+                    let pz = shard.position.z + vz * sub_dt
+
+                    if py <= ground_y {
+                        py = ground_y
+                        if vy < 0.0 {
+                            vy = -vy * GROUND_RESTITUTION
+                        }
+                        vx = vx * GROUND_FRICTION
+                        vz = vz * GROUND_FRICTION
+                        let speed = (vx * vx + vy * vy + vz * vz).sqrt()
+                        if speed < SLEEP_SPEED_THRESHOLD {
+                            vx = 0.0
+                            vy = 0.0
+                            vz = 0.0
+                            shard.sleeping = true
+                            shard.position = Vec3f.new(px, py, pz)
+                            shard.velocity = Vec3f.new(vx, vy, vz)
+                            break
+                        }
+                    }
+
+                    shard.position = Vec3f.new(px, py, pz)
+                    shard.velocity = Vec3f.new(vx, vy, vz)
+                }
+            }
+
+            self.shards[i] = shard
+            i = i + 1
+        }
+
+        // Enforce budget in case `budget.max_shards` was lowered externally.
+        while self.shards.len() > self.budget.max_shards {
+            self.evict_one()
+        }
+    }
+
+    /// Evicts the oldest sleeping shard first, falling back to the oldest active shard.
+    priv fn evict_one(&mut self) {
+        let len = self.shards.len()
+        if len == 0 {
+            return
+        }
+
+        let mut best_idx: usize = 0
+        let mut best_sleeping = self.shards[0].sleeping
+        let mut best_age = self.shards[0].age_sec
+        let mut best_id = self.shards[0].id
+
+        for i in 1..len {
+            let s = self.shards[i]
+            let takes_priority =
+                (s.sleeping && !best_sleeping)
+                || (s.sleeping == best_sleeping && (s.age_sec > best_age || (s.age_sec == best_age && s.id < best_id)))
+            if takes_priority {
+                best_idx = i
+                best_sleeping = s.sleeping
+                best_age = s.age_sec
+                best_id = s.id
+            }
+        }
+
+        self.shards.swap_remove(best_idx)
+        self.evicted_total = self.evicted_total + 1
+    }
+}

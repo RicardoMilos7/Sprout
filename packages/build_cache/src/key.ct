@@ -1,0 +1,262 @@
+//! Content-addressed cook action keys, canonical domain-separated SHA-256
+//! hashing, and verified cook artifacts.
+
+priv use crypto.{constant_time_eq, sha256}
+
+const CACHE_ACTION_DOMAIN: str = "sprout.cook.v1\0"
+const MAX_LABEL_BYTES: usize = 256
+const MAX_FLAG_BYTES: usize = 1024
+const MAX_PATH_BYTES: usize = 1024
+const MAX_FLAGS: usize = 1024
+const MAX_INPUTS: usize = 16384
+const MAX_ARTIFACT_BYTES: usize = 268435456
+
+priv const SHA256_HEX_LEN: usize = 64
+
+/// Errors returned by cache key computation, artifact verification, cache
+/// storage, remote worker authentication, and build coordination.
+error enum CacheError : Copy, Clone, Eq, Debug {
+    InvalidKey "cache action key or descriptor failed canonical validation",
+    CorruptArtifact "cached or remote artifact failed integrity verification",
+    UnauthorizedWorker "remote cook worker credentials were rejected",
+    RemoteUnavailable "remote cook worker is unavailable",
+    CapacityExceeded "artifact size exceeds configured cache capacity",
+    CookFailed "local cook execution failed",
+}
+
+/// Content digest of a single logical cook input.
+struct InputDigest : Clone, Eq, Debug, Serialize, Deserialize {
+    logical_path: String,
+    sha256_hex: String,
+}
+
+InputDigest {
+    /// Creates an `InputDigest` by computing the SHA-256 hex digest of `bytes`.
+    fn from_bytes(logical_path: str, bytes: [u8]): InputDigest {
+        InputDigest {
+            logical_path: logical_path.to_string(),
+            sha256_hex: sha256_hex(bytes),
+        }
+    }
+}
+
+/// Deterministic description of a single asset, shader, or build cook step.
+struct CookAction : Clone, Eq, Debug, Serialize, Deserialize {
+    tool_id: String,
+    tool_version: String,
+    target_triple: String,
+    flags: List<String>,
+    inputs: List<InputDigest>,
+}
+
+/// Content-addressed build output bound to its producing `action_key`.
+struct CookArtifact : Clone, Eq, Debug, Serialize, Deserialize {
+    action_key: String,
+    payload: List<u8>,
+    payload_sha256_hex: String,
+    producer_id: String,
+}
+
+/// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
+fn sha256_hex(bytes: [u8]): String {
+    sha256(bytes).to_hex()
+}
+
+/// Returns true iff `text` is a canonical 64-character lowercase SHA-256 hex digest.
+fn is_valid_sha256_hex(text: str): bool {
+    if text.len() != SHA256_HEX_LEN {
+        return false
+    }
+    let raw = text.as_bytes()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let is_digit = b >= 48 && b <= 57
+        let is_lower_hex = b >= 97 && b <= 102
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Constant-time equality comparison for hexadecimal digest strings.
+fn digests_eq(a: str, b: str): bool {
+    constant_time_eq(a.as_bytes(), b.as_bytes())
+}
+
+/// Returns true iff `text` is non-empty, within `max_len`, and contains no ASCII
+/// control characters.
+priv fn is_valid_label(text: str, max_len: usize): bool {
+    if text.is_empty() || text.len() > max_len {
+        return false
+    }
+    let raw = text.as_bytes()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `text` is within `max_len` and contains no ASCII control
+/// characters (empty flags are permitted and length-prefixed unambiguously).
+priv fn is_valid_flag(text: str, max_len: usize): bool {
+    if text.len() > max_len {
+        return false
+    }
+    let raw = text.as_bytes()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_u32_be(out: &mut List<u8>, value: u32) {
+    out.push((value >> 24) as u8)
+    out.push((value >> 16) as u8)
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+}
+
+priv fn push_lp_str(out: &mut List<u8>, text: str) {
+    let raw = text.as_bytes()
+    push_u32_be(out, raw.len() as u32)
+    out.extend_from_slice(raw)
+}
+
+CookAction {
+    /// Validates all fields of the cook action and returns canonically sorted
+    /// inputs (rejecting duplicate `logical_path` entries).
+    priv fn sorted_validated_inputs(&self): Result<List<InputDigest>, CacheError> {
+        if !is_valid_label(self.tool_id, MAX_LABEL_BYTES)
+            || !is_valid_label(self.tool_version, MAX_LABEL_BYTES)
+            || !is_valid_label(self.target_triple, MAX_LABEL_BYTES) {
+            return Result.Err(CacheError.InvalidKey)
+        }
+        if self.flags.len() > MAX_FLAGS || self.inputs.len() > MAX_INPUTS {
+            return Result.Err(CacheError.InvalidKey)
+        }
+        for i in 0..self.flags.len() {
+            if !is_valid_flag(self.flags[i], MAX_FLAG_BYTES) {
+                return Result.Err(CacheError.InvalidKey)
+            }
+        }
+        let mut sorted = self.inputs.clone()
+        for i in 0..sorted.len() {
+            let input = &sorted[i]
+            if !is_valid_label(input.logical_path, MAX_PATH_BYTES) || !is_valid_sha256_hex(input.sha256_hex) {
+                return Result.Err(CacheError.InvalidKey)
+            }
+        }
+        sorted.sort_by(|a: &InputDigest, b: &InputDigest|: Ordering { a.logical_path.cmp(&b.logical_path) })
+        for i in 1..sorted.len() {
+            if sorted[i].logical_path == sorted[i - 1].logical_path {
+                return Result.Err(CacheError.InvalidKey)
+            }
+        }
+        Result.Ok(sorted)
+    }
+
+    /// Validates all action metadata, flags, and input digests.
+    fn validate(&self): Result<(), CacheError> {
+        let _ = self.sorted_validated_inputs()?
+        Result.Ok(())
+    }
+
+    /// Encodes this action into its canonical, domain-separated, big-endian
+    /// length-prefixed byte representation. Inputs are sorted by `logical_path`
+    /// while `flags` retain their caller-supplied order.
+    fn canonical_bytes(&self): Result<List<u8>, CacheError> {
+        let sorted_inputs = self.sorted_validated_inputs()?
+        let mut out = List<u8>.new()
+        out.extend_from_slice(CACHE_ACTION_DOMAIN.as_bytes())
+        push_lp_str(&mut out, self.tool_id)
+        push_lp_str(&mut out, self.tool_version)
+        push_lp_str(&mut out, self.target_triple)
+        push_u32_be(&mut out, self.flags.len() as u32)
+        for i in 0..self.flags.len() {
+            push_lp_str(&mut out, self.flags[i])
+        }
+        push_u32_be(&mut out, sorted_inputs.len() as u32)
+        for i in 0..sorted_inputs.len() {
+            push_lp_str(&mut out, sorted_inputs[i].logical_path)
+            push_lp_str(&mut out, sorted_inputs[i].sha256_hex)
+        }
+        Result.Ok(out)
+    }
+
+    /// Computes the deterministic lowercase hex SHA-256 content-addressed
+    /// action key using domain prefix `"sprout.cook.v1\0"`.
+    fn compute_key(&self): Result<String, CacheError> {
+        let bytes = self.canonical_bytes()?
+        Result.Ok(sha256_hex(bytes.as_slice()))
+    }
+}
+
+CookArtifact {
+    /// Constructs a verified `CookArtifact` by computing `payload_sha256_hex`.
+    fn new(
+        action_key: String,
+        payload: List<u8>,
+        producer_id: String,
+    ): Result<CookArtifact, CacheError> {
+        if !is_valid_sha256_hex(action_key) {
+            return Result.Err(CacheError.InvalidKey)
+        }
+        if payload.len() > MAX_ARTIFACT_BYTES {
+            return Result.Err(CacheError.CapacityExceeded)
+        }
+        if !is_valid_label(producer_id, MAX_LABEL_BYTES) {
+            return Result.Err(CacheError.CorruptArtifact)
+        }
+        let digest = sha256_hex(payload.as_slice())
+        Result.Ok(
+            CookArtifact {
+                action_key,
+                payload,
+                payload_sha256_hex: digest,
+                producer_id,
+            },
+        )
+    }
+
+    /// Verifies that `action_key`, `payload_sha256_hex`, `producer_id`, and the
+    /// payload bytes are valid and that SHA-256(`payload`) matches
+    /// `payload_sha256_hex` in constant time.
+    fn verify(&self): Result<(), CacheError> {
+        if !is_valid_sha256_hex(self.action_key) {
+            return Result.Err(CacheError.InvalidKey)
+        }
+        if !is_valid_sha256_hex(self.payload_sha256_hex) {
+            return Result.Err(CacheError.CorruptArtifact)
+        }
+        if self.payload.len() > MAX_ARTIFACT_BYTES {
+            return Result.Err(CacheError.CapacityExceeded)
+        }
+        if !is_valid_label(self.producer_id, MAX_LABEL_BYTES) {
+            return Result.Err(CacheError.CorruptArtifact)
+        }
+        let actual = sha256_hex(self.payload.as_slice())
+        if !digests_eq(actual, self.payload_sha256_hex) {
+            return Result.Err(CacheError.CorruptArtifact)
+        }
+        Result.Ok(())
+    }
+
+    /// Verifies both artifact integrity and that `self.action_key` matches
+    /// `expected_key` in constant time.
+    fn verify_for_key(&self, expected_key: str): Result<(), CacheError> {
+        if !is_valid_sha256_hex(expected_key) {
+            return Result.Err(CacheError.InvalidKey)
+        }
+        if !digests_eq(self.action_key, expected_key) {
+            return Result.Err(CacheError.CorruptArtifact)
+        }
+        self.verify()
+    }
+}

@@ -1,0 +1,234 @@
+//! Authenticated remote cook worker client hooks and tiered build
+//! coordinator with automatic graceful fallback to local execution.
+
+priv use crypto.constant_time_eq
+
+priv use key.{CacheError, CookAction, CookArtifact, MAX_LABEL_BYTES, is_valid_label}
+priv use store.{CacheBackend, CacheMetrics}
+
+/// Credentials identifying an authorized remote cook worker.
+struct WorkerCredentials : Clone, Eq, Debug {
+    worker_id: String,
+    token: String,
+}
+
+WorkerCredentials {
+    /// Creates validated worker credentials (non-empty, bounded, no ASCII
+    /// control characters).
+    fn new(worker_id: str, token: str): Result<WorkerCredentials, CacheError> {
+        if !is_valid_label(worker_id, MAX_LABEL_BYTES) || !is_valid_label(token, MAX_LABEL_BYTES) {
+            return Result.Err(CacheError.UnauthorizedWorker)
+        }
+        Result.Ok(
+            WorkerCredentials {
+                worker_id: worker_id.to_string(),
+                token: token.to_string(),
+            },
+        )
+    }
+
+    /// Validates `presented_token` against this worker's configured token in
+    /// constant time.
+    fn verify_token(&self, presented_token: str): bool {
+        verify_worker_token(self.token, presented_token)
+    }
+}
+
+/// Validates a presented remote cook worker token against `expected_token`
+/// using constant-time byte comparison. Rejects empty, oversized, or
+/// control-character tokens.
+fn verify_worker_token(expected_token: str, presented_token: str): bool {
+    if !is_valid_label(expected_token, MAX_LABEL_BYTES) || !is_valid_label(presented_token, MAX_LABEL_BYTES) {
+        return false
+    }
+    constant_time_eq(expected_token.as_bytes(), presented_token.as_bytes())
+}
+
+/// Local execution backend invoked when caches miss and no verified remote
+/// artifact is available.
+interface CookExecutor {
+    fn cook(
+        &mut self,
+        action: &CookAction,
+        input_blobs: &Map<String, List<u8>>,
+    ): Result<List<u8>, String>
+}
+
+/// Optional authenticated remote cook worker client.
+interface RemoteCookClient {
+    fn execute_remote(
+        &mut self,
+        token: str,
+        action: &CookAction,
+        input_blobs: &Map<String, List<u8>>,
+    ): Result<CookArtifact, CacheError>
+}
+
+/// Where a verified `CookArtifact` was obtained from during coordination.
+enum CookSource : Copy, Clone, Eq, Debug {
+    LocalCache,
+    SharedCache,
+    RemoteWorker,
+    LocalExecutor,
+}
+
+/// Verified build artifact paired with the tier or executor that produced it.
+struct CookOutcome : Clone, Eq, Debug {
+    artifact: CookArtifact,
+    source: CookSource,
+}
+
+/// Coordinates content-addressed lookups across local and shared caches,
+/// optional authenticated remote cooking, and automatic graceful fallback to
+/// local execution so builds always succeed offline.
+struct BuildCoordinator<L: CacheBackend, S: CacheBackend> {
+    local: L,
+    shared: S,
+    remote: Option<any RemoteCookClient>,
+    worker_token: Option<String>,
+    metrics: CacheMetrics,
+}
+
+BuildCoordinator<L, S> {
+    /// Creates an offline build coordinator using `local` and `shared` caches
+    /// with remote cooking disabled.
+    fn new(local: L, shared: S): BuildCoordinator<L, S> {
+        BuildCoordinator {
+            local,
+            shared,
+            remote: Option.None,
+            worker_token: Option.None,
+            metrics: CacheMetrics.new(),
+        }
+    }
+
+    /// Creates a build coordinator configured with an optional remote cook
+    /// client and worker authentication token.
+    fn with_remote_client(
+        local: L,
+        shared: S,
+        remote: any RemoteCookClient,
+        worker_token: str,
+    ): BuildCoordinator<L, S> {
+        BuildCoordinator {
+            local,
+            shared,
+            remote: Option.Some(remote),
+            worker_token: Option.Some(worker_token.to_string()),
+            metrics: CacheMetrics.new(),
+        }
+    }
+
+    /// Attaches or replaces the optional remote cook client and auth token.
+    fn set_remote(&mut self, remote: any RemoteCookClient, worker_token: str) {
+        self.remote = Option.Some(remote)
+        self.worker_token = Option.Some(worker_token.to_string())
+    }
+
+    /// Disables remote cooking so all cache misses execute locally.
+    fn disable_remote(&mut self) {
+        self.remote = Option.None
+        self.worker_token = Option.None
+    }
+
+    /// Returns a snapshot of accumulated cache and execution metrics.
+    fn metrics(&self): CacheMetrics {
+        self.metrics
+    }
+
+    /// Executes or fetches a verified artifact for `action`:
+    /// 1. Check `local` cache (evicting corrupt entries and continuing).
+    /// 2. Check `shared` cache (evicting corrupt entries; promoting verified
+    ///    hits into `local`).
+    /// 3. If configured, call authenticated `remote` client and verify its
+    ///    returned artifact digest and action key before trusting or caching.
+    /// 4. On missing, disabled, unauthorized, offline, or corrupt remote
+    ///    execution, automatically fall back to `local_executor`.
+    fn execute<E: CookExecutor>(
+        &mut self,
+        action: &CookAction,
+        input_blobs: &Map<String, List<u8>>,
+        local_executor: &mut E,
+    ): Result<CookOutcome, CacheError> {
+        let key = action.compute_key()?
+
+        // 1. Local cache lookup.
+        match self.local.get(key) {
+            Result.Ok(Option.Some(artifact)) => {
+                self.metrics.local_hits = self.metrics.local_hits + 1
+                self.metrics.bytes_served_from_cache =
+                    self.metrics.bytes_served_from_cache + artifact.payload.len() as u64
+                return Result.Ok(CookOutcome { artifact, source: CookSource.LocalCache })
+            }
+            Result.Ok(Option.None) => {}
+            Result.Err(CacheError.CorruptArtifact) => {
+                self.metrics.corrupt_rejections = self.metrics.corrupt_rejections + 1
+            }
+            Result.Err(err) => return Result.Err(err),
+        }
+
+        // 2. Shared cache lookup (promotes verified hits into local cache).
+        match self.shared.get(key) {
+            Result.Ok(Option.Some(artifact)) => {
+                self.metrics.shared_hits = self.metrics.shared_hits + 1
+                self.metrics.bytes_served_from_cache =
+                    self.metrics.bytes_served_from_cache + artifact.payload.len() as u64
+                // Best-effort promotion: if the artifact exceeds local capacity
+                // the verified shared hit still succeeds.
+                let _ = self.local.put(artifact.clone())
+                return Result.Ok(CookOutcome { artifact, source: CookSource.SharedCache })
+            }
+            Result.Ok(Option.None) => {}
+            Result.Err(CacheError.CorruptArtifact) => {
+                self.metrics.corrupt_rejections = self.metrics.corrupt_rejections + 1
+            }
+            Result.Err(err) => return Result.Err(err),
+        }
+
+        self.metrics.misses = self.metrics.misses + 1
+
+        // 3. Optional authenticated remote cooking.
+        match self.remote.take() {
+            Option.Some(mut client) => {
+                let remote_res = match self.worker_token.clone() {
+                    Option.Some(tok) => client.execute_remote(tok, action, input_blobs),
+                    Option.None => Result.Err(CacheError.UnauthorizedWorker),
+                }
+                self.remote = Option.Some(client)
+                match remote_res {
+                    Result.Ok(artifact) => {
+                        match artifact.verify_for_key(key) {
+                            Result.Ok(()) => {
+                                self.metrics.remote_execs = self.metrics.remote_execs + 1
+                                let _ = self.local.put(artifact.clone())
+                                let _ = self.shared.put(artifact.clone())
+                                return Result.Ok(
+                                    CookOutcome { artifact, source: CookSource.RemoteWorker },
+                                )
+                            }
+                            Result.Err(_) => {
+                                self.metrics.corrupt_rejections = self.metrics.corrupt_rejections + 1
+                                self.metrics.remote_fallbacks = self.metrics.remote_fallbacks + 1
+                            }
+                        }
+                    }
+                    Result.Err(err) => {
+                        if err == CacheError.CorruptArtifact {
+                            self.metrics.corrupt_rejections = self.metrics.corrupt_rejections + 1
+                        }
+                        self.metrics.remote_fallbacks = self.metrics.remote_fallbacks + 1
+                    }
+                }
+            }
+            Option.None => {}
+        }
+
+        // 4. Automatic graceful fallback to local execution.
+        let payload = local_executor.cook(action, input_blobs).map_err(|_e|: CacheError { CacheError.CookFailed })?
+        let artifact = CookArtifact.new(key, payload, String.from("local"))?
+        self.metrics.local_execs = self.metrics.local_execs + 1
+        let _ = self.local.put(artifact.clone())
+        let _ = self.shared.put(artifact.clone())
+        Result.Ok(CookOutcome { artifact, source: CookSource.LocalExecutor })
+    }
+}

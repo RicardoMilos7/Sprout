@@ -1,0 +1,430 @@
+priv use coordinator.{
+    BuildCoordinator,
+    CookExecutor,
+    CookSource,
+    RemoteCookClient,
+    WorkerCredentials,
+    verify_worker_token,
+}
+priv use key.{CacheError, CookAction, CookArtifact, InputDigest, sha256_hex}
+priv use store.{CacheTier, MemoryCacheStore}
+
+priv struct FakeLocalExecutor {
+    calls: u64,
+    salt: u8,
+    fail_next: bool,
+}
+
+FakeLocalExecutor {
+    priv fn new(salt: u8): FakeLocalExecutor {
+        FakeLocalExecutor { calls: 0, salt, fail_next: false }
+    }
+}
+
+FakeLocalExecutor : CookExecutor {
+    fn cook(
+        &mut self,
+        action: &CookAction,
+        input_blobs: &Map<String, List<u8>>,
+    ): Result<List<u8>, String> {
+        self.calls = self.calls + 1
+        if self.fail_next {
+            self.fail_next = false
+            return Result.Err(String.from("synthetic cook failure"))
+        }
+        let mut out = List<u8>.new()
+        out.push(self.salt)
+        out.extend_from_slice(action.tool_id.as_bytes())
+        out.push(0x3A)
+        for i in 0..action.inputs.len() {
+            let path = action.inputs[i].logical_path.clone()
+            match input_blobs.get(&path) {
+                Option.Some(bytes) => out.extend_from_slice(bytes.as_slice()),
+                Option.None => {}
+            }
+        }
+        Result.Ok(out)
+    }
+}
+
+priv enum RemoteMode : Copy, Clone, Eq {
+    Healthy,
+    Offline,
+    TamperPayload,
+    WrongActionKey,
+}
+
+priv struct FakeRemoteWorker {
+    credentials: WorkerCredentials,
+    mode: RemoteMode,
+    calls: u64,
+    auth_rejections: u64,
+}
+
+FakeRemoteWorker {
+    priv fn new(worker_id: str, token: str, mode: RemoteMode): FakeRemoteWorker {
+        FakeRemoteWorker {
+            credentials: WorkerCredentials.new(worker_id, token).unwrap(),
+            mode,
+            calls: 0,
+            auth_rejections: 0,
+        }
+    }
+}
+
+FakeRemoteWorker : RemoteCookClient {
+    fn execute_remote(
+        &mut self,
+        token: str,
+        action: &CookAction,
+        input_blobs: &Map<String, List<u8>>,
+    ): Result<CookArtifact, CacheError> {
+        self.calls = self.calls + 1
+        if !self.credentials.verify_token(token) {
+            self.auth_rejections = self.auth_rejections + 1
+            return Result.Err(CacheError.UnauthorizedWorker)
+        }
+        match self.mode {
+            RemoteMode.Offline => Result.Err(CacheError.RemoteUnavailable),
+            RemoteMode.Healthy => {
+                let key = action.compute_key()?
+                let mut payload = List<u8>.new()
+                payload.extend_from_slice("remote:".as_bytes())
+                for i in 0..action.inputs.len() {
+                    let path = action.inputs[i].logical_path.clone()
+                    match input_blobs.get(&path) {
+                        Option.Some(bytes) => payload.extend_from_slice(bytes.as_slice()),
+                        Option.None => {}
+                    }
+                }
+                CookArtifact.new(key, payload, self.credentials.worker_id.clone())
+            }
+            RemoteMode.TamperPayload => {
+                let key = action.compute_key()?
+                let mut artifact = CookArtifact.new(
+                    key,
+                    "good-bytes".as_bytes().to_list(),
+                    self.credentials.worker_id.clone(),
+                )?
+                // Corrupt payload after computing payload_sha256_hex.
+                artifact.payload[0] = artifact.payload[0] ^ 0xFF
+                Result.Ok(artifact)
+            }
+            RemoteMode.WrongActionKey => {
+                let wrong_key = sha256_hex("different-action".as_bytes())
+                CookArtifact.new(
+                    wrong_key,
+                    "wrong-key-bytes".as_bytes().to_list(),
+                    self.credentials.worker_id.clone(),
+                )
+            }
+        }
+    }
+}
+
+priv fn sample_action(path_a: str, data_a: str, path_b: str, data_b: str): CookAction {
+    CookAction {
+        tool_id: String.from("shader_cook"),
+        tool_version: String.from("2.1.0"),
+        target_triple: String.from("x86_64-pc-windows-msvc"),
+        flags: List.from([String.from("-O2"), String.from("--strip")]),
+        inputs: List.from(
+            [
+                InputDigest.from_bytes(path_a, data_a.as_bytes()),
+                InputDigest.from_bytes(path_b, data_b.as_bytes()),
+            ],
+        ),
+    }
+}
+
+priv fn sample_blobs(): Map<String, List<u8>> {
+    let mut blobs = Map<String, List<u8>>.new()
+    blobs.insert(String.from("shaders/a.wgsl"), r#"fn vs() {}"#.as_bytes().to_list())
+    blobs.insert(String.from("shaders/b.wgsl"), r#"fn fs() {}"#.as_bytes().to_list())
+    blobs
+}
+
+test "action key is deterministic across input order and sensitive to changes" {
+    let a = sample_action("shaders/a.wgsl", r#"fn vs() {}"#, "shaders/b.wgsl", r#"fn fs() {}"#)
+    let b = sample_action("shaders/b.wgsl", r#"fn fs() {}"#, "shaders/a.wgsl", r#"fn vs() {}"#)
+    let key_a = a.compute_key().unwrap()
+    let key_b = b.compute_key().unwrap()
+    assert_eq(key_a, key_b)?
+    assert_eq(key_a.len(), 64)?
+
+    let mut diff_flag = a.clone()
+    diff_flag.flags = List.from([String.from("-O3"), String.from("--strip")])
+    assert_ne(diff_flag.compute_key().unwrap(), key_a)?
+
+    let mut reordered_flags = a.clone()
+    reordered_flags.flags = List.from([String.from("--strip"), String.from("-O2")])
+    assert_ne(reordered_flags.compute_key().unwrap(), key_a)?
+
+    let mut diff_version = a.clone()
+    diff_version.tool_version = String.from("2.1.1")
+    assert_ne(diff_version.compute_key().unwrap(), key_a)?
+
+    let mut diff_target = a.clone()
+    diff_target.target_triple = String.from("wasm32-browser")
+    assert_ne(diff_target.compute_key().unwrap(), key_a)?
+
+    let diff_input = sample_action(
+        "shaders/a.wgsl",
+        r#"fn vs() { /*x*/ }"#,
+        "shaders/b.wgsl",
+        r#"fn fs() {}"#,
+    )
+    assert_ne(diff_input.compute_key().unwrap(), key_a)?
+
+    // Duplicate logical paths are rejected.
+    let dup = sample_action("shaders/a.wgsl", "x", "shaders/a.wgsl", "y")
+    assert_eq(dup.compute_key(), Result.Err(CacheError.InvalidKey))?
+
+    // Invalid SHA-256 hex digest is rejected.
+    let mut bad_hex = a
+    bad_hex.inputs[0].sha256_hex = String.from("not-a-digest")
+    assert_eq(bad_hex.compute_key(), Result.Err(CacheError.InvalidKey))?
+}
+
+test "offline local cook populates caches and rebuild hits local with zero re-cooks" {
+    let local = MemoryCacheStore.new(CacheTier.Local, 4096)
+    let shared = MemoryCacheStore.new(CacheTier.Shared, 4096)
+    let mut coord = BuildCoordinator.new(local, shared)
+    let mut exec = FakeLocalExecutor.new(1)
+    let action = sample_action("shaders/a.wgsl", r#"fn vs() {}"#, "shaders/b.wgsl", r#"fn fs() {}"#)
+    let blobs = sample_blobs()
+
+    let first = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(first.source, CookSource.LocalExecutor)?
+    assert_eq(exec.calls, 1)?
+    first.artifact.verify().unwrap()
+
+    let second = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(second.source, CookSource.LocalCache)?
+    assert_eq(second.artifact, first.artifact)?
+    assert_eq(exec.calls, 1)?
+
+    let metrics = coord.metrics()
+    assert_eq(metrics.misses, 1)?
+    assert_eq(metrics.local_execs, 1)?
+    assert_eq(metrics.local_hits, 1)?
+    assert_eq(metrics.shared_hits, 0)?
+    assert_eq(metrics.remote_execs, 0)?
+    assert_eq(metrics.bytes_served_from_cache, first.artifact.payload.len() as u64)?
+}
+
+test "shared cache hit promotes verified artifact into local cache" {
+    let action = sample_action("shaders/a.wgsl", r#"fn vs() {}"#, "shaders/b.wgsl", r#"fn fs() {}"#)
+    let key = action.compute_key().unwrap()
+    let prebuilt = CookArtifact
+        .new(
+            key.clone(),
+            "shared-prewarmed-output".as_bytes().to_list(),
+            String.from("ci-worker-01"),
+        )
+        .unwrap()
+
+    let local = MemoryCacheStore.new(CacheTier.Local, 4096)
+    let mut shared = MemoryCacheStore.new(CacheTier.Shared, 4096)
+    shared.put(prebuilt.clone()).unwrap()
+
+    let mut coord = BuildCoordinator.new(local, shared)
+    let mut exec = FakeLocalExecutor.new(2)
+    let blobs = sample_blobs()
+
+    let first = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(first.source, CookSource.SharedCache)?
+    assert_eq(first.artifact, prebuilt)?
+    assert_eq(exec.calls, 0)?
+    assert(coord.local.contains(key))?
+
+    let second = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(second.source, CookSource.LocalCache)?
+    assert_eq(second.artifact, prebuilt)?
+    assert_eq(exec.calls, 0)?
+
+    let metrics = coord.metrics()
+    assert_eq(metrics.shared_hits, 1)?
+    assert_eq(metrics.local_hits, 1)?
+    assert_eq(metrics.misses, 0)?
+    assert_eq(metrics.bytes_served_from_cache, (prebuilt.payload.len() * 2) as u64)?
+}
+
+test "lru cache evicts least recently used entry on capacity pressure" {
+    let mut store = MemoryCacheStore.new(CacheTier.Local, 10)
+    let k1 = sha256_hex("one".as_bytes())
+    let k2 = sha256_hex("two".as_bytes())
+    let k3 = sha256_hex("three".as_bytes())
+    let a1 = CookArtifact.new(k1.clone(), "12345".as_bytes().to_list(), String.from("local")).unwrap()
+    let a2 = CookArtifact.new(k2.clone(), "67890".as_bytes().to_list(), String.from("local")).unwrap()
+    let a3 = CookArtifact.new(k3.clone(), "abcde".as_bytes().to_list(), String.from("local")).unwrap()
+
+    store.put(a1).unwrap()
+    store.put(a2).unwrap()
+    assert_eq(store.byte_size(), 10)?
+    assert_eq(store.len(), 2)?
+
+    // Touch k1 so k2 becomes the LRU victim.
+    let _ = store.get(k1).unwrap().unwrap()
+
+    store.put(a3).unwrap()
+    assert_eq(store.byte_size(), 10)?
+    assert_eq(store.len(), 2)?
+    assert_eq(store.evictions(), 1)?
+    assert(store.contains(k1))?
+    assert(!store.contains(k2))?
+    assert(store.contains(k3))?
+
+    // Oversized artifact is rejected without disturbing existing entries.
+    let k_big = sha256_hex("big".as_bytes())
+    let big = CookArtifact
+        .new(
+            k_big,
+            "0123456789A".as_bytes().to_list(),
+            String.from("local"),
+        )
+        .unwrap()
+    assert_eq(store.put(big), Result.Err(CacheError.CapacityExceeded))?
+    assert_eq(store.len(), 2)?
+    assert_eq(store.byte_size(), 10)?
+}
+
+test "corrupt local and shared entries are rejected, evicted, and recomputed cleanly" {
+    let action = sample_action("shaders/a.wgsl", r#"fn vs() {}"#, "shaders/b.wgsl", r#"fn fs() {}"#)
+    let key = action.compute_key().unwrap()
+    let blobs = sample_blobs()
+    let local = MemoryCacheStore.new(CacheTier.Local, 4096)
+    let shared = MemoryCacheStore.new(CacheTier.Shared, 4096)
+    let mut coord = BuildCoordinator.new(local, shared)
+    let mut exec = FakeLocalExecutor.new(7)
+
+    let initial = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(exec.calls, 1)?
+
+    // Corrupt BOTH local and shared entries in place.
+    assert(coord.local.flip_payload_byte(key, 0, 0x55))?
+    assert(coord.shared.flip_payload_byte(key, 1, 0xAA))?
+
+    let recovered = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(recovered.source, CookSource.LocalExecutor)?
+    assert_eq(recovered.artifact, initial.artifact)?
+    assert_eq(exec.calls, 2)?
+    assert_eq(coord.local.corrupt_rejections(), 1)?
+    assert_eq(coord.shared.corrupt_rejections(), 1)?
+    assert_eq(coord.metrics().corrupt_rejections, 2)?
+
+    // Clean recomputation replaced both corrupt cache slots.
+    let next = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(next.source, CookSource.LocalCache)?
+    assert_eq(next.artifact, initial.artifact)?
+    assert_eq(exec.calls, 2)?
+}
+
+test "put rejects tampered artifact before entering cache" {
+    let mut store = MemoryCacheStore.new(CacheTier.Shared, 4096)
+    let key = sha256_hex("tamper".as_bytes())
+    let mut bad = CookArtifact.new(key.clone(), "1234".as_bytes().to_list(), String.from("node-1")).unwrap()
+    bad.payload[2] = 99
+    assert_eq(store.put(bad), Result.Err(CacheError.CorruptArtifact))?
+    assert(!store.contains(key))?
+    assert_eq(store.corrupt_rejections(), 1)?
+}
+
+test "authenticated remote cook succeeds and populates both caches" {
+    assert(verify_worker_token("secret-token-123", "secret-token-123"))?
+    assert(!verify_worker_token("secret-token-123", "secret-token-124"))?
+    assert(!verify_worker_token("", ""))?
+
+    let local = MemoryCacheStore.new(CacheTier.Local, 4096)
+    let shared = MemoryCacheStore.new(CacheTier.Shared, 4096)
+    let worker = FakeRemoteWorker.new("worker-eu-1", "secret-token-123", RemoteMode.Healthy)
+    let mut coord = BuildCoordinator.with_remote_client(local, shared, worker, "secret-token-123")
+    let mut exec = FakeLocalExecutor.new(9)
+    let action = sample_action("shaders/a.wgsl", r#"fn vs() {}"#, "shaders/b.wgsl", r#"fn fs() {}"#)
+    let blobs = sample_blobs()
+
+    let outcome = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(outcome.source, CookSource.RemoteWorker)?
+    assert_eq(outcome.artifact.producer_id.as_str(), "worker-eu-1")?
+    assert_eq(exec.calls, 0)?
+    assert_eq(coord.metrics().remote_execs, 1)?
+    assert_eq(coord.metrics().remote_fallbacks, 0)?
+
+    let key = action.compute_key().unwrap()
+    assert(coord.local.contains(key))?
+    assert(coord.shared.contains(key))?
+
+    // Subsequent build hits local cache with 0 remote and 0 local execs.
+    let cached = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(cached.source, CookSource.LocalCache)?
+    assert_eq(cached.artifact, outcome.artifact)?
+    assert_eq(exec.calls, 0)?
+}
+
+test "unauthorized remote worker gracefully falls back to local cook" {
+    let local = MemoryCacheStore.new(CacheTier.Local, 4096)
+    let shared = MemoryCacheStore.new(CacheTier.Shared, 4096)
+    let worker = FakeRemoteWorker.new("worker-eu-1", "real-token", RemoteMode.Healthy)
+    let mut coord = BuildCoordinator.with_remote_client(local, shared, worker, "wrong-token")
+    let mut exec = FakeLocalExecutor.new(3)
+    let action = sample_action("shaders/a.wgsl", r#"fn vs() {}"#, "shaders/b.wgsl", r#"fn fs() {}"#)
+    let blobs = sample_blobs()
+
+    let outcome = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(outcome.source, CookSource.LocalExecutor)?
+    assert_eq(exec.calls, 1)?
+    assert_eq(coord.metrics().remote_execs, 0)?
+    assert_eq(coord.metrics().remote_fallbacks, 1)?
+    assert_eq(coord.metrics().local_execs, 1)?
+}
+
+test "offline remote worker gracefully falls back to local cook" {
+    let local = MemoryCacheStore.new(CacheTier.Local, 4096)
+    let shared = MemoryCacheStore.new(CacheTier.Shared, 4096)
+    let worker = FakeRemoteWorker.new("worker-us-1", "tok", RemoteMode.Offline)
+    let mut coord = BuildCoordinator.with_remote_client(local, shared, worker, "tok")
+    let mut exec = FakeLocalExecutor.new(4)
+    let action = sample_action("shaders/a.wgsl", r#"fn vs() {}"#, "shaders/b.wgsl", r#"fn fs() {}"#)
+    let blobs = sample_blobs()
+
+    let outcome = coord.execute(&action, &blobs, &mut exec).unwrap()
+    assert_eq(outcome.source, CookSource.LocalExecutor)?
+    assert_eq(exec.calls, 1)?
+    assert_eq(coord.metrics().remote_fallbacks, 1)?
+    assert_eq(coord.metrics().local_execs, 1)?
+}
+
+test "tampered or mismatched remote output is rejected and falls back locally" {
+    let action = sample_action("shaders/a.wgsl", r#"fn vs() {}"#, "shaders/b.wgsl", r#"fn fs() {}"#)
+    let blobs = sample_blobs()
+
+    // Case 1: Tampered payload bytes.
+    let mut coord_tamper = BuildCoordinator.with_remote_client(
+        MemoryCacheStore.new(CacheTier.Local, 4096),
+        MemoryCacheStore.new(CacheTier.Shared, 4096),
+        FakeRemoteWorker.new("worker-bad", "tok", RemoteMode.TamperPayload),
+        "tok",
+    )
+    let mut exec1 = FakeLocalExecutor.new(5)
+    let out1 = coord_tamper.execute(&action, &blobs, &mut exec1).unwrap()
+    assert_eq(out1.source, CookSource.LocalExecutor)?
+    assert_eq(exec1.calls, 1)?
+    assert_eq(coord_tamper.metrics().corrupt_rejections, 1)?
+    assert_eq(coord_tamper.metrics().remote_fallbacks, 1)?
+    assert_eq(coord_tamper.metrics().remote_execs, 0)?
+
+    // Case 2: Valid payload digest, but wrong action key.
+    let mut coord_key = BuildCoordinator.with_remote_client(
+        MemoryCacheStore.new(CacheTier.Local, 4096),
+        MemoryCacheStore.new(CacheTier.Shared, 4096),
+        FakeRemoteWorker.new("worker-mismatch", "tok", RemoteMode.WrongActionKey),
+        "tok",
+    )
+    let mut exec2 = FakeLocalExecutor.new(6)
+    let out2 = coord_key.execute(&action, &blobs, &mut exec2).unwrap()
+    assert_eq(out2.source, CookSource.LocalExecutor)?
+    assert_eq(exec2.calls, 1)?
+    assert_eq(coord_key.metrics().corrupt_rejections, 1)?
+    assert_eq(coord_key.metrics().remote_fallbacks, 1)?
+    assert_eq(coord_key.metrics().remote_execs, 0)?
+}

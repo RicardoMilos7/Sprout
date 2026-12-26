@@ -1,0 +1,237 @@
+//! Tiered local and shared content-addressed cache storage with bounded
+//! byte-capacity LRU eviction and SHA-256 corruption rejection on read/write.
+
+priv use key.{CacheError, CookArtifact, is_valid_sha256_hex}
+
+/// Logical cache tier in the build coordinator lookup hierarchy.
+enum CacheTier : Copy, Clone, Eq, Debug {
+    Local,
+    Shared,
+}
+
+/// Telemetry counters recorded by a `BuildCoordinator`.
+struct CacheMetrics : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    local_hits: u64,
+    shared_hits: u64,
+    misses: u64,
+    corrupt_rejections: u64,
+    remote_execs: u64,
+    local_execs: u64,
+    remote_fallbacks: u64,
+    bytes_served_from_cache: u64,
+}
+
+CacheMetrics {
+    /// Creates zero-initialized cache metrics.
+    fn new(): CacheMetrics {
+        CacheMetrics {
+            local_hits: 0,
+            shared_hits: 0,
+            misses: 0,
+            corrupt_rejections: 0,
+            remote_execs: 0,
+            local_execs: 0,
+            remote_fallbacks: 0,
+            bytes_served_from_cache: 0,
+        }
+    }
+}
+
+/// Storage backend interface implemented by local and shared build caches.
+interface CacheBackend {
+    fn tier(&self): CacheTier
+    fn get(&mut self, key: str): Result<Option<CookArtifact>, CacheError>
+    fn put(&mut self, artifact: CookArtifact): Result<(), CacheError>
+    fn len(&self): usize
+    fn byte_size(&self): usize
+}
+
+/// Bounded byte-capacity in-memory LRU cache verifying every artifact's SHA-256
+/// digest on both insertion and retrieval. Corrupt entries are immediately
+/// evicted on read so the build coordinator cleanly recomputes them.
+struct MemoryCacheStore {
+    tier_kind: CacheTier,
+    max_bytes: usize,
+    used_bytes: usize,
+    next_seq: u64,
+    entries: Map<String, CookArtifact>,
+    last_used: Map<String, u64>,
+    corrupt_rejections: u64,
+    evictions: u64,
+}
+
+MemoryCacheStore {
+    /// Creates an empty bounded LRU cache for `tier` with capacity `max_bytes`.
+    fn new(tier: CacheTier, max_bytes: usize): MemoryCacheStore {
+        MemoryCacheStore {
+            tier_kind: tier,
+            max_bytes,
+            used_bytes: 0,
+            next_seq: 1,
+            entries: .new(),
+            last_used: .new(),
+            corrupt_rejections: 0,
+            evictions: 0,
+        }
+    }
+
+    /// Maximum payload bytes allowed in this cache tier.
+    fn max_bytes(&self): usize {
+        self.max_bytes
+    }
+
+    /// Number of corrupt artifacts rejected during `get` or `put`.
+    fn corrupt_rejections(&self): u64 {
+        self.corrupt_rejections
+    }
+
+    /// Number of entries evicted due to byte capacity pressure.
+    fn evictions(&self): u64 {
+        self.evictions
+    }
+
+    /// Returns true if an entry for `key` is currently present (without
+    /// verifying or updating LRU recency).
+    fn contains(&self, key: str): bool {
+        let owned = key.to_string()
+        self.entries.contains_key(&owned)
+    }
+
+    /// Returns true if the cache currently holds no entries.
+    fn is_empty(&self): bool {
+        self.entries.is_empty()
+    }
+
+    /// Removes and returns the stored entry for `key`, if present.
+    fn remove(&mut self, key: str): Option<CookArtifact> {
+        let owned = key.to_string()
+        let _ = self.last_used.remove(&owned)
+        match self.entries.remove(&owned) {
+            Option.Some(removed) => {
+                self.used_bytes = self.used_bytes - removed.payload.len()
+                Option.Some(removed)
+            }
+            Option.None => Option.None,
+        }
+    }
+
+    /// Drops all cached entries and resets tracked byte usage to zero.
+    fn clear(&mut self) {
+        self.entries.clear()
+        self.last_used.clear()
+        self.used_bytes = 0
+    }
+
+    /// Package-private helper allowing tests to simulate bit-rot or tampering
+    /// inside a stored cache entry.
+    priv fn flip_payload_byte(&mut self, key: str, index: usize, xor_mask: u8): bool {
+        let owned = key.to_string()
+        match self.entries.get_mut(&owned) {
+            Option.Some(entry) => {
+                if index >= entry.payload.len() {
+                    return false
+                }
+                entry.payload[index] = entry.payload[index] ^ xor_mask
+                true
+            }
+            Option.None => false,
+        }
+    }
+
+    priv fn evict_lru_one(&mut self): bool {
+        let mut oldest_key: Option<String> = Option.None
+        let mut oldest_seq: u64 = u64.MAX
+        for (k, seq) in self.last_used.iter() {
+            if seq < oldest_seq {
+                oldest_seq = *seq
+                oldest_key = Option.Some((*k).clone())
+            }
+        }
+        match oldest_key {
+            Option.Some(victim) => {
+                let _ = self.last_used.remove(&victim)
+                match self.entries.remove(&victim) {
+                    Option.Some(removed) => {
+                        self.used_bytes = self.used_bytes - removed.payload.len()
+                        self.evictions = self.evictions + 1
+                    }
+                    Option.None => {}
+                }
+                true
+            }
+            Option.None => false,
+        }
+    }
+}
+
+MemoryCacheStore : CacheBackend {
+    fn tier(&self): CacheTier {
+        self.tier_kind
+    }
+
+    fn get(&mut self, key: str): Result<Option<CookArtifact>, CacheError> {
+        if !is_valid_sha256_hex(key) {
+            return Result.Err(CacheError.InvalidKey)
+        }
+        let owned = key.to_string()
+        let verify_result = match self.entries.get(&owned) {
+            Option.Some(entry) => entry.verify_for_key(key),
+            Option.None => return Result.Ok(Option.None),
+        }
+        match verify_result {
+            Result.Ok(()) => {
+                let seq = self.next_seq
+                self.next_seq = self.next_seq + 1
+                self.last_used.insert(owned.clone(), seq)
+                let artifact = (*self.entries.get(&owned).unwrap()).clone()
+                Result.Ok(Option.Some(artifact))
+            }
+            Result.Err(_) => {
+                let _ = self.remove(key)
+                self.corrupt_rejections = self.corrupt_rejections + 1
+                Result.Err(CacheError.CorruptArtifact)
+            }
+        }
+    }
+
+    fn put(&mut self, artifact: CookArtifact): Result<(), CacheError> {
+        match artifact.verify() {
+            Result.Ok(()) => {}
+            Result.Err(err) => {
+                if err == CacheError.CorruptArtifact {
+                    self.corrupt_rejections = self.corrupt_rejections + 1
+                }
+                return Result.Err(err)
+            }
+        }
+        let incoming_len = artifact.payload.len()
+        if incoming_len > self.max_bytes {
+            return Result.Err(CacheError.CapacityExceeded)
+        }
+        let key = artifact.action_key.clone()
+        // Remove any prior entry under the same key before checking capacity
+        // so byte accounting stays exact on overwrite.
+        if self.entries.contains_key(&key) {
+            let _ = self.remove(key)
+        }
+        while self.used_bytes + incoming_len > self.max_bytes {
+            if !self.evict_lru_one() {
+                return Result.Err(CacheError.CapacityExceeded)
+            }
+        }
+        let seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+        self.used_bytes = self.used_bytes + incoming_len
+        self.last_used.insert(key.clone(), seq)
+        self.entries.insert(key, artifact)
+        Result.Ok(())
+    }
+
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    fn byte_size(&self): usize {
+        self.used_bytes
+    }
+}
