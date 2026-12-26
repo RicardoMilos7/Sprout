@@ -1,0 +1,309 @@
+//! Deterministic chunked delta builder, per-chunk SHA-256 verification, and
+//! strictly bounds-checked delta application.
+
+priv use manifest.{
+    ChunkDesc,
+    DeltaOp,
+    MAX_CHUNKS,
+    MAX_CHUNK_BYTES,
+    MAX_DELTA_OPS,
+    MAX_TARGET_BYTES,
+    PATCH_SCHEMA_VERSION,
+    PatchError,
+    PatchManifest,
+    digests_eq,
+    is_valid_label,
+    is_valid_sha256_hex,
+    sha256_hex,
+}
+
+priv const MAX_PACKAGE_ID_BYTES: usize = 128
+priv const MAX_VERSION_BYTES: usize = 64
+priv const DENSE_INDEX_LIMIT: usize = 65536
+priv const FNV_OFFSET: u64 = 14695981039346656037
+priv const FNV_PRIME: u64 = 1099511628211
+
+/// Unsigned delta manifest paired with the chunk payloads referenced by its
+/// `InsertChunk` operations.
+struct DeltaBundle : Clone, Debug {
+    manifest: PatchManifest,
+    chunks: Map<u32, List<u8>>,
+}
+
+priv fn hash_window(data: [u8], start: usize, len: usize): u64 {
+    let mut h = FNV_OFFSET
+    for i in 0..len {
+        h = (h ^ (data[start + i] as u64)).wrapping_mul(FNV_PRIME)
+    }
+    h
+}
+
+priv fn windows_match(a: [u8], a_off: usize, b: [u8], b_off: usize, len: usize): bool {
+    for i in 0..len {
+        if a[a_off + i] != b[b_off + i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn flush_literals(
+    literals: [u8],
+    chunk_size: usize,
+    pending_chunk: &mut List<u8>,
+    finalized_chunks: &mut List<List<u8>>,
+    ops: &mut List<DeltaOp>,
+): Result<(), PatchError> {
+    let mut pos: usize = 0
+    while pos < literals.len() {
+        let space = chunk_size - pending_chunk.len()
+        let remaining = literals.len() - pos
+        let take = if remaining < space { remaining } else { space }
+        let chunk_index = finalized_chunks.len() as u32
+        if finalized_chunks.len() >= MAX_CHUNKS {
+            return Result.Err(PatchError.InvalidManifest)
+        }
+        let offset = pending_chunk.len() as u32
+        pending_chunk.extend_from_slice(literals[pos..pos + take])
+        if ops.len() >= MAX_DELTA_OPS {
+            return Result.Err(PatchError.InvalidManifest)
+        }
+        ops.push(DeltaOp.InsertChunk { chunk_index, offset, len: take as u32 })
+        if pending_chunk.len() == chunk_size {
+            finalized_chunks.push((*pending_chunk).clone())
+            pending_chunk.clear()
+        }
+        pos = pos + take
+    }
+    Result.Ok(())
+}
+
+/// Builds a deterministic, chunked delta transforming `base` into `target`.
+/// Matching regions from `base` become `CopyBase` operations; literal bytes are
+/// packed sequentially into chunks of at most `chunk_size` bytes with exact
+/// SHA-256 digests. The returned manifest is unsigned; call `sign_manifest`
+/// before distributing.
+fn build_chunked_delta(
+    package_id: str,
+    base_version: str,
+    base: [u8],
+    target_version: str,
+    target: [u8],
+    chunk_size: usize,
+): Result<DeltaBundle, PatchError> {
+    if !is_valid_label(package_id, MAX_PACKAGE_ID_BYTES)
+        || !is_valid_label(base_version, MAX_VERSION_BYTES)
+        || !is_valid_label(target_version, MAX_VERSION_BYTES) {
+        return Result.Err(PatchError.InvalidManifest)
+    }
+    if chunk_size == 0 || chunk_size > MAX_CHUNK_BYTES {
+        return Result.Err(PatchError.InvalidManifest)
+    }
+    if target.len() > MAX_TARGET_BYTES {
+        return Result.Err(PatchError.InvalidManifest)
+    }
+
+    let mut ops: List<DeltaOp> = .new()
+    let mut finalized_chunks: List<List<u8>> = .new()
+    let mut pending_chunk: List<u8> = .new()
+    let mut pending_literals: List<u8> = .new()
+
+    // Fast path: identical payloads produce a single CopyBase with zero chunks.
+    if base.len() == target.len() && windows_match(base, 0, target, 0, base.len()) {
+        if target.len() > 0 {
+            ops.push(DeltaOp.CopyBase { offset: 0, len: target.len() as u64 })
+        }
+    } else {
+        let block_size = if chunk_size < 16 { chunk_size } else { 16 }
+        let mut index = Map<u64, usize>.new()
+        if base.len() >= block_size {
+            let stride: usize = if base.len() <= DENSE_INDEX_LIMIT {
+                1
+            } else {
+                let s = block_size / 4
+                if s == 0 {
+                    1
+                } else {
+                    s
+                }
+            }
+            let max_start = base.len() - block_size
+            let mut off: usize = 0
+            while off <= max_start {
+                let key = hash_window(base, off, block_size)
+                if !index.contains_key(&key) {
+                    index.insert(key, off)
+                }
+                off = off + stride
+            }
+        }
+
+        let mut pos: usize = 0
+        while pos < target.len() {
+            let mut matched_off: Option<usize> = .None
+            if base.len() >= block_size && pos + block_size <= target.len() {
+                let key = hash_window(target, pos, block_size)
+                match index.get(&key) {
+                    Option.Some(cand) => {
+                        let c = *cand
+                        if windows_match(base, c, target, pos, block_size) {
+                            matched_off = Option.Some(c)
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            match matched_off {
+                Option.Some(base_off) => {
+                    if !pending_literals.is_empty() {
+                        flush_literals(
+                            pending_literals.as_slice(),
+                            chunk_size,
+                            &mut pending_chunk,
+                            &mut finalized_chunks,
+                            &mut ops,
+                        )?
+                        pending_literals.clear()
+                    }
+                    let mut run = block_size
+                    while base_off + run < base.len()
+                        && pos + run < target.len()
+                        && base[base_off + run] == target[pos + run] {
+                        run = run + 1
+                    }
+                    if ops.len() >= MAX_DELTA_OPS {
+                        return Result.Err(PatchError.InvalidManifest)
+                    }
+                    ops.push(DeltaOp.CopyBase { offset: base_off as u64, len: run as u64 })
+                    pos = pos + run
+                }
+                Option.None => {
+                    pending_literals.push(target[pos])
+                    pos = pos + 1
+                }
+            }
+        }
+        if !pending_literals.is_empty() {
+            flush_literals(
+                pending_literals.as_slice(),
+                chunk_size,
+                &mut pending_chunk,
+                &mut finalized_chunks,
+                &mut ops,
+            )?
+            pending_literals.clear()
+        }
+        if !pending_chunk.is_empty() {
+            if finalized_chunks.len() >= MAX_CHUNKS {
+                return Result.Err(PatchError.InvalidManifest)
+            }
+            finalized_chunks.push(pending_chunk)
+        }
+    }
+
+    let mut chunk_descs: List<ChunkDesc> = .new()
+    let mut chunk_map = Map<u32, List<u8>>.new()
+    for i in 0..finalized_chunks.len() {
+        let data = finalized_chunks[i].clone()
+        let idx = i as u32
+        let digest = sha256_hex(data.as_slice())
+        chunk_descs.push(ChunkDesc { index: idx, size: data.len() as u32, sha256_hex: digest })
+        chunk_map.insert(idx, data)
+    }
+
+    let manifest = PatchManifest {
+        schema_version: PATCH_SCHEMA_VERSION,
+        package_id: package_id.to_string(),
+        base_version: base_version.to_string(),
+        base_sha256_hex: sha256_hex(base),
+        target_version: target_version.to_string(),
+        target_sha256_hex: sha256_hex(target),
+        target_size: target.len() as u64,
+        chunks: chunk_descs,
+        ops,
+        signature_hex: String.from(""),
+    }
+    manifest.validate_structure()?
+    Result.Ok(DeltaBundle { manifest, chunks: chunk_map })
+}
+
+/// Verifies a chunk's exact length (`TruncatedChunk`) and SHA-256 digest
+/// (`HashMismatch`) against its manifest descriptor.
+fn verify_chunk(desc: &ChunkDesc, bytes: [u8]): Result<(), PatchError> {
+    if !is_valid_sha256_hex(desc.sha256_hex) {
+        return Result.Err(PatchError.InvalidManifest)
+    }
+    if bytes.len() != desc.size as usize {
+        return Result.Err(PatchError.TruncatedChunk)
+    }
+    let actual = sha256_hex(bytes)
+    if !digests_eq(actual, desc.sha256_hex) {
+        return Result.Err(PatchError.HashMismatch)
+    }
+    Result.Ok(())
+}
+
+/// Verifies the base hash, every referenced chunk's integrity, and all delta
+/// operation bounds, then reconstructs the target payload and verifies both
+/// `target_size` and `target_sha256_hex` before returning it.
+fn apply_verified_delta(
+    base: [u8],
+    manifest: &PatchManifest,
+    chunks: &Map<u32, List<u8>>,
+): Result<List<u8>, PatchError> {
+    manifest.validate_structure()?
+    let actual_base_hash = sha256_hex(base)
+    if !digests_eq(actual_base_hash, manifest.base_sha256_hex) {
+        return Result.Err(PatchError.BaseHashMismatch)
+    }
+    for i in 0..manifest.chunks.len() {
+        let desc = &manifest.chunks[i]
+        let chunk_bytes = match chunks.get(&desc.index) {
+            Option.Some(b) => b,
+            Option.None => return Result.Err(PatchError.InvalidChunkIndex),
+        }
+        verify_chunk(desc, chunk_bytes.as_slice())?
+    }
+
+    let mut out = List<u8>.with_capacity(manifest.target_size as usize)
+    for i in 0..manifest.ops.len() {
+        match manifest.ops[i] {
+            DeltaOp.CopyBase { offset, len } => {
+                let base_len = base.len() as u64
+                if offset > base_len || len > base_len - offset {
+                    return Result.Err(PatchError.OutOfBoundsOp)
+                }
+                if (out.len() as u64) > manifest.target_size - len {
+                    return Result.Err(PatchError.SizeMismatch)
+                }
+                let start = offset as usize
+                let end = start + (len as usize)
+                out.extend_from_slice(base[start..end])
+            }
+            DeltaOp.InsertChunk { chunk_index, offset, len } => {
+                let chunk_bytes = match chunks.get(&chunk_index) {
+                    Option.Some(b) => b,
+                    Option.None => return Result.Err(PatchError.InvalidChunkIndex),
+                }
+                let start = offset as usize
+                let count = len as usize
+                if start > chunk_bytes.len() || count > chunk_bytes.len() - start {
+                    return Result.Err(PatchError.OutOfBoundsOp)
+                }
+                if (out.len() as u64) > manifest.target_size - (len as u64) {
+                    return Result.Err(PatchError.SizeMismatch)
+                }
+                out.extend_from_slice(chunk_bytes.as_slice()[start..start + count])
+            }
+        }
+    }
+
+    if out.len() as u64 != manifest.target_size {
+        return Result.Err(PatchError.SizeMismatch)
+    }
+    let actual_target_hash = sha256_hex(out.as_slice())
+    if !digests_eq(actual_target_hash, manifest.target_sha256_hex) {
+        return Result.Err(PatchError.HashMismatch)
+    }
+    Result.Ok(out)
+}

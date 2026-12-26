@@ -1,0 +1,276 @@
+//! Resumable, crash-safe update transaction with signature verification,
+//! chunk-level resume checkpoints, isolated staging, atomic commit, and
+//! rollback to the previous playable build.
+
+priv use json
+
+priv use delta.{apply_verified_delta, verify_chunk}
+priv use manifest.{PatchError, PatchManifest, digests_eq, sha256_hex, verify_manifest}
+
+/// Installed build identity and payload managed by an update transaction.
+struct InstallState : Clone, Eq, Debug, Serialize, Deserialize {
+    version: String,
+    sha256_hex: String,
+    payload: List<u8>,
+}
+
+InstallState {
+    /// Constructs an `InstallState` and computes its canonical SHA-256 digest.
+    fn from_payload(version: str, payload: [u8]): InstallState {
+        let mut copy = List<u8>.with_capacity(payload.len())
+        copy.extend_from_slice(payload)
+        let digest = sha256_hex(copy.as_slice())
+        InstallState { version: version.to_string(), sha256_hex: digest, payload: copy }
+    }
+
+    /// Verifies that `self.sha256_hex` matches the SHA-256 digest of `self.payload`.
+    fn verify_integrity(&self): Result<(), PatchError> {
+        let actual = sha256_hex(self.payload.as_slice())
+        if !digests_eq(actual, self.sha256_hex) {
+            return Result.Err(PatchError.HashMismatch)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Lifecycle phase of an `UpdateTransaction`.
+enum TxPhase : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    Idle,
+    Downloading,
+    Staged,
+    Committed,
+    RolledBack,
+}
+
+/// One verified chunk persisted inside a resumable transaction checkpoint.
+struct StoredChunk : Clone, Eq, Debug, Serialize, Deserialize {
+    index: u32,
+    bytes: List<u8>,
+}
+
+/// Serializable resume checkpoint driving a signed, chunked delta update
+/// through download, isolated staging, atomic commit, and rollback.
+struct UpdateTransaction : Clone, Debug, Serialize, Deserialize {
+    phase: TxPhase,
+    manifest: PatchManifest,
+    expected_public_key_hex: String,
+    verified_chunks: List<StoredChunk>,
+    staged_build: Option<InstallState>,
+    previous_backup: Option<InstallState>,
+}
+
+UpdateTransaction {
+    /// Verifies the manifest's Ed25519 signature against `public_key` and
+    /// checks `current_install`'s version and SHA-256 hash BEFORE entering
+    /// `Downloading` or accepting any chunks.
+    fn begin(
+        manifest: PatchManifest,
+        public_key: [u8],
+        current_install: &InstallState,
+    ): Result<UpdateTransaction, PatchError> {
+        verify_manifest(&manifest, public_key)?
+        if current_install.version != manifest.base_version {
+            return Result.Err(PatchError.BaseVersionMismatch)
+        }
+        let actual_base = sha256_hex(current_install.payload.as_slice())
+        if !digests_eq(current_install.sha256_hex, manifest.base_sha256_hex)
+            || !digests_eq(actual_base, manifest.base_sha256_hex) {
+            return Result.Err(PatchError.BaseHashMismatch)
+        }
+        Result.Ok(
+            UpdateTransaction {
+                phase: TxPhase.Downloading,
+                manifest,
+                expected_public_key_hex: hex_encode(public_key),
+                verified_chunks: .new(),
+                staged_build: .None,
+                previous_backup: .None,
+            },
+        )
+    }
+
+    /// Serializes the transaction checkpoint to JSON for crash/restart resume.
+    fn to_checkpoint_json(&self): Result<String, PatchError> {
+        json.to_string(self).map_err(|_e|: PatchError { PatchError.InvalidManifest })
+    }
+
+    /// Deserializes a transaction checkpoint and re-verifies the manifest
+    /// signature against the caller's trusted `public_key`, plus every stored
+    /// chunk digest and any staged build integrity.
+    fn from_checkpoint_json(text: str, public_key: [u8]): Result<UpdateTransaction, PatchError> {
+        let tx = json.from_str<UpdateTransaction>(text).map_err(|_e|: PatchError { PatchError.InvalidManifest })?
+        if !digests_eq(tx.expected_public_key_hex, hex_encode(public_key)) {
+            return Result.Err(PatchError.InvalidSignature)
+        }
+        verify_manifest(&tx.manifest, public_key)?
+        let mut seen = Set<u32>.new()
+        for i in 0..tx.verified_chunks.len() {
+            let entry = &tx.verified_chunks[i]
+            let idx = entry.index as usize
+            if idx >= tx.manifest.chunks.len() || seen.contains(&entry.index) {
+                return Result.Err(PatchError.InvalidChunkIndex)
+            }
+            verify_chunk(&tx.manifest.chunks[idx], entry.bytes.as_slice())?
+            seen.insert(entry.index)
+        }
+        match tx.staged_build.clone() {
+            Option.Some(staged) => {
+                if staged.version != tx.manifest.target_version {
+                    return Result.Err(PatchError.InvalidManifest)
+                }
+                staged.verify_integrity()?
+                if !digests_eq(staged.sha256_hex, tx.manifest.target_sha256_hex) {
+                    return Result.Err(PatchError.HashMismatch)
+                }
+            }
+            Option.None => {}
+        }
+        match tx.previous_backup.clone() {
+            Option.Some(backup) => { backup.verify_integrity()? }
+            Option.None => {}
+        }
+        Result.Ok(tx)
+    }
+
+    /// Returns true if chunk `index` has already been verified and stored.
+    fn has_chunk(&self, index: u32): bool {
+        for i in 0..self.verified_chunks.len() {
+            if self.verified_chunks[i].index == index {
+                return true
+            }
+        }
+        false
+    }
+
+    /// Returns all chunk indices required by the manifest that have not yet
+    /// been verified and stored, in ascending order.
+    fn missing_chunks(&self): List<u32> {
+        let mut missing: List<u32> = .new()
+        for i in 0..self.manifest.chunks.len() {
+            let idx = self.manifest.chunks[i].index
+            if !self.has_chunk(idx) {
+                missing.push(idx)
+            }
+        }
+        missing
+    }
+
+    /// Verifies chunk `index` immediately against its manifest length and
+    /// SHA-256 digest. Valid duplicate chunks on resume are deduplicated.
+    /// Returns the remaining missing chunk indices.
+    fn receive_chunk(&mut self, index: u32, bytes: [u8]): Result<List<u32>, PatchError> {
+        if self.phase == TxPhase.Committed {
+            return Result.Err(PatchError.AlreadyCommitted)
+        }
+        if self.phase != TxPhase.Downloading {
+            return Result.Err(PatchError.Interrupted)
+        }
+        let idx = index as usize
+        if idx >= self.manifest.chunks.len() {
+            return Result.Err(PatchError.InvalidChunkIndex)
+        }
+        verify_chunk(&self.manifest.chunks[idx], bytes)?
+        if !self.has_chunk(index) {
+            let mut copy = List<u8>.with_capacity(bytes.len())
+            copy.extend_from_slice(bytes)
+            self.verified_chunks.push(StoredChunk { index, bytes: copy })
+        }
+        Result.Ok(self.missing_chunks())
+    }
+
+    /// Verifies all chunks are present, reconstructs and hash-verifies the full
+    /// target build into the isolated staging slot without modifying
+    /// `current_base`.
+    fn stage(&mut self, current_base: &InstallState): Result<(), PatchError> {
+        if self.phase == TxPhase.Committed {
+            return Result.Err(PatchError.AlreadyCommitted)
+        }
+        if self.phase != TxPhase.Downloading {
+            return Result.Err(PatchError.Interrupted)
+        }
+        if current_base.version != self.manifest.base_version {
+            return Result.Err(PatchError.BaseVersionMismatch)
+        }
+        let actual_base = sha256_hex(current_base.payload.as_slice())
+        if !digests_eq(current_base.sha256_hex, self.manifest.base_sha256_hex)
+            || !digests_eq(actual_base, self.manifest.base_sha256_hex) {
+            return Result.Err(PatchError.BaseHashMismatch)
+        }
+        if !self.missing_chunks().is_empty() {
+            return Result.Err(PatchError.Interrupted)
+        }
+        let mut chunk_map = Map<u32, List<u8>>.new()
+        for i in 0..self.verified_chunks.len() {
+            let entry = &self.verified_chunks[i]
+            chunk_map.insert(entry.index, entry.bytes.clone())
+        }
+        let payload = apply_verified_delta(current_base.payload.as_slice(), &self.manifest, &chunk_map)?
+        self.staged_build = Option.Some(
+            InstallState {
+                version: self.manifest.target_version.clone(),
+                sha256_hex: self.manifest.target_sha256_hex.clone(),
+                payload,
+            },
+        )
+        self.phase = TxPhase.Staged
+        Result.Ok(())
+    }
+
+    /// Atomically promotes the staged build to `active_install` while storing
+    /// the previous build in `previous_backup` for rollback.
+    fn commit(&mut self, active_install: &mut InstallState): Result<(), PatchError> {
+        if self.phase == TxPhase.Committed {
+            return Result.Err(PatchError.AlreadyCommitted)
+        }
+        if self.phase != TxPhase.Staged {
+            return Result.Err(PatchError.Interrupted)
+        }
+        if active_install.version != self.manifest.base_version {
+            return Result.Err(PatchError.BaseVersionMismatch)
+        }
+        let actual_base = sha256_hex(active_install.payload.as_slice())
+        if !digests_eq(active_install.sha256_hex, self.manifest.base_sha256_hex)
+            || !digests_eq(actual_base, self.manifest.base_sha256_hex) {
+            return Result.Err(PatchError.BaseHashMismatch)
+        }
+        let staged = match self.staged_build.clone() {
+            Option.Some(s) => s,
+            Option.None => return Result.Err(PatchError.Interrupted),
+        }
+        staged.verify_integrity()?
+        if !digests_eq(staged.sha256_hex, self.manifest.target_sha256_hex) {
+            return Result.Err(PatchError.HashMismatch)
+        }
+        let backup = (*active_install).clone()
+        self.previous_backup = Option.Some(backup)
+        *active_install = staged
+        self.staged_build = Option.None
+        self.phase = TxPhase.Committed
+        Result.Ok(())
+    }
+
+    /// Aborts a staged update (leaving `active_install` untouched) or restores
+    /// `previous_backup` into `active_install` after a failed post-commit
+    /// health check.
+    fn rollback(&mut self, active_install: &mut InstallState): Result<(), PatchError> {
+        match self.phase {
+            TxPhase.Staged => {
+                self.staged_build = Option.None
+                self.phase = TxPhase.RolledBack
+                Result.Ok(())
+            }
+            TxPhase.Committed => {
+                let backup = match self.previous_backup.clone() {
+                    Option.Some(b) => b,
+                    Option.None => return Result.Err(PatchError.NoRollbackAvailable),
+                }
+                backup.verify_integrity()?
+                *active_install = backup
+                self.previous_backup = Option.None
+                self.phase = TxPhase.RolledBack
+                Result.Ok(())
+            }
+            _ => Result.Err(PatchError.NoRollbackAvailable),
+        }
+    }
+}

@@ -1,0 +1,370 @@
+priv use crypto.ed25519_generate
+
+priv use delta.{apply_verified_delta, build_chunked_delta, verify_chunk}
+priv use manifest.{DeltaOp, PatchError, PatchManifest, sha256_hex, sign_manifest, verify_manifest}
+priv use transaction.{InstallState, TxPhase, UpdateTransaction}
+
+priv fn make_base_payload(size: usize): List<u8> {
+    let mut out = List<u8>.with_capacity(size)
+    for i in 0..size {
+        out.push(((i * 31 + 17) % 251) as u8)
+    }
+    out
+}
+
+priv fn make_target_payload(base: [u8]): List<u8> {
+    let mut out = List<u8>.with_capacity(base.len() + 128)
+    out.extend_from_slice(base[0..300])
+    for i in 0..(128 as usize) {
+        out.push((0xA0 + (i % 64)) as u8)
+    }
+    out.extend_from_slice(base[340..base.len()])
+    out.push(0x42)
+    out.push(0x43)
+    out
+}
+
+test "signed chunked delta updates cleanly end-to-end" {
+    let (seed, pubkey) = ed25519_generate()
+    let base = make_base_payload(1024)
+    let target = make_target_payload(base.as_slice())
+    let mut bundle = build_chunked_delta(
+        "sprout.game",
+        "1.0.0",
+        base.as_slice(),
+        "1.1.0",
+        target.as_slice(),
+        32,
+    ).unwrap()
+    // Reused base sections should keep transmitted chunk bytes well below target size.
+    let mut transmitted: usize = 0
+    for i in 0..bundle.manifest.chunks.len() {
+        transmitted = transmitted + bundle.manifest.chunks[i].size as usize
+    }
+    assert(transmitted < target.len() / 2)?
+    sign_manifest(&mut bundle.manifest, seed.as_slice()).unwrap()
+    verify_manifest(&bundle.manifest, pubkey.as_slice()).unwrap()
+
+    let mut active = InstallState.from_payload("1.0.0", base.as_slice())
+    let mut tx = UpdateTransaction.begin(bundle.manifest.clone(), pubkey.as_slice(), &active).unwrap()
+    assert_eq(tx.phase, TxPhase.Downloading)?
+    let mut remaining = tx.missing_chunks()
+    assert_eq(remaining.len(), bundle.manifest.chunks.len())?
+    for i in 0..bundle.manifest.chunks.len() {
+        let idx = bundle.manifest.chunks[i].index
+        let chunk = bundle.chunks.get(&idx).unwrap()
+        remaining = tx.receive_chunk(idx, chunk.as_slice()).unwrap()
+    }
+    assert(remaining.is_empty())?
+    tx.stage(&active).unwrap()
+    assert_eq(tx.phase, TxPhase.Staged)?
+    // Active build stays on 1.0.0 until commit.
+    assert_eq(active.version.as_str(), "1.0.0")?
+    assert_eq(active.payload, base)?
+
+    tx.commit(&mut active).unwrap()
+    assert_eq(tx.phase, TxPhase.Committed)?
+    assert_eq(active.version.as_str(), "1.1.0")?
+    assert_eq(active.payload, target)?
+    assert_eq(active.sha256_hex, sha256_hex(target.as_slice()))?
+    // Re-committing is rejected.
+    assert_eq(tx.commit(&mut active), Result.Err(PatchError.AlreadyCommitted))?
+}
+
+test "identical payloads produce zero-chunk delta and commit cleanly" {
+    let (seed, pubkey) = ed25519_generate()
+    let payload = make_base_payload(256)
+    let mut bundle = build_chunked_delta(
+        "sprout.core",
+        "1.0.0",
+        payload.as_slice(),
+        "1.0.1",
+        payload.as_slice(),
+        64,
+    ).unwrap()
+    assert_eq(bundle.manifest.chunks.len(), 0)?
+    sign_manifest(&mut bundle.manifest, seed.as_slice()).unwrap()
+    let mut active = InstallState.from_payload("1.0.0", payload.as_slice())
+    let mut tx = UpdateTransaction.begin(bundle.manifest, pubkey.as_slice(), &active).unwrap()
+    assert(tx.missing_chunks().is_empty())?
+    tx.stage(&active).unwrap()
+    tx.commit(&mut active).unwrap()
+    assert_eq(active.version.as_str(), "1.0.1")?
+    assert_eq(active.payload, payload)?
+}
+
+test "interrupted download serializes, resumes, deduplicates, and commits" {
+    let (seed, pubkey) = ed25519_generate()
+    let base = make_base_payload(512)
+    let mut target = List<u8>.new()
+    for i in 0..(400 as usize) {
+        target.push(((i * 19 + 5) % 256) as u8)
+    }
+    target.extend_from_slice(base.as_slice()[200..512])
+    let mut bundle = build_chunked_delta(
+        "sprout.content",
+        "2.0.0",
+        base.as_slice(),
+        "2.1.0",
+        target.as_slice(),
+        64,
+    ).unwrap()
+    assert(bundle.manifest.chunks.len() >= 4)?
+    sign_manifest(&mut bundle.manifest, seed.as_slice()).unwrap()
+
+    let mut active = InstallState.from_payload("2.0.0", base.as_slice())
+    let mut tx = UpdateTransaction.begin(bundle.manifest.clone(), pubkey.as_slice(), &active).unwrap()
+    let split = bundle.manifest.chunks.len() / 2
+    for i in 0..split {
+        let idx = bundle.manifest.chunks[i].index
+        let chunk = bundle.chunks.get(&idx).unwrap()
+        tx.receive_chunk(idx, chunk.as_slice()).unwrap()
+    }
+    let checkpoint = tx.to_checkpoint_json().unwrap()
+
+    // Simulate process restart and resume from checkpoint.
+    let mut resumed = UpdateTransaction.from_checkpoint_json(checkpoint, pubkey.as_slice()).unwrap()
+    let missing = resumed.missing_chunks()
+    assert_eq(missing.len(), bundle.manifest.chunks.len() - split)?
+    for i in 0..split {
+        assert(!missing.contains(&bundle.manifest.chunks[i].index))?
+    }
+    // Re-delivering an already-verified chunk is deduplicated harmlessly.
+    let dup_idx = bundle.manifest.chunks[0].index
+    let dup_chunk = bundle.chunks.get(&dup_idx).unwrap()
+    let after_dup = resumed.receive_chunk(dup_idx, dup_chunk.as_slice()).unwrap()
+    assert_eq(after_dup, missing)?
+    assert_eq(resumed.verified_chunks.len(), split)?
+
+    // Staging before all chunks arrive fails without touching active build.
+    assert_eq(resumed.stage(&active), Result.Err(PatchError.Interrupted))?
+    assert_eq(active.version.as_str(), "2.0.0")?
+
+    // Finish only missing chunks and commit.
+    for i in 0..missing.len() {
+        let idx = missing[i]
+        let chunk = bundle.chunks.get(&idx).unwrap()
+        resumed.receive_chunk(idx, chunk.as_slice()).unwrap()
+    }
+    assert(resumed.missing_chunks().is_empty())?
+    resumed.stage(&active).unwrap()
+    resumed.commit(&mut active).unwrap()
+    assert_eq(active.version.as_str(), "2.1.0")?
+    assert_eq(active.payload, target)?
+}
+
+test "changed base version or hash is rejected" {
+    let (seed, pubkey) = ed25519_generate()
+    let base = make_base_payload(512)
+    let target = make_target_payload(base.as_slice())
+    let mut bundle = build_chunked_delta(
+        "sprout.game",
+        "1.0.0",
+        base.as_slice(),
+        "1.1.0",
+        target.as_slice(),
+        64,
+    ).unwrap()
+    sign_manifest(&mut bundle.manifest, seed.as_slice()).unwrap()
+
+    let wrong_version = InstallState.from_payload("0.9.0", base.as_slice())
+    assert_eq(
+        UpdateTransaction.begin(bundle.manifest.clone(), pubkey.as_slice(), &wrong_version).unwrap_err(),
+        PatchError.BaseVersionMismatch,
+    )?
+
+    let mut mutated_base = base
+    mutated_base[10] = mutated_base[10] ^ 0xFF
+    let wrong_hash = InstallState.from_payload("1.0.0", mutated_base.as_slice())
+    assert_eq(
+        UpdateTransaction.begin(bundle.manifest.clone(), pubkey.as_slice(), &wrong_hash).unwrap_err(),
+        PatchError.BaseHashMismatch,
+    )?
+    assert_eq(
+        apply_verified_delta(mutated_base.as_slice(), &bundle.manifest, &bundle.chunks).unwrap_err(),
+        PatchError.BaseHashMismatch,
+    )?
+}
+
+test "truncated and corrupted chunks are rejected without altering active build" {
+    let (seed, pubkey) = ed25519_generate()
+    let base = make_base_payload(256)
+    let mut target = List<u8>.new()
+    for i in 0..(200 as usize) {
+        target.push((i % 251) as u8)
+    }
+    let mut bundle = build_chunked_delta(
+        "sprout.assets",
+        "1.0.0",
+        base.as_slice(),
+        "1.2.0",
+        target.as_slice(),
+        64,
+    ).unwrap()
+    sign_manifest(&mut bundle.manifest, seed.as_slice()).unwrap()
+
+    let active = InstallState.from_payload("1.0.0", base.as_slice())
+    let mut tx = UpdateTransaction.begin(bundle.manifest.clone(), pubkey.as_slice(), &active).unwrap()
+    let desc0 = &bundle.manifest.chunks[0]
+    let good0 = bundle.chunks.get(&0).unwrap()
+
+    let truncated = good0.as_slice()[0..good0.len() - 1]
+    assert_eq(verify_chunk(desc0, truncated), Result.Err(PatchError.TruncatedChunk))?
+    assert_eq(tx.receive_chunk(0, truncated), Result.Err(PatchError.TruncatedChunk))?
+
+    let mut flipped = (*good0).clone()
+    flipped[0] = flipped[0] ^ 1
+    assert_eq(verify_chunk(desc0, flipped.as_slice()), Result.Err(PatchError.HashMismatch))?
+    assert_eq(tx.receive_chunk(0, flipped.as_slice()), Result.Err(PatchError.HashMismatch))?
+    assert_eq(tx.receive_chunk(999, good0.as_slice()), Result.Err(PatchError.InvalidChunkIndex))?
+
+    assert(!tx.has_chunk(0))?
+    assert_eq(active.version.as_str(), "1.0.0")?
+    assert_eq(active.payload, base)?
+}
+
+test "invalid and tampered manifest signatures are rejected before accepting chunks" {
+    let (seed, pubkey) = ed25519_generate()
+    let (_other_seed, other_pubkey) = ed25519_generate()
+    let base = make_base_payload(512)
+    let target = make_target_payload(base.as_slice())
+    let mut bundle = build_chunked_delta(
+        "sprout.game",
+        "1.0.0",
+        base.as_slice(),
+        "1.1.0",
+        target.as_slice(),
+        64,
+    ).unwrap()
+    let active = InstallState.from_payload("1.0.0", base.as_slice())
+
+    // Unsigned manifest rejected.
+    assert_eq(verify_manifest(&bundle.manifest, pubkey.as_slice()), Result.Err(PatchError.InvalidSignature))?
+    assert_eq(
+        UpdateTransaction.begin(bundle.manifest.clone(), pubkey.as_slice(), &active).unwrap_err(),
+        PatchError.InvalidSignature,
+    )?
+
+    sign_manifest(&mut bundle.manifest, seed.as_slice()).unwrap()
+    // Wrong public key rejected.
+    assert_eq(verify_manifest(&bundle.manifest, other_pubkey.as_slice()), Result.Err(PatchError.InvalidSignature))?
+
+    // Tampered manifest field rejected.
+    let mut tampered = bundle.manifest.clone()
+    tampered.target_version = String.from("9.9.9")
+    assert_eq(verify_manifest(&tampered, pubkey.as_slice()), Result.Err(PatchError.InvalidSignature))?
+    assert_eq(
+        UpdateTransaction.begin(tampered, pubkey.as_slice(), &active).unwrap_err(),
+        PatchError.InvalidSignature,
+    )?
+
+    // Tampered checkpoint JSON signature rejected on resume.
+    let tx = UpdateTransaction.begin(bundle.manifest.clone(), pubkey.as_slice(), &active).unwrap()
+    let checkpoint = tx.to_checkpoint_json().unwrap()
+    assert_eq(
+        UpdateTransaction.from_checkpoint_json(checkpoint, other_pubkey.as_slice()).unwrap_err(),
+        PatchError.InvalidSignature,
+    )?
+
+    // Tampered signature byte rejected.
+    let mut bad_sig = bundle.manifest.clone()
+    bad_sig.signature_hex = String.from("00".repeat(64))
+    assert_eq(verify_manifest(&bad_sig, pubkey.as_slice()), Result.Err(PatchError.InvalidSignature))?
+}
+
+test "manifest round-trips through JSON and rejects out-of-bounds ops" {
+    let (seed, pubkey) = ed25519_generate()
+    let base = make_base_payload(128)
+    let target = make_base_payload(160)
+    let mut bundle = build_chunked_delta(
+        "sprout.game",
+        "1.0.0",
+        base.as_slice(),
+        "1.1.0",
+        target.as_slice(),
+        64,
+    ).unwrap()
+    sign_manifest(&mut bundle.manifest, seed.as_slice()).unwrap()
+    let encoded = bundle.manifest.to_json().unwrap()
+    let decoded = PatchManifest.from_json(encoded).unwrap()
+    assert_eq(decoded, bundle.manifest)?
+    verify_manifest(&decoded, pubkey.as_slice()).unwrap()
+
+    let mut bad = bundle.manifest.clone()
+    bad.ops.push(DeltaOp.CopyBase { offset: 9999, len: 16 })
+    assert_eq(bad.validate_structure(), Result.Err(PatchError.SizeMismatch))?
+
+    let bad_copy = PatchManifest {
+        schema_version: 1,
+        package_id: String.from("sprout.game"),
+        base_version: String.from("1.0.0"),
+        base_sha256_hex: sha256_hex(base.as_slice()),
+        target_version: String.from("1.1.0"),
+        target_sha256_hex: sha256_hex(base.as_slice()),
+        target_size: 16,
+        chunks: .new(),
+        ops: List<DeltaOp>.from([DeltaOp.CopyBase { offset: 120, len: 16 }]),
+        signature_hex: String.from(""),
+    }
+    bad_copy.validate_structure().unwrap()
+    let empty_chunks = Map<u32, List<u8>>.new()
+    assert_eq(
+        apply_verified_delta(base.as_slice(), &bad_copy, &empty_chunks).unwrap_err(),
+        PatchError.OutOfBoundsOp,
+    )?
+}
+
+test "power interruption after staging and failed post-commit health check roll back cleanly" {
+    let (seed, pubkey) = ed25519_generate()
+    let base = make_base_payload(512)
+    let target = make_target_payload(base.as_slice())
+    let mut bundle = build_chunked_delta(
+        "sprout.game",
+        "1.0.0",
+        base.as_slice(),
+        "1.1.0",
+        target.as_slice(),
+        64,
+    ).unwrap()
+    sign_manifest(&mut bundle.manifest, seed.as_slice()).unwrap()
+
+    // Scenario A: power loss after staging, before commit.
+    let mut active_a = InstallState.from_payload("1.0.0", base.as_slice())
+    let mut tx_a = UpdateTransaction.begin(bundle.manifest.clone(), pubkey.as_slice(), &active_a).unwrap()
+    for i in 0..bundle.manifest.chunks.len() {
+        let idx = bundle.manifest.chunks[i].index
+        tx_a.receive_chunk(idx, bundle.chunks.get(&idx).unwrap().as_slice()).unwrap()
+    }
+    tx_a.stage(&active_a).unwrap()
+    let staged_checkpoint = tx_a.to_checkpoint_json().unwrap()
+
+    let mut recovered_a = UpdateTransaction.from_checkpoint_json(staged_checkpoint, pubkey.as_slice()).unwrap()
+    assert_eq(recovered_a.phase, TxPhase.Staged)?
+    // Active build remained untouched across staging and interruption.
+    assert_eq(active_a.version.as_str(), "1.0.0")?
+    assert_eq(active_a.payload, base)?
+    recovered_a.rollback(&mut active_a).unwrap()
+    assert_eq(recovered_a.phase, TxPhase.RolledBack)?
+    assert_eq(active_a.version.as_str(), "1.0.0")?
+    assert_eq(active_a.payload, base)?
+    assert_eq(recovered_a.rollback(&mut active_a), Result.Err(PatchError.NoRollbackAvailable))?
+
+    // Scenario B: commit succeeds, then post-commit health check fails -> rollback restores previous build.
+    let mut active_b = InstallState.from_payload("1.0.0", base.as_slice())
+    let mut tx_b = UpdateTransaction.begin(bundle.manifest.clone(), pubkey.as_slice(), &active_b).unwrap()
+    for i in 0..bundle.manifest.chunks.len() {
+        let idx = bundle.manifest.chunks[i].index
+        tx_b.receive_chunk(idx, bundle.chunks.get(&idx).unwrap().as_slice()).unwrap()
+    }
+    tx_b.stage(&active_b).unwrap()
+    tx_b.commit(&mut active_b).unwrap()
+    assert_eq(active_b.version.as_str(), "1.1.0")?
+    assert_eq(active_b.payload, target)?
+
+    tx_b.rollback(&mut active_b).unwrap()
+    assert_eq(tx_b.phase, TxPhase.RolledBack)?
+    assert_eq(active_b.version.as_str(), "1.0.0")?
+    assert_eq(active_b.payload, base)?
+    assert_eq(active_b.sha256_hex, sha256_hex(base.as_slice()))?
+    assert_eq(tx_b.rollback(&mut active_b), Result.Err(PatchError.NoRollbackAvailable))?
+}

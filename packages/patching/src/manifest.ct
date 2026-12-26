@@ -1,0 +1,283 @@
+//! Versioned patch manifest schema, canonical domain-separated signing payload,
+//! Ed25519 signing/verification, and strict bounds validation.
+
+priv use crypto.{constant_time_eq, ed25519_sign, ed25519_verify, sha256}
+priv use json
+
+const PATCH_SCHEMA_VERSION: u32 = 1
+const MAX_CHUNKS: usize = 4096
+const MAX_CHUNK_BYTES: usize = 4194304
+const MAX_DELTA_OPS: usize = 16384
+const MAX_TARGET_BYTES: usize = 268435456
+
+priv const MAX_PACKAGE_ID_BYTES: usize = 128
+priv const MAX_VERSION_BYTES: usize = 64
+priv const SHA256_HEX_LEN: usize = 64
+priv const ED25519_PUBLIC_KEY_LEN: usize = 32
+priv const ED25519_SIGNATURE_HEX_LEN: usize = 128
+priv const SIGNING_DOMAIN: str = "sprout.patch.manifest.v1\0"
+
+/// Errors produced during manifest validation, delta assembly, verification,
+/// or transactional update application.
+error enum PatchError : Copy, Clone, Eq, Debug {
+    InvalidSignature "patch manifest signature verification failed",
+    HashMismatch "content SHA-256 digest mismatch",
+    BaseVersionMismatch "installed base version does not match patch manifest",
+    BaseHashMismatch "installed base SHA-256 digest does not match patch manifest",
+    TruncatedChunk "chunk byte length does not match manifest descriptor",
+    InvalidChunkIndex "chunk index is out of range or missing from manifest",
+    OutOfBoundsOp "delta operation exceeds base, chunk, or target bounds",
+    SizeMismatch "reconstructed payload size does not match manifest target_size",
+    InvalidManifest "patch manifest failed structural or bounds validation",
+    AlreadyCommitted "update transaction has already been committed",
+    NoRollbackAvailable "no previous build backup is available for rollback",
+    Interrupted "update transaction was interrupted or is in an invalid phase",
+}
+
+/// Metadata describing one downloadable patch chunk.
+struct ChunkDesc : Clone, Eq, Debug, Serialize, Deserialize {
+    index: u32,
+    size: u32,
+    sha256_hex: String,
+}
+
+/// A single reconstruction operation inside a delta patch.
+enum DeltaOp : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    CopyBase { offset: u64, len: u64 },
+    InsertChunk { chunk_index: u32, offset: u32, len: u32 },
+}
+
+/// Signed, versioned patch manifest covering base/target identities, chunk
+/// digests, and the deterministic reconstruction program.
+struct PatchManifest : Clone, Eq, Debug, Serialize, Deserialize {
+    schema_version: u32,
+    package_id: String,
+    base_version: String,
+    base_sha256_hex: String,
+    target_version: String,
+    target_sha256_hex: String,
+    target_size: u64,
+    chunks: List<ChunkDesc>,
+    ops: List<DeltaOp>,
+    signature_hex: String,
+}
+
+/// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
+fn sha256_hex(bytes: [u8]): String {
+    sha256(bytes).to_hex()
+}
+
+/// Returns true iff `text` is exactly `expected_len` lowercase hex ASCII digits.
+fn is_valid_lower_hex(text: str, expected_len: usize): bool {
+    if text.len() != expected_len {
+        return false
+    }
+    let raw = text.as_bytes()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let is_digit = b >= 48 && b <= 57
+        let is_lower_hex = b >= 97 && b <= 102
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `text` is a canonical 64-character lowercase SHA-256 hex digest.
+fn is_valid_sha256_hex(text: str): bool {
+    is_valid_lower_hex(text, SHA256_HEX_LEN)
+}
+
+/// Constant-time comparison of two hexadecimal digest or key strings.
+fn digests_eq(a: str, b: str): bool {
+    constant_time_eq(a.as_bytes(), b.as_bytes())
+}
+
+/// Returns true iff `text` is non-empty, within `max_len`, and contains no ASCII control characters.
+fn is_valid_label(text: str, max_len: usize): bool {
+    if text.is_empty() || text.len() > max_len {
+        return false
+    }
+    let raw = text.as_bytes()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_u32_be(out: &mut List<u8>, value: u32) {
+    out.push((value >> 24) as u8)
+    out.push((value >> 16) as u8)
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+}
+
+priv fn push_u64_be(out: &mut List<u8>, value: u64) {
+    out.push((value >> 56) as u8)
+    out.push((value >> 48) as u8)
+    out.push((value >> 40) as u8)
+    out.push((value >> 32) as u8)
+    out.push((value >> 24) as u8)
+    out.push((value >> 16) as u8)
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+}
+
+priv fn push_lp_str(out: &mut List<u8>, text: str) {
+    let raw = text.as_bytes()
+    push_u32_be(out, raw.len() as u32)
+    out.extend_from_slice(raw)
+}
+
+PatchManifest {
+    /// Validates schema version, identifiers, digests, chunk descriptors, delta
+    /// operation bounds, and total reconstructed output size.
+    /// Does not check `signature_hex`; call `verify_manifest` for authenticity.
+    fn validate_structure(&self): Result<(), PatchError> {
+        if self.schema_version != PATCH_SCHEMA_VERSION {
+            return Result.Err(PatchError.InvalidManifest)
+        }
+        if !is_valid_label(self.package_id, MAX_PACKAGE_ID_BYTES) {
+            return Result.Err(PatchError.InvalidManifest)
+        }
+        if !is_valid_label(self.base_version, MAX_VERSION_BYTES) {
+            return Result.Err(PatchError.InvalidManifest)
+        }
+        if !is_valid_label(self.target_version, MAX_VERSION_BYTES) {
+            return Result.Err(PatchError.InvalidManifest)
+        }
+        if !is_valid_sha256_hex(self.base_sha256_hex) || !is_valid_sha256_hex(self.target_sha256_hex) {
+            return Result.Err(PatchError.InvalidManifest)
+        }
+        if self.target_size > MAX_TARGET_BYTES as u64 {
+            return Result.Err(PatchError.InvalidManifest)
+        }
+        if self.chunks.len() > MAX_CHUNKS || self.ops.len() > MAX_DELTA_OPS {
+            return Result.Err(PatchError.InvalidManifest)
+        }
+        for i in 0..self.chunks.len() {
+            let desc = &self.chunks[i]
+            if desc.index != i as u32 {
+                return Result.Err(PatchError.InvalidChunkIndex)
+            }
+            if desc.size == 0 || desc.size as usize > MAX_CHUNK_BYTES {
+                return Result.Err(PatchError.InvalidManifest)
+            }
+            if !is_valid_sha256_hex(desc.sha256_hex) {
+                return Result.Err(PatchError.InvalidManifest)
+            }
+        }
+        let mut total_out: u64 = 0
+        for i in 0..self.ops.len() {
+            let op_len: u64 = match self.ops[i] {
+                DeltaOp.CopyBase { offset, len } => {
+                    if offset > (u64.MAX - len) {
+                        return Result.Err(PatchError.OutOfBoundsOp)
+                    }
+                    len
+                }
+                DeltaOp.InsertChunk { chunk_index, offset, len } => {
+                    let idx = chunk_index as usize
+                    if idx >= self.chunks.len() {
+                        return Result.Err(PatchError.InvalidChunkIndex)
+                    }
+                    let chunk_size = self.chunks[idx].size as u64
+                    let end = offset as u64 + len as u64
+                    if end > chunk_size {
+                        return Result.Err(PatchError.OutOfBoundsOp)
+                    }
+                    len as u64
+                }
+            }
+            if op_len > MAX_TARGET_BYTES as u64 || total_out > (MAX_TARGET_BYTES as u64 - op_len) {
+                return Result.Err(PatchError.SizeMismatch)
+            }
+            total_out = total_out + op_len
+        }
+        if total_out != self.target_size {
+            return Result.Err(PatchError.SizeMismatch)
+        }
+        Result.Ok(())
+    }
+
+    /// Produces the canonical, domain-separated, length-prefixed binary payload
+    /// covered by the Ed25519 signature (every field except `signature_hex`).
+    fn canonical_signing_bytes(&self): List<u8> {
+        let mut out = List<u8>.new()
+        out.extend_from_slice(SIGNING_DOMAIN.as_bytes())
+        push_u32_be(&mut out, self.schema_version)
+        push_lp_str(&mut out, self.package_id)
+        push_lp_str(&mut out, self.base_version)
+        push_lp_str(&mut out, self.base_sha256_hex)
+        push_lp_str(&mut out, self.target_version)
+        push_lp_str(&mut out, self.target_sha256_hex)
+        push_u64_be(&mut out, self.target_size)
+        push_u32_be(&mut out, self.chunks.len() as u32)
+        for i in 0..self.chunks.len() {
+            let desc = &self.chunks[i]
+            push_u32_be(&mut out, desc.index)
+            push_u32_be(&mut out, desc.size)
+            push_lp_str(&mut out, desc.sha256_hex)
+        }
+        push_u32_be(&mut out, self.ops.len() as u32)
+        for i in 0..self.ops.len() {
+            match self.ops[i] {
+                DeltaOp.CopyBase { offset, len } => {
+                    out.push(0)
+                    push_u64_be(&mut out, offset)
+                    push_u64_be(&mut out, len)
+                }
+                DeltaOp.InsertChunk { chunk_index, offset, len } => {
+                    out.push(1)
+                    push_u32_be(&mut out, chunk_index)
+                    push_u32_be(&mut out, offset)
+                    push_u32_be(&mut out, len)
+                }
+            }
+        }
+        out
+    }
+
+    /// Serializes this manifest to JSON.
+    fn to_json(&self): Result<String, PatchError> {
+        json.to_string(self).map_err(|_e|: PatchError { PatchError.InvalidManifest })
+    }
+
+    /// Deserializes a manifest from JSON without verifying its signature.
+    fn from_json(text: str): Result<PatchManifest, PatchError> {
+        json.from_str<PatchManifest>(text).map_err(|_e|: PatchError { PatchError.InvalidManifest })
+    }
+}
+
+/// Validates `manifest` structure and signs its canonical payload with the
+/// 32-byte Ed25519 `secret_seed`, storing the lowercase hex signature in
+/// `manifest.signature_hex`.
+fn sign_manifest(manifest: &mut PatchManifest, secret_seed: [u8]): Result<(), PatchError> {
+    manifest.validate_structure()?
+    let payload = manifest.canonical_signing_bytes()
+    let sig = ed25519_sign(secret_seed, payload.as_slice()).map_err(|_e|: PatchError { PatchError.InvalidSignature })?
+    manifest.signature_hex = sig.to_hex()
+    Result.Ok(())
+}
+
+/// Verifies `manifest`'s Ed25519 signature against `public_key` and validates
+/// all structural bounds. Signature authenticity is checked with constant-time
+/// canonical scalar rules inside `crypto.ed25519_verify`.
+fn verify_manifest(manifest: &PatchManifest, public_key: [u8]): Result<(), PatchError> {
+    if public_key.len() != ED25519_PUBLIC_KEY_LEN {
+        return Result.Err(PatchError.InvalidSignature)
+    }
+    if !is_valid_lower_hex(manifest.signature_hex, ED25519_SIGNATURE_HEX_LEN) {
+        return Result.Err(PatchError.InvalidSignature)
+    }
+    let sig_bytes = hex_decode(manifest.signature_hex).map_err(|_e|: PatchError { PatchError.InvalidSignature })?
+    let payload = manifest.canonical_signing_bytes()
+    if !ed25519_verify(public_key, payload.as_slice(), sig_bytes.as_slice()) {
+        return Result.Err(PatchError.InvalidSignature)
+    }
+    manifest.validate_structure()
+}
