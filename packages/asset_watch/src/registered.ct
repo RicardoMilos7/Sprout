@@ -1,0 +1,160 @@
+priv use std.channel.{Channel, TryRecv}
+priv use std.fs
+priv use std.path.Path
+priv use std.time.Duration
+
+priv use sprout_asset_io.{AssetLoader, DiskCache, read_source}
+priv use sprout_assets.{AssetError, AssetStore, MAX_ASSETS, Source}
+priv use watch.{Backend, Config, Event, EventKind, WatchMode, Watcher}
+
+priv struct Entry {
+    path: String,
+    sidecar: String,
+    dirty: bool,
+}
+
+struct AssetWatch {
+    priv root: Path,
+    priv watcher: Watcher,
+    priv events: Channel<Event>,
+    priv entries: List<Entry>,
+}
+AssetWatch {
+    /// Open once at setup. Native backends are selected automatically on
+    /// supported operating systems; pass .Poll to with_backend for a test.
+    fn open(root: str): Result<AssetWatch, AssetError> {
+        AssetWatch.with_backend(root, Backend.Auto)
+    }
+    fn with_backend(root: str, backend: Backend): Result<AssetWatch, AssetError> {
+        let path = fs.canonicalize(root).map_err(|_e|: AssetError { AssetError.Io })?
+        let conf = Config
+            .default()
+            .with_backend(backend)
+            .with_debounce(Duration.from_millis(12))
+            .with_poll_interval(Duration.from_millis(20))
+            .with_channel_capacity(128)
+        let watcher = Watcher.with_config(conf).map_err(|_e|: AssetError { AssetError.Io })?
+        watcher.watch(path.as_str(), WatchMode.Recursive).map_err(|_e|: AssetError { AssetError.Io })?
+        let events = watcher.events()
+        Result.Ok(AssetWatch { root: Path.new(path.as_str()), watcher, events, entries: List<Entry>.new() })
+    }
+
+    /// Register a project-relative source, using forward slash separators.
+    /// The returned absolute spelling is the source path to use in the store.
+    fn track(&mut self, relative: str): Result<String, AssetError> {
+        if self.entries.len() >= MAX_ASSETS {
+            return Result.Err(AssetError.Limit)
+        }
+        let path = self.resolve(relative)?
+        for entry in self.entries {
+            if entry.path.as_str() == path.as_str() {
+                return Result.Err(AssetError.Duplicate)
+            }
+        }
+        let sidecar: String = "{path}.sproutmeta"
+        self.entries.push(Entry { path: path.clone(), sidecar, dirty: false })
+        Result.Ok(path)
+    }
+    fn untrack(&mut self, relative: str): Result<(), AssetError> {
+        let path = self.resolve(relative)?
+        for i in 0..self.entries.len() {
+            if self.entries[i].path.as_str() == path.as_str() {
+                let _ = self.entries.remove(i)
+                return Result.Ok(())
+            }
+        }
+        Result.Err(AssetError.Missing)
+    }
+    priv fn resolve(&self, relative: str): Result<String, AssetError> {
+        if relative.is_empty()
+            || relative.len() > 2048
+            || relative.contains("\\")
+            || relative.contains(":")
+            || relative.ends_with(".sproutmeta")
+            || relative.as_bytes().contains(&0) {
+            return Result.Err(AssetError.BadMetadata)
+        }
+        for part in relative.split("/") {
+            if part.is_empty() || part == "." || part == ".." {
+                return Result.Err(AssetError.BadMetadata)
+            }
+        }
+        Result.Ok(self.root.join(relative).normalize().as_str().to_string())
+    }
+    /// Request a bounded rescan of registered inputs only. Unknown files,
+    /// symlink targets and arbitrary paths from notifications are never added.
+    fn refresh_all(&mut self) {
+        for i in 0..self.entries.len() {
+            self.entries[i].dirty = true
+        }
+    }
+    /// Accept an event from the watcher or a host's existing event system.
+    fn notify(&mut self, event: &Event) {
+        if event.kind == EventKind.RescanRequired {
+            self.refresh_all()
+            return
+        }
+        for i in 0..self.entries.len() {
+            let item = &self.entries[i]
+            let previous = match event.from {
+                Option.Some(s) => s.as_str() == item.path.as_str() || s.as_str() == item.sidecar.as_str(),
+                Option.None => false,
+            }
+            if previous || event.path.as_str() == item.path.as_str() || event.path.as_str() == item.sidecar.as_str() {
+                self.entries[i].dirty = true
+            }
+        }
+    }
+
+    /// Consume at most 64 queued events; submit coalesced edits to one worker
+    /// snapshot only when its previous batch has finished. No file I/O here.
+    fn pump(&mut self, store: &AssetStore, loader: &mut AssetLoader, cache: Option<DiskCache>): Result<
+        usize,
+        AssetError,
+    > {
+        self.pump_with(store, loader, cache, |path: str|: Result<Source, AssetError> { read_source(path) })
+    }
+    fn pump_with<F: Fn(str): Result<Source, AssetError> + Send>(
+        &mut self,
+        store: &AssetStore,
+        loader: &mut AssetLoader,
+        cache: Option<DiskCache>,
+        read: F,
+    ): Result<usize, AssetError> {
+        for _ in 0..64 {
+            match self.events.try_recv() {
+                TryRecv.Value(event) => self.notify(&event),
+                TryRecv.Empty => break,
+                TryRecv.Closed => return Result.Err(AssetError.Closed),
+            }
+        }
+        if loader.len() != 0 {
+            return Result.Ok(0)
+        }
+        let mut count: usize = 0
+        for item in self.entries {
+            if item.dirty {
+                count += 1
+            }
+        }
+        if count == 0 {
+            return Result.Ok(0)
+        }
+        let mut paths = List<String>.with_capacity(count)
+        for item in self.entries {
+            if item.dirty {
+                paths.push(item.path.clone())
+            }
+        }
+        // Admission failure preserves dirty flags for the caller's next frame.
+        loader.submit_with(store, paths, cache, read)?
+        for i in 0..self.entries.len() {
+            self.entries[i].dirty = false
+        }
+        Result.Ok(count)
+    }
+    /// May join a backend thread; call outside a frame at teardown.
+    fn close(&mut self) {
+        self.watcher.close()
+    }
+}

@@ -10,3 +10,5 @@ filesystem, or tempfile; browser hosts supply bytes instead.
 See the [working examples and cache contract](../assets/README.md#cold-warm-and-background-imports).
 `carrot test packages/asset_io --lib --locked` exercises real files, background
 workers, rename, restart/reuse, malformed records and quiescent shutdown.
+
+Use [sprout_asset_watch](../asset_watch/README.md) to automatically coalesce native file and sidecar changes and schedule bounded worker imports without frame I/O.
