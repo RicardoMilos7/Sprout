@@ -426,6 +426,11 @@ int32_t sp3_character_move(sp3_world *world,const sp2_handle *handle,const sp3_v
     // The coordinator refreshes contact support before using a possible old
     // ground body. A platform removed this tick cannot grant a stale jump.
     refresh_character(world,character);
+    // Do not move or jump on a support query Jolt itself marked truncated.
+    if (character.GetMaxHitsExceeded()) {
+        slot->effective_velocity=JPH::Vec3::sZero();
+        *out=read_character(world,*slot);return SP2_OK;
+    }
     character.UpdateGroundVelocity();
     const auto old=character.GetPosition();
     const auto ground=character.GetGroundVelocity();
@@ -453,4 +458,61 @@ int32_t sp3_character_teleport(sp3_world *world,const sp2_handle *handle,const s
     slot->character->SetPosition(position3(*feet));slot->character->SetLinearVelocity(JPH::Vec3::sZero());
     slot->effective_velocity=JPH::Vec3::sZero();refresh_character(world,*slot->character);
     return SP2_OK;
+}
+
+static_assert(sizeof(sp3_debug_triangle)==56);
+namespace sprout_jolt_detail {
+// No new shape or world allocation. Actual Jolt collision shapes emit their
+// tessellated geometry through a fixed native stack context/scratch array.
+// This diagnostic is deliberately separate from the hot contact/update path.
+int32_t traverse_debug_triangles(sp3_world *world,const sp2_handle *bodies,uint32_t count,
+    const JPH::AABox &bounds,sp3_debug_triangle *out,uint32_t capacity,uint32_t &needed) {
+    constexpr int batch=JPH::Shape::cGetTrianglesMinTrianglesRequested;
+    JPH::Shape::GetTrianglesContext context;
+    std::array<JPH::Float3,batch*3> points;
+    uint32_t total=0;
+    for (uint32_t i=0;i<count;++i) {
+        const auto *slot=world->get(bodies[i]);
+        if (!slot) return SP2_STALE;
+        JPH::BodyLockRead lock(world->system.GetBodyLockInterface(),slot->id);
+        if (!lock.Succeeded()) return SP2_NATIVE;
+        const auto &body=lock.GetBody();
+        const auto *shape=body.GetShape();
+        if (!body.GetWorldSpaceBounds().Overlaps(bounds)) continue;
+        shape->GetTrianglesStart(context,bounds,JPH::Vec3(body.GetCenterOfMassPosition()),body.GetRotation(),JPH::Vec3::sReplicate(1));
+        for (;;) {
+            const int n=shape->GetTrianglesNext(context,batch,points.data());
+            if (n<0 || n>batch) return SP2_NATIVE;
+            if (!n) break;
+            if (total>UINT32_MAX-uint32_t(n)) return SP2_LIMIT;
+            if (out) {
+                if (total+uint32_t(n)>capacity) return SP2_NATIVE; // immutable preflight invariant
+                for (int j=0;j<n;++j) {
+                    const auto a=points[j*3],b=points[j*3+1],c=points[j*3+2];
+                    out[total+uint32_t(j)]={bodies[i],{a.x,a.y,a.z},{b.x,b.y,b.z},{c.x,c.y,c.z}};
+                }
+            }
+            total+=uint32_t(n);
+        }
+    }
+    needed=total;return SP2_OK;
+}
+}
+int32_t sp3_debug_triangles(sp3_world *world,const sp2_handle *bodies,uint32_t count,
+    const sp3_vec *minimum,const sp3_vec *maximum,sp3_debug_triangle *out,uint32_t capacity,uint32_t *needed) {
+    if (!world || (!bodies && count) || !minimum || !maximum || (!out && capacity) || !needed || world->parallel_workers
+        || count>world->bodies.size() || !valid_vec(*minimum,1000000) || !valid_vec(*maximum,1000000)
+        || minimum->x>maximum->x || minimum->y>maximum->y || minimum->z>maximum->z) return SP2_ARGUMENT;
+    // Validate the entire requested identity list before either traversal.
+    for (uint32_t i=0;i<count;++i) if (!world->get(bodies[i])) return SP2_STALE;
+    const JPH::AABox bounds(vector3(*minimum),vector3(*maximum));
+    uint32_t length=0;
+    const auto rc=traverse_debug_triangles(world,bodies,count,bounds,nullptr,0,length);
+    if (rc!=SP2_OK) return rc;
+    *needed=length;
+    if (!out && capacity==0) return SP2_OK;
+    if (capacity<length) return SP2_LIMIT;
+    uint32_t actual=0;
+    const auto filled=traverse_debug_triangles(world,bodies,count,bounds,out,capacity,actual);
+    return filled==SP2_OK && actual==length ? SP2_OK : SP2_NATIVE;
 }

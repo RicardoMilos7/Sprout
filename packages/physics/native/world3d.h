@@ -48,6 +48,7 @@ typedef struct sp3_joint_desc {
     float min_limit, max_limit;
     uint32_t kind;
 } sp3_joint_desc;
+typedef struct sp3_debug_triangle { sp2_handle body;sp3_vec a,b,c; } sp3_debug_triangle;
 typedef struct sp3_hit {
     sp2_handle body;
     float fraction;
@@ -84,6 +85,11 @@ int32_t sp3_joint_remove(sp3_world *world, const sp2_handle *joint);
    must be a live handle. No hit writes found=0 without modifying hit. */
 int32_t sp3_cast(sp3_world *world, const sp3_vec *origin, const sp3_vec *delta,
                  float radius, uint32_t include_sensors, const sp2_handle *exclude, sp3_hit *out, uint32_t *found);
+/* Debug collider tessellation for selected live bodies and a coarse
+   world-space query AABB. Null/zero output counts required triangles; too
+   little storage reports the required count and does not partially write. */
+int32_t sp3_debug_triangles(sp3_world *world,const sp2_handle *bodies,uint32_t count,
+    const sp3_vec *minimum,const sp3_vec *maximum,sp3_debug_triangle *out,uint32_t capacity,uint32_t *needed);
 /* Virtual Jolt capsule character, feet-position origin and +Y up, distinct
    from rigid body identities. Call move once per fixed tick before step.
    Horizontal desired velocity controls X/Z; nonnegative jump speed is used

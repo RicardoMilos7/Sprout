@@ -174,7 +174,11 @@ by the virtual collision checker). Controller contacts are refreshed before
 using support, so a body removed this tick cannot grant a stale jump.
 `CharacterState3D` exposes feet, requested/effective velocity, support
 classification/normal and optional current rigid support handle. Its
-`complete()` must be checked: false reports Jolt's contact-hit bound.
+`complete()` must be checked: false means the support refresh or latest Jolt
+collision query exceeded its contact-hit bound. A truncated support refresh
+refuses movement/jump. Jolt exposes only its latest collision-query flag,
+not a complete history of intermediate ExtendedUpdate checks; complex terrain
+still needs validation and simplified collision geometry.
 
 Virtual character handles are distinct from rigid-body and joint handles.
 At most min(body capacity, 256) coexist; the native character-versus-character
@@ -215,7 +219,20 @@ uses this terrain path instead of a box floor.
 
 This is a native rigid-body, triangle-terrain and virtual-character
 foundation, not full completion of ENGINE §5: compound colliders, vehicles,
-ragdolls, soft bodies and full native debug drawing remain separate gaps. Browser linking
+ragdolls, soft bodies and full native solver-contact debug drawing remain
+separate gaps.
+
+For rendering collider diagnostics, `debug_triangle_count` and
+`read_debug_triangles` accept a selected live body list and world-space AABB.
+These traverse the actual Jolt shape tessellation (including native meshes
+and transformed convex shapes), in fixed stack chunks, into initialized
+caller-owned output slots. The count-only/preflight pass prevents partial
+writes on insufficient capacity or stale handles. The rotated-box regression
+checks the actual 12 transformed collider triangles and unchanged Jolt
+allocation counters across readback. The mesh regression checks both actual
+triangles at Y=0 after overwriting the caller's original mesh vertices.
+Coarse culling may return triangles outside the requested box; this is shape
+debug geometry, not solver-contact or virtual-character rendering. Browser linking
 is still blocked by Carrot #2117. The C ABI suite verifies the native 3D
 archive, mixed 2D/3D registration lifetime, true gravity at nonzero Z,
 rotational response to off-center impulses, stale identity/batch safety,

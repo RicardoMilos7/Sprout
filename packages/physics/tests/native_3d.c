@@ -32,6 +32,13 @@ static int mesh_case(void) {
     const sp3_vec origin={0,3,0},delta={0,-6,0};sp3_hit hit={0};uint32_t found=0;
     CHECK(sp3_cast(w,&origin,&delta,0,0,NULL,&hit,&found)==SP2_OK && found && hit.body.slot==mesh.slot);
     CHECK(fabsf(hit.point.y)<.001f && hit.normal.y>.9f);
+    const sp3_vec lo={-6,-1,-6},hi={6,1,6};uint32_t needed=0;
+    CHECK(sp3_debug_triangles(w,&mesh,1,&lo,&hi,NULL,0,&needed)==SP2_OK && needed==2);
+    sp3_debug_triangle debug[2];memset(debug,0x6a,sizeof(debug));unsigned char debug_before[sizeof(debug)];memcpy(debug_before,debug,sizeof(debug));
+    CHECK(sp3_debug_triangles(w,&mesh,1,&lo,&hi,debug,1,&needed)==SP2_LIMIT && needed==2 && memcmp(debug_before,debug,sizeof(debug))==0);
+    CHECK(sp3_debug_triangles(w,&mesh,1,&lo,&hi,debug,2,&needed)==SP2_OK && needed==2);
+    for (unsigned i=0;i<2;++i) CHECK(fabsf(debug[i].a.y)<.001f && fabsf(debug[i].b.y)<.001f && fabsf(debug[i].c.y)<.001f && debug[i].body.slot==mesh.slot);
+
     const sp3_body_desc dball=body((sp3_vec){-2,3,2},(sp3_vec){.4f,.4f,.4f},SP3_SPHERE,SP2_DYNAMIC);
     sp2_handle ball;CHECK(sp3_spawn(w,&dball,&ball)==SP2_OK);
     const sp3_character_desc dc={{-2,.01f,-2},.3f,.5f,.7853982f,.4f,.4f,70,100};

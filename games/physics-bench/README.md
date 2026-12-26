@@ -173,3 +173,17 @@ upstream allocations, not Sprout's contact buffers or adaptive temp arena.
 Removing them would require a separately qualified Jolt allocator/reuse
 policy or upstream change, and must preserve Jolt's alignment/ownership
 contracts. Current stats correctly continue to count every request.
+
+### Native dependency enqueue batching
+
+Jolt can release several ready dependency jobs in one callback. The bridge
+now publishes the fitting group under one queue mutex acquisition, not one
+lock per job, and notifies pumps only after unlocking. Saturation keeps the
+same retained-reference/execute fallback. Two paired tuned eight-worker
+native ABI runs (second pair reversed, same 5k-body oracle) measured
+step+readback p50 23.106→19.019 ms and 32.361→23.312 ms. p99 was mixed,
+62.360→88.143 ms and 92.509→68.889 ms; missed frames 164→116 and 199→167.
+Every run had the exact same final byte hash, active/contact counts, planar
+invariant and allocation totals. This is measured reduction in median
+queue/solver overhead on shared-host runs, not a demonstrated tail-latency
+or 60 FPS gate pass.

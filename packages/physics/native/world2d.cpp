@@ -284,24 +284,33 @@ public:
     void FreeJob(Job *job) override { available.DestructObject(job); }
     void QueueJob(Job *job) override {
         job->AddRef();
+        bool queued=false;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            // The ring has the same size as the job pool; queued refs
-            // preclude reusing a slot. The fallback handles any unusual
-            // saturated dependency graph without dropping a job.
+            // A retained ready reference prevents slot reuse. The fallback
+            // never drops work even if an unusual dependency graph saturates.
             if (count < ready.size()) {
-                ready[tail] = job;
-                tail = (tail + 1) % ready.size();
-                ++count;
-                cv.notify_one();
-                return;
+                ready[tail]=job;tail=(tail+1)%ready.size();++count;queued=true;
             }
         }
-        job->Execute();
-        job->Release();
+        if (queued) cv.notify_one();
+        else { job->Execute();job->Release(); }
     }
     void QueueJobs(Job **batch, JPH::uint count_jobs) override {
-        for (JPH::uint i = 0; i < count_jobs; ++i) QueueJob(batch[i]);
+        // Jolt releases dependency sets in groups. Publish the entire
+        // currently fitting group under one lock, notify after unlocking,
+        // and preserve the ordinary bounded fallback for any remainder.
+        JPH::uint i=0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            while (i<count_jobs && count<ready.size()) {
+                auto *job=batch[i++];job->AddRef();
+                ready[tail]=job;tail=(tail+1)%ready.size();++count;
+            }
+        }
+        if (i==1) cv.notify_one();
+        else if (i>1) cv.notify_all();
+        for (;i<count_jobs;++i) QueueJob(batch[i]);
     }
     void pump() {
         for (;;) {
