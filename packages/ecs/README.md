@@ -61,11 +61,10 @@ conflicts even with the empty set. Unknown structural commands conservatively
 conflict with every declared access. This describes what can run together; it
 does not by itself execute work in parallel.
 
-Carrot's safe `any` downcast currently consumes the box. Until
-[carrot#2121](https://github.com/RicardoMilos7/carrot/issues/2121) adds
-borrowed downcasts, Sprout's private registry validates the *exact*
-monomorphized Store type before using its stable address. No user component
-is cast by its name, size, layout, or a hash.
+Access to an erased store goes through Carrot's borrowed `any` downcast, which
+checks the *exact* monomorphized Store type. Only the two join loops, which
+hold two different stores of one world at once, use raw pointers. No user
+component is cast by its name, size, layout, or a hash.
 
 For the game loop, bind a system **once** and use the registered instance:
 
