@@ -92,3 +92,47 @@ operations including entity reuse, component toggles, migration and movement.
 Separate tests count destructors of owned and zero-sized values.
 
 [Benchmark method, raw results and reproduction](bench/README.md).
+
+## Frame changes, commands and hierarchy
+
+A query never permits structural mutation through its live component borrows.
+Queue inserts, replacements, removals, parenting or subtree destruction in a
+`CommandBuffer`; call `apply(&mut world)` **after** iteration. Application
+is FIFO, returns accepted/rejected counts, drops rejected owned payloads and
+continues past stale targets. Target `EntityTarget.Handle(h)` for that exact
+generation, or `EntityTarget.Stable(id)` to resolve the current incarnation
+at the barrier. A queued spawn and later inserts using its stable ID therefore
+compose deterministically.
+
+Call `watch_structure(true)` to observe spawn/despawn/reparent, and
+`watch_component<T>()` for component add/replace/remove and potential mutation
+through a write query. Tracking is opt-in. Existing unchanged components do
+not acquire fake change history when observed. `changed_at<T>(handle)` is
+generation-qualified, returns None after removal, and tracks only the written
+side of a query. An exclusive visit counts even when the user's callback
+retains the old value. `reserve_changes(n)` warms both buffers. Ordinary
+unobserved systems pay no allocation for notification.
+
+`publish_frame()` swaps in a read-only ordered batch, advances the wrapping
+u64 tick, and retains buffer capacity. `ChangeTick.after` uses half-range
+serial ordering; do not treat snapshots older than half the range as ordered.
+`Observers.dispatch` visits **that snapshot** in event order, then observer
+registration order. Calling it again explicitly replays the snapshot. Handlers
+receive commands, not the world, so their edits are published on the **next**
+boundary and cannot recursively invalidate the current event. For arbitrary
+typed messages, `Events<T>` has the same ordered send/next-publish behavior.
+
+`reparent(child, Some(parent))` appends to the sibling order; setting the
+same parent is a no-op, `None` detaches the subtree without deleting it.
+Stale/cross-world handles and cycles are rejected before changing anything.
+`detach(root)` walks children in insertion order, destroying descendants
+before their parent without recursion. Each destroyed entity's tracked
+component removals are published in registration order before its despawn.
+Only entities with relationships occupy the link map; ordinary isolated
+entities keep the small hot row metadata.
+
+Run the whole example:
+
+```sh
+carrot run packages/ecs --example frame_barrier
+```

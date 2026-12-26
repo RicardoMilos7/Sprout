@@ -4,6 +4,7 @@
 use sprout_core.{RuntimeHandle, SlotPool, WorldId}
 
 use access.{AccessDomain, AccessMode, AccessSet}
+use change.{Change, ChangeKind, ChangeStamp, ChangeTick, Journal}
 use storage.{Registered, StorageKind, Store}
 
 priv struct Location : Copy, Clone {
@@ -34,6 +35,7 @@ struct World {
     priv tables: List<Table>,
     priv resources: List<Registered>,
     priv relations: Map<RuntimeHandle, Links>,
+    priv journal: Journal,
 }
 
 World {
@@ -56,6 +58,7 @@ World {
                 tables,
                 resources: .new(),
                 relations: .new(),
+                journal: Journal.new(),
             },
         )
     }
@@ -85,6 +88,7 @@ World {
             self.cells[slot] = Option.Some(at)
         }
         self.stable_to_live.insert(object, h)
+        self.record_structure(h, stable, ChangeKind.Spawned, Option.None)
         Option.Some(h)
     }
 
@@ -215,6 +219,7 @@ World {
             // SAFETY: no other store view is live; index and exact type are checked before appending the new row.
             unsafe { (*self.stores[key].pointer<T>()).columns[dest].push(value) }
         }
+        self.mark(h, slot, at.stable, key, ChangeKind.Added)
         true
     }
 
@@ -224,13 +229,18 @@ World {
         let at = self.cells[slot].unwrap()
         if self.stores[key].erased.storage_kind() == StorageKind.Sparse {
             // SAFETY: exclusive world owns the exact type-checked sparse store; removal returns no borrowed data.
-            return unsafe { (*self.stores[key].pointer<T>()).remove_sparse(slot, h).is_some() }
+            let removed = unsafe { (*self.stores[key].pointer<T>()).remove_sparse(slot, h).is_some() }
+            if removed {
+                self.mark(h, slot, at.stable, key, ChangeKind.Removed)
+            }
+            return removed
         }
         if !self.tables[at.table].has(key) {
             return false
         }
         let dest = self.adjacent(at.table, key, false)
         self.migrate(h, slot, at, dest)
+        self.mark(h, slot, at.stable, key, ChangeKind.Removed)
         true
     }
 
@@ -275,7 +285,9 @@ World {
         let at = self.cells[slot].unwrap()
         for i in 0..self.stores.len() {
             let dense_member = self.tables[at.table].has(i)
-            self.stores[i].erased.discard(at.table, at.row, slot, h, dense_member)
+            if self.stores[i].erased.discard(at.table, at.row, slot, h, dense_member) {
+                self.mark(h, slot, at.stable, i, ChangeKind.Removed)
+            }
         }
         let _ = self.tables[at.table].ids.swap_remove(at.row)
         self.recompute_row(at.table, at.row)
@@ -283,6 +295,7 @@ World {
         let key = at.stable.object()
         let _ = self.stable_to_live.remove(&key)
         let _ = self.pool.release(h)
+        self.record_structure(h, at.stable, ChangeKind.Despawned, Option.None)
         Option.Some(at.stable)
     }
 }
@@ -351,6 +364,7 @@ World {
             }
         }
         let mut count: usize = 0
+        let track = self.stores[wk].watch
         // Neither allocation can move during the synchronous callback.
         // SAFETY: pointer verifies both types; distinct registry indices and the exclusive world borrow prove disjoint access.
         unsafe {
@@ -370,7 +384,7 @@ World {
                     }
                 }
                 let rows = self.tables[t].ids.len()
-                if wd && rd && !sparse_filter {
+                if wd && rd && !sparse_filter && !track {
                     for i in 0..rows {
                         visit(&mut (*w).columns[t][i], &(*r).columns[t][i])
                     }
@@ -385,6 +399,7 @@ World {
                                 continue
                             }
                         }
+                        let previous = count
                         if wd && rd {
                             visit(&mut (*w).columns[t][i], &(*r).columns[t][i])
                             count += 1
@@ -403,6 +418,10 @@ World {
                                 visit(&mut (*w).sparse.values[wi], &(*r).sparse.values[ri])
                                 count += 1
                             }
+                        }
+                        if track && count != previous {
+                            let stable = self.cells[slot].unwrap().stable
+                            self.mark(h, slot, stable, wk, ChangeKind.Modified)
                         }
                     }
                 }
@@ -491,6 +510,16 @@ PreparedQuery<W, R, F> {
     }
     fn accesses(&self): AccessSet {
         WriteRead<W, R>.accesses()
+    }
+
+    /// Register this conservative signature when scheduling run_filtered<T>:
+    /// testing membership reads T even when its payload is not passed through.
+    fn filtered_accesses<T>(&self): AccessSet {
+        let mut s = WriteRead<W, R>.accesses()
+        if !s.covers<T>(AccessDomain.Component) {
+            let _ = s.declare<T>(AccessDomain.Component, AccessMode.Read)
+        }
+        s
     }
 }
 
@@ -612,6 +641,12 @@ World {
             self.set_links(p, parent)
             self.set_links(child, current)
         }
+        let stable = self.persistent_id(child).unwrap()
+        let parent = match new_parent {
+            Option.Some(p) => self.persistent_id(p),
+            Option.None => Option.None,
+        }
+        self.record_structure(child, stable, ChangeKind.Reparented, parent)
         Result.Ok(())
     }
 
@@ -635,4 +670,116 @@ World {
         }
         Option.Some(id)
     }
+}
+
+World {
+    /// Enable delivery for lifecycle and hierarchy events from now on. Existing
+    /// history is not fabricated; all structural events retain stable identity.
+    fn watch_structure(&mut self, enabled: bool) {
+        self.journal.structural = enabled
+    }
+    /// Watch exact T for insert/replace/mutable query/remove. Register its
+    /// storage policy first when you need sparse; otherwise T defaults dense.
+    fn watch_component<T>(&mut self): usize {
+        let i = match self.component_index<T>() {
+            Option.Some(k) => k,
+            Option.None => {
+                let _ = self.register<T>(StorageKind.Dense)
+                self.stores.len() - 1
+            }
+        }
+        self.stores[i].watch = true
+        i
+    }
+    fn pending_tick(&self): ChangeTick {
+        self.journal.tick
+    }
+    fn reserve_changes(&mut self, capacity: usize) {
+        self.journal.frames.reserve(capacity)
+    }
+    fn published_changes(&self): [Change] {
+        self.journal.frames.published()
+    }
+    /// Publish this frame's immutable ordered batch and advance the tick;
+    /// modifications caused by handlers appear only at the next publication.
+    fn publish_frame(&mut self): usize {
+        let n = self.journal.frames.publish()
+        self.journal.tick = self.journal.tick.next()
+        n
+    }
+    fn changed_at<T>(&self, h: RuntimeHandle): Option<ChangeTick> {
+        let slot = self.pool.resolve(h)?
+        let k = self.component_index<T>()?
+        let stamp = (*self.stores[k].stamps.get(slot)?)?
+        if stamp.handle != h {
+            return Option.None
+        }
+        Option.Some(stamp.tick)
+    }
+    priv fn record_structure(&mut self, h: RuntimeHandle, stable: WorldId, kind: ChangeKind, parent: Option<WorldId>) {
+        if !self.journal.structural {
+            return
+        }
+        self.journal.frames.send(
+            Change { tick: self.journal.tick, kind, entity: h, stable, component: Option.None, parent },
+        )
+    }
+    priv fn mark(&mut self, h: RuntimeHandle, slot: usize, stable: WorldId, k: usize, kind: ChangeKind) {
+        if !self.stores[k].watch {
+            return
+        }
+        while self.stores[k].stamps.len() <= slot {
+            self.stores[k].stamps.push(Option.None)
+        }
+        if kind == ChangeKind.Removed {
+            self.stores[k].stamps[slot] = Option.None
+        } else {
+            self.stores[k].stamps[slot] = Option.Some(ChangeStamp { handle: h, tick: self.journal.tick })
+        }
+        self.journal.frames.send(
+            Change { tick: self.journal.tick, kind, entity: h, stable, component: Option.Some(k), parent: Option.None },
+        )
+    }
+
+    /// Replace an existing payload, returning its former owner exactly once.
+    /// Missing and stale targets do not insert a value.
+    fn replace<T>(&mut self, h: RuntimeHandle, value: T): Option<T> {
+        let slot = self.pool.resolve(h)?
+        let k = self.component_index<T>()?
+        let l = self.cells[slot].unwrap()
+        // SAFETY: the owner is exclusively borrowed, the target monomorphization and live index are checked; only an owned old value escapes.
+        let old = unsafe {
+            let p = self.stores[k].pointer<T>()
+            if (*p).kind == StorageKind.Sparse {
+                let i = (*p).sparse.find(slot, h)?
+                std.mem.replace(&mut (*p).sparse.values[i], value)
+            } else {
+                if !self.tables[l.table].has(k) {
+                    return Option.None
+                }
+                std.mem.replace(&mut (*p).columns[l.table][l.row], value)
+            }
+        }
+        self.mark(h, slot, l.stable, k, ChangeKind.Modified)
+        Option.Some(old)
+    }
+}
+
+test "world journal rolls MAX to zero and never reuses a detached entity stamp" {
+    let mut world = World.new(99, 1).unwrap()
+    world.journal.tick = ChangeTick { value: u64.MAX }
+    let _ = world.watch_component<i32>()
+    let id = WorldId.new(99, 1).unwrap()
+    let a = world.spawn(id).unwrap()
+    assert(world.add(a, 7))?
+    assert_eq(world.publish_frame(), 1)?
+    assert_eq(world.published_changes()[0].tick.value, u64.MAX)?
+    assert_eq(world.replace(a, 9).unwrap(), 7)?
+    assert_eq(world.changed_at<i32>(a).unwrap().value, 0)?
+    assert_eq(world.publish_frame(), 1)?
+    assert(world.published_changes()[0].tick.after(ChangeTick { value: u64.MAX }))?
+    assert(world.detach(a).is_some())?
+    let b = world.spawn(id).unwrap()
+    assert(world.changed_at<i32>(a).is_none())?
+    assert(world.changed_at<i32>(b).is_none())?
 }
