@@ -145,6 +145,49 @@ def test(path):
         assert tool("level-redo", "level.dispatch", {"method":"redo","params":{}})["changed"] == 1
         assert tool("level-reloaded", "level.load", {"snapshot": painted})["undo_count"] == 0
         assert tool("level-roundtrip", "level.snapshot")["snapshot"] == painted
+        # Real 3D authoring: schema, exact u64 IDs, PBR, transformations,
+        # terrain, history, atomic rejection and canonical reload.
+        assert {"editor3d.new","editor3d.load","editor3d.snapshot","editor3d.schema","editor3d.dispatch"} <= names
+        schema = tool("3d-schema", "editor3d.schema", {"method":"spawn"})["inputSchema"]
+        assert schema["type"] == "object" and schema["properties"]["kind"]["enum"] == ["Box","Ramp","Cylinder","Stairs"], schema
+        assert tool("3d-create", "editor3d.new")["object_count"] == 0
+        baseline = tool("3d-empty", "editor3d.snapshot")["snapshot"]
+        material = dict(base_color=[0.6,0.2,0.1,1], metallic=0.25, roughness=0.5,
+                        emissive=[0,0,0], alpha_cutoff=0.5, alpha_mode="Opaque", double_sided=False)
+        object_id = "fffffffffffffff0"
+        spawn = dict(id=object_id,name="Ramp",kind="Ramp",position=[1,2,3],half_extents=[1,1,2],
+                     yaw_deg=15,material=material,is_solid=True)
+        assert tool("3d-spawn","editor3d.dispatch",{"method":"spawn","params":spawn})["object_count"] == 1
+        spawned = tool("3d-spawned","editor3d.snapshot")["snapshot"]
+        assert json.loads(spawned)["objects"][0]["id"] == int(object_id,16)
+        invalid = dict(id=object_id,position=[4,5,6],half_extents=[0,1,2],yaw_deg=1)
+        response = p.call("3d-invalid","tools/call",{"name":"editor3d.dispatch","arguments":{"method":"transform","params":invalid}})
+        assert response["error"]["data"]["code"] == "editor3d_error"
+        assert tool("3d-intact","editor3d.snapshot")["snapshot"] == spawned
+        transform = dict(invalid,half_extents=[2,2,3])
+        tool("3d-transform","editor3d.dispatch",{"method":"transform","params":transform})
+        tool("3d-material","editor3d.dispatch",{"method":"material","params":{"id":object_id,"material":dict(material,roughness=0.7)}})
+        brush = dict(brush="Raise",center_x=0,center_z=0,radius=4,strength=2,target_height=0)
+        tool("3d-brush","editor3d.dispatch",{"method":"terrain_brush","params":brush})
+        tool("3d-view","editor3d.dispatch",{"method":"debug_view","params":{"mode":"Colliders"}})
+        edited = tool("3d-edited","editor3d.snapshot")["snapshot"]
+        doc = json.loads(edited)
+        assert doc["objects"][0]["position"] == [4,5,6]
+        assert max(doc["terrain"]["heights"]) == 2 and doc["debug_view"] == "Colliders"
+        assert tool("3d-undo","editor3d.dispatch",{"method":"undo","params":{}})["debug_view"] == "Lit"
+        assert tool("3d-redo","editor3d.dispatch",{"method":"redo","params":{}})["debug_view"] == "Colliders"
+        assert tool("3d-restored","editor3d.snapshot")["snapshot"] == edited
+        # Malformed load checks terrain size *before* upstream allocation.
+        bad_load = json.loads(edited)
+        bad_load["terrain"]["width"] = 2**64-1
+        response = p.call("3d-load-bad","tools/call",{"name":"editor3d.load","arguments":{"snapshot":json.dumps(bad_load)}})
+        assert response["error"]["data"]["code"] == "editor3d_error"
+        assert tool("3d-after-bad","editor3d.snapshot")["snapshot"] == edited
+        assert tool("3d-load","editor3d.load",{"snapshot":edited})["undo_count"] == 0
+        assert tool("3d-roundtrip","editor3d.snapshot")["snapshot"] == edited
+        assert tool("3d-delete","editor3d.dispatch",{"method":"delete","params":{"id":object_id}})["object_count"] == 0
+        assert tool("3d-delete-undo","editor3d.dispatch",{"method":"undo","params":{}})["object_count"] == 1
+
         # Built-in 3D demo actually computes controller physics and culling.
         replay_a = tool("replay-a", "editor3d.demo_replay")
         replay_b = tool("replay-b", "editor3d.demo_replay")

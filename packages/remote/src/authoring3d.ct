@@ -1,0 +1,409 @@
+//! Bounded 3D authoring wire adapter. Every accepted edit goes through the
+//! real Editor3dSession and its undo/redo history. Only portable data records,
+//! never filenames, callbacks, scripts or arbitrary object construction.
+priv use std.serialize.deny_unknown_fields
+
+priv use json
+priv use sprout_editor3d.{
+    BlockoutKind,
+    DebugViewMode,
+    Editor3dCommand,
+    Editor3dSession,
+    SceneObject3d,
+    TerrainBrush,
+    TerrainBrushStroke,
+}
+priv use sprout_math.Vec3f
+priv use sprout_reflect.{ComponentSchema, component, component_schema}
+priv use sprout_render3d.{AlphaMode, PbrMaterial}
+
+priv use security.{RemoteError, make_remote_error}
+
+const MAX_REMOTE_OBJECTS: usize = 128
+const MAX_REMOTE_TERRAIN_SIDE: usize = 64
+const MAX_REMOTE_3D_HISTORY: usize = 128
+const MAX_3D_SNAPSHOT_BYTES: usize = 512 * 1024
+priv const MAX_COORD: f32 = 1000000.0
+
+priv fn reject(message: str): RemoteError {
+    make_remote_error("editor3d_error", "/editor3d", message, "inspect editor3d.schema and the current 3D scene")
+}
+
+priv fn finite_coord(value: f32): bool {
+    value.is_finite() && value.abs() <= MAX_COORD
+}
+priv fn name_ok(name: str): bool {
+    if name.is_empty() || name.len() > 96 {
+        return false
+    }
+    for b in name.as_bytes().iter() {
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn stable_id(text: str): Result<u64, RemoteError> {
+    if text.len() != 16 {
+        return Result.Err(reject("object ID requires 16 lowercase hex digits"))
+    }
+    let mut id: u64 = 0
+    for b in text.as_bytes().iter() {
+        let digit = if b >= 48 && b <= 57 {
+            b - 48
+        } else if b >= 97 && b <= 102 {
+            b - 87
+        } else {
+            return Result.Err(reject("object ID requires 16 lowercase hex digits"))
+        }
+        id = (id << 4) | digit as u64
+    }
+    if id == 0 {
+        return Result.Err(reject("object ID must be nonzero"))
+    }
+    Result.Ok(id)
+}
+
+enum WireKind : Copy, Clone, Serialize, Deserialize {
+    Box,
+    Ramp,
+    Cylinder,
+    Stairs,
+}
+enum WireAlpha : Copy, Clone, Serialize, Deserialize {
+    Opaque,
+    Mask,
+    Blend,
+}
+enum WireBrush : Copy, Clone, Serialize, Deserialize {
+    Raise,
+    Lower,
+    Flatten,
+    Smooth,
+}
+enum WireView : Copy, Clone, Serialize, Deserialize {
+    Lit,
+    Colliders,
+    Normals,
+    Overdraw,
+    ShadowCascades,
+    NavMesh,
+}
+
+#[deny_unknown_fields, component("sprout.remote3d.Material", 1)]
+priv struct MaterialRecord : Serialize, Deserialize {
+    base_color: List<f32>,
+    metallic: f32,
+    roughness: f32,
+    emissive: List<f32>,
+    alpha_cutoff: f32,
+    alpha_mode: WireAlpha,
+    double_sided: bool,
+}
+MaterialRecord {
+    fn build(&self): Result<PbrMaterial, RemoteError> {
+        let mode = match self.alpha_mode {
+            WireAlpha.Opaque => AlphaMode.Opaque,
+            WireAlpha.Mask => AlphaMode.Mask,
+            WireAlpha.Blend => AlphaMode.Blend,
+        }
+        if self.base_color.len() != 4 || self.emissive.len() != 3 {
+            return Result.Err(reject("material color channels have incorrect length"))
+        }
+        PbrMaterial
+            .new(
+                [self.base_color[0], self.base_color[1], self.base_color[2], self.base_color[3]],
+                self.metallic,
+                self.roughness,
+                [self.emissive[0], self.emissive[1], self.emissive[2]],
+                self.alpha_cutoff,
+                mode,
+                self.double_sided,
+            )
+            .map_err(|_| reject("invalid PBR material"))
+    }
+}
+#[deny_unknown_fields, component("sprout.remote3d.Spawn", 1)]
+priv struct SpawnRecord : Serialize, Deserialize {
+    id: String,
+    name: String,
+    kind: WireKind,
+    position: List<f32>,
+    half_extents: List<f32>,
+    yaw_deg: f32,
+    material: MaterialRecord,
+    is_solid: bool,
+}
+#[deny_unknown_fields, component("sprout.remote3d.Transform", 1)]
+priv struct TransformRecord : Serialize, Deserialize {
+    id: String,
+    position: List<f32>,
+    half_extents: List<f32>,
+    yaw_deg: f32,
+}
+#[deny_unknown_fields, component("sprout.remote3d.Delete", 1)]
+priv struct DeleteRecord : Serialize, Deserialize {
+    id: String,
+}
+#[deny_unknown_fields, component("sprout.remote3d.SetMaterial", 1)]
+priv struct MaterialEdit : Serialize, Deserialize {
+    id: String,
+    material: MaterialRecord,
+}
+#[deny_unknown_fields, component("sprout.remote3d.Brush", 1)]
+priv struct BrushRecord : Serialize, Deserialize {
+    brush: WireBrush,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    strength: f32,
+    target_height: f32,
+}
+#[deny_unknown_fields, component("sprout.remote3d.View", 1)]
+priv struct ViewRecord : Serialize, Deserialize {
+    mode: WireView,
+}
+#[deny_unknown_fields, component("sprout.remote3d.History", 1)]
+priv struct HistoryRecord : Serialize, Deserialize {}
+
+fn authoring3d_commands(): [str; 8] {
+    ["spawn", "delete", "transform", "material", "terrain_brush", "debug_view", "undo", "redo"]
+}
+
+fn authoring3d_schema(method: str): Result<ComponentSchema, RemoteError> {
+    let schema = match method {
+        "spawn" => component_schema<SpawnRecord>(),
+        "delete" => component_schema<DeleteRecord>(),
+        "transform" => component_schema<TransformRecord>(),
+        "material" => component_schema<MaterialEdit>(),
+        "terrain_brush" => component_schema<BrushRecord>(),
+        "debug_view" => component_schema<ViewRecord>(),
+        "undo" | "redo" => component_schema<HistoryRecord>(),
+        _ => return Result.Err(reject("unknown 3D authoring command")),
+    }
+    schema.map_err(|_| reject("schema unsupported"))
+}
+
+priv fn decode<T: Deserialize>(text: str): Result<T, RemoteError> {
+    let _ = json.Document
+        .parse_with_limits(text, json.Limits.new(65536, 16, 2048))
+        .map_err(|_| reject("invalid or oversized command JSON"))?
+    json.from_str_strict_integers<T>(text).map_err(|_| reject("command does not match the reflected record"))
+}
+
+priv fn vec(values: [f32]): Result<Vec3f, RemoteError> {
+    if values.len() != 3 {
+        return Result.Err(reject("vectors require exactly three coordinates"))
+    }
+    for f in values {
+        if !finite_coord(f) {
+            return Result.Err(reject("coordinates must be finite and bounded"))
+        }
+    }
+    Result.Ok(Vec3f.new(values[0], values[1], values[2]))
+}
+
+priv fn command(method: str, text: str): Result<Editor3dCommand, RemoteError> {
+    match method {
+        "spawn" => {
+            let p = decode<SpawnRecord>(text)?
+            let kind = match p.kind {
+                WireKind.Box => BlockoutKind.Box,
+                WireKind.Ramp => BlockoutKind.Ramp,
+                WireKind.Cylinder => BlockoutKind.Cylinder,
+                WireKind.Stairs => BlockoutKind.Stairs,
+            }
+            if !name_ok(p.name.as_str()) || !finite_coord(p.yaw_deg) {
+                return Result.Err(reject("invalid object name or yaw"))
+            }
+            Result.Ok(Editor3dCommand.SpawnBlockout(SceneObject3d {
+                    id: stable_id(p.id.as_str())?,
+                    name: p.name,
+                    kind,
+                    position: vec(p.position.as_slice())?,
+                    half_extents: vec(p.half_extents.as_slice())?,
+                    yaw_deg: p.yaw_deg,
+                    material: p.material.build()?,
+                    is_solid: p.is_solid,
+                }))
+        }
+        "delete" => {
+            let p = decode<DeleteRecord>(text)?
+            Result.Ok(Editor3dCommand.DeleteObject(stable_id(p.id.as_str())?))
+        }
+        "transform" => {
+            let p = decode<TransformRecord>(text)?
+            if !finite_coord(p.yaw_deg) {
+                return Result.Err(reject("invalid yaw"))
+            }
+            Result.Ok(
+                Editor3dCommand.TransformObject {
+                    id: stable_id(p.id.as_str())?,
+                    position: vec(p.position.as_slice())?,
+                    half_extents: vec(p.half_extents.as_slice())?,
+                    yaw_deg: p.yaw_deg,
+                },
+            )
+        }
+        "material" => {
+            let p = decode<MaterialEdit>(text)?
+            Result.Ok(Editor3dCommand.SetMaterial { id: stable_id(p.id.as_str())?, material: p.material.build()? })
+        }
+        "terrain_brush" => {
+            let p = decode<BrushRecord>(text)?
+            if !finite_coord(p.center_x)
+                || !finite_coord(p.center_z)
+                || !finite_coord(p.target_height)
+                || !finite_coord(p.radius)
+                || !p.strength.is_finite()
+                || p.strength <= 0.0
+                || p.strength > 10000.0 {
+                return Result.Err(reject("terrain brush exceeds remote bounds"))
+            }
+            let brush = match p.brush {
+                WireBrush.Raise => TerrainBrush.Raise,
+                WireBrush.Lower => TerrainBrush.Lower,
+                WireBrush.Flatten => TerrainBrush.Flatten,
+                WireBrush.Smooth => TerrainBrush.Smooth,
+            }
+            Result.Ok(
+                Editor3dCommand.ApplyTerrainBrush(
+                    TerrainBrushStroke {
+                        brush,
+                        center_x: p.center_x,
+                        center_z: p.center_z,
+                        radius: p.radius,
+                        strength: p.strength,
+                        target_height: p.target_height,
+                    },
+                ),
+            )
+        }
+        "debug_view" => {
+            let p = decode<ViewRecord>(text)?
+            let mode = match p.mode {
+                WireView.Lit => DebugViewMode.Lit,
+                WireView.Colliders => DebugViewMode.Colliders,
+                WireView.Normals => DebugViewMode.Normals,
+                WireView.Overdraw => DebugViewMode.Overdraw,
+                WireView.ShadowCascades => DebugViewMode.ShadowCascades,
+                WireView.NavMesh => DebugViewMode.NavMesh,
+            }
+            Result.Ok(Editor3dCommand.SetDebugView(mode))
+        }
+        _ => Result.Err(reject("unknown 3D authoring operation")),
+    }
+}
+
+priv fn budget(s: &Editor3dSession): Result<(), RemoteError> {
+    let terrain = s.terrain()
+    if s.object_count() > MAX_REMOTE_OBJECTS
+        || terrain.width > MAX_REMOTE_TERRAIN_SIDE
+        || terrain.depth > MAX_REMOTE_TERRAIN_SIDE {
+        return Result.Err(reject("3D scene exceeds remote object or terrain limits"))
+    }
+    terrain.validate().map_err(|_| reject("invalid terrain"))?
+    if !finite_coord(terrain.origin_x)
+        || !finite_coord(terrain.origin_z)
+        || terrain.cell_size < 0.001
+        || terrain.cell_size > MAX_COORD {
+        return Result.Err(reject("terrain footprint exceeds remote bounds"))
+    }
+    for height in terrain.heights.iter() {
+        if !finite_coord(height) {
+            return Result.Err(reject("terrain heights exceed remote bounds"))
+        }
+    }
+    for obj in s.objects() {
+        if obj.id == 0 || !name_ok(obj.name.as_str()) || !finite_coord(obj.yaw_deg) {
+            return Result.Err(reject("object ID, name or yaw invalid"))
+        }
+        let _ = vec([obj.position.x, obj.position.y, obj.position.z][0..3])?
+        let _ = vec([obj.half_extents.x, obj.half_extents.y, obj.half_extents.z][0..3])?
+        obj.validate().map_err(|_| reject("invalid object"))?
+    }
+    Result.Ok(())
+}
+
+struct Remote3d {
+    priv scene: Editor3dSession,
+}
+
+Remote3d {
+    fn new(): Remote3d {
+        Remote3d { scene: Editor3dSession.new() }
+    }
+
+    fn from_snapshot(source: str): Result<Remote3d, RemoteError> {
+        // Guard checked dimensions and exact IDs before calling upstream DTO
+        // loader. Its terrain product must never see hostile dimensions.
+        let doc = json.Document
+            .parse_with_limits(source, json.Limits.new(MAX_3D_SNAPSHOT_BYTES, 24, 32768))
+            .map_err(|_| reject("invalid or oversized 3D snapshot"))?
+        let terrain = doc.root().get("terrain") orelse return Result.Err(reject("missing terrain"))
+        let width =
+            terrain.get("width").and_then(|v| v.as_number()).and_then(|n| n.as_u64())
+            orelse return Result.Err(reject("invalid terrain width"))
+        let depth =
+            terrain.get("depth").and_then(|v| v.as_number()).and_then(|n| n.as_u64())
+            orelse return Result.Err(reject("invalid terrain depth"))
+        if width < 2 || depth < 2 || width > MAX_REMOTE_TERRAIN_SIDE as u64 || depth > MAX_REMOTE_TERRAIN_SIDE as u64 {
+            return Result.Err(reject("terrain side exceeds remote bounds"))
+        }
+        let objects =
+            doc.root().get("objects").and_then(|v| v.as_array()) orelse return Result.Err(reject("missing objects"))
+        if objects.len() > MAX_REMOTE_OBJECTS {
+            return Result.Err(reject("too many remote objects"))
+        }
+        for item in objects.iter() {
+            let id =
+                item.get("id").and_then(|v| v.as_number()).and_then(|n| n.as_u64())
+                orelse return Result.Err(reject("invalid exact object ID"))
+            if id == 0 {
+                return Result.Err(reject("invalid object ID"))
+            }
+        }
+        let candidate = Editor3dSession.load_json(source).map_err(|_| reject("3D snapshot failed validation"))?
+        budget(&candidate)?
+        Result.Ok(Remote3d { scene: candidate })
+    }
+
+    fn dispatch(&mut self, method: str, text: str): Result<(), RemoteError> {
+        // Off-frame candidate isolation also prevents a partially applied
+        // brush from escaping if the engine rejects a later terrain vertex.
+        let mut next = self.scene.clone()
+        if method == "undo" || method == "redo" {
+            let _ = decode<HistoryRecord>(text)?
+            let changed = if method == "undo" { next.undo() } else { next.redo() }
+            if !changed {
+                return Result.Err(reject("empty 3D history"))
+            }
+        } else {
+            if next.undo_len() >= MAX_REMOTE_3D_HISTORY {
+                return Result.Err(reject("remote 3D history limit exceeded"))
+            }
+            if method == "spawn" && next.object_count() >= MAX_REMOTE_OBJECTS {
+                return Result.Err(reject("remote 3D object limit exceeded"))
+            }
+            next.execute(command(method, text)?).map_err(|_| reject("3D command failed validation"))?
+        }
+        budget(&next)?
+        self.scene = next
+        Result.Ok(())
+    }
+
+    fn snapshot(&self): Result<String, RemoteError> {
+        self.scene.save_json().map_err(|_| reject("3D snapshot encoding failed"))
+    }
+
+    fn status(&self): String {
+        format(
+            "{{\"object_count\":{},\"undo_count\":{},\"redo_count\":{},\"debug_view\":\"{}\"}}",
+            self.scene.object_count(),
+            self.scene.undo_len(),
+            self.scene.redo_len(),
+            self.scene.debug_view().as_str(),
+        )
+    }
+}

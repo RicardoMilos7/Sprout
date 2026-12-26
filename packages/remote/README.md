@@ -84,3 +84,27 @@ that project sentinel files are untouched.
   authored-scene reloading, character controller and render queue culling;
   returns replay checksum, position, grounded/wall ticks and visible draws.
   It does not execute user scripts, accept arbitrary games or create screenshots.
+
+### 3D authoring over the same private agent transport
+
+`editor3d.new` creates a bounded terrain and object session;
+`editor3d.load` transactionally imports the canonical `Editor3dSession` scene,
+and `editor3d.snapshot` returns the canonical string and journal counters.
+`editor3d.schema` exposes the reflected records for the exact shared
+operations `spawn`, `delete`, `transform`, `material`, `terrain_brush`,
+`debug_view`, `undo`, and `redo`, executed with `editor3d.dispatch`.
+
+For example, the transform arguments are
+`{"method":"transform","params":{"id":"0000000000000001","position":[1,2,3],"half_extents":[1,1,1],"yaw_deg":15}}`.
+Object IDs in commands are nonzero lowercase 16-hex strings, preserving
+the entire u64 range without JavaScript number rounding. Keep the
+canonical snapshot as a string when passing it back through JSON-RPC:
+the engine's 3D file format contains exact decimal u64 object IDs.
+
+Vectors use exactly three finite coordinates; PBR color records are checked
+for their required 3/4 channels and legal values. Remote 3D sessions are
+bounded to 128 objects, 64×64 terrain samples, and 128 history entries.
+All command application is transactional against a validated candidate;
+rejected data leaves both canonical state and its journal untouched.
+This surface authors data and executes built-in replay, not an arbitrary
+live graphics editor or remote system command.
