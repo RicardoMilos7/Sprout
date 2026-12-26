@@ -1,0 +1,299 @@
+priv use sprout_core.{FixedClock, VariableClock}
+
+enum Phase : Copy, Clone, Eq, Debug {
+    Enter,
+    Fixed,
+    Variable,
+    Exit,
+}
+
+/// Requested by an update hook and applied at the phase boundary. Lifecycle
+/// hooks may only Keep; conflicting requests do not silently pick a winner.
+enum AppRequest<S> : Copy, Clone, Eq, Debug {
+    Keep,
+    Change(S),
+    Stop,
+}
+
+error enum AppError : Copy, Clone, Eq, Debug {
+    InvalidClock "clock periods and catch-up limits must be positive",
+    EmptyName "plugin and system names cannot be empty",
+    DuplicatePlugin "a plugin with this name is already installed",
+    DuplicateSystem "system names are unique across the app",
+    AlreadyStarted "plugin and scheduler registration is closed",
+    Stopped "cannot advance an app after it has stopped",
+    ConflictingRequests "systems requested different state changes within the same phase",
+    LifecycleRequest "enter and exit hooks cannot request transitions",
+    TimeExhausted "frame or fixed-tick counter exhausted",
+}
+
+struct AppFrame<S> : Copy, Clone, Debug {
+    phase: Phase,
+    state: S,
+    frame: u64,
+    tick: u64,
+    delta_ns: u64,
+}
+
+struct AppReport : Copy, Clone, Eq, Debug {
+    fixed_steps: u32,
+    dropped_fixed: u64,
+    dropped_variable_ns: u64,
+    variable_ran: bool,
+    running: bool,
+}
+
+struct PhaseSystem<M, I, S> {
+    priv name: String,
+    priv phase: Phase,
+    priv only: Option<S>,
+    priv hook: Fn(&mut M, &I, AppFrame<S>): AppRequest<S>,
+}
+
+PhaseSystem<M, I, S> where S: Copy + Eq {
+    fn name(&self): str {
+        self.name.as_str()
+    }
+
+    fn matches(&self, frame: AppFrame<S>): bool {
+        if self.phase != frame.phase {
+            return false
+        }
+        match self.only {
+            Option.Some(s) => s == frame.state,
+            Option.None => true,
+        }
+    }
+
+    fn run(&self, model: &mut M, input: &I, frame: AppFrame<S>): AppRequest<S> {
+        (self.hook)(model, input, frame)
+    }
+}
+
+/// A plugin owns ordered callback registrations. Installing a plugin validates
+/// every name before appending anything, so collisions never half-install it.
+struct Plugin<M, I, S> {
+    priv name: String,
+    priv systems: List<PhaseSystem<M, I, S>>,
+}
+
+Plugin<M, I, S> where S: Copy + Eq {
+    fn new(name: str): Plugin<M, I, S> {
+        Plugin<M, I, S> { name: name.to_string(), systems: List<PhaseSystem<M, I, S>>.new() }
+    }
+
+    fn on(
+        &mut self,
+        name: str,
+        phase: Phase,
+        state: Option<S>,
+        hook: Fn(&mut M, &I, AppFrame<S>): AppRequest<S>,
+    ): Result<(), AppError> {
+        if name.is_empty() {
+            return Result.Err(AppError.EmptyName)
+        }
+        for system in self.systems {
+            if system.name.as_str() == name {
+                return Result.Err(AppError.DuplicateSystem)
+            }
+        }
+        self.systems.push(PhaseSystem<M, I, S> { name: name.to_string(), phase, only: state, hook })
+        Result.Ok(())
+    }
+}
+
+/// The executor receives the same ordered registry, input and frame metadata at
+/// every phase. Whole-model callbacks are exclusive; this contract does not
+/// pretend that arbitrary writes to the model can run concurrently.
+type Dispatcher<M, I, S> = FnMut([PhaseSystem<M, I, S>], &mut M, &I, AppFrame<S>): Result<AppRequest<S>, AppError>
+
+fn dispatch_ordered<M, I, S>(
+    systems: [PhaseSystem<M, I, S>],
+    model: &mut M,
+    input: &I,
+    frame: AppFrame<S>,
+): Result<AppRequest<S>, AppError> where S: Copy + Eq {
+    let mut pending: AppRequest<S> = .Keep
+    for system in systems {
+        if !system.matches(frame) {
+            continue
+        }
+        let request = system.run(model, input, frame)
+        if request == AppRequest<S>.Keep {
+            continue
+        }
+        if frame.phase == Phase.Enter || frame.phase == Phase.Exit {
+            return Result.Err(AppError.LifecycleRequest)
+        }
+        if pending != AppRequest<S>.Keep && pending != request {
+            return Result.Err(AppError.ConflictingRequests)
+        }
+        pending = request
+    }
+    Result.Ok(pending)
+}
+
+struct App<M, I, S> {
+    priv model: M,
+    priv state: S,
+    priv plugins: List<String>,
+    priv systems: List<PhaseSystem<M, I, S>>,
+    priv dispatch: Dispatcher<M, I, S>,
+    priv clock: FixedClock,
+    priv variable: VariableClock,
+    priv step_ns: u64,
+    priv frame: u64,
+    priv tick: u64,
+    priv started: bool,
+    priv running: bool,
+}
+
+App<M, I, S> where S: Copy + Eq {
+    fn new(model: M, initial: S, step_ns: u64, max_steps: u32, max_variable_ns: u64): Result<App<M, I, S>, AppError> {
+        let clock = FixedClock.new(step_ns, max_steps).ok_or(AppError.InvalidClock)?
+        let variable = VariableClock.new(max_variable_ns).ok_or(AppError.InvalidClock)?
+        let dispatch: Dispatcher<M, I, S> = |systems: [PhaseSystem<M, I, S>], model: &mut M, input: &I, frame: AppFrame<
+            S,
+        >|: Result<AppRequest<S>, AppError> { dispatch_ordered(systems, model, input, frame) }
+        Result.Ok(App<M, I, S> {
+            model,
+            state: initial,
+            plugins: List<String>.new(),
+            systems: List<PhaseSystem<M, I, S>>.new(),
+            dispatch,
+            clock,
+            variable,
+            step_ns,
+            frame: 0,
+            tick: 0,
+            started: false,
+            running: true,
+        })
+    }
+
+    fn model(&self): &M {
+        &self.model
+    }
+    fn state(&self): S {
+        self.state
+    }
+    fn is_running(&self): bool {
+        self.running
+    }
+
+    /// Set one dispatcher for every lifecycle/update phase, before the first frame.
+    fn set_dispatcher(&mut self, dispatch: Dispatcher<M, I, S>): Result<(), AppError> {
+        if self.started {
+            return Result.Err(AppError.AlreadyStarted)
+        }
+        self.dispatch = dispatch
+        Result.Ok(())
+    }
+
+    fn install(&mut self, plugin: Plugin<M, I, S>): Result<(), AppError> {
+        if self.started {
+            return Result.Err(AppError.AlreadyStarted)
+        }
+        if plugin.name.is_empty() {
+            return Result.Err(AppError.EmptyName)
+        }
+        for old in self.plugins {
+            if old.as_str() == plugin.name.as_str() {
+                return Result.Err(AppError.DuplicatePlugin)
+            }
+        }
+        for new_system in plugin.systems {
+            for old in self.systems {
+                if old.name.as_str() == new_system.name.as_str() {
+                    return Result.Err(AppError.DuplicateSystem)
+                }
+            }
+        }
+        self.plugins.push(plugin.name)
+        for hook in plugin.systems.into_iter() {
+            self.systems.push(hook)
+        }
+        Result.Ok(())
+    }
+
+    priv fn phase(&mut self, phase: Phase, delta_ns: u64, input: &I): Result<AppRequest<S>, AppError> {
+        let frame = AppFrame<S> { phase, state: self.state, frame: self.frame, tick: self.tick, delta_ns }
+        match (self.dispatch)(self.systems.as_slice(), &mut self.model, input, frame) {
+            Result.Ok(req) => Result.Ok(req),
+            Result.Err(e) => {
+                self.running = false
+                Result.Err(e)
+            }
+        }
+    }
+
+    priv fn lifecycle(&mut self, phase: Phase, input: &I): Result<(), AppError> {
+        let req = self.phase(phase, 0, input)?
+        if req != AppRequest<S>.Keep {
+            self.running = false
+            return Result.Err(AppError.LifecycleRequest)
+        }
+        Result.Ok(())
+    }
+
+    priv fn apply_request(&mut self, req: AppRequest<S>, input: &I): Result<(), AppError> {
+        match req {
+            AppRequest.Keep => {}
+            AppRequest.Change(next) => {
+                if next != self.state {
+                    self.lifecycle(Phase.Exit, input)?
+                    self.state = next
+                    self.lifecycle(Phase.Enter, input)?
+                }
+            }
+            AppRequest.Stop => {
+                self.lifecycle(Phase.Exit, input)?
+                self.running = false
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Advance exactly one supplied frame. No thread, window, timer, random
+    /// source or editor exists implicitly. A Stop request skips later phases.
+    fn advance(&mut self, elapsed_ns: u64, input: &I): Result<AppReport, AppError> {
+        if !self.running {
+            return Result.Err(AppError.Stopped)
+        }
+        if !self.started {
+            self.started = true
+            self.lifecycle(Phase.Enter, input)?
+        }
+        if self.frame == u64.MAX {
+            self.running = false
+            return Result.Err(AppError.TimeExhausted)
+        }
+        let fixed = self.clock.advance(elapsed_ns)
+        let dt = self.variable.advance(elapsed_ns)
+        let mut steps: u32 = 0
+        while self.running && steps < fixed.steps {
+            if self.tick == u64.MAX {
+                self.running = false
+                return Result.Err(AppError.TimeExhausted)
+            }
+            let fixed_delta = self.step_ns
+            let req = self.phase(Phase.Fixed, fixed_delta, input)?
+            steps += 1
+            self.tick += 1
+            self.apply_request(req, input)?
+        }
+        let variable_ran = self.running
+        if variable_ran {
+            let req = self.phase(Phase.Variable, dt.delta_ns, input)?
+            self.apply_request(req, input)?
+        }
+        self.frame += 1
+        Result.Ok(AppReport {
+            fixed_steps: steps,
+            dropped_fixed: fixed.dropped,
+            dropped_variable_ns: dt.dropped_ns,
+            variable_ran,
+            running: self.running,
+        })
+    }
+}
