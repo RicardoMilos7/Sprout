@@ -136,3 +136,22 @@ Run the whole example:
 ```sh
 carrot run packages/ecs --example frame_barrier
 ```
+
+### Start a positive query from a rare tag
+
+For a sparse tag held by only a few entities, avoid scanning the whole world:
+
+```carrot
+let mut motion = WriteRead<Position, Velocity>.bind(integrate)
+let access = motion.filtered_accesses<Selected>() // register once
+let n = motion.run_from<Selected>(&mut world).unwrap()
+```
+
+This visits precisely the intersection of `Position`, `Velocity` and `Selected`,
+including when the filter is one of the inputs. A sparse selector walks its
+packed entries; a dense selector falls back to the ordinary `With` traversal,
+and an unregistered selector matches nothing. The update and change-event order
+is the selector's packed order (removals can swap entries). Use `run_filtered`
+when you require the usual archetype/row order or a negative filter. Both paths
+use the same conflict declarations; neither permits structural mutation in the
+callback.

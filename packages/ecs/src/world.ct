@@ -13,9 +13,17 @@ priv struct Location : Copy, Clone {
     row: usize,
 }
 
+// Toggling one dense key maps an immutable signature to exactly one other
+// signature. No dense registry-sized bitset or per-entity storage is required.
+priv struct Transition : Copy, Clone {
+    component: usize,
+    target: usize,
+}
+
 priv struct Table {
     keys: List<usize>,
     ids: List<RuntimeHandle>,
+    edges: List<Transition>,
 }
 
 Table {
@@ -48,7 +56,7 @@ World {
         }
         let pool = SlotPool.new(capacity)?
         let mut tables = List<Table>.new()
-        tables.push(Table { keys: List<usize>.new(), ids: List<RuntimeHandle>.new() })
+        tables.push(Table { keys: .new(), ids: .new(), edges: .new() })
         Option.Some(
             World {
                 namespace,
@@ -253,9 +261,26 @@ World {
         self.cells[index] = Option.Some(loc)
     }
 
+    /// Record both directions at once. A table ID remains valid even when it
+    /// becomes empty: tables are append-only and signatures never change.
+    priv fn cache_transition(&mut self, source: usize, key: usize, dest: usize): usize {
+        self.tables[source].edges.push(Transition { component: key, target: dest })
+        self.tables[dest].edges.push(Transition { component: key, target: source })
+        dest
+    }
+
     /// Find a canonical signature differing by exactly one dense component.
     /// Signatures are growable lists; there is no 32/64-component world limit.
     priv fn adjacent(&mut self, source: usize, key: usize, adding: bool): usize {
+        // The callers check source membership: for a given key only adding
+        // OR removing can be valid, so the direction is implicit. Cold misses
+        // still canonicalize across different orders of component insertion.
+        for i in 0..self.tables[source].edges.len() {
+            let edge = self.tables[source].edges[i]
+            if edge.component == key {
+                return edge.target
+            }
+        }
         let src_len = self.tables[source].keys.len()
         let wanted = if adding { src_len + 1 } else { src_len - 1 }
         for t in 0..self.tables.len() {
@@ -271,7 +296,7 @@ World {
                 }
             }
             if ok {
-                return t
+                return self.cache_transition(source, key, t)
             }
         }
         let mut keys = List<usize>.with_capacity(wanted)
@@ -285,20 +310,22 @@ World {
             keys.push(key)
         }
         let t = self.tables.len()
-        self.tables.push(Table { keys, ids: List<RuntimeHandle>.new() })
+        self.tables.push(Table { keys, ids: .new(), edges: .new() })
         for i in 0..self.stores.len() {
             self.stores[i].erased.extend_tables()
         }
-        t
+        self.cache_transition(source, key, t)
     }
 
     /// Move an entity and each retained column once; swapped rows repair their
     /// owning slot before the operation returns. Sparse columns are untouched.
-    priv fn migrate(&mut self, h: RuntimeHandle, slot: usize, at: Location, dest: usize) {
+    priv fn migrate(&mut self, h: RuntimeHandle, slot: usize, at: Location, dest: usize, removed: Option<usize>) {
         for i in 0..self.tables[at.table].keys.len() {
             let k = self.tables[at.table].keys[i]
-            let keep = self.tables[dest].has(k)
-            self.stores[k].erased.relocate(at.table, dest, at.row, keep)
+            // The adjacent signature differs by exactly one key. Only the
+            // removed value is dropped; every source column still swap-removes
+            // its old row, including when its value is not retained.
+            self.stores[k].erased.relocate(at.table, dest, at.row, removed != Option.Some(k))
         }
         let _ = self.tables[at.table].ids.swap_remove(at.row)
         self.recompute_row(at.table, at.row)
@@ -333,7 +360,7 @@ World {
                 return false
             }
             let dest = self.adjacent(at.table, key, true)
-            self.migrate(h, slot, at, dest)
+            self.migrate(h, slot, at, dest, Option.None)
             // SAFETY: no other store view is live; index and exact type are checked before appending the new row.
             unsafe { (*self.stores[key].pointer<T>()).columns[dest].push(value) }
         }
@@ -357,7 +384,7 @@ World {
             return false
         }
         let dest = self.adjacent(at.table, key, false)
-        self.migrate(h, slot, at, dest)
+        self.migrate(h, slot, at, dest, Option.Some(key))
         self.mark(h, slot, at.stable, key, ChangeKind.Removed)
         true
     }
@@ -490,6 +517,33 @@ World {
             let r = self.stores[rk].pointer<R>()
             let wd = (*w).kind == StorageKind.Dense
             let rd = (*r).kind == StorageKind.Dense
+            let mut sparse_ptr: Option<CPtr<Store<T>>> = Option.None
+            if let Option.Some(k) = filter_key {
+                if k == wk || k == rk {
+                    // A payload already required by the join is always present.
+                    if mode == Filter.Without {
+                        return Result.Ok(0)
+                    }
+                    filter_key = Option.None
+                    sparse_filter = false
+                } else if sparse_filter {
+                    // A sparse store has at most one entry per live entity.
+                    // Empty/full membership is therefore constant for this call;
+                    // callbacks cannot structurally mutate the borrowed world.
+                    let ptr = self.stores[k].pointer<T>()
+                    let selected = (*ptr).sparse.ids.len()
+                    if selected == 0 || selected == self.pool.len() {
+                        if (selected != 0) != (mode == Filter.With) {
+                            return Result.Ok(0)
+                        }
+                        filter_key = Option.None
+                        sparse_filter = false
+                    } else {
+                        // Check exact type once per query, not for each row.
+                        sparse_ptr = Option.Some(ptr)
+                    }
+                }
+            }
             for t in 0..self.tables.len() {
                 if wd && !self.tables[t].has(wk) || rd && !self.tables[t].has(rk) {
                     continue
@@ -512,7 +566,7 @@ World {
                         let h = self.tables[t].ids[i]
                         let slot = self.pool.resolve(h).unwrap()
                         if sparse_filter {
-                            let ptr = self.stores[filter_key.unwrap()].pointer<T>()
+                            let ptr = sparse_ptr.unwrap()
                             if (*ptr).sparse.find(slot, h).is_some() != (mode == Filter.With) {
                                 continue
                             }
@@ -542,6 +596,67 @@ World {
                             self.mark(h, slot, stable, wk, ChangeKind.Modified)
                         }
                     }
+                }
+            }
+        }
+        Result.Ok(count)
+    }
+
+    /// Positive intersection in the explicitly chosen driver's packed order.
+    /// A sparse driver admits candidates without visiting unrelated world rows;
+    /// a dense driver uses the ordinary canonical table/row traversal instead.
+    priv fn from_ref<W, R, T, F: FnMut(&mut W, &R)>(&mut self, visit: &mut F): Result<usize, QueryError> {
+        if W.path == R.path {
+            return Result.Err(QueryError.AliasedWrite)
+        }
+        let tk = self.component_index<T>() orelse return Result.Ok(0)
+        if self.stores[tk].erased.storage_kind() != StorageKind.Sparse {
+            return self.filtered_ref<W, R, T, F>(Filter.With, visit)
+        }
+        let wk = self.component_index<W>() orelse return Result.Ok(0)
+        let rk = self.component_index<R>() orelse return Result.Ok(0)
+        if wk == rk {
+            return Result.Err(QueryError.AliasedWrite)
+        }
+        let track = self.stores[wk].watch
+        let mut count: usize = 0
+        // T can be W or R: copy its packed handle before any borrow; the driver's
+        // payload is never borrowed as T. The synchronous callback cannot change
+        // the structure of the exclusively borrowed world or save either loan.
+        // SAFETY: exact checked pointers remain owned by the world; the two payload indices below belong to distinct boxes.
+        unsafe {
+            let driver = self.stores[tk].pointer<T>()
+            let w = self.stores[wk].pointer<W>()
+            let r = self.stores[rk].pointer<R>()
+            let wd = (*w).kind == StorageKind.Dense
+            let rd = (*r).kind == StorageKind.Dense
+            for i in 0..(*driver).sparse.ids.len() {
+                let h = (*driver).sparse.ids[i]
+                let slot = self.pool.resolve(h) orelse continue
+                let at = self.cells[slot].unwrap()
+                if wd && !self.tables[at.table].has(wk) || rd && !self.tables[at.table].has(rk) {
+                    continue
+                }
+                let mut wi = at.row
+                if !wd {
+                    if wk == tk {
+                        wi = i
+                    } else {
+                        wi = (*w).sparse.find(slot, h) orelse continue
+                    }
+                }
+                let mut ri = at.row
+                if !rd {
+                    if rk == tk {
+                        ri = i
+                    } else {
+                        ri = (*r).sparse.find(slot, h) orelse continue
+                    }
+                }
+                visit((*w).row_mut(at.table, wi), (*r).row(at.table, ri))
+                count += 1
+                if track {
+                    self.mark(h, slot, at.stable, wk, ChangeKind.Modified)
                 }
             }
         }
@@ -625,6 +740,13 @@ PreparedQuery<W, R, F> {
     }
     fn run_filtered<T>(&mut self, world: &mut World, mode: Filter): Result<usize, QueryError> {
         world.filtered_ref<W, R, T, F>(mode, &mut self.system)
+    }
+    /// Visit rows with T using its packed order when T is sparse. Useful for
+    /// infrequent selections or dirty cohorts. Use run_filtered when callback
+    /// and journal delivery must retain the ordinary archetype/row order.
+    /// Register filtered_accesses<T>() exactly as for run_filtered<T>().
+    fn run_from<T>(&mut self, world: &mut World): Result<usize, QueryError> {
+        world.from_ref<W, R, T, F>(&mut self.system)
     }
     fn accesses(&self): AccessSet {
         WriteRead<W, R>.accesses()
