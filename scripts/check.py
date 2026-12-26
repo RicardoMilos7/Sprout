@@ -110,7 +110,6 @@ def main():
     if args.profile == "release" and not args.sanitize:
         # A named integration suite cannot silently turn green due to a typo in
         # a substring filter, and does not constrain future unrelated core APIs.
-        # BLOCKED(carrot#2120): -p at a virtual root ignores --test selection.
         run(exe, "test", "packages/core", "--test", "fixed_clock_alloc",
             "--locked", "--release", "--max-heap-allocs", "0")
         run(sys.executable, ROOT / "scripts/frame_allocations.py")

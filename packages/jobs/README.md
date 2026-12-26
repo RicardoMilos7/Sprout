@@ -64,29 +64,23 @@ carrot run . --example benchmark --release
 
 ## Allocation gate and measurements
 
-Engine rule: no steady-state game-loop heap allocations. Single-thread
-dispatch has an allocation-free hot path when using a reused handler and
-pre-reserved batch buffers; the allocator counter probe guards this directly.
+Engine rule: no steady-state game-loop heap allocations. Both dispatch paths
+meet it once the pool, batch and handler exist. From the repository root:
 
 ```sh
-# BLOCKED(carrot#2126): force a monolithic compiler build until multi-unit
-# test metrics emit valid counters. Null counters must never count as zero.
-CARROT_CODEGEN_UNITS=1 CARROT_DIRECT_ARCHIVES=0 carrot test . 'serial allocation probe'     --max-heap-allocs 3 --max-heap-bytes 4097 --format json
-
-CARROT_CODEGEN_UNITS=1 CARROT_DIRECT_ARCHIVES=0 carrot test . 'parallel allocation probe'     --metrics --format json
+python3 scripts/frame_allocations.py
 ```
 
-Measured with Carrot 0.12.1 dev on Linux x86-64, a batch of 128 usize
-inputs/results: 1 and 100 serial frames both made exactly **3 heap requests,
-4097 bytes**, including initial buffers and a single reusable handler. The
-warm loop made no further allocations. Native allocation-free dispatch remains
-**blocked by [Carrot #2125](https://github.com/RicardoMilos7/carrot/issues/2125)**:
-the std lock/condition APIs allocate erased callback records and may allocate
-contention waiters. Batching up to eight jobs reduced observed 100-frame
-heap requests from 27,419 to 3,511–4,431 (contention varies), but that is not zero. Scheduler buffers
-are already bounded and reused; do not lower or remove a zero-allocation
-game-loop gate. [Carrot #2126](https://github.com/RicardoMilos7/carrot/issues/2126)
-tracks the separate multi-codegen-unit missing-counter issue.
+| Path | 1 frame | 100 frames |
+| --- | --- | --- |
+| `run_serial_reusing` | 2 allocations, 4,096 bytes | 2 allocations, 4,096 bytes |
+| `JobPool.run`, 4 workers | 50 allocations, 11,784 bytes | 50 allocations, 11,784 bytes |
+
+Each frame runs 128 jobs. Measured on Windows 11 x64, Release, Carrot
+`548149280f38`; the counts include setup. The gate compares the two columns and
+fails on a missing counter. Workers build their lock callbacks once and lend
+them, and results cross the lock through preallocated one-slot queues: a
+callback that captured a value would allocate on every call.
 
 The benchmark example reports median enqueue + execute + ordered-collect
 time for 128 jobs, after two warmup frames, with matching checksums. It excludes

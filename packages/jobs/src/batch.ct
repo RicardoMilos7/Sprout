@@ -175,8 +175,13 @@ priv enum WorkGroup<I> {
     Run(Group<I>),
 }
 
+// Values cross into the lock through these preallocated one-owner slots. A lock
+// callback that captured the value itself would box a new closure every call;
+// a callback that captures nothing, or is built once and lent, allocates nothing.
 priv struct Frame<I, O> {
     batch: Batch<I, O>,
+    inbox: Shared<MpmcQueue<Batch<I, O>>>,
+    outboxes: List<Shared<MpmcQueue<Group<O>>>>,
     lanes: [Lane; 64],
     workers: usize,
     in_flight: usize,
@@ -185,13 +190,25 @@ priv struct Frame<I, O> {
 
 Frame<I, O> {
     priv fn new(workers: usize): Frame<I, O> {
+        let mut outboxes = List<Shared<MpmcQueue<Group<O>>>>.with_capacity(workers)
+        for _ in 0..workers {
+            outboxes.push(Shared.new(MpmcQueue<Group<O>>.new(1)))
+        }
         Frame {
             batch: Batch<I, O>.new(0),
+            inbox: Shared.new(MpmcQueue<Batch<I, O>>.new(1)),
+            outboxes: outboxes,
             lanes: [Lane { first: 0, count: 0 }; 64],
             workers: workers,
             in_flight: 0,
             closed: false,
         }
+    }
+
+    /// Start the batch its owner placed in the inbox.
+    priv fn begin_staged(&mut self) {
+        let batch = self.inbox.get().pop().unwrap()
+        self.begin(batch)
     }
 
     priv fn begin(&mut self, batch: Batch<I, O>) {
@@ -249,8 +266,10 @@ Frame<I, O> {
         }
     }
 
-    priv fn finish_group(&mut self, group: Group<O>, worker: usize): bool {
-        let mut group = group
+    /// Store the results this worker placed in its outbox; true when the whole
+    /// batch is complete.
+    priv fn finish_staged(&mut self, worker: usize): bool {
+        let mut group = self.outboxes[worker].get().pop().unwrap()
         for index in 0..group.count {
             let item = group.items[index].take().unwrap()
             self.finish_job(item.index, item.item, worker)
@@ -278,13 +297,15 @@ Frame<I, O> {
 priv fn work_loop<I: Send, O: Send, G: Fn(I): O + Send + Sync>(
     frame: Shared<Mutex<Frame<I, O>>>,
     changed: Shared<Condvar>,
+    outbox: Shared<MpmcQueue<Group<O>>>,
     op: Shared<G>,
     worker: usize,
 ) {
+    // Built once per worker and lent to every call: no allocation in the loop.
+    let claim = |state: &mut Frame<I, O>| state.claim_group(worker)
+    let finish = |state: &mut Frame<I, O>| state.finish_staged(worker)
     loop {
-        // BLOCKED(carrot#2125): std wait/lock callbacks allocate per invocation;
-        // the bounded packet amortizes this cost, not a zero-allocation claim.
-        let work = changed.get().wait_until(frame.get(), |state| state.claim_group(worker))
+        let work = changed.get().wait_until(frame.get(), &claim)
         match work {
             WorkGroup.Stop => { return }
             WorkGroup.Run(group) => {
@@ -298,7 +319,10 @@ priv fn work_loop<I: Send, O: Send, G: Fn(I): O + Send + Sync>(
                     let result = op.get()(job.item)
                     results.add(Claimed { index: index, item: result })
                 }
-                let last = frame.get().lock(|state| state.finish_group(results, worker))
+                // This worker is the outbox's only producer and it is emptied
+                // before the next claim, so the push cannot find it full.
+                assert(outbox.get().push(results).is_ok())
+                let last = frame.get().lock(&finish)
                 if last {
                     changed.get().notify_all()
                 }
@@ -313,6 +337,7 @@ priv fn work_loop<I: Send, O: Send, G: Fn(I): O + Send + Sync>(
 struct JobPool<I: Send, O: Send> {
     priv frame: Shared<Mutex<Frame<I, O>>>,
     priv changed: Shared<Condvar>,
+    priv inbox: Shared<MpmcQueue<Batch<I, O>>>,
     priv threads: List<thread.Thread<()>>,
 }
 
@@ -329,17 +354,21 @@ JobPool<I, O> {
             if workers == 0 || workers > 64 {
                 return Result.Err(PoolError.InvalidWorkerCount)
             }
-            let frame = Shared.new(Mutex.new(Frame<I, O>.new(workers)))
+            let first = Frame<I, O>.new(workers)
+            let inbox = first.inbox.clone()
+            let outboxes = first.outboxes.clone()
+            let frame = Shared.new(Mutex.new(first))
             let changed = Shared.new(Condvar.new())
             let op = Shared.new(operation)
             let mut threads = List<thread.Thread<()>>.with_capacity(workers)
             for worker in 0..workers {
                 let state = frame.clone()
                 let signal = changed.clone()
+                let outbox = outboxes[worker].clone()
                 let handler = op.clone()
-                threads.push(thread.spawn(|| work_loop(state, signal, handler, worker)))
+                threads.push(thread.spawn(|| work_loop(state, signal, outbox, handler, worker)))
             }
-            Result.Ok(JobPool { frame: frame, changed: changed, threads: threads })
+            Result.Ok(JobPool { frame: frame, changed: changed, inbox: inbox, threads: threads })
         }
     }
 
@@ -357,7 +386,9 @@ JobPool<I, O> {
         if target.os == target.Os.Browser || target.os == target.Os.Wasi {
             panic("native jobs unavailable")
         } else {
-            self.frame.get().lock(|state| state.begin(batch))
+            // `&mut self` makes this the only producer; begin_staged empties it.
+            assert(self.inbox.get().push(batch).is_ok())
+            self.frame.get().lock(|state| state.begin_staged())
             self.changed.get().notify_all()
             self.changed.get().wait_until(self.frame.get(), |state| state.take_completed())
         }
@@ -657,5 +688,90 @@ test "two expensive jobs are simultaneously admitted on two workers" {
         jobs = pool.run(jobs)
         assert(jobs.take_result(0).unwrap())?
         assert(jobs.take_result(1).unwrap())?
+    }
+}
+
+#[timeout(20000)]
+test "a job may submit a nested batch inline or to another pool" {
+    if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+        // A job must not re-enter its own pool (run takes &mut self, so it
+        // cannot name it). It may run a child batch inline or on another pool.
+        let inner = Shared.new(Mutex.new(JobPool<usize, usize>.new(2, |n| n * n).unwrap()))
+        let mut outer = JobPool<usize, usize>
+            .new(4, |n| {
+                let mut child = Batch<usize, usize>.new(9)
+                for item in 0..n + 1 {
+                    child.submit(item).unwrap()
+                }
+                if n % 2 == 0 {
+                    let _ = child.run_serial(|item| item * item)
+                } else {
+                    child = inner.get().lock(|pool| pool.run(child))
+                }
+                let mut sum: usize = 0
+                for item in 0..n + 1 {
+                    sum += child.take_result(item).unwrap()
+                }
+                sum
+            })
+            .unwrap()
+        let mut batch = Batch<usize, usize>.new(9)
+        for _ in 0..50 {
+            batch.reset()
+            for n in 0..9 as usize {
+                batch.submit(n).unwrap()
+            }
+            batch = outer.run(batch)
+            for n in 0..9 as usize {
+                assert_eq(batch.take_result(n).unwrap(), n * (n + 1) * (2 * n + 1) / 6)?
+            }
+        }
+    }
+}
+
+#[timeout(30000)]
+test "high contention matches inline execution in submission order" {
+    if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+        let mix = |n: usize| (n * 2654435761 + 12345) % 1000003
+        let mut pool = JobPool<usize, usize>.new(32, mix).unwrap()
+        let mut parallel = Batch<usize, usize>.new(512)
+        let mut inline = Batch<usize, usize>.new(512)
+        let mut handler = |n: usize| (n * 2654435761 + 12345) % 1000003
+        for frame in 0..100 as usize {
+            let count = (frame * 37) % 513
+            parallel.reset()
+            inline.reset()
+            for n in 0..count {
+                parallel.submit(frame * 512 + n).unwrap()
+                inline.submit(frame * 512 + n).unwrap()
+            }
+            parallel = pool.run(parallel)
+            inline.run_serial_reusing(&mut handler)
+            assert_eq(parallel.stats().completed, inline.stats().completed)?
+            for n in 0..count {
+                assert_eq(parallel.take_result(n), inline.take_result(n))?
+            }
+        }
+    }
+}
+
+#[timeout(30000)]
+test "shutdown joins every worker before the handler's captures are released" {
+    if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+        let dropped = Shared.new(AtomicUsize.new(0))
+        for round in 0..50 as usize {
+            let context = Tracked { value: 3, dropped: dropped.clone() }
+            let mut pool = JobPool<i32, i32>.new(8, |n| n * context.value).unwrap()
+            // Odd rounds shut down a pool that never ran a batch.
+            if round % 2 == 0 {
+                let mut batch = Batch<i32, i32>.new(1)
+                batch.submit(5).unwrap()
+                batch = pool.run(batch)
+                assert_eq(batch.take_result(0).unwrap(), 15)?
+            }
+            assert_eq(dropped.get().load(), round)?
+            drop(pool)
+            assert_eq(dropped.get().load(), round + 1)?
+        }
     }
 }

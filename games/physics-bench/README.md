@@ -51,9 +51,8 @@ runs; neither meets the budget. The warmed Jolt allocator observed exactly
 403 requests and 20,132,768 requested bytes in each run, down from the
 initial 604/25,027,748,768 bytes (~99.92% reduction in requested bytes).
 This is allocation traffic, not RSS; it is **not zero native allocations**,
-nor does it include Carrot's own mutex/closure allocation limitation
-[#2125](https://github.com/RicardoMilos7/carrot/issues/2125). Trace mode was
-disabled for these timings.
+nor does it include the lock-callback allocations Carrot made at that pin.
+Trace mode was disabled for these timings.
 
 ## Sharded contact cache / native ABI diagnostic
 
