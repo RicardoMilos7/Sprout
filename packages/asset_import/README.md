@@ -11,9 +11,24 @@ shell converter or URL downloaded by an importer.
   8–192 kHz, 1–8 channels. Framing, alignment and sample counts are checked
   before official `audio.decode_wav`; output is signed interleaved PCM16.
   Compressed and extensible WAV are not silently reinterpreted.
-- `kind mesh`: static GLB 2.0 with embedded buffers through official `gltf.load`.
-  It writes triangle positions and linear color; it does not import skins,
-  animations, arbitrary external URIs or a material-texture graph.
+- `kind mesh`: static GLB 2.0 with embedded buffers, through the official
+  `gltf` package. A file with only positions and material factors cooks to
+  SMH1, byte for byte as before. A file with normals, UVs or textures cooks to
+  SMH2 (see below). Skins, animations and external URIs are refused.
+
+An SMH2 model keeps indices, normals, tangents, one UV set per material,
+metallic-roughness factors, alpha modes, sampler settings and decoded RGBA8
+images:
+
+- **Transforms:** every instance is baked into scene space. Normals use the
+  inverse transpose, tangents the matrix itself. A mirroring transform reverses
+  the winding and the tangent handedness.
+- **Missing normals:** computed flat per face, as glTF asks.
+- **Images:** stored once each, however many materials share them.
+- **Refused, never dropped:** a material whose maps use different UV sets.
+- **Limits:** 4,096 parts, 1,024 materials, 128 images and 8 MiB for the whole
+  artifact, *including decoded pixels*. A 1024×1024 image is 4 MiB, so larger
+  textures need to be separate `rgba8` assets for now.
 
 Use `cook_source(raw)` for eager command-line conversion. To let the cache
 avoid the expensive decode, call `defer_source(raw)` or use `read_source`

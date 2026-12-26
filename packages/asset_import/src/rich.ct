@@ -1,0 +1,246 @@
+//! GLB with normals, UVs, materials and textures to an SMH2 model. The official
+//! loader parses and checks the file; this only places, flattens and decodes.
+priv use gltf.{AlphaMode, Asset, Filter, Instance, Material, Model, Primitive, Sampler, TextureRef, Wrap, load_model}
+priv use images.{Limits, decode_with_limits}
+priv use sprout_assets.{
+    AssetError,
+    MAX_SOURCE,
+    ModelAlpha,
+    ModelData,
+    ModelImage,
+    ModelMap,
+    ModelMaterial,
+    ModelPart,
+    ModelVertex,
+    ModelWrap,
+}
+
+priv const NONE: u32 = 0xffffffff
+
+fn cook_model(data: [u8]): Result<List<u8>, AssetError> {
+    let source = load_model(data, &List<Asset>.new()).map_err(|_e|: AssetError { AssetError.InvalidSource })?
+    // Instances may repeat a mesh, so bound the placed geometry before copying.
+    let mut corners: usize = 0
+    for i in source.instances.iter() {
+        for p in source.meshes[i.mesh].primitives.iter() {
+            corners += p.indices.len()
+            if corners > MAX_SOURCE / 4 {
+                return Result.Err(AssetError.Limit)
+            }
+        }
+    }
+    let mut out = ModelData.new()
+    // Source image index to cooked index. Only referenced images are kept.
+    let mut kept: List<u32> = .new()
+    kept.resize(source.images.len(), NONE)
+    for m in source.materials.iter() {
+        out.materials.push(material(&source, &m, &mut kept, &mut out.images)?)
+    }
+    let mut fallback = false
+    for place in source.instances.iter() {
+        for p in source.meshes[place.mesh].primitives.iter() {
+            if p.indices.is_empty() {
+                continue
+            }
+            let paint = match p.material {
+                Option.Some(id) => id,
+                Option.None => {
+                    if !fallback {
+                        out.materials.push(material(&source, &Material.new(), &mut kept, &mut out.images)?)
+                        fallback = true
+                    }
+                    source.materials.len()
+                }
+            }
+            let set = if paint < source.materials.len() { uv_set(&source.materials[paint])? } else { 0 }
+            let first = out.indices.len() as u32
+            place_primitive(&p, &place, set, &mut out)?
+            let count = out.indices.len() as u32 - first
+            if count > 0 {
+                out.parts.push(ModelPart { first_index: first, index_count: count, material: paint as u32 })
+            }
+        }
+    }
+    out.encode()
+}
+
+/// SMH2 has one UV set per vertex. A material whose maps read different sets
+/// is refused rather than sampled with the wrong coordinates.
+priv fn uv_set(m: &Material): Result<usize, AssetError> {
+    let mut set: Option<usize> = Option.None
+    for slot in [
+        m.base_color_texture,
+        m.metallic_roughness_texture,
+        m.normal_texture,
+        m.occlusion_texture,
+        m.emissive_texture,
+    ] {
+        if let Option.Some(t) = slot {
+            if set.is_some() && set != Option.Some(t.texcoord) {
+                return Result.Err(AssetError.Unsupported)
+            }
+            set = Option.Some(t.texcoord)
+        }
+    }
+    Result.Ok(set.unwrap_or(0))
+}
+
+priv fn place_primitive(p: &Primitive, place: &Instance, set: usize, out: &mut ModelData): Result<(), AssetError> {
+    let flip = place.mirrored()
+    let uv = |i: usize|: [f32; 2] {
+        if set < p.texcoords.len() {
+            p.texcoords[set][i]
+        } else {
+            [0.0, 0.0]
+        }
+    }
+    // A mirrored placement turns front faces clockwise; restore their order.
+    let order: [usize; 3] = if flip { [0, 2, 1] } else { [0, 1, 2] }
+    if let Option.Some(normals) = p.normals {
+        let base = out.vertices.len() as u32
+        for i in 0..p.positions.len() {
+            let tangent = match p.tangents {
+                Option.Some(t) => {
+                    let mut v = place.tangent(t[i])
+                    if flip {
+                        v[3] = -v[3]
+                    }
+                    v
+                }
+                Option.None => [0.0; 4],
+            }
+            out.vertices.push(
+                ModelVertex {
+                    position: place.position(p.positions[i]),
+                    normal: place.normal(normals[i]),
+                    tangent,
+                    uv: uv(i),
+                },
+            )
+        }
+        for t in 0..p.indices.len() / 3 {
+            for k in order {
+                out.indices.push(base + p.indices[t * 3 + k])
+            }
+        }
+        return Result.Ok(())
+    }
+    // glTF asks for flat normals when the file has none, so corners cannot be
+    // shared, and any authored tangents must be ignored.
+    for t in 0..p.indices.len() / 3 {
+        let mut c: [[f32; 3]; 3] = [[0.0; 3]; 3]
+        let mut ids: [usize; 3] = [0; 3]
+        for k in 0..3 as usize {
+            ids[k] = p.indices[t * 3 + order[k]] as usize
+            c[k] = place.position(p.positions[ids[k]])
+        }
+        let normal = face(c[0], c[1], c[2]) orelse continue
+        for k in 0..3 as usize {
+            out.indices.push(out.vertices.len() as u32)
+            out.vertices.push(ModelVertex { position: c[k], normal, tangent: [0.0; 4], uv: uv(ids[k]) })
+        }
+    }
+    Result.Ok(())
+}
+/// Unit normal of a counterclockwise triangle, or None without an area.
+priv fn face(a: [f32; 3], b: [f32; 3], c: [f32; 3]): Option<[f32; 3]> {
+    let mut u: [f64; 3] = [0.0; 3]
+    let mut v: [f64; 3] = [0.0; 3]
+    for i in 0..3 as usize {
+        u[i] = b[i] as f64 - a[i] as f64
+        v[i] = c[i] as f64 - a[i] as f64
+    }
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    if !(length > 0.0) || !length.is_finite() {
+        return Option.None
+    }
+    Option.Some([(n[0] / length) as f32, (n[1] / length) as f32, (n[2] / length) as f32])
+}
+
+priv fn material(
+    source: &Model,
+    m: &Material,
+    kept: &mut List<u32>,
+    images: &mut List<ModelImage>,
+): Result<ModelMaterial, AssetError> {
+    Result.Ok(
+        ModelMaterial {
+            base_color: m.base_color,
+            metallic: m.metallic,
+            roughness: m.roughness,
+            emissive: m.emissive,
+            alpha: match m.alpha_mode {
+                AlphaMode.Opaque => ModelAlpha.Opaque,
+                AlphaMode.Mask => ModelAlpha.Mask,
+                AlphaMode.Blend => ModelAlpha.Blend,
+            },
+            alpha_cutoff: m.alpha_cutoff,
+            double_sided: m.double_sided,
+            normal_scale: m.normal_scale,
+            occlusion_strength: m.occlusion_strength,
+            base_color_map: map(source, m.base_color_texture, kept, images)?,
+            metallic_roughness_map: map(source, m.metallic_roughness_texture, kept, images)?,
+            normal_map: map(source, m.normal_texture, kept, images)?,
+            occlusion_map: map(source, m.occlusion_texture, kept, images)?,
+            emissive_map: map(source, m.emissive_texture, kept, images)?,
+        },
+    )
+}
+priv fn map(
+    source: &Model,
+    slot: Option<TextureRef>,
+    kept: &mut List<u32>,
+    images: &mut List<ModelImage>,
+): Result<Option<ModelMap>, AssetError> {
+    let t = slot orelse return Result.Ok(Option.None)
+    let texture = &source.textures[t.texture]
+    if kept[texture.image] == NONE {
+        kept[texture.image] = images.len() as u32
+        let mut used: usize = 0
+        for i in images.iter() {
+            used += i.pixels.len()
+        }
+        images.push(decode(source.images[texture.image].bytes.as_slice(), MAX_SOURCE - used)?)
+    }
+    let s = match texture.sampler {
+        Option.Some(id) => source.samplers[id],
+        Option.None => Sampler.new(),
+    }
+    Result.Ok(
+        Option.Some(
+            ModelMap {
+                image: kept[texture.image],
+                wrap_u: wrap(s.wrap_s),
+                wrap_v: wrap(s.wrap_t),
+                // One filter covers both directions. glTF leaves a missing one
+                // to the application; smooth is the usual choice.
+                linear: s.mag != Option.Some(Filter.Nearest),
+            },
+        ),
+    )
+}
+priv fn wrap(w: Wrap): ModelWrap {
+    match w {
+        Wrap.Repeat => ModelWrap.Repeat,
+        Wrap.MirroredRepeat => ModelWrap.Mirror,
+        Wrap.ClampToEdge => ModelWrap.Clamp,
+    }
+}
+/// Decode one image within the bytes the model has left.
+priv fn decode(bytes: [u8], left: usize): Result<ModelImage, AssetError> {
+    let image = decode_with_limits(
+        bytes,
+        Limits { max_width: 4096, max_height: 4096, max_decoded_bytes: left },
+    ).map_err(
+        |_e|: AssetError { AssetError.InvalidSource },
+    )?
+    let (width, height) = (image.width(), image.height())
+    if width as u64 * height as u64 * 4 > left as u64 {
+        return Result.Err(AssetError.Limit)
+    }
+    let rgba = image.to_rgba8()
+    let mut pixels = List<u8>.with_capacity(rgba.as_bytes().len())
+    pixels.extend_from_slice(rgba.as_bytes())
+    Result.Ok(ModelImage { width, height, pixels })
+}

@@ -27,7 +27,7 @@ Stage-A forward 3D rendering building blocks for Sprout. Uses right-handed world
 | `5` | `storage, read` | `array<PointLight>` (48 bytes/light) |
 | `6` | `storage, read` | `array<SpotLight>` (64 bytes/light) |
 
-The live portable pipeline uses one RGBA8 color pass and, when requested, a separate velocity pass with its own depth. Group 1 supplies sun-shadow state, group 2 the material texture state; group 3 only supplies the current shadow-cascade matrix in the caster pass.
+The portable pipeline uses one RGBA8 color pass and, when requested, a separate velocity pass with its own depth. Group 1 supplies sun-shadow state, group 2 the material texture state; group 3 only supplies the current shadow-cascade matrix in the caster pass.
 
 ## Verification
 
@@ -66,11 +66,10 @@ and material IDs. Transparent draws must use a blended registered material,
 opaque/masked batches a non-blended material. Unknown or mismatched IDs and
 insufficient capacity fail before frame submission.
 
-The portable native/browser GPU API exposes RGBA8/BGRA8 and depth, not
-floating-point radiance attachments. `Render3dConfig.portable` therefore
-accumulates light in shader linear floats and **tone maps before** the RGBA8
-presentation target; it does not pretend that clamped UNORM is HDR. A request
-for float HDR fails explicitly. Motion can be disabled. When enabled a
+`Render3dConfig.portable` lights in linear shader floats and **tone maps
+before** its RGBA8 target, so light brighter than white is gone afterwards. Use
+[`Render3dConfig.hdr`](#hdr-exposure-and-bloom) to keep it.
+Motion can be disabled. When enabled a
 second pass records nearest visible, non-discarded geometry (separate depth,
 so it does not disturb color depth) into a sampleable, straight RGBA8 texture.
 Motion is current-minus-previous target UV (+right/+down); RG and BA are
@@ -78,6 +77,31 @@ little-endian signed-normalized 16-bit biased components, rounded within
 1/65,534 on [-1,1], saturating outside. `unpack_motion` returns None for
 background/invalid history. Do not alpha-blend or gamma-convert motion data
 and use raw readback if inspecting the bytes.
+
+### HDR, exposure and bloom
+
+`Render3dConfig.hdr` stores linear radiance in an RGBA16F attachment. A separate pass then applies exposure, bloom and
+tone mapping, and writes the same display-ready sRGB RGBA8 `output()`:
+
+```carrot
+let mut renderer = ForwardRenderer.new(&device, Render3dConfig.hdr(width, height), 10000, 256)?
+renderer.set_exposure(12.5)? // EV100; takes effect with the next draw
+renderer.set_bloom(&device, Option.Some(BloomConfig.default()))?
+```
+
+- `BloomConfig.threshold` is in exposed units: 1.0 is where a clamped target would clip. Bloom needs HDR, and the
+  portable renderer refuses it.
+- For temporal antialiasing, call `set_auto_present(false)?`, resolve `radiance()` with
+  [`sprout_render_advanced`](../render_advanced/README.md), then pass the result to `present`.
+- `present_timed` writes GPU timestamps, and `hdr_memory()` reports the bytes HDR adds.
+- HDR targets are limited to 7680×4320 pixels. The output is ordinary sRGB: this is not wide-gamut or HDR-display
+  output.
+
+At 1920×1080 the radiance target takes 16.6 MB and the bloom chain 5.5 MB. On an AMD Radeon RX 7800 XT (Windows 11,
+DirectX 12, Release, four runs of 100–300 frames), the median GPU time was 23–25 µs for tone mapping alone, or 84–88 µs
+of bloom plus 40–43 µs of tone mapping. The one-wall scene pass varied between 265 and 583 µs with the GPU's clock, so
+treat these as the cost on one idle desktop GPU, not a budget for other hardware. Reproduce with
+`SPROUT_HDR_BENCH=300 carrot run games/mesh-demo --release --locked`.
 
 ### Authored vertices and material textures
 
@@ -93,7 +117,15 @@ renderer.set_base_color_map(&device, material, &tex, MapOptions.linear())?
 
 The optional map uses straight RGBA8; RGB is decoded from sRGB before filtering and lighting, while alpha remains linear. `MapOptions.nearest()` clamps both axes; `linear()` repeats and bilinearly filters. Set `u` and `v` independently to `.ClampToEdge`, `.Repeat`, or `.MirrorRepeat`. Single-level textures sample LOD 0; a populated `device.rgba_mip_chain` uses screen-space UV gradients for nearest-level nearest filtering or trilinear filtering in **linear light**. Upload every intended level with `device.update_rgba_mip`; the renderer does not invent missing mips or claim anisotropic filtering. Panorama longitude derivatives follow the short arc across the wrap seam. A map is uploaded upon creation, not per draw. `clear_base_color_map(material)?` restores the material factor alone. Color, motion, and masked sun-shadow passes share the same UV/alpha semantics.
 
-**Importer boundary:** the pinned official glTF loader exposes SMH1 positions and base colors only, so that path derives geometric normals and does not infer authored UVs. Automatic import of textured glTF awaits [Carrot #2129](https://github.com/RicardoMilos7/carrot/issues/2129); see the [two-file reproduction](../../spikes/gltf-materials/). The [actual GPU test](../../games/mesh-demo/) exercises authored attributes + an independently cooked, original PNG without claiming the richer GLB imported. Float HDR and physical performance remain separate gates.
+**Imported models:** a GLB with normals, UVs or textures cooks to one SMH2 artifact, which `add_model` uploads whole:
+
+```carrot
+let loaded = renderer.add_model(&device, &artifact.model()?)?
+let queue = RenderQueue.build(&camera, loaded.instances(world).as_slice())
+```
+
+Material factors, alpha modes and base-color maps are rendered. Metallic-roughness, normal, occlusion and emissive maps
+are kept in the artifact but **not sampled yet**; `loaded.unused_maps` counts them so that a tool can say so.
 
 ### Retaining a static scene
 
