@@ -1,0 +1,1251 @@
+//! Undoable 3D scene authoring commands, blockout primitives, deterministic
+//! terrain brush sculpting, seeded scatter placement, canonical JSON save/load,
+//! and direct projection into `sprout_physics3d.World3d` and
+//! `sprout_render3d.RenderQueue`.
+
+priv use json
+priv use sprout_math.{Quatf, Transform3, Vec3f}
+priv use sprout_physics3d.{Body3dDesc, Collider3d, World3d}
+priv use sprout_render3d.{
+    AlphaMode,
+    Bounds3,
+    Camera3d,
+    DirectionalLight,
+    DrawInstance,
+    LightRig,
+    PbrMaterial,
+    PointLight,
+    RenderQueue,
+    SkyEnvironment,
+    SpotLight,
+}
+
+priv use viewport3d.{DebugViewMode, PickableBounds3d}
+
+const SCENE_SCHEMA_VERSION: u32 = 1
+const DEG_TO_RAD: f32 = 3.141592653589793 / 180.0
+const RAMP_STEP_COUNT: usize = 8
+const STAIRS_STEP_COUNT: usize = 6
+
+/// Errors returned by 3D scene authoring, terrain, scatter, and serialization.
+error enum Authoring3dError : Clone, Eq, Debug {
+    NonFinite "authoring parameter must be finite",
+    InvalidBounds "object half-extents must be finite and strictly positive",
+    InvalidTerrain "terrain dimensions and cell size must be positive and finite",
+    InvalidBrush "terrain brush radius and strength must be positive and finite",
+    InvalidScatter "scatter rule bounds, count, spacing, and slope must be valid",
+    InvalidMaterial(String) "invalid PBR material: {0}",
+    InvalidLight(String) "invalid light configuration: {0}",
+    DuplicateId(u64) "scene object id {0} already exists",
+    NotFound(u64) "scene object id {0} was not found",
+    PhysicsBuild(String) "failed to build 3D physics world: {0}",
+    JsonError(String) "scene JSON error: {0}",
+    UnsupportedSchema(u32) "unsupported scene schema version {0}",
+}
+
+/// Parametric blockout primitive kinds supported by `Editor3dSession`.
+enum BlockoutKind : Copy, Clone, Eq, Debug {
+    Box,
+    Ramp,
+    Cylinder,
+    Stairs,
+}
+
+BlockoutKind {
+    fn mesh_id(self): u32 {
+        match self {
+            BlockoutKind.Box => 1,
+            BlockoutKind.Ramp => 2,
+            BlockoutKind.Cylinder => 3,
+            BlockoutKind.Stairs => 4,
+        }
+    }
+
+    fn as_str(self): str {
+        match self {
+            BlockoutKind.Box => "Box",
+            BlockoutKind.Ramp => "Ramp",
+            BlockoutKind.Cylinder => "Cylinder",
+            BlockoutKind.Stairs => "Stairs",
+        }
+    }
+
+    fn from_str(name: str): Option<BlockoutKind> {
+        match name {
+            "Box" => Option.Some(BlockoutKind.Box),
+            "Ramp" => Option.Some(BlockoutKind.Ramp),
+            "Cylinder" => Option.Some(BlockoutKind.Cylinder),
+            "Stairs" => Option.Some(BlockoutKind.Stairs),
+            _ => Option.None,
+        }
+    }
+}
+
+/// Single authored 3D scene object with PBR material and collision flag.
+struct SceneObject3d : Clone {
+    id: u64,
+    name: String,
+    kind: BlockoutKind,
+    position: Vec3f,
+    half_extents: Vec3f,
+    yaw_deg: f32,
+    material: PbrMaterial,
+    is_solid: bool,
+}
+
+SceneObject3d {
+    fn validate(&self): Result<(), Authoring3dError> {
+        if !v3_finite(self.position) || !v3_finite(self.half_extents) || !self.yaw_deg.is_finite() {
+            return Result.Err(Authoring3dError.NonFinite)
+        }
+        if self.half_extents.x <= 0.0 || self.half_extents.y <= 0.0 || self.half_extents.z <= 0.0 {
+            return Result.Err(Authoring3dError.InvalidBounds)
+        }
+        self.material.validate().map_err(|e|: Authoring3dError { Authoring3dError.InvalidMaterial(format("{e}")) })
+    }
+
+    fn world_transform(&self): Option<Transform3> {
+        let q = Quatf.from_axis_angle(Vec3f.new(0.0, 1.0, 0.0), self.yaw_deg * DEG_TO_RAD)?
+        Transform3.trs(self.position, q, Vec3f.new(1.0, 1.0, 1.0))
+    }
+
+    fn local_bounds(&self): Option<Bounds3> {
+        let lo = Vec3f.new(-self.half_extents.x, -self.half_extents.y, -self.half_extents.z)
+        Bounds3.new(lo, self.half_extents)
+    }
+
+    fn pickable(&self): PickableBounds3d {
+        PickableBounds3d {
+            id: self.id,
+            position: self.position,
+            half_extents: self.half_extents,
+            yaw_deg: self.yaw_deg,
+        }
+    }
+}
+
+/// Terrain sculpting brush operation.
+enum TerrainBrush : Copy, Clone, Eq, Debug {
+    Raise,
+    Lower,
+    Flatten,
+    Smooth,
+}
+
+TerrainBrush {
+    fn as_str(self): str {
+        match self {
+            TerrainBrush.Raise => "Raise",
+            TerrainBrush.Lower => "Lower",
+            TerrainBrush.Flatten => "Flatten",
+            TerrainBrush.Smooth => "Smooth",
+        }
+    }
+
+    fn from_str(name: str): Option<TerrainBrush> {
+        match name {
+            "Raise" => Option.Some(TerrainBrush.Raise),
+            "Lower" => Option.Some(TerrainBrush.Lower),
+            "Flatten" => Option.Some(TerrainBrush.Flatten),
+            "Smooth" => Option.Some(TerrainBrush.Smooth),
+            _ => Option.None,
+        }
+    }
+}
+
+/// Parameters for a single undoable terrain sculpting stroke.
+struct TerrainBrushStroke : Copy, Clone, Debug {
+    brush: TerrainBrush,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    strength: f32,
+    target_height: f32,
+}
+
+TerrainBrushStroke {
+    fn validate(&self): Result<(), Authoring3dError> {
+        if !(
+            self.center_x.is_finite()
+                && self.center_z.is_finite()
+                && self.radius.is_finite()
+                && self.strength.is_finite()
+                && self.target_height.is_finite()
+        ) {
+            return Result.Err(Authoring3dError.NonFinite)
+        }
+        if self.radius <= 0.0 || self.strength <= 0.0 {
+            return Result.Err(Authoring3dError.InvalidBrush)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Deterministic row-major heightfield grid backing terrain sculpting and scatter.
+struct TerrainGrid : Clone {
+    width: usize,
+    depth: usize,
+    cell_size: f32,
+    origin_x: f32,
+    origin_z: f32,
+    heights: List<f32>,
+}
+
+TerrainGrid {
+    fn new(
+        width: usize,
+        depth: usize,
+        cell_size: f32,
+        origin_x: f32 = 0.0,
+        origin_z: f32 = 0.0,
+    ): Result<TerrainGrid, Authoring3dError> {
+        if width < 2 || depth < 2 || !cell_size.is_finite() || cell_size <= 0.0 {
+            return Result.Err(Authoring3dError.InvalidTerrain)
+        }
+        if !origin_x.is_finite() || !origin_z.is_finite() {
+            return Result.Err(Authoring3dError.NonFinite)
+        }
+        let total = width * depth
+        let mut heights = List<f32>.with_capacity(total)
+        for _ in 0..total {
+            heights.push(0.0)
+        }
+        Result.Ok(TerrainGrid { width, depth, cell_size, origin_x, origin_z, heights })
+    }
+
+    fn default(): TerrainGrid {
+        TerrainGrid.new(17, 17, 2.0, -16.0, -16.0).unwrap()
+    }
+
+    fn validate(&self): Result<(), Authoring3dError> {
+        if self.width < 2
+            || self.depth < 2
+            || !self.cell_size.is_finite()
+            || self.cell_size <= 0.0
+            || !self.origin_x.is_finite()
+            || !self.origin_z.is_finite()
+            || self.heights.len() != self.width * self.depth {
+            return Result.Err(Authoring3dError.InvalidTerrain)
+        }
+        for h in self.heights.iter() {
+            if !h.is_finite() {
+                return Result.Err(Authoring3dError.NonFinite)
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn index(&self, gx: usize, gz: usize): usize {
+        gz * self.width + gx
+    }
+
+    fn height_at(&self, gx: usize, gz: usize): Option<f32> {
+        if gx >= self.width || gz >= self.depth {
+            return Option.None
+        }
+        Option.Some(self.heights[self.index(gx, gz)])
+    }
+
+    fn cell_world_x(&self, gx: usize): f32 {
+        self.origin_x + (gx as f32) * self.cell_size
+    }
+
+    fn cell_world_z(&self, gz: usize): f32 {
+        self.origin_z + (gz as f32) * self.cell_size
+    }
+
+    /// Bilinear height sample clamped to the terrain grid footprint.
+    fn sample_height(&self, x: f32, z: f32): f32 {
+        let max_x = (self.width - 1) as f32
+        let max_z = (self.depth - 1) as f32
+        let fx = ((x - self.origin_x) / self.cell_size).clamp(0.0, max_x)
+        let fz = ((z - self.origin_z) / self.cell_size).clamp(0.0, max_z)
+        let x0 = (fx.floor() as usize).min(self.width - 1)
+        let z0 = (fz.floor() as usize).min(self.depth - 1)
+        let x1 = (x0 + 1).min(self.width - 1)
+        let z1 = (z0 + 1).min(self.depth - 1)
+        let tx = fx - (x0 as f32)
+        let tz = fz - (z0 as f32)
+        let h00 = self.heights[self.index(x0, z0)]
+        let h10 = self.heights[self.index(x1, z0)]
+        let h01 = self.heights[self.index(x0, z1)]
+        let h11 = self.heights[self.index(x1, z1)]
+        let a = h00 + (h10 - h00) * tx
+        let b = h01 + (h11 - h01) * tx
+        a + (b - a) * tz
+    }
+
+    /// Approximate slope angle in degrees at `(x, z)` using central finite differences.
+    fn slope_deg_at(&self, x: f32, z: f32): f32 {
+        let step = (self.cell_size * 0.5).max(0.05)
+        let dx = (self.sample_height(x + step, z) - self.sample_height(x - step, z)) / (2.0 * step)
+        let dz = (self.sample_height(x, z + step) - self.sample_height(x, z - step)) / (2.0 * step)
+        let grad = (dx * dx + dz * dz).sqrt()
+        grad.atan() * (180.0 / 3.141592653589793)
+    }
+
+    /// Apply `stroke` deterministically and return `(index, old_height)` pairs
+    /// for every modified vertex so undo restores bit-exact prior state.
+    fn apply_brush(&mut self, stroke: TerrainBrushStroke): Result<List<(usize, f32)>, Authoring3dError> {
+        stroke.validate()?
+        let source = self.heights.clone()
+        let mut changed: List<(usize, f32)> = .new()
+        let r = stroke.radius
+        for gz in 0..self.depth {
+            let wz = self.cell_world_z(gz)
+            let dz = wz - stroke.center_z
+            for gx in 0..self.width {
+                let wx = self.cell_world_x(gx)
+                let dx = wx - stroke.center_x
+                let dist = (dx * dx + dz * dz).sqrt()
+                if dist > r {
+                    continue
+                }
+                let idx = self.index(gx, gz)
+                let old_h = source[idx]
+                // Smooth radial falloff: 1 at center, 0 at radius edge.
+                let falloff = (1.0 - dist / r).max(0.0)
+                let weight = falloff * falloff
+                let next_h = match stroke.brush {
+                    TerrainBrush.Raise => old_h + stroke.strength * weight,
+                    TerrainBrush.Lower => old_h - stroke.strength * weight,
+                    TerrainBrush.Flatten => {
+                        let t = (stroke.strength * weight).clamp(0.0, 1.0)
+                        old_h + (stroke.target_height - old_h) * t
+                    }
+                    TerrainBrush.Smooth => {
+                        let mut sum: f32 = 0.0
+                        let mut count: f32 = 0.0
+                        let x_lo = if gx > 0 { gx - 1 } else { 0 }
+                        let x_hi = (gx + 1).min(self.width - 1)
+                        let z_lo = if gz > 0 { gz - 1 } else { 0 }
+                        let z_hi = (gz + 1).min(self.depth - 1)
+                        for nz in z_lo..=z_hi {
+                            for nx in x_lo..=x_hi {
+                                sum = sum + source[self.index(nx, nz)]
+                                count = count + 1.0
+                            }
+                        }
+                        let avg = sum / count
+                        let t = (stroke.strength * weight).clamp(0.0, 1.0)
+                        old_h + (avg - old_h) * t
+                    }
+                }
+                let canon = canon_zero(next_h)
+                if !canon.is_finite() {
+                    return Result.Err(Authoring3dError.NonFinite)
+                }
+                if canon != old_h {
+                    changed.push((idx, old_h))
+                    self.heights[idx] = canon
+                }
+            }
+        }
+        Result.Ok(changed)
+    }
+
+    priv fn restore_deltas(&mut self, deltas: [(usize, f32)]) {
+        for (idx, h) in deltas {
+            if idx < self.heights.len() {
+                self.heights[idx] = h
+            }
+        }
+    }
+}
+
+/// Deterministic seeded scatter rule for placing props over a terrain grid.
+struct ScatterRule : Clone {
+    name: String,
+    kind: BlockoutKind,
+    seed: u64,
+    count: usize,
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    min_spacing: f32,
+    half_extents: Vec3f,
+    max_slope_deg: f32,
+    material: PbrMaterial,
+    is_solid: bool,
+}
+
+priv fn splitmix64(state: &mut u64): u64 {
+    *state = (*state).wrapping_add(0x9E3779B97F4A7C15)
+    let mut z = *state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+priv fn rng_unit_f32(state: &mut u64): f32 {
+    let bits = splitmix64(state) >> 40
+    (bits as f32) / 16777216.0
+}
+
+/// Deterministically scatter objects obeying spacing and slope constraints.
+fn generate_scatter_objects(
+    rule: &ScatterRule,
+    terrain: &TerrainGrid,
+    first_id: u64,
+): Result<List<SceneObject3d>, Authoring3dError> {
+    if !(
+        rule.min_x.is_finite()
+            && rule.max_x.is_finite()
+            && rule.min_z.is_finite()
+            && rule.max_z.is_finite()
+            && rule.min_spacing.is_finite()
+            && rule.max_slope_deg.is_finite()
+            && v3_finite(rule.half_extents)
+    ) {
+        return Result.Err(Authoring3dError.NonFinite)
+    }
+    if rule.min_x >= rule.max_x
+        || rule.min_z >= rule.max_z
+        || rule.min_spacing < 0.0
+        || rule.max_slope_deg < 0.0
+        || rule.max_slope_deg > 90.0
+        || rule.half_extents.x <= 0.0
+        || rule.half_extents.y <= 0.0
+        || rule.half_extents.z <= 0.0 {
+        return Result.Err(Authoring3dError.InvalidScatter)
+    }
+    rule.material.validate().map_err(|e|: Authoring3dError { Authoring3dError.InvalidMaterial(format("{e}")) })?
+
+    let mut rng = rule.seed
+    let mut out: List<SceneObject3d> = .new()
+    let max_attempts = rule.count.saturating_mul(24).max(24)
+    let min_d2 = rule.min_spacing * rule.min_spacing
+
+    for _ in 0..max_attempts {
+        if out.len() >= rule.count {
+            break
+        }
+        let x = rule.min_x + rng_unit_f32(&mut rng) * (rule.max_x - rule.min_x)
+        let z = rule.min_z + rng_unit_f32(&mut rng) * (rule.max_z - rule.min_z)
+        let yaw = (rng_unit_f32(&mut rng) * 360.0) - 180.0
+        if terrain.slope_deg_at(x, z) > rule.max_slope_deg {
+            continue
+        }
+        let mut too_close = false
+        if rule.min_spacing > 0.0 {
+            for existing in out.iter() {
+                let dx = existing.position.x - x
+                let dz = existing.position.z - z
+                if dx * dx + dz * dz < min_d2 {
+                    too_close = true
+                    break
+                }
+            }
+        }
+        if too_close {
+            continue
+        }
+        let ground_y = terrain.sample_height(x, z)
+        let count_now = out.len()
+        let id = first_id + (count_now as u64)
+        out.push(SceneObject3d {
+            id,
+            name: format("{rule.name}_{count_now}"),
+            kind: rule.kind,
+            position: Vec3f.new(x, ground_y + rule.half_extents.y, z),
+            half_extents: rule.half_extents,
+            yaw_deg: yaw,
+            material: rule.material,
+            is_solid: rule.is_solid,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Atomic undoable command operating on an `Editor3dSession`.
+enum Editor3dCommand : Clone {
+    SpawnBlockout(SceneObject3d),
+    DeleteObject(u64),
+    TransformObject {
+        id: u64,
+        position: Vec3f,
+        half_extents: Vec3f,
+        yaw_deg: f32,
+    },
+    SetMaterial {
+        id: u64,
+        material: PbrMaterial,
+    },
+    ApplyTerrainBrush(TerrainBrushStroke),
+    SetDebugView(DebugViewMode),
+}
+
+priv enum UndoRecord : Clone {
+    Spawned(u64),
+    Deleted(SceneObject3d),
+    Transformed {
+        id: u64,
+        prev_pos: Vec3f,
+        prev_he: Vec3f,
+        prev_yaw: f32,
+        next_pos: Vec3f,
+        next_he: Vec3f,
+        next_yaw: f32,
+    },
+    MaterialChanged {
+        id: u64,
+        prev: PbrMaterial,
+        next: PbrMaterial,
+    },
+    TerrainChanged {
+        stroke: TerrainBrushStroke,
+        prev_deltas: List<(usize, f32)>,
+    },
+    DebugViewChanged {
+        prev: DebugViewMode,
+        next: DebugViewMode,
+    },
+}
+
+/// Undoable 3D editor authoring session owning scene objects, terrain grid,
+/// lighting rig, debug view state, and undo/redo history.
+struct Editor3dSession : Clone {
+    priv items: List<SceneObject3d>,
+    priv grid: TerrainGrid,
+    priv view_mode: DebugViewMode,
+    priv lights: LightRig,
+    priv undo_stack: List<UndoRecord>,
+    priv redo_stack: List<UndoRecord>,
+}
+
+Editor3dSession {
+    fn new(): Editor3dSession {
+        Editor3dSession {
+            items: List<SceneObject3d>.new(),
+            grid: TerrainGrid.default(),
+            view_mode: DebugViewMode.Lit,
+            lights: LightRig.new(),
+            undo_stack: List<UndoRecord>.new(),
+            redo_stack: List<UndoRecord>.new(),
+        }
+    }
+
+    fn with_terrain(terrain: TerrainGrid): Result<Editor3dSession, Authoring3dError> {
+        terrain.validate()?
+        Result.Ok(Editor3dSession {
+            items: List<SceneObject3d>.new(),
+            grid: terrain,
+            view_mode: DebugViewMode.Lit,
+            lights: LightRig.new(),
+            undo_stack: List<UndoRecord>.new(),
+            redo_stack: List<UndoRecord>.new(),
+        })
+    }
+
+    fn object_count(&self): usize {
+        self.items.len()
+    }
+
+    fn objects(&self): [SceneObject3d] {
+        self.items.as_slice()
+    }
+
+    fn find_object(&self, id: u64): Option<&SceneObject3d> {
+        for i in 0..self.items.len() {
+            if self.items[i].id == id {
+                return Option.Some(&self.items[i])
+            }
+        }
+        Option.None
+    }
+
+    priv fn find_index(&self, id: u64): Option<usize> {
+        for i in 0..self.items.len() {
+            if self.items[i].id == id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    priv fn insert_sorted(&mut self, obj: SceneObject3d) {
+        self.items.push(obj)
+        self.items.sort_by(|a: &SceneObject3d, b: &SceneObject3d|: Ordering { a.id.cmp(&b.id) })
+    }
+
+    fn terrain(&self): &TerrainGrid {
+        &self.grid
+    }
+
+    fn debug_view(&self): DebugViewMode {
+        self.view_mode
+    }
+
+    fn light_rig(&self): &LightRig {
+        &self.lights
+    }
+
+    fn set_light_rig(&mut self, rig: LightRig): Result<(), Authoring3dError> {
+        let _ = rig.pack_uniforms().map_err(|e|: Authoring3dError { Authoring3dError.InvalidLight(format("{e}")) })?
+        self.lights = rig
+        Result.Ok(())
+    }
+
+    fn can_undo(&self): bool {
+        !self.undo_stack.is_empty()
+    }
+
+    fn can_redo(&self): bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn undo_len(&self): usize {
+        self.undo_stack.len()
+    }
+
+    fn redo_len(&self): usize {
+        self.redo_stack.len()
+    }
+
+    /// Execute `cmd` atomically. On error the session state and history remain
+    /// completely unchanged. On success the redo stack is cleared.
+    fn execute(&mut self, cmd: Editor3dCommand): Result<(), Authoring3dError> {
+        let record = match cmd {
+            Editor3dCommand.SpawnBlockout(obj) => {
+                obj.validate()?
+                if self.find_index(obj.id).is_some() {
+                    return Result.Err(Authoring3dError.DuplicateId(obj.id))
+                }
+                let id = obj.id
+                self.insert_sorted(obj)
+                UndoRecord.Spawned(id)
+            }
+            Editor3dCommand.DeleteObject(id) => {
+                let idx = self.find_index(id).ok_or(Authoring3dError.NotFound(id))?
+                let removed = self.items.remove(idx)
+                UndoRecord.Deleted(removed)
+            }
+            Editor3dCommand.TransformObject { id, position, half_extents, yaw_deg } => {
+                if !v3_finite(position) || !v3_finite(half_extents) || !yaw_deg.is_finite() {
+                    return Result.Err(Authoring3dError.NonFinite)
+                }
+                if half_extents.x <= 0.0 || half_extents.y <= 0.0 || half_extents.z <= 0.0 {
+                    return Result.Err(Authoring3dError.InvalidBounds)
+                }
+                let idx = self.find_index(id).ok_or(Authoring3dError.NotFound(id))?
+                let prev_pos = self.items[idx].position
+                let prev_he = self.items[idx].half_extents
+                let prev_yaw = self.items[idx].yaw_deg
+                self.items[idx].position = position
+                self.items[idx].half_extents = half_extents
+                self.items[idx].yaw_deg = yaw_deg
+                UndoRecord.Transformed {
+                    id,
+                    prev_pos,
+                    prev_he,
+                    prev_yaw,
+                    next_pos: position,
+                    next_he: half_extents,
+                    next_yaw: yaw_deg,
+                }
+            }
+            Editor3dCommand.SetMaterial { id, material } => {
+                material.validate().map_err(|e|: Authoring3dError { Authoring3dError.InvalidMaterial(format("{e}")) })?
+                let idx = self.find_index(id).ok_or(Authoring3dError.NotFound(id))?
+                let prev = self.items[idx].material
+                self.items[idx].material = material
+                UndoRecord.MaterialChanged { id, prev, next: material }
+            }
+            Editor3dCommand.ApplyTerrainBrush(stroke) => {
+                let prev_deltas = self.grid.apply_brush(stroke)?
+                UndoRecord.TerrainChanged { stroke, prev_deltas }
+            }
+            Editor3dCommand.SetDebugView(mode) => {
+                let prev = self.view_mode
+                self.view_mode = mode
+                UndoRecord.DebugViewChanged { prev, next: mode }
+            }
+        }
+        self.undo_stack.push(record)
+        self.redo_stack.clear()
+        Result.Ok(())
+    }
+
+    /// Revert the most recent executed command. Returns `false` if empty.
+    fn undo(&mut self): bool {
+        let Option.Some(record) = self.undo_stack.pop() else {
+            return false
+        }
+        match record {
+            UndoRecord.Spawned(id) => {
+                if let Option.Some(idx) = self.find_index(id) {
+                    let removed = self.items.remove(idx)
+                    self.redo_stack.push(UndoRecord.Deleted(removed))
+                }
+            }
+            UndoRecord.Deleted(obj) => {
+                let id = obj.id
+                self.insert_sorted(obj)
+                self.redo_stack.push(UndoRecord.Spawned(id))
+            }
+            UndoRecord.Transformed { id, prev_pos, prev_he, prev_yaw, next_pos, next_he, next_yaw } => {
+                if let Option.Some(idx) = self.find_index(id) {
+                    self.items[idx].position = prev_pos
+                    self.items[idx].half_extents = prev_he
+                    self.items[idx].yaw_deg = prev_yaw
+                    self.redo_stack.push(UndoRecord.Transformed {
+                        id,
+                        prev_pos,
+                        prev_he,
+                        prev_yaw,
+                        next_pos,
+                        next_he,
+                        next_yaw,
+                    })
+                }
+            }
+            UndoRecord.MaterialChanged { id, prev, next } => {
+                if let Option.Some(idx) = self.find_index(id) {
+                    self.items[idx].material = prev
+                    self.redo_stack.push(UndoRecord.MaterialChanged { id, prev, next })
+                }
+            }
+            UndoRecord.TerrainChanged { stroke, prev_deltas } => {
+                self.grid.restore_deltas(prev_deltas.as_slice())
+                self.redo_stack.push(UndoRecord.TerrainChanged { stroke, prev_deltas })
+            }
+            UndoRecord.DebugViewChanged { prev, next } => {
+                self.view_mode = prev
+                self.redo_stack.push(UndoRecord.DebugViewChanged { prev, next })
+            }
+        }
+        true
+    }
+
+    /// Re-apply the most recently undone command. Returns `false` if empty.
+    fn redo(&mut self): bool {
+        let Option.Some(record) = self.redo_stack.pop() else {
+            return false
+        }
+        match record {
+            UndoRecord.Deleted(obj) => {
+                let id = obj.id
+                self.insert_sorted(obj)
+                self.undo_stack.push(UndoRecord.Spawned(id))
+            }
+            UndoRecord.Spawned(id) => {
+                if let Option.Some(idx) = self.find_index(id) {
+                    let removed = self.items.remove(idx)
+                    self.undo_stack.push(UndoRecord.Deleted(removed))
+                }
+            }
+            UndoRecord.Transformed { id, prev_pos, prev_he, prev_yaw, next_pos, next_he, next_yaw } => {
+                if let Option.Some(idx) = self.find_index(id) {
+                    self.items[idx].position = next_pos
+                    self.items[idx].half_extents = next_he
+                    self.items[idx].yaw_deg = next_yaw
+                    self.undo_stack.push(UndoRecord.Transformed {
+                        id,
+                        prev_pos,
+                        prev_he,
+                        prev_yaw,
+                        next_pos,
+                        next_he,
+                        next_yaw,
+                    })
+                }
+            }
+            UndoRecord.MaterialChanged { id, prev, next } => {
+                if let Option.Some(idx) = self.find_index(id) {
+                    self.items[idx].material = next
+                    self.undo_stack.push(UndoRecord.MaterialChanged { id, prev, next })
+                }
+            }
+            UndoRecord.TerrainChanged { stroke, prev_deltas: _ } => {
+                if let Result.Ok(next_deltas) = self.grid.apply_brush(stroke) {
+                    self.undo_stack.push(UndoRecord.TerrainChanged { stroke, prev_deltas: next_deltas })
+                }
+            }
+            UndoRecord.DebugViewChanged { prev, next } => {
+                self.view_mode = next
+                self.undo_stack.push(UndoRecord.DebugViewChanged { prev, next })
+            }
+        }
+        true
+    }
+
+    /// Build pickable oriented bounds for every object in canonical ID order.
+    fn build_pickables(&self): List<PickableBounds3d> {
+        let mut out = List<PickableBounds3d>.with_capacity(self.items.len())
+        for obj in self.items.iter() {
+            out.push(obj.pickable())
+        }
+        out
+    }
+
+    /// Project all solid authored objects directly into a deterministic
+    /// `sprout_physics3d.World3d`.
+    ///
+    /// - `Box` emits a static `BoxHalfExtents` collider.
+    /// - `Cylinder` emits a static vertical `Capsule` (or box when flat).
+    /// - `Ramp` decomposes along local `-Z` (ascending from `+Z` low to `-Z` high)
+    ///   into `RAMP_STEP_COUNT` walkable overlapping box treads so
+    ///   `CharacterController3d` climbs smoothly onto adjacent platforms.
+    /// - `Stairs` decomposes into `STAIRS_STEP_COUNT` discrete ascending treads.
+    fn build_physics_world(&self, gravity: Vec3f = Vec3f.new(0.0, -9.81, 0.0)): Result<World3d, Authoring3dError> {
+        let mut world = World3d
+            .new(gravity)
+            .map_err(|e|: Authoring3dError { Authoring3dError.PhysicsBuild(format("{e}")) })?
+        for obj in self.items.iter() {
+            if !obj.is_solid {
+                continue
+            }
+            let he = obj.half_extents
+            let pos = obj.position
+            match obj.kind {
+                BlockoutKind.Box => {
+                    let eff_he = rotated_aabb_half_extents(he, obj.yaw_deg)
+                    let _ = world
+                        .spawn_body(Body3dDesc.static_body(pos, Collider3d.BoxHalfExtents(eff_he)))
+                        .map_err(|e|: Authoring3dError { Authoring3dError.PhysicsBuild(format("{e}")) })?
+                }
+                BlockoutKind.Cylinder => {
+                    let r = he.x.min(he.z)
+                    let half_h = (he.y - r).max(0.0)
+                    let _ = world
+                        .spawn_body(Body3dDesc.static_body(pos, Collider3d.Capsule { radius: r, half_height: half_h }))
+                        .map_err(|e|: Authoring3dError { Authoring3dError.PhysicsBuild(format("{e}")) })?
+                }
+                BlockoutKind.Ramp => { spawn_stepped_ramp(&mut world, pos, he, obj.yaw_deg, RAMP_STEP_COUNT)? }
+                BlockoutKind.Stairs => { spawn_stepped_ramp(&mut world, pos, he, obj.yaw_deg, STAIRS_STEP_COUNT)? }
+            }
+        }
+        Result.Ok(world)
+    }
+
+    /// Build a frustum-culled, instanced `sprout_render3d.RenderQueue` directly
+    /// from the authored objects for `camera`.
+    fn build_render_queue(&self, camera: &Camera3d): RenderQueue {
+        let mut instances = List<DrawInstance>.with_capacity(self.items.len())
+        for (idx, obj) in self.items.iter().enumerate() {
+            append_draw_instance(&mut instances, idx as u32, obj)
+        }
+        RenderQueue.build(camera, instances.as_slice())
+    }
+
+    /// Pack all object PBR materials in canonical index order matching
+    /// `build_render_queue`'s `material_id` assignments.
+    fn pack_materials(&self): List<f32> {
+        let mut out = List<f32>.with_capacity(self.items.len() * 12)
+        for obj in self.items.iter() {
+            for f in obj.material.pack_f32() {
+                out.push(f)
+            }
+        }
+        out
+    }
+
+    /// Serialize the entire authored 3D scene (objects sorted by ID, terrain
+    /// heightfield, debug view, and lighting rig) to canonical JSON.
+    fn save_json(&self): Result<String, Authoring3dError> {
+        let mut objects: List<ObjectDto> = List<ObjectDto>.with_capacity(self.items.len())
+        for obj in self.items.iter() {
+            obj.validate()?
+            objects.push(ObjectDto.from_object(&obj))
+        }
+        objects.sort_by(|a: &ObjectDto, b: &ObjectDto|: Ordering { a.id.cmp(&b.id) })
+
+        let mut dir_dtos: List<DirLightDto> = .new()
+        for l in self.lights.directional_lights() {
+            dir_dtos.push(DirLightDto {
+                direction: vec3_to_list(l.direction.x, l.direction.y, l.direction.z),
+                color: vec3_to_list(l.color[0], l.color[1], l.color[2]),
+                illuminance_lux: l.illuminance_lux,
+                casts_shadow: l.casts_shadow,
+            })
+        }
+        let mut point_dtos: List<PointLightDto> = .new()
+        for l in self.lights.point_lights() {
+            point_dtos.push(PointLightDto {
+                position: vec3_to_list(l.position.x, l.position.y, l.position.z),
+                color: vec3_to_list(l.color[0], l.color[1], l.color[2]),
+                luminous_intensity: l.luminous_intensity,
+                range: l.range,
+                casts_shadow: l.casts_shadow,
+            })
+        }
+        let mut spot_dtos: List<SpotLightDto> = .new()
+        for l in self.lights.spot_lights() {
+            spot_dtos.push(SpotLightDto {
+                position: vec3_to_list(l.position.x, l.position.y, l.position.z),
+                direction: vec3_to_list(l.direction.x, l.direction.y, l.direction.z),
+                color: vec3_to_list(l.color[0], l.color[1], l.color[2]),
+                luminous_intensity: l.luminous_intensity,
+                range: l.range,
+                inner_cone_rad: l.inner_cone_rad,
+                outer_cone_rad: l.outer_cone_rad,
+                casts_shadow: l.casts_shadow,
+            })
+        }
+        let sky = self.lights.sky()
+        let dto = SceneDto {
+            schema_version: SCENE_SCHEMA_VERSION,
+            debug_view: String.from(self.view_mode.as_str()),
+            terrain: TerrainDto {
+                width: self.grid.width,
+                depth: self.grid.depth,
+                cell_size: self.grid.cell_size,
+                origin_x: self.grid.origin_x,
+                origin_z: self.grid.origin_z,
+                heights: self.grid.heights.clone(),
+            },
+            lights: LightRigDto {
+                sky: SkyDto {
+                    zenith_color: vec3_to_list(sky.zenith_color[0], sky.zenith_color[1], sky.zenith_color[2]),
+                    horizon_color: vec3_to_list(sky.horizon_color[0], sky.horizon_color[1], sky.horizon_color[2]),
+                    ground_color: vec3_to_list(sky.ground_color[0], sky.ground_color[1], sky.ground_color[2]),
+                    ambient_intensity: sky.ambient_intensity,
+                    sun_direction: vec3_to_list(sky.sun_direction.x, sky.sun_direction.y, sky.sun_direction.z),
+                    sun_intensity: sky.sun_intensity,
+                },
+                directional: dir_dtos,
+                points: point_dtos,
+                spots: spot_dtos,
+            },
+            objects,
+        }
+        json.to_string_pretty(&dto).map_err(|e|: Authoring3dError { Authoring3dError.JsonError(format("{e}")) })
+    }
+
+    /// Deserialize and validate a canonical scene JSON snapshot into a fresh
+    /// `Editor3dSession`.
+    fn load_json(text: str): Result<Editor3dSession, Authoring3dError> {
+        let dto = match json.from_str<SceneDto>(text) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(Authoring3dError.JsonError(format("{e}"))),
+        }
+        if dto.schema_version != SCENE_SCHEMA_VERSION {
+            return Result.Err(Authoring3dError.UnsupportedSchema(dto.schema_version))
+        }
+        let view_mode = DebugViewMode
+            .from_str(dto.debug_view.as_str())
+            .ok_or(Authoring3dError.JsonError(format("unknown debug view '{}'", dto.debug_view)))?
+
+        let terrain = TerrainGrid {
+            width: dto.terrain.width,
+            depth: dto.terrain.depth,
+            cell_size: dto.terrain.cell_size,
+            origin_x: dto.terrain.origin_x,
+            origin_z: dto.terrain.origin_z,
+            heights: dto.terrain.heights,
+        }
+        terrain.validate()?
+
+        let mut rig = LightRig.new()
+        let sky = SkyEnvironment {
+            zenith_color: parse_f32_3(dto.lights.sky.zenith_color.as_slice(), "sky.zenith_color")?,
+            horizon_color: parse_f32_3(dto.lights.sky.horizon_color.as_slice(), "sky.horizon_color")?,
+            ground_color: parse_f32_3(dto.lights.sky.ground_color.as_slice(), "sky.ground_color")?,
+            ambient_intensity: dto.lights.sky.ambient_intensity,
+            sun_direction: parse_vec3(dto.lights.sky.sun_direction.as_slice(), "sky.sun_direction")?,
+            sun_intensity: dto.lights.sky.sun_intensity,
+        }
+        rig.set_sky(sky).map_err(|e|: Authoring3dError { Authoring3dError.InvalidLight(format("{e}")) })?
+        for d in dto.lights.directional.iter() {
+            let light = DirectionalLight
+                .new(
+                    parse_vec3(d.direction.as_slice(), "directional.direction")?,
+                    parse_f32_3(d.color.as_slice(), "directional.color")?,
+                    d.illuminance_lux,
+                    d.casts_shadow,
+                )
+                .map_err(|e|: Authoring3dError { Authoring3dError.InvalidLight(format("{e}")) })?
+            let _ = rig
+                .add_directional(light)
+                .map_err(|e|: Authoring3dError { Authoring3dError.InvalidLight(format("{e}")) })?
+        }
+        for p in dto.lights.points.iter() {
+            let light = PointLight
+                .new(
+                    parse_vec3(p.position.as_slice(), "point.position")?,
+                    parse_f32_3(p.color.as_slice(), "point.color")?,
+                    p.luminous_intensity,
+                    p.range,
+                    p.casts_shadow,
+                )
+                .map_err(|e|: Authoring3dError { Authoring3dError.InvalidLight(format("{e}")) })?
+            let _ = rig
+                .add_point(light)
+                .map_err(|e|: Authoring3dError { Authoring3dError.InvalidLight(format("{e}")) })?
+        }
+        for s in dto.lights.spots.iter() {
+            let light = SpotLight
+                .new(
+                    parse_vec3(s.position.as_slice(), "spot.position")?,
+                    parse_vec3(s.direction.as_slice(), "spot.direction")?,
+                    parse_f32_3(s.color.as_slice(), "spot.color")?,
+                    s.luminous_intensity,
+                    s.range,
+                    s.inner_cone_rad,
+                    s.outer_cone_rad,
+                    s.casts_shadow,
+                )
+                .map_err(|e|: Authoring3dError { Authoring3dError.InvalidLight(format("{e}")) })?
+            let _ = rig.add_spot(light).map_err(|e|: Authoring3dError { Authoring3dError.InvalidLight(format("{e}")) })?
+        }
+
+        let mut session = Editor3dSession.with_terrain(terrain)?
+        session.view_mode = view_mode
+        session.lights = rig
+        for od in dto.objects.iter() {
+            let obj = od.to_object()?
+            if session.find_index(obj.id).is_some() {
+                return Result.Err(Authoring3dError.DuplicateId(obj.id))
+            }
+            session.insert_sorted(obj)
+        }
+        Result.Ok(session)
+    }
+}
+
+priv fn append_draw_instance(instances: &mut List<DrawInstance>, material_id: u32, obj: &SceneObject3d) {
+    let Option.Some(world) = obj.world_transform() else {
+        return
+    }
+    let Option.Some(bounds) = obj.local_bounds() else {
+        return
+    }
+    instances.push(DrawInstance.new(obj.kind.mesh_id(), material_id, world, bounds, obj.material.alpha_mode))
+}
+
+priv fn canon_zero(v: f32): f32 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+priv fn v3_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn rotated_aabb_half_extents(he: Vec3f, yaw_deg: f32): Vec3f {
+    let rad = yaw_deg * DEG_TO_RAD
+    let c = rad.cos().abs()
+    let s = rad.sin().abs()
+    Vec3f.new(c * he.x + s * he.z, he.y, s * he.x + c * he.z)
+}
+
+/// Decompose a ramp or stair blockout into ascending axis-aligned static box
+/// treads so `sprout_physics3d.CharacterController3d` climbs smoothly from the
+/// low end (local `+Z`) to the high end (local `-Z`).
+priv fn spawn_stepped_ramp(
+    world: &mut World3d,
+    center: Vec3f,
+    he: Vec3f,
+    yaw_deg: f32,
+    steps: usize,
+): Result<(), Authoring3dError> {
+    let step_count = steps.max(2)
+    let full_y = he.y * 2.0
+    let base_y = center.y - he.y
+    let step_rise = full_y / (step_count as f32)
+    let full_z = he.z * 2.0
+    let step_len = full_z / (step_count as f32)
+    let rad = yaw_deg * DEG_TO_RAD
+    let c = rad.cos()
+    let s = rad.sin()
+
+    for i in 0..step_count {
+        let local_z = he.z - ((i as f32) + 0.5) * step_len
+        let top_y = base_y + ((i + 1) as f32) * step_rise
+        let box_hy = (top_y - base_y) * 0.5
+        let box_cy = base_y + box_hy
+        let wx = center.x + local_z * s
+        let wz = center.z + local_z * c
+        let tread_he = rotated_aabb_half_extents(Vec3f.new(he.x, box_hy, step_len * 0.52), yaw_deg)
+        let _ = world
+            .spawn_body(Body3dDesc.static_body(Vec3f.new(wx, box_cy, wz), Collider3d.BoxHalfExtents(tread_he)))
+            .map_err(|e|: Authoring3dError { Authoring3dError.PhysicsBuild(format("{e}")) })?
+    }
+    Result.Ok(())
+}
+
+// --- Canonical JSON DTOs ---
+
+priv fn vec3_to_list(x: f32, y: f32, z: f32): List<f32> {
+    [x, y, z].to_list()
+}
+
+priv fn vec4_to_list(x: f32, y: f32, z: f32, w: f32): List<f32> {
+    [x, y, z, w].to_list()
+}
+
+priv fn parse_f32_3(values: [f32], field: str): Result<[f32; 3], Authoring3dError> {
+    if values.len() != 3 {
+        return Result.Err(Authoring3dError.JsonError(format("field '{field}' must contain exactly 3 floats")))
+    }
+    Result.Ok([values[0], values[1], values[2]])
+}
+
+priv fn parse_f32_4(values: [f32], field: str): Result<[f32; 4], Authoring3dError> {
+    if values.len() != 4 {
+        return Result.Err(Authoring3dError.JsonError(format("field '{field}' must contain exactly 4 floats")))
+    }
+    Result.Ok([values[0], values[1], values[2], values[3]])
+}
+
+priv fn parse_vec3(values: [f32], field: str): Result<Vec3f, Authoring3dError> {
+    let a = parse_f32_3(values, field)?
+    Result.Ok(Vec3f.new(a[0], a[1], a[2]))
+}
+
+priv struct MaterialDto : Clone, Serialize, Deserialize {
+    base_color: List<f32>,
+    metallic: f32,
+    roughness: f32,
+    emissive: List<f32>,
+    alpha_cutoff: f32,
+    alpha_mode: String,
+    double_sided: bool,
+}
+
+MaterialDto {
+    priv fn from_material(m: &PbrMaterial): MaterialDto {
+        let mode = match m.alpha_mode {
+            AlphaMode.Opaque => "Opaque",
+            AlphaMode.Mask => "Mask",
+            AlphaMode.Blend => "Blend",
+        }
+        MaterialDto {
+            base_color: vec4_to_list(m.base_color[0], m.base_color[1], m.base_color[2], m.base_color[3]),
+            metallic: m.metallic,
+            roughness: m.roughness,
+            emissive: vec3_to_list(m.emissive[0], m.emissive[1], m.emissive[2]),
+            alpha_cutoff: m.alpha_cutoff,
+            alpha_mode: String.from(mode),
+            double_sided: m.double_sided,
+        }
+    }
+
+    priv fn to_material(&self): Result<PbrMaterial, Authoring3dError> {
+        let mode = match self.alpha_mode.as_str() {
+            "Opaque" => AlphaMode.Opaque,
+            "Mask" => AlphaMode.Mask,
+            "Blend" => AlphaMode.Blend,
+            other => return Result.Err(Authoring3dError.JsonError(format("unknown alpha_mode '{other}'"))),
+        }
+        PbrMaterial
+            .new(
+                parse_f32_4(self.base_color.as_slice(), "material.base_color")?,
+                self.metallic,
+                self.roughness,
+                parse_f32_3(self.emissive.as_slice(), "material.emissive")?,
+                self.alpha_cutoff,
+                mode,
+                self.double_sided,
+            )
+            .map_err(|e|: Authoring3dError { Authoring3dError.InvalidMaterial(format("{e}")) })
+    }
+}
+
+priv struct ObjectDto : Clone, Serialize, Deserialize {
+    id: u64,
+    name: String,
+    kind: String,
+    position: List<f32>,
+    half_extents: List<f32>,
+    yaw_deg: f32,
+    material: MaterialDto,
+    is_solid: bool,
+}
+
+ObjectDto {
+    priv fn from_object(obj: &SceneObject3d): ObjectDto {
+        ObjectDto {
+            id: obj.id,
+            name: obj.name.clone(),
+            kind: String.from(obj.kind.as_str()),
+            position: vec3_to_list(obj.position.x, obj.position.y, obj.position.z),
+            half_extents: vec3_to_list(obj.half_extents.x, obj.half_extents.y, obj.half_extents.z),
+            yaw_deg: obj.yaw_deg,
+            material: MaterialDto.from_material(&obj.material),
+            is_solid: obj.is_solid,
+        }
+    }
+
+    priv fn to_object(&self): Result<SceneObject3d, Authoring3dError> {
+        let kind = BlockoutKind
+            .from_str(self.kind.as_str())
+            .ok_or(Authoring3dError.JsonError(format("unknown blockout kind '{}'", self.kind)))?
+        let material = self.material.to_material()?
+        let obj = SceneObject3d {
+            id: self.id,
+            name: self.name.clone(),
+            kind,
+            position: parse_vec3(self.position.as_slice(), "object.position")?,
+            half_extents: parse_vec3(self.half_extents.as_slice(), "object.half_extents")?,
+            yaw_deg: self.yaw_deg,
+            material,
+            is_solid: self.is_solid,
+        }
+        obj.validate()?
+        Result.Ok(obj)
+    }
+}
+
+priv struct TerrainDto : Clone, Serialize, Deserialize {
+    width: usize,
+    depth: usize,
+    cell_size: f32,
+    origin_x: f32,
+    origin_z: f32,
+    heights: List<f32>,
+}
+
+priv struct SkyDto : Clone, Serialize, Deserialize {
+    zenith_color: List<f32>,
+    horizon_color: List<f32>,
+    ground_color: List<f32>,
+    ambient_intensity: f32,
+    sun_direction: List<f32>,
+    sun_intensity: f32,
+}
+
+priv struct DirLightDto : Clone, Serialize, Deserialize {
+    direction: List<f32>,
+    color: List<f32>,
+    illuminance_lux: f32,
+    casts_shadow: bool,
+}
+
+priv struct PointLightDto : Clone, Serialize, Deserialize {
+    position: List<f32>,
+    color: List<f32>,
+    luminous_intensity: f32,
+    range: f32,
+    casts_shadow: bool,
+}
+
+priv struct SpotLightDto : Clone, Serialize, Deserialize {
+    position: List<f32>,
+    direction: List<f32>,
+    color: List<f32>,
+    luminous_intensity: f32,
+    range: f32,
+    inner_cone_rad: f32,
+    outer_cone_rad: f32,
+    casts_shadow: bool,
+}
+
+priv struct LightRigDto : Clone, Serialize, Deserialize {
+    sky: SkyDto,
+    directional: List<DirLightDto>,
+    points: List<PointLightDto>,
+    spots: List<SpotLightDto>,
+}
+
+priv struct SceneDto : Clone, Serialize, Deserialize {
+    schema_version: u32,
+    debug_view: String,
+    terrain: TerrainDto,
+    lights: LightRigDto,
+    objects: List<ObjectDto>,
+}

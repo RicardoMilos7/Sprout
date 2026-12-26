@@ -1,0 +1,818 @@
+//! 3D viewport camera navigation, orthographic/perspective presets, split
+//! layouts, gizmo transforms, deterministic snapping, debug view modes, ray
+//! picking, and frustum box selection.
+
+priv use sprout_math.{GraphicsMathError, Mat4f, Quatf, Transform3, Vec3f}
+priv use sprout_render3d.{Bounds3, Camera3d}
+
+const DEG_TO_RAD: f32 = 3.141592653589793 / 180.0
+const MIN_PITCH_RAD: f32 = -1.55
+const MAX_PITCH_RAD: f32 = 1.55
+const PICK_EPS: f32 = 1e-6
+
+/// Active viewport projection and orientation preset.
+enum ViewPreset : Copy, Clone, Eq, Debug {
+    Perspective,
+    OrthoTop,
+    OrthoFront,
+    OrthoRight,
+}
+
+ViewPreset {
+    fn is_ortho(self): bool {
+        self != ViewPreset.Perspective
+    }
+
+    fn label(self): str {
+        match self {
+            ViewPreset.Perspective => "Perspective",
+            ViewPreset.OrthoTop => "Top",
+            ViewPreset.OrthoFront => "Front",
+            ViewPreset.OrthoRight => "Right",
+        }
+    }
+}
+
+/// Multi-viewport split arrangement for 3D authoring.
+enum SplitLayout : Copy, Clone, Eq, Debug {
+    Single,
+    TwoHorizontal,
+    FourQuad,
+}
+
+/// Normalized rectangle describing a pane inside a split viewport.
+struct ViewportRect : Copy, Clone, Debug {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    preset: ViewPreset,
+}
+
+SplitLayout {
+    fn pane_count(self): usize {
+        match self {
+            SplitLayout.Single => 1,
+            SplitLayout.TwoHorizontal => 2,
+            SplitLayout.FourQuad => 4,
+        }
+    }
+
+    fn panes(self, total_width: f32, total_height: f32): List<ViewportRect> {
+        let mut out: List<ViewportRect> = .new()
+        let w = total_width.max(1.0)
+        let h = total_height.max(1.0)
+        match self {
+            SplitLayout.Single => {
+                out.push(ViewportRect { x: 0.0, y: 0.0, width: w, height: h, preset: ViewPreset.Perspective })
+            }
+            SplitLayout.TwoHorizontal => {
+                let hw = w * 0.5
+                out.push(ViewportRect { x: 0.0, y: 0.0, width: hw, height: h, preset: ViewPreset.Perspective })
+                out.push(ViewportRect { x: hw, y: 0.0, width: hw, height: h, preset: ViewPreset.OrthoTop })
+            }
+            SplitLayout.FourQuad => {
+                let hw = w * 0.5
+                let hh = h * 0.5
+                out.push(ViewportRect { x: 0.0, y: 0.0, width: hw, height: hh, preset: ViewPreset.OrthoTop })
+                out.push(ViewportRect { x: hw, y: 0.0, width: hw, height: hh, preset: ViewPreset.Perspective })
+                out.push(ViewportRect { x: 0.0, y: hh, width: hw, height: hh, preset: ViewPreset.OrthoFront })
+                out.push(ViewportRect { x: hw, y: hh, width: hw, height: hh, preset: ViewPreset.OrthoRight })
+            }
+        }
+        out
+    }
+}
+
+/// Editor viewport debug visualization mode.
+enum DebugViewMode : Copy, Clone, Eq, Debug {
+    Lit,
+    Colliders,
+    Normals,
+    Overdraw,
+    ShadowCascades,
+    NavMesh,
+}
+
+DebugViewMode {
+    fn as_u32(self): u32 {
+        match self {
+            DebugViewMode.Lit => 0,
+            DebugViewMode.Colliders => 1,
+            DebugViewMode.Normals => 2,
+            DebugViewMode.Overdraw => 3,
+            DebugViewMode.ShadowCascades => 4,
+            DebugViewMode.NavMesh => 5,
+        }
+    }
+
+    fn as_str(self): str {
+        match self {
+            DebugViewMode.Lit => "Lit",
+            DebugViewMode.Colliders => "Colliders",
+            DebugViewMode.Normals => "Normals",
+            DebugViewMode.Overdraw => "Overdraw",
+            DebugViewMode.ShadowCascades => "ShadowCascades",
+            DebugViewMode.NavMesh => "NavMesh",
+        }
+    }
+
+    fn from_str(name: str): Option<DebugViewMode> {
+        match name {
+            "Lit" => Option.Some(DebugViewMode.Lit),
+            "Colliders" => Option.Some(DebugViewMode.Colliders),
+            "Normals" => Option.Some(DebugViewMode.Normals),
+            "Overdraw" => Option.Some(DebugViewMode.Overdraw),
+            "ShadowCascades" => Option.Some(DebugViewMode.ShadowCascades),
+            "NavMesh" => Option.Some(DebugViewMode.NavMesh),
+            _ => Option.None,
+        }
+    }
+}
+
+/// Active axis constraint for transform gizmos.
+enum GizmoAxis : Copy, Clone, Eq, Debug {
+    X,
+    Y,
+    Z,
+    XY,
+    XZ,
+    YZ,
+    All,
+}
+
+GizmoAxis {
+    fn axis_mask(self): [bool; 3] {
+        match self {
+            GizmoAxis.X => [true, false, false],
+            GizmoAxis.Y => [false, true, false],
+            GizmoAxis.Z => [false, false, true],
+            GizmoAxis.XY => [true, true, false],
+            GizmoAxis.XZ => [true, false, true],
+            GizmoAxis.YZ => [false, true, true],
+            GizmoAxis.All => [true, true, true],
+        }
+    }
+}
+
+/// Coordinate space in which gizmo deltas are evaluated.
+enum GizmoSpace : Copy, Clone, Eq, Debug {
+    World,
+    Local,
+}
+
+/// Deterministic snapping configuration for gizmo and placement tools.
+struct SnapConfig : Copy, Clone, Debug {
+    grid_step: f32,
+    angle_step_deg: f32,
+    surface_snap: bool,
+    vertex_snap: bool,
+}
+
+SnapConfig {
+    fn default(): SnapConfig {
+        SnapConfig { grid_step: 0.25, angle_step_deg: 15.0, surface_snap: false, vertex_snap: false }
+    }
+
+    fn disabled(): SnapConfig {
+        SnapConfig { grid_step: 0.0, angle_step_deg: 0.0, surface_snap: false, vertex_snap: false }
+    }
+
+    fn is_valid(&self): bool {
+        self.grid_step.is_finite()
+            && self.grid_step >= 0.0
+            && self.angle_step_deg.is_finite()
+            && self.angle_step_deg >= 0.0
+    }
+
+    /// Snap a single scalar to the configured grid step.
+    fn snap_scalar(&self, value: f32): f32 {
+        if !value.is_finite() || !self.grid_step.is_finite() || self.grid_step <= 0.0 {
+            return value
+        }
+        let snapped = (value / self.grid_step).round() * self.grid_step
+        // Canonicalize negative zero for bit-exact determinism.
+        if snapped == 0.0 {
+            0.0
+        } else {
+            snapped
+        }
+    }
+
+    /// Deterministically snap a 3D position to the configured grid step.
+    fn snap_position(&self, pos: Vec3f): Vec3f {
+        if !self.is_valid() {
+            return pos
+        }
+        Vec3f.new(self.snap_scalar(pos.x), self.snap_scalar(pos.y), self.snap_scalar(pos.z))
+    }
+
+    /// Snap a position using vertex snap (if enabled and a vertex is within
+    /// `vertex_radius`), otherwise grid snap, then surface snap on Y if given.
+    fn snap_position_with_targets(
+        &self,
+        pos: Vec3f,
+        surface_y: Option<f32>,
+        vertices: [Vec3f],
+        vertex_radius: f32 = 0.5,
+    ): Vec3f {
+        if !self.is_valid() {
+            return pos
+        }
+        if self.vertex_snap && vertex_radius.is_finite() && vertex_radius > 0.0 {
+            let max_d2 = vertex_radius * vertex_radius
+            let mut best_d2 = max_d2
+            let mut best: Option<Vec3f> = Option.None
+            for v in vertices {
+                if !v3_finite(v) {
+                    continue
+                }
+                let dx = v.x - pos.x
+                let dy = v.y - pos.y
+                let dz = v.z - pos.z
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 <= best_d2 {
+                    let better = match best {
+                        Option.None => true,
+                        Option.Some(prev) => {
+                            d2 < best_d2
+                                || v.x < prev.x
+                                || (v.x == prev.x && v.y < prev.y)
+                                || (v.x == prev.x && v.y == prev.y && v.z < prev.z)
+                        }
+                    }
+                    if better {
+                        best_d2 = d2
+                        best = Option.Some(v)
+                    }
+                }
+            }
+            if let Option.Some(v) = best {
+                return Vec3f.new(canon_zero(v.x), canon_zero(v.y), canon_zero(v.z))
+            }
+        }
+        let mut out = self.snap_position(pos)
+        if self.surface_snap {
+            if let Option.Some(sy) = surface_y {
+                if sy.is_finite() {
+                    out.y = canon_zero(sy)
+                }
+            }
+        }
+        out
+    }
+
+    /// Deterministically snap a yaw angle in degrees to `angle_step_deg` and
+    /// normalize into `[-180, 180)`.
+    fn snap_angle_deg(&self, degrees: f32): f32 {
+        if !degrees.is_finite() {
+            return 0.0
+        }
+        let snapped = if self.angle_step_deg.is_finite() && self.angle_step_deg > 0.0 {
+            (degrees / self.angle_step_deg).round() * self.angle_step_deg
+        } else {
+            degrees
+        }
+        let mut norm = snapped % 360.0
+        if norm >= 180.0 {
+            norm = norm - 360.0
+        } else if norm < -180.0 {
+            norm = norm + 360.0
+        }
+        canon_zero(norm)
+    }
+}
+
+priv fn canon_zero(v: f32): f32 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+priv fn v3_finite(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn v3_add(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+priv fn v3_sub(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn v3_scale(a: Vec3f, s: f32): Vec3f {
+    Vec3f.new(a.x * s, a.y * s, a.z * s)
+}
+
+priv fn rotate_y(v: Vec3f, yaw_deg: f32): Vec3f {
+    let rad = yaw_deg * DEG_TO_RAD
+    let c = rad.cos()
+    let s = rad.sin()
+    Vec3f.new(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
+}
+
+/// Evaluate a translation gizmo drag using axis constraints, coordinate space,
+/// and deterministic snapping.
+fn apply_gizmo_translate(
+    origin: Vec3f,
+    raw_delta: Vec3f,
+    object_yaw_deg: f32,
+    axis: GizmoAxis,
+    space: GizmoSpace,
+    snap: &SnapConfig,
+): Vec3f {
+    if !v3_finite(origin) || !v3_finite(raw_delta) {
+        return origin
+    }
+    let mask = axis.axis_mask()
+    let masked = Vec3f.new(
+        if mask[0] { raw_delta.x } else { 0.0 },
+        if mask[1] { raw_delta.y } else { 0.0 },
+        if mask[2] { raw_delta.z } else { 0.0 },
+    )
+    let world_delta = match space {
+        GizmoSpace.World => masked,
+        GizmoSpace.Local => rotate_y(masked, object_yaw_deg),
+    }
+    let moved = v3_add(origin, world_delta)
+    let snapped = snap.snap_position(moved)
+    // Preserve unchanged world axes when snapping in world space.
+    match space {
+        GizmoSpace.World => Vec3f.new(
+            if mask[0] { snapped.x } else { origin.x },
+            if mask[1] { snapped.y } else { origin.y },
+            if mask[2] { snapped.z } else { origin.z },
+        ),
+        GizmoSpace.Local => snapped,
+    }
+}
+
+/// Evaluate a yaw rotation gizmo drag around `+Y` with angle snapping.
+fn apply_gizmo_rotate_yaw(current_yaw_deg: f32, delta_deg: f32, snap: &SnapConfig): f32 {
+    if !current_yaw_deg.is_finite() || !delta_deg.is_finite() {
+        return current_yaw_deg
+    }
+    snap.snap_angle_deg(current_yaw_deg + delta_deg)
+}
+
+/// Evaluate a scale gizmo drag on half-extents, enforcing positive extents.
+fn apply_gizmo_scale(
+    half_extents: Vec3f,
+    delta: Vec3f,
+    axis: GizmoAxis,
+    snap: &SnapConfig,
+    min_extent: f32 = 0.05,
+): Vec3f {
+    let floor = if min_extent.is_finite() && min_extent > 0.0 { min_extent } else { 0.05 }
+    let mask = axis.axis_mask()
+    let raw = Vec3f.new(
+        if mask[0] { half_extents.x + delta.x } else { half_extents.x },
+        if mask[1] { half_extents.y + delta.y } else { half_extents.y },
+        if mask[2] { half_extents.z + delta.z } else { half_extents.z },
+    )
+    let snapped = snap.snap_position(raw)
+    Vec3f.new(
+        if mask[0] { snapped.x.max(floor) } else { half_extents.x.max(floor) },
+        if mask[1] { snapped.y.max(floor) } else { half_extents.y.max(floor) },
+        if mask[2] { snapped.z.max(floor) } else { half_extents.z.max(floor) },
+    )
+}
+
+/// Right-handed 3D editor viewport camera supporting fly, orbit, pan, focus,
+/// and perspective / orthographic presets.
+struct EditorCamera3d : Copy, Clone, Debug {
+    preset: ViewPreset,
+    target: Vec3f,
+    distance: f32,
+    yaw: f32,
+    pitch: f32,
+    fov_y: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+    ortho_half_height: f32,
+}
+
+EditorCamera3d {
+    fn default(): EditorCamera3d {
+        EditorCamera3d {
+            preset: ViewPreset.Perspective,
+            target: Vec3f.new(0.0, 0.5, 0.0),
+            distance: 12.0,
+            yaw: 0.65,
+            pitch: 0.45,
+            fov_y: 0.95,
+            aspect: 16.0 / 9.0,
+            near: 0.1,
+            far: 250.0,
+            ortho_half_height: 8.0,
+        }
+    }
+
+    fn from_preset(preset: ViewPreset, target: Vec3f, distance: f32, aspect: f32): EditorCamera3d {
+        let mut cam = EditorCamera3d.default()
+        cam.target = target
+        cam.distance = distance.max(0.25)
+        cam.aspect = aspect.max(0.05)
+        cam.set_preset(preset)
+        cam
+    }
+
+    fn set_preset(&mut self, preset: ViewPreset) {
+        self.preset = preset
+        match preset {
+            ViewPreset.Perspective => {}
+            ViewPreset.OrthoTop => {
+                self.yaw = 0.0
+                self.pitch = MAX_PITCH_RAD
+            }
+            ViewPreset.OrthoFront => {
+                self.yaw = 0.0
+                self.pitch = 0.0
+            }
+            ViewPreset.OrthoRight => {
+                self.yaw = (f64.PI * 0.5) as f32
+                self.pitch = 0.0
+            }
+        }
+    }
+
+    fn set_aspect(&mut self, aspect: f32) {
+        if aspect.is_finite() && aspect > 0.0 {
+            self.aspect = aspect
+        }
+    }
+
+    /// World-space camera eye position matching the active preset and orbit state.
+    fn eye(&self): Vec3f {
+        match self.preset {
+            ViewPreset.OrthoTop => Vec3f.new(self.target.x, self.target.y + self.distance, self.target.z),
+            ViewPreset.OrthoFront => Vec3f.new(self.target.x, self.target.y, self.target.z + self.distance),
+            ViewPreset.OrthoRight => Vec3f.new(self.target.x + self.distance, self.target.y, self.target.z),
+            ViewPreset.Perspective => {
+                let p = self.pitch.clamp(MIN_PITCH_RAD, MAX_PITCH_RAD)
+                let h = p.cos() * self.distance
+                Vec3f.new(
+                    self.target.x + self.yaw.sin() * h,
+                    self.target.y + p.sin() * self.distance,
+                    self.target.z + self.yaw.cos() * h,
+                )
+            }
+        }
+    }
+
+    /// Reference up vector chosen to stay independent of the look axis.
+    priv fn ref_up(&self): Vec3f {
+        match self.preset {
+            ViewPreset.OrthoTop => Vec3f.new(0.0, 0.0, -1.0),
+            _ => Vec3f.new(0.0, 1.0, 0.0),
+        }
+    }
+
+    /// Unit forward vector from eye toward target.
+    fn forward(&self): Vec3f {
+        let dir = v3_sub(self.target, self.eye())
+        dir.normalized() orelse Vec3f.new(0.0, 0.0, -1.0)
+    }
+
+    /// Unit camera-right vector.
+    fn right(&self): Vec3f {
+        let r = self.forward().cross(&self.ref_up())
+        r.normalized() orelse Vec3f.new(1.0, 0.0, 0.0)
+    }
+
+    /// Unit camera-up vector.
+    fn up(&self): Vec3f {
+        let u = self.right().cross(&self.forward())
+        u.normalized() orelse Vec3f.new(0.0, 1.0, 0.0)
+    }
+
+    /// Orbit around `target` by `(delta_yaw, delta_pitch)` radians.
+    fn orbit(&mut self, delta_yaw: f32, delta_pitch: f32) {
+        if !delta_yaw.is_finite() || !delta_pitch.is_finite() {
+            return
+        }
+        if self.preset.is_ortho() {
+            return
+        }
+        self.yaw = self.yaw + delta_yaw
+        self.pitch = (self.pitch + delta_pitch).clamp(MIN_PITCH_RAD, MAX_PITCH_RAD)
+    }
+
+    /// Zoom toward or away from `target` (positive zooms in).
+    fn zoom(&mut self, amount: f32) {
+        if !amount.is_finite() {
+            return
+        }
+        if self.preset.is_ortho() {
+            let next = (self.ortho_half_height - amount).max(0.25)
+            self.ortho_half_height = next
+        } else {
+            self.distance = (self.distance - amount).max(0.25)
+        }
+    }
+
+    /// Pan both eye and target along the camera right/up plane.
+    fn pan(&mut self, delta_right: f32, delta_up: f32) {
+        if !delta_right.is_finite() || !delta_up.is_finite() {
+            return
+        }
+        let offset = v3_add(v3_scale(self.right(), delta_right), v3_scale(self.up(), delta_up))
+        self.target = v3_add(self.target, offset)
+    }
+
+    /// Fly-camera translation in local camera axes while preserving orbit distance.
+    fn fly(&mut self, forward_input: f32, right_input: f32, up_input: f32, speed: f32, dt: f32) {
+        if !(
+            forward_input.is_finite()
+                && right_input.is_finite()
+                && up_input.is_finite()
+                && speed.is_finite()
+                && dt.is_finite()
+        )
+            || dt <= 0.0 {
+            return
+        }
+        let scale = speed * dt
+        let fwd = v3_scale(self.forward(), forward_input * scale)
+        let rgt = v3_scale(self.right(), right_input * scale)
+        let upv = v3_scale(Vec3f.new(0.0, 1.0, 0.0), up_input * scale)
+        self.target = v3_add(self.target, v3_add(fwd, v3_add(rgt, upv)))
+    }
+
+    /// Frame the camera cleanly around `bounds` with multiplicative `padding`.
+    fn focus_on_bounds(&mut self, bounds: Bounds3, padding: f32 = 1.25) {
+        let lo = bounds.min()
+        let hi = bounds.max()
+        let center = Vec3f.new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5)
+        let dx = hi.x - lo.x
+        let dy = hi.y - lo.y
+        let dz = hi.z - lo.z
+        let radius = ((dx * dx + dy * dy + dz * dz).sqrt() * 0.5).max(0.5)
+        let pad = if padding.is_finite() && padding >= 1.0 { padding } else { 1.25 }
+        self.target = center
+        if self.preset.is_ortho() {
+            self.ortho_half_height = (radius * pad).max(0.5)
+            self.distance = (radius * pad * 2.5).max(2.0)
+        } else {
+            let sin_half = (self.fov_y * 0.5).sin().max(0.1)
+            self.distance = ((radius * pad) / sin_half).max(self.near + 0.5)
+        }
+    }
+
+    /// Convert to a validated `sprout_render3d.Camera3d`.
+    fn to_camera(&self): Result<Camera3d, GraphicsMathError> {
+        let eye = self.eye()
+        let up = self.ref_up()
+        if self.preset.is_ortho() {
+            let hh = self.ortho_half_height
+            let hw = hh * self.aspect
+            let proj = Mat4f.orthographic_rh(-hw, hw, -hh, hh, self.near, self.far)?
+            Camera3d.look_at(eye, self.target, up, proj)
+        } else {
+            Camera3d.perspective(eye, self.target, up, self.fov_y, self.aspect, self.near, self.far)
+        }
+    }
+
+    /// Construct a world-space picking ray from normalized device coordinates
+    /// (`ndc_x`, `ndc_y` in `[-1, 1]`, `+Y` up).
+    fn ray_from_ndc(&self, ndc_x: f32, ndc_y: f32): Option<PickRay> {
+        if !ndc_x.is_finite() || !ndc_y.is_finite() {
+            return Option.None
+        }
+        let eye = self.eye()
+        let fwd = self.forward()
+        let rgt = self.right()
+        let upv = self.up()
+        if self.preset.is_ortho() {
+            let hh = self.ortho_half_height
+            let hw = hh * self.aspect
+            let origin = v3_add(eye, v3_add(v3_scale(rgt, ndc_x * hw), v3_scale(upv, ndc_y * hh)))
+            Option.Some(PickRay { origin, direction: fwd })
+        } else {
+            let tan_half = (self.fov_y * 0.5).tan()
+            let sx = ndc_x * tan_half * self.aspect
+            let sy = ndc_y * tan_half
+            let dir = v3_add(fwd, v3_add(v3_scale(rgt, sx), v3_scale(upv, sy)))
+            let unit = dir.normalized() orelse return Option.None
+            Option.Some(PickRay { origin: eye, direction: unit })
+        }
+    }
+}
+
+/// World-space picking ray (`direction` is unit length).
+struct PickRay : Copy, Clone, Debug {
+    origin: Vec3f,
+    direction: Vec3f,
+}
+
+/// Oriented bounding box entry used for ray picking and marquee box selection.
+struct PickableBounds3d : Copy, Clone, Debug {
+    id: u64,
+    position: Vec3f,
+    half_extents: Vec3f,
+    yaw_deg: f32,
+}
+
+PickableBounds3d {
+    fn world_transform(&self): Option<Transform3> {
+        let q = Quatf.from_axis_angle(Vec3f.new(0.0, 1.0, 0.0), self.yaw_deg * DEG_TO_RAD)?
+        Transform3.trs(self.position, q, Vec3f.new(1.0, 1.0, 1.0))
+    }
+
+    fn local_bounds(&self): Option<Bounds3> {
+        let lo = Vec3f.new(-self.half_extents.x, -self.half_extents.y, -self.half_extents.z)
+        Bounds3.new(lo, self.half_extents)
+    }
+}
+
+/// Closest ray-pick intersection result.
+struct PickHit : Copy, Clone, Debug {
+    id: u64,
+    distance: f32,
+    point: Vec3f,
+    normal: Vec3f,
+}
+
+/// Exact slab intersection between a ray and an oriented bounding box (yaw around `+Y`).
+priv fn ray_vs_obb(ray: PickRay, target: PickableBounds3d, max_dist: f32): Option<(f32, Vec3f)> {
+    let he = target.half_extents
+    if !v3_finite(target.position)
+        || !v3_finite(he)
+        || !target.yaw_deg.is_finite()
+        || he.x <= 0.0
+        || he.y <= 0.0
+        || he.z <= 0.0 {
+        return Option.None
+    }
+    let rel_o = v3_sub(ray.origin, target.position)
+    let lo = rotate_y(rel_o, -target.yaw_deg)
+    let ld = rotate_y(ray.direction, -target.yaw_deg)
+
+    let o_arr: [f32; 3] = [lo.x, lo.y, lo.z]
+    let d_arr: [f32; 3] = [ld.x, ld.y, ld.z]
+    let h_arr: [f32; 3] = [he.x, he.y, he.z]
+
+    let mut t_min: f32 = 0.0
+    let mut t_max: f32 = max_dist
+    let mut hit_normal = Vec3f.new(0.0, 1.0, 0.0)
+
+    for axis in 0..3 as usize {
+        if d_arr[axis].abs() <= PICK_EPS {
+            if o_arr[axis] < -h_arr[axis] || o_arr[axis] > h_arr[axis] {
+                return Option.None
+            }
+        } else {
+            let inv = 1.0 / d_arr[axis]
+            let mut t1 = (-h_arr[axis] - o_arr[axis]) * inv
+            let mut t2 = (h_arr[axis] - o_arr[axis]) * inv
+            let mut n_sign: f32 = -1.0
+            if t1 > t2 {
+                let tmp = t1
+                t1 = t2
+                t2 = tmp
+                n_sign = 1.0
+            }
+            if t1 > t_min {
+                t_min = t1
+                hit_normal = match axis {
+                    0 => Vec3f.new(n_sign, 0.0, 0.0),
+                    1 => Vec3f.new(0.0, n_sign, 0.0),
+                    _ => Vec3f.new(0.0, 0.0, n_sign),
+                }
+            }
+            if t2 < t_max {
+                t_max = t2
+            }
+            if t_min > t_max {
+                return Option.None
+            }
+        }
+    }
+
+    if t_min < 0.0 || t_min > max_dist {
+        return Option.None
+    }
+    let world_n = rotate_y(hit_normal, target.yaw_deg).normalized() orelse Vec3f.new(0.0, 1.0, 0.0)
+    Option.Some((t_min, world_n))
+}
+
+/// Cast `ray` against all `candidates` and return the closest hit,
+/// tie-breaking deterministically by lowest `id`.
+fn pick_closest_entity(
+    ray: PickRay,
+    candidates: [PickableBounds3d],
+    max_dist: f32 = 10000.0,
+): Option<PickHit> {
+    if !v3_finite(ray.origin) || !v3_finite(ray.direction) || !max_dist.is_finite() || max_dist < 0.0 {
+        return Option.None
+    }
+    let unit_dir = ray.direction.normalized() orelse return Option.None
+    let norm_ray = PickRay { origin: ray.origin, direction: unit_dir }
+    let mut best: Option<PickHit> = Option.None
+    for cand in candidates {
+        let Option.Some((t, normal)) = ray_vs_obb(norm_ray, cand, max_dist) else {
+            continue
+        }
+        let take = match best {
+            Option.None => true,
+            Option.Some(prev) => t < prev.distance || (t == prev.distance && cand.id < prev.id),
+        }
+        if take {
+            best = Option.Some(PickHit {
+                id: cand.id,
+                distance: t,
+                point: v3_add(norm_ray.origin, v3_scale(norm_ray.direction, t)),
+                normal,
+            })
+        }
+    }
+    best
+}
+
+/// Select every entity whose projected bounds center or visible corner overlaps
+/// the screen-space NDC rectangle `[ndc_min, ndc_max]` (in `[-1, 1]`) inside
+/// `camera`'s clip volume (`z in [0, w]`). Returns IDs sorted ascending.
+fn select_in_box(
+    camera: &Camera3d,
+    ndc_min: [f32; 2],
+    ndc_max: [f32; 2],
+    candidates: [PickableBounds3d],
+): List<u64> {
+    let mut selected: List<u64> = .new()
+    if !(ndc_min[0].is_finite() && ndc_min[1].is_finite() && ndc_max[0].is_finite() && ndc_max[1].is_finite()) {
+        return selected
+    }
+    let lo_x = ndc_min[0].min(ndc_max[0]).max(-1.0)
+    let hi_x = ndc_min[0].max(ndc_max[0]).min(1.0)
+    let lo_y = ndc_min[1].min(ndc_max[1]).max(-1.0)
+    let hi_y = ndc_min[1].max(ndc_max[1]).min(1.0)
+    if lo_x > hi_x || lo_y > hi_y {
+        return selected
+    }
+
+    let clip = camera.clip()
+    let frustum = camera.frustum()
+
+    for cand in candidates {
+        let Option.Some(world) = cand.world_transform() else {
+            continue
+        }
+        let Option.Some(local) = cand.local_bounds() else {
+            continue
+        }
+        if !frustum.visible(local, &world) {
+            continue
+        }
+        let mvp = clip.times(&world.matrix())
+        let he = cand.half_extents
+        let mut inside = false
+        // Test center first (fast path) and then the 8 OBB corners.
+        let mut box_min_x = f32.MAX
+        let mut box_max_x = -f32.MAX
+        let mut box_min_y = f32.MAX
+        let mut box_max_y = -f32.MAX
+        let mut any_in_front = false
+
+        for i in 0..9 as usize {
+            let p: [f32; 4] = if i == 8 {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                [
+                    if i % 2 == 0 { -he.x } else { he.x },
+                    if (i / 2) % 2 == 0 { -he.y } else { he.y },
+                    if i < 4 { -he.z } else { he.z },
+                    1.0,
+                ]
+            }
+            let q = mvp.transform(p)
+            if q[3] > PICK_EPS && q[2] >= -PICK_EPS && q[2] <= q[3] + PICK_EPS {
+                let nx = q[0] / q[3]
+                let ny = q[1] / q[3]
+                any_in_front = true
+                if nx >= lo_x && nx <= hi_x && ny >= lo_y && ny <= hi_y {
+                    inside = true
+                    break
+                }
+                box_min_x = box_min_x.min(nx)
+                box_max_x = box_max_x.max(nx)
+                box_min_y = box_min_y.min(ny)
+                box_max_y = box_max_y.max(ny)
+            }
+        }
+        if !inside && any_in_front {
+            if box_min_x <= hi_x && box_max_x >= lo_x && box_min_y <= hi_y && box_max_y >= lo_y {
+                inside = true
+            }
+        }
+        if inside {
+            selected.push(cand.id)
+        }
+    }
+
+    selected.sort_by(|a: &u64, b: &u64|: Ordering { a.cmp(b) })
+    selected
+}
