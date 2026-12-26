@@ -1,0 +1,418 @@
+//! Project-owned tile editor service. The only authored level and inverse
+//! history live in sprout_level2d.LevelSession. This adapter adds project IO,
+//! exact save receipts, and UI revision/gesture ordering, not another model.
+priv use std.fs
+priv use std.fs.File
+priv use std.io.IoErrorKind
+priv use std.path.Path
+priv use std.sync.Mutex
+
+priv use filelock.{FileLock, LockMode}
+priv use sprout_level2d.{
+    Atlas,
+    Grid,
+    GridKind,
+    LevelData,
+    LevelEdit,
+    LevelError,
+    LevelSession,
+    MAX_LEVEL_BYTES,
+    PixelRect,
+    TileDef,
+}
+priv use tempfile.TempFile
+priv use uuid.Uuid
+
+priv use recovery.recovery_digest
+
+const LEVEL_FILENAME: str = "level.sprout.json"
+const LEVEL_LOCK: str = ".sprout-level.lock"
+
+error enum LevelServiceError : Clone, Eq, Debug {
+    Bounds "level or viewport exceeds its supported bounds",
+    Invalid(String) "invalid level document: {0}",
+    Missing "selected tile, layer or level is missing",
+    Locked "selected layer is locked or hidden",
+    History "there is no edit in this history direction",
+    Io(String) "level project I/O: {0}",
+    Exists "a level already exists; open it instead of creating over it",
+    Changed "the level, viewport or saved file changed; reload or retry explicitly",
+    Busy "another editor is saving the level; retry shortly",
+    Limit "stroke or editor revision limit reached",
+}
+
+fn map_level_error(e: LevelError): LevelServiceError {
+    match e {
+        LevelError.Bounds => LevelServiceError.Bounds,
+        LevelError.Invalid(s) => LevelServiceError.Invalid(s),
+        LevelError.Missing => LevelServiceError.Missing,
+        LevelError.Locked => LevelServiceError.Locked,
+        LevelError.History => LevelServiceError.History,
+    }
+}
+
+/// Canonical project directory only; the fixed level filename is not a user
+/// supplied path. No directory creation or project writes on open/load.
+struct LevelProject : Clone {
+    priv root: String,
+}
+LevelProject {
+    fn open(root: str): Result<LevelProject, LevelServiceError> {
+        let canonical = fs.canonicalize(root).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        if !fs.metadata(canonical.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?.is_dir() {
+            return Result.Err(LevelServiceError.Invalid("project root must be a directory".to_string()))
+        }
+        Result.Ok(LevelProject { root: canonical })
+    }
+    fn root(&self): str {
+        self.root.as_str()
+    }
+    priv fn path(&self, name: str): String {
+        Path.new(self.root.as_str()).join(name).as_str().to_string()
+    }
+
+    /// None means absent. Malformed/oversized existing levels are errors,
+    /// never replaced with an empty demo or fallback document.
+    fn load(&self): Result<Option<LevelDocument>, LevelServiceError> {
+        let Option.Some(text) = read_level(self.path(LEVEL_FILENAME).as_str())? else {
+            return Result.Ok(Option.None)
+        }
+        let session = LevelSession.from_snapshot(text.as_str()).map_err(map_level_error)?
+        Result.Ok(
+            Option.Some(
+                LevelDocument.from_session((*self).clone(), session, Option.Some(recovery_digest(text.as_str()))),
+            ),
+        )
+    }
+    /// Explicit new level, kept dirty in memory until a successful Save.
+    fn create(&self, data: LevelData): Result<LevelDocument, LevelServiceError> {
+        if regular(self.path(LEVEL_FILENAME).as_str())? {
+            return Result.Err(LevelServiceError.Exists)
+        }
+        Result.Ok(
+            LevelDocument.from_session((*self).clone(), LevelSession.new(data).map_err(map_level_error)?, Option.None),
+        )
+    }
+    /// A blank grid and four real palette definitions with atlas frame IDs.
+    /// The caller can present original procedural color swatches or supply
+    /// its own matching 4x1 32-pixel atlas. No external images are loaded.
+    fn new_default(&self): Result<LevelDocument, LevelServiceError> {
+        let grid = Grid { kind: GridKind.Rect, width: 32, height: 32 }
+        let atlas = Atlas { width: 128, height: 32, tile_w: 32, tile_h: 32, margin: 0, gap: 0 }
+        let mut data = LevelData.empty(24, 16, grid, atlas, 1234).map_err(map_level_error)?
+        for i in 0..4 as u32 {
+            data.palette.push(TileDef.sprite(i + 1, i))
+        }
+        self.create(data)
+    }
+    priv fn exclusive(&self): Result<FileLock, LevelServiceError> {
+        let path = self.path(LEVEL_LOCK)
+        let _ = regular(path.as_str())?
+        FileLock
+            .try_lock(path.as_str(), LockMode.Exclusive)
+            .map_err(|e| LevelServiceError.Io(format("{e}")))?
+            .ok_or(LevelServiceError.Busy)
+    }
+}
+
+priv fn regular(path: str): Result<bool, LevelServiceError> {
+    let meta = match fs.metadata(path) {
+        Result.Ok(m) => m,
+        Result.Err(e) => if e.kind() == IoErrorKind.NotFound {
+            return Result.Ok(false)
+        } else {
+            return Result.Err(LevelServiceError.Io(format("{e}")))
+        }
+    }
+    if !meta.is_file() || meta.is_symlink() {
+        return Result.Err(LevelServiceError.Invalid("fixed level path is not a regular file".to_string()))
+    }
+    let resolved = fs.canonicalize(path).map_err(|e| LevelServiceError.Io(format("{e}")))?
+    if resolved.as_str() != path {
+        return Result.Err(LevelServiceError.Invalid("fixed level path resolves elsewhere".to_string()))
+    }
+    Result.Ok(true)
+}
+priv fn read_level(path: str): Result<Option<String>, LevelServiceError> {
+    if !regular(path)? {
+        return Result.Ok(Option.None)
+    }
+    let meta = fs.metadata(path).map_err(|e| LevelServiceError.Io(format("{e}")))?
+    if meta.size > MAX_LEVEL_BYTES as u64 {
+        return Result.Err(LevelServiceError.Bounds)
+    }
+    let mut file = File.open(path).map_err(|e| LevelServiceError.Io(format("{e}")))?
+    let mut bytes = List<u8>.new()
+    loop {
+        let count = (MAX_LEVEL_BYTES + 1 - bytes.len()).min(65536)
+        let n = file.read(&mut bytes, count).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        if bytes.len() > MAX_LEVEL_BYTES {
+            return Result.Err(LevelServiceError.Bounds)
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let text = encoding
+        .from_utf8(bytes.as_slice())
+        .map_err(|_| LevelServiceError.Invalid("level is not valid UTF-8".to_string()))?
+    Result.Ok(Option.Some(text))
+}
+
+priv struct Revision : Copy, Clone {
+    before: u64,
+    after: u64,
+}
+
+/// UI revision metadata wraps the authoritative LevelSession. Only actual
+/// commands add revision markers. There is no second tile buffer or command
+/// history, and undo revisits the saved revision without claiming a new save.
+struct LevelDocument {
+    priv project: LevelProject,
+    priv identity: String,
+    priv session: LevelSession,
+    priv next: u64,
+    priv current: u64,
+    priv saved: u64,
+    priv epoch_value: u64,
+    priv base: Option<String>,
+    priv save_sequence: u64,
+    priv acknowledged: u64,
+    priv published: Shared<Mutex<u64>>,
+    priv backward: List<Revision>,
+    priv forward: List<Revision>,
+}
+LevelDocument {
+    priv fn from_session(project: LevelProject, session: LevelSession, base: Option<String>): LevelDocument {
+        let saved: u64 = if base.is_some() { 1 } else { 0 }
+        LevelDocument {
+            project,
+            identity: format("{}", Uuid.v4()),
+            session,
+            next: 2,
+            current: 1,
+            saved,
+            epoch_value: 1,
+            base,
+            save_sequence: 0,
+            acknowledged: 0,
+            published: Shared.new(Mutex.new(0 as u64)),
+            backward: .new(),
+            forward: .new(),
+        }
+    }
+    fn level(&self): &LevelData {
+        self.session.level()
+    }
+    fn version(&self): u64 {
+        self.current
+    }
+    /// Unlike `version`, this changes on every real edit/undo/redo, so a
+    /// gesture captured before an undo/reapply cannot accidentally commit.
+    fn epoch(&self): u64 {
+        self.epoch_value
+    }
+    fn identity(&self): str {
+        self.identity.as_str()
+    }
+    fn dirty(&self): bool {
+        self.current != self.saved
+    }
+    fn undo_count(&self): usize {
+        self.session.undo_count()
+    }
+    fn redo_count(&self): usize {
+        self.session.redo_count()
+    }
+    fn palette(&self): [TileDef] {
+        self.session.level().palette.as_slice()
+    }
+    fn palette_region(&self, id: u32): Option<PixelRect> {
+        let level = self.level()
+        let index = level.tile_index(id)?
+        let tile = &level.palette[index]
+        if tile.frames.is_empty() {
+            return Option.None
+        }
+        level.atlas.slice(tile.frames[0]).ok()
+    }
+    fn snapshot(&self): Result<String, LevelServiceError> {
+        self.session.snapshot().map_err(map_level_error)
+    }
+    priv fn admit(&self, edit: bool): Result<(), LevelServiceError> {
+        if self.epoch_value == u64.MAX || (edit && self.next == u64.MAX) {
+            return Result.Err(LevelServiceError.Limit)
+        }
+        Result.Ok(())
+    }
+    priv fn mark(&mut self, changed: usize): usize {
+        if changed > 0 {
+            let revision = self.next
+            self.next += 1
+            self.backward.push(Revision { before: self.current, after: revision })
+            self.forward.clear()
+            self.current = revision
+            self.epoch_value += 1
+        }
+        changed
+    }
+    fn execute(&mut self, edit: LevelEdit): Result<usize, LevelServiceError> {
+        self.admit(true)?
+        let changed = self.session.execute(edit).map_err(map_level_error)?
+        Result.Ok(self.mark(changed))
+    }
+    priv fn record_undo(&mut self) {
+        let mark = self.backward.pop().unwrap()
+        self.current = mark.before
+        self.forward.push(mark)
+        self.epoch_value += 1
+    }
+    priv fn record_redo(&mut self) {
+        let mark = self.forward.pop().unwrap()
+        self.current = mark.after
+        self.backward.push(mark)
+        self.epoch_value += 1
+    }
+    fn undo(&mut self): Result<(), LevelServiceError> {
+        self.admit(false)?
+        if self.backward.is_empty() {
+            return Result.Err(LevelServiceError.History)
+        }
+        self.session.undo().map_err(map_level_error)?
+        self.record_undo()
+        Result.Ok(())
+    }
+    fn redo(&mut self): Result<(), LevelServiceError> {
+        self.admit(false)?
+        if self.forward.is_empty() {
+            return Result.Err(LevelServiceError.History)
+        }
+        self.session.redo().map_err(map_level_error)?
+        self.record_redo()
+        Result.Ok(())
+    }
+    /// Same reflected command and strict payload dispatch used by CLI/RPC.
+    fn dispatch(&mut self, method: str, params: str): Result<usize, LevelServiceError> {
+        if method == "undo" || method == "redo" {
+            self.admit(false)?
+            if (method == "undo" && self.backward.is_empty()) || (method == "redo" && self.forward.is_empty()) {
+                return Result.Err(LevelServiceError.History)
+            }
+            let changed = self.session.dispatch(method, params).map_err(map_level_error)?
+            if method == "undo" {
+                self.record_undo()
+            } else {
+                self.record_redo()
+            }
+            return Result.Ok(changed)
+        }
+        self.admit(true)?
+        let changed = self.session.dispatch(method, params).map_err(map_level_error)?
+        Result.Ok(self.mark(changed))
+    }
+    /// Freeze only canonical LevelData, not the undo history or GPU state.
+    /// The worker owns this receipt; validation, JSON encoding and atomic
+    /// file replacement are off the UI thread.
+    fn prepare_save(&mut self): Result<LevelSave, LevelServiceError> {
+        if self.save_sequence == u64.MAX {
+            return Result.Err(LevelServiceError.Limit)
+        }
+        self.save_sequence += 1
+        Result.Ok(
+            LevelSave {
+                project: self.project.clone(),
+                identity: self.identity.clone(),
+                revision: self.current,
+                sequence: self.save_sequence,
+                expected: self.base.clone(),
+                published: self.published.clone(),
+                data: (*self.session.level()).clone(),
+            },
+        )
+    }
+    /// A successful old save marks only its submitted revision saved. Later
+    /// brush work stays dirty. Reject wrong-doc, out-of-order or stale acks.
+    fn mark_saved(&mut self, receipt: &LevelSaveReceipt): Result<(), LevelServiceError> {
+        if receipt.identity != self.identity
+            || receipt.sequence <= self.acknowledged
+            || receipt.sequence > self.save_sequence
+            || receipt.revision == 0
+            || receipt.revision >= self.next
+            || receipt.expected != self.base {
+            return Result.Err(LevelServiceError.Changed)
+        }
+        self.base = Option.Some(receipt.digest.clone())
+        self.saved = receipt.revision
+        self.acknowledged = receipt.sequence
+        Result.Ok(())
+    }
+}
+
+/// Worker-owned save. Multiple outstanding saves cannot overwrite a file
+/// changed after their capture: compare exact base bytes under a file lock,
+/// then atomically replace in the same project directory. Serialize/coalesce
+/// save requests in the UI for best latency; retry after a stale conflict.
+struct LevelSave {
+    priv project: LevelProject,
+    priv identity: String,
+    priv revision: u64,
+    priv sequence: u64,
+    priv expected: Option<String>,
+    priv published: Shared<Mutex<u64>>,
+    priv data: LevelData,
+}
+struct LevelSaveReceipt : Clone, Debug {
+    priv identity: String,
+    priv revision: u64,
+    priv sequence: u64,
+    priv expected: Option<String>,
+    priv digest: String,
+}
+LevelSaveReceipt {
+    fn version(&self): u64 {
+        self.revision
+    }
+    fn fingerprint(&self): str {
+        self.digest.as_str()
+    }
+}
+LevelSave {
+    fn version(&self): u64 {
+        self.revision
+    }
+    fn publish(self): Result<LevelSaveReceipt, LevelServiceError> {
+        let frozen = LevelSession.new(self.data).map_err(map_level_error)?
+        let text = frozen.snapshot().map_err(map_level_error)?
+        let digest = recovery_digest(text.as_str())
+        let guard = self.project.exclusive()?
+        // A later explicit save may intentionally publish byte-identical
+        // content. Its shared ordering watermark still supersedes an older
+        // queued save from this document, even though the disk digest agrees.
+        if self.sequence <= self.published.get().lock(|v| *v) {
+            return Result.Err(LevelServiceError.Changed)
+        }
+        let path = self.project.path(LEVEL_FILENAME)
+        let observed: Option<String> = match read_level(path.as_str())? {
+            Option.None => Option.None,
+            Option.Some(s) => Option.Some(recovery_digest(s.as_str())),
+        }
+        if observed != self.expected {
+            return Result.Err(LevelServiceError.Changed)
+        }
+        let mut pending = TempFile.new_in(self.project.root()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        pending.write_all(text.as_bytes()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        pending.persist_closed(path.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        let sequence = self.sequence
+        self.published.get().lock(|v| { *v = sequence })
+        drop(guard)
+        Result.Ok(
+            LevelSaveReceipt {
+                identity: self.identity,
+                revision: self.revision,
+                sequence: self.sequence,
+                expected: self.expected,
+                digest,
+            },
+        )
+    }
+}
