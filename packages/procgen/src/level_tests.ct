@@ -1,0 +1,366 @@
+//! Integration tests for deterministic level generation, hand-edit survival,
+//! partial region regeneration, budget enforcement, and generator invariants.
+priv use graph.{MAX_EVAL_BUDGET, ProcGraph, ProcNodeKind}
+priv use level.{CellKind, DirtyRect, GeneratedLevel, HandEdit, HandEditLayer, generate_level, regenerate_region}
+priv use noise.ProcError
+
+priv fn build_terrain_pipeline(): Result<ProcGraph, ProcError> {
+    let mut g = ProcGraph.new()
+    let t = g.add_node(
+        "terrain",
+        ProcNodeKind.TerrainFbm {
+            scale: 12.0,
+            octaves: 3,
+            persistence: 0.5,
+            lacunarity: 2.0,
+            amplitude: 1.0,
+        },
+    )?
+    let _ = g.add_node("clamp", ProcNodeKind.HeightClamp { input: t, min_h: 0.05, max_h: 0.95 })?
+    let _ = g.add_node("roads", ProcNodeKind.RoadNetwork { poi_count: 5, max_slope: 0.6 })?
+    let _ = g.add_node("buildings", ProcNodeKind.BuildingLots { min_lot_size: 2, max_slope: 0.45, avoid_roads: true })?
+    let _ = g.add_node(
+        "props",
+        ProcNodeKind.ScatterProps {
+            kind_id: 7,
+            density: 0.65,
+            min_spacing: 2.5,
+            min_height: 0.0,
+            max_height: 1.0,
+            avoid_roads: true,
+        },
+    )?
+    Result.Ok(g)
+}
+
+priv fn floor_fully_connected(level: &GeneratedLevel): bool {
+    let total = level.width * level.height
+    let mut start: Option<usize> = Option.None
+    let mut floor_count: usize = 0
+    for i in 0..total {
+        if level.cells[i] == CellKind.Floor {
+            if start.is_none() {
+                start = Option.Some(i)
+            }
+            floor_count = floor_count + 1
+        }
+    }
+    let start_idx = match start {
+        Option.Some(s) => s,
+        Option.None => return false,
+    }
+    let mut visited = List<bool>.with_capacity(total)
+    for _ in 0..total {
+        visited.push(false)
+    }
+    let mut stack = List<usize>.new()
+    visited[start_idx] = true
+    stack.push(start_idx)
+    let mut reached: usize = 0
+    while let Option.Some(cur) = stack.pop() {
+        reached = reached + 1
+        let cx = cur % level.width
+        let cy = cur / level.width
+        if cx > 0 {
+            let n = cur - 1
+            if !visited[n] && level.cells[n] == CellKind.Floor {
+                visited[n] = true
+                stack.push(n)
+            }
+        }
+        if cx + 1 < level.width {
+            let n = cur + 1
+            if !visited[n] && level.cells[n] == CellKind.Floor {
+                visited[n] = true
+                stack.push(n)
+            }
+        }
+        if cy > 0 {
+            let n = cur - level.width
+            if !visited[n] && level.cells[n] == CellKind.Floor {
+                visited[n] = true
+                stack.push(n)
+            }
+        }
+        if cy + 1 < level.height {
+            let n = cur + level.width
+            if !visited[n] && level.cells[n] == CellKind.Floor {
+                visited[n] = true
+                stack.push(n)
+            }
+        }
+    }
+    reached == floor_count
+}
+
+test "identical seed yields identical content_hash across runs and JSON round-trip" {
+    let g = build_terrain_pipeline()?
+    let edits = HandEditLayer.new()
+    let a = generate_level(&g, 40, 40, 20261226, &edits, MAX_EVAL_BUDGET)?
+    let b = generate_level(&g, 40, 40, 20261226, &edits, MAX_EVAL_BUDGET)?
+    assert_eq(a.content_hash(), b.content_hash())?
+    assert(a.eval_steps > 0)?
+
+    let saved = g.to_json()?
+    let reloaded = ProcGraph.from_json(saved.as_str())?
+    let c = generate_level(&reloaded, 40, 40, 20261226, &edits, MAX_EVAL_BUDGET)?
+    assert_eq(a.content_hash(), c.content_hash())?
+}
+
+test "different seeds alter output while hand edits survive regeneration intact" {
+    let g = build_terrain_pipeline()?
+    let mut edits = HandEditLayer.new()
+    edits.push(HandEdit.SetCell(5, 6, CellKind.Building))
+    edits.push(HandEdit.SetHeight(5, 6, 4.25))
+    edits.push(HandEdit.AddProp(999001, 42, 10.5, 11.25))
+
+    let lvl_a = generate_level(&g, 32, 32, 1001, &edits, MAX_EVAL_BUDGET)?
+    let lvl_b = generate_level(&g, 32, 32, 9009, &edits, MAX_EVAL_BUDGET)?
+
+    // Overall level hash changes with a different seed.
+    assert_ne(lvl_a.content_hash(), lvl_b.content_hash())?
+
+    // Hand-authored cell, height, and prop survive 100% intact.
+    assert_eq(lvl_a.cell(5, 6), Option.Some(CellKind.Building))?
+    assert_eq(lvl_b.cell(5, 6), Option.Some(CellKind.Building))?
+    assert_eq(lvl_a.height_at(5, 6), Option.Some(4.25))?
+    assert_eq(lvl_b.height_at(5, 6), Option.Some(4.25))?
+
+    let mut found_a = false
+    for p in lvl_a.props.iter() {
+        if p.id == 999001 && p.kind_id == 42 && p.locked && p.x == 10.5 && p.y == 11.25 {
+            found_a = true
+        }
+    }
+    let mut found_b = false
+    for p in lvl_b.props.iter() {
+        if p.id == 999001 && p.kind_id == 42 && p.locked && p.x == 10.5 && p.y == 11.25 {
+            found_b = true
+        }
+    }
+    assert(found_a)?
+    assert(found_b)?
+}
+
+test "HandEditLayer supports undo redo and RemovePropsInRadius" {
+    let mut g = ProcGraph.new()
+    let _ = g.add_node(
+        "terrain",
+        ProcNodeKind.TerrainFbm { scale: 8.0, octaves: 2, persistence: 0.5, lacunarity: 2.0, amplitude: 1.0 },
+    )?
+    let _ = g.add_node(
+        "scatter",
+        ProcNodeKind.ScatterProps {
+            kind_id: 3,
+            density: 1.0,
+            min_spacing: 0.5,
+            min_height: 0.0,
+            max_height: 1.0,
+            avoid_roads: false,
+        },
+    )?
+
+    let mut edits = HandEditLayer.new()
+    edits.push(HandEdit.RemovePropsInRadius(8.0, 8.0, 4.0))
+    edits.push(HandEdit.SetCell(1, 1, CellKind.Road))
+    assert_eq(edits.len(), 2)?
+    let undone = edits.undo()
+    assert(undone.is_some())?
+    assert_eq(edits.len(), 1)?
+    let redone = edits.redo()
+    assert(redone.is_some())?
+    assert_eq(edits.len(), 2)?
+
+    // Pushing after undo clears redo history.
+    let _ = edits.undo()
+    edits.push(HandEdit.SetCell(2, 2, CellKind.Wall))
+    assert(edits.redo().is_none())?
+
+    let lvl = generate_level(&g, 16, 16, 77, &edits, MAX_EVAL_BUDGET)?
+    assert_eq(lvl.cell(2, 2), Option.Some(CellKind.Wall))?
+    for p in lvl.props.iter() {
+        let dx = p.x - 8.0
+        let dy = p.y - 8.0
+        assert(dx * dx + dy * dy > 16.0)?
+    }
+}
+
+test "regenerate_region updates dirty rect while preserving outside cells, locks, and edits" {
+    let mut g = ProcGraph.new()
+    let _ = g.add_node(
+        "terrain",
+        ProcNodeKind.TerrainFbm { scale: 10.0, octaves: 3, persistence: 0.5, lacunarity: 2.0, amplitude: 1.0 },
+    )?
+    let _ = g.add_node(
+        "scatter",
+        ProcNodeKind.ScatterProps {
+            kind_id: 5,
+            density: 0.5,
+            min_spacing: 1.5,
+            min_height: 0.0,
+            max_height: 1.0,
+            avoid_roads: false,
+        },
+    )?
+
+    let mut edits = HandEditLayer.new()
+    edits.push(HandEdit.LockCell(10, 10))
+    edits.push(HandEdit.SetCell(12, 12, CellKind.Building))
+    edits.push(HandEdit.SetHeight(12, 12, 9.5))
+    edits.push(HandEdit.AddProp(777, 12, 11.5, 11.5))
+
+    let base = generate_level(&g, 24, 24, 111, &edits, MAX_EVAL_BUDGET)?
+    let region = DirtyRect.new(8, 8, 8, 8)
+    let updated = regenerate_region(&base, &g, region, 888, &edits, MAX_EVAL_BUDGET)?
+
+    // Cells outside dirty rect are preserved verbatim.
+    let mut changed_inside: usize = 0
+    for y in (0 as usize)..(24 as usize) {
+        for x in (0 as usize)..(24 as usize) {
+            if region.contains(x, y) {
+                if updated.height_at(x, y) != base.height_at(x, y) {
+                    changed_inside = changed_inside + 1
+                }
+            } else {
+                assert_eq(updated.height_at(x, y), base.height_at(x, y))?
+                assert_eq(updated.cell(x, y), base.cell(x, y))?
+            }
+        }
+    }
+    assert(changed_inside > 0)?
+
+    // LockCell freezes the pre-regeneration height & cell even inside the dirty rect.
+    assert_eq(updated.height_at(10, 10), base.height_at(10, 10))?
+    assert_eq(updated.cell(10, 10), base.cell(10, 10))?
+
+    // Hand edits inside the dirty rect survive intact.
+    assert_eq(updated.cell(12, 12), Option.Some(CellKind.Building))?
+    assert_eq(updated.height_at(12, 12), Option.Some(9.5))?
+    let mut found_locked_prop = false
+    for p in updated.props.iter() {
+        if p.id == 777 && p.locked {
+            found_locked_prop = true
+        }
+    }
+    assert(found_locked_prop)?
+}
+
+test "runtime budget and invalid grid bounds are enforced" {
+    let g = build_terrain_pipeline()?
+    let edits = HandEditLayer.new()
+
+    match generate_level(&g, 0, 16, 1, &edits, MAX_EVAL_BUDGET) {
+        Result.Err(ProcError.InvalidGrid(_)) => {}
+        _ => panic("expected InvalidGrid for width 0"),
+    }
+    match generate_level(&g, 32, 32, 1, &edits, 10) {
+        Result.Err(ProcError.BudgetExceeded(_)) => {}
+        _ => panic("expected BudgetExceeded for tiny budget"),
+    }
+    match generate_level(&g, 16, 16, 1, &edits, MAX_EVAL_BUDGET + 1) {
+        Result.Err(ProcError.LimitExceeded(_)) => {}
+        _ => panic("expected LimitExceeded for budget > MAX_EVAL_BUDGET"),
+    }
+}
+
+test "editing an unrelated node does not scramble sibling terrain output" {
+    let mut g = ProcGraph.new()
+    let _ = g.add_node(
+        "terrain",
+        ProcNodeKind.TerrainFbm { scale: 12.0, octaves: 3, persistence: 0.5, lacunarity: 2.0, amplitude: 1.0 },
+    )?
+    let scatter = g.add_node(
+        "scatter",
+        ProcNodeKind.ScatterProps {
+            kind_id: 1,
+            density: 0.2,
+            min_spacing: 2.0,
+            min_height: 0.0,
+            max_height: 1.0,
+            avoid_roads: false,
+        },
+    )?
+    let edits = HandEditLayer.new()
+    let before = generate_level(&g, 24, 24, 555, &edits, MAX_EVAL_BUDGET)?
+
+    // Change scatter node parameters; terrain node's derived seed & heights stay identical.
+    g.update_node(
+        scatter,
+        ProcNodeKind.ScatterProps {
+            kind_id: 99,
+            density: 0.8,
+            min_spacing: 1.0,
+            min_height: 0.0,
+            max_height: 1.0,
+            avoid_roads: false,
+        },
+    )?
+    let after = generate_level(&g, 24, 24, 555, &edits, MAX_EVAL_BUDGET)?
+    assert_eq(before.heights.len(), after.heights.len())?
+    for i in 0..before.heights.len() {
+        assert_eq(before.heights[i], after.heights[i])?
+    }
+}
+
+test "DungeonBsp generates connected rooms across multiple seeds" {
+    let mut g = ProcGraph.new()
+    let _ = g.add_node(
+        "dungeon",
+        ProcNodeKind.DungeonBsp { min_room_size: 4, max_rooms: 8, corridor_width: 1 },
+    )?
+    let edits = HandEditLayer.new()
+
+    for seed in 1..10 {
+        let lvl = generate_level(&g, 40, 32, seed as u64, &edits, MAX_EVAL_BUDGET)?
+        assert(lvl.count_cells(CellKind.Floor) > 30)?
+        assert(lvl.count_cells(CellKind.Wall) > 30)?
+        assert(floor_fully_connected(&lvl))?
+    }
+}
+
+test "roads, building lots, and scatter enforce spatial invariants" {
+    let g = build_terrain_pipeline()?
+    let edits = HandEditLayer.new()
+    let lvl = generate_level(&g, 48, 48, 314159, &edits, MAX_EVAL_BUDGET)?
+
+    assert(lvl.count_cells(CellKind.Road) > 0)?
+    assert(lvl.count_cells(CellKind.Building) > 0)?
+    assert(lvl.props.len() > 0)?
+
+    // Verify HeightClamp bounds.
+    for h in lvl.heights.iter() {
+        assert(h >= 0.05 && h <= 0.95)?
+    }
+
+    // Verify scatter min_spacing (2.5) and road avoidance.
+    let min_spacing_sq: f32 = 2.5 * 2.5 - 0.001
+    for i in 0..lvl.props.len() {
+        let a = &lvl.props[i]
+        let cx = a.x.floor() as usize
+        let cy = a.y.floor() as usize
+        let c = lvl.cell(cx, cy).unwrap()
+        assert_ne(c, CellKind.Road)?
+        assert_ne(c, CellKind.Water)?
+        assert_ne(c, CellKind.Wall)?
+        assert_ne(c, CellKind.Building)?
+        for j in (i + 1)..lvl.props.len() {
+            let b = &lvl.props[j]
+            let dx = a.x - b.x
+            let dy = a.y - b.y
+            assert(dx * dx + dy * dy >= min_spacing_sq)?
+        }
+    }
+
+    // Separate check: building lots placed after explicit roads never overwrite Road cells.
+    let mut g2 = ProcGraph.new()
+    let _ = g2.add_node("roads", ProcNodeKind.RoadNetwork { poi_count: 4, max_slope: 1.0 })?
+    let road_only = generate_level(&g2, 32, 32, 42, &edits, MAX_EVAL_BUDGET)?
+    let _ = g2.add_node("lots", ProcNodeKind.BuildingLots { min_lot_size: 2, max_slope: 1.0, avoid_roads: true })?
+    let with_lots = generate_level(&g2, 32, 32, 42, &edits, MAX_EVAL_BUDGET)?
+    assert(with_lots.count_cells(CellKind.Building) > 0)?
+    for i in 0..road_only.cells.len() {
+        if road_only.cells[i] == CellKind.Road {
+            assert_eq(with_lots.cells[i], CellKind.Road)?
+        }
+    }
+}

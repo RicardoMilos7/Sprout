@@ -1,0 +1,1322 @@
+//! Level generation, deterministic content hashing, hand-edit layer replay,
+//! and partial dirty-region regeneration.
+priv use sprout_math.Vec2f
+
+priv use graph.{MAX_EVAL_BUDGET, MAX_GRID_SIZE, MAX_SCATTER_POINTS, ProcGraph, ProcNodeKind}
+priv use noise.{ProcError, SeededRng, derive_cell_seed, derive_seed, fbm_2d}
+
+priv const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325
+priv const FNV_PRIME: u64 = 0x100000001b3
+
+/// Semantic classification of a generated grid cell.
+enum CellKind : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    Empty,
+    Ground,
+    Water,
+    Floor,
+    Wall,
+    Road,
+    Building,
+}
+
+priv fn cell_tag(kind: CellKind): u8 {
+    match kind {
+        CellKind.Empty => 0,
+        CellKind.Ground => 1,
+        CellKind.Water => 2,
+        CellKind.Floor => 3,
+        CellKind.Wall => 4,
+        CellKind.Road => 5,
+        CellKind.Building => 6,
+    }
+}
+
+/// Deterministic prop instance produced by `ScatterProps` or `HandEdit.AddProp`.
+struct ScatteredProp : Clone, Debug {
+    id: u64,
+    kind_id: u32,
+    x: f32,
+    y: f32,
+    locked: bool,
+}
+
+ScatteredProp {
+    /// Returns the prop position as a `sprout_math.Vec2f`.
+    fn position(&self): Vec2f {
+        Vec2f.new(self.x, self.y)
+    }
+}
+
+/// Axis-aligned grid rectangle targeted by `regenerate_region`.
+struct DirtyRect : Copy, Clone, Eq, Debug {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+DirtyRect {
+    /// Constructs a dirty rectangle starting at `(x, y)` with size `(width, height)`.
+    fn new(x: usize, y: usize, width: usize, height: usize): DirtyRect {
+        DirtyRect { x, y, width, height }
+    }
+
+    /// Returns `true` when integer cell `(px, py)` lies inside this rectangle.
+    fn contains(&self, px: usize, py: usize): bool {
+        px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
+    }
+
+    /// Returns `true` when floating-point position `(px, py)` lies inside this rectangle.
+    fn contains_point(&self, px: f32, py: f32): bool {
+        px >= (self.x as f32)
+            && px < ((self.x + self.width) as f32)
+            && py >= (self.y as f32)
+            && py < ((self.y + self.height) as f32)
+    }
+}
+
+/// Individual authoring edit layered deterministically over generated output.
+enum HandEdit : Clone, Debug {
+    SetHeight(usize, usize, f32),
+    SetCell(usize, usize, CellKind),
+    LockCell(usize, usize),
+    AddProp(u64, u32, f32, f32),
+    RemovePropsInRadius(f32, f32, f32),
+}
+
+/// Ordered, undoable list of hand edits replayed after procedural generation.
+struct HandEditLayer : Clone, Debug {
+    edits: List<HandEdit>,
+    priv redo_stack: List<HandEdit>,
+}
+
+HandEditLayer {
+    /// Creates an empty hand-edit layer.
+    fn new(): HandEditLayer {
+        HandEditLayer {
+            edits: List<HandEdit>.new(),
+            redo_stack: List<HandEdit>.new(),
+        }
+    }
+
+    /// Returns the number of active edits.
+    fn len(&self): usize {
+        self.edits.len()
+    }
+
+    /// Returns `true` when no edits are recorded.
+    fn is_empty(&self): bool {
+        self.edits.is_empty()
+    }
+
+    /// Appends a new edit and clears redo history.
+    fn push(&mut self, edit: HandEdit) {
+        self.edits.push(edit)
+        self.redo_stack.clear()
+    }
+
+    /// Undoes the most recent edit, moving it to the redo stack.
+    fn undo(&mut self): Option<HandEdit> {
+        let popped = self.edits.pop()
+        if let Option.Some(edit) = popped {
+            self.redo_stack.push(edit.clone())
+            return Option.Some(edit)
+        }
+        Option.None
+    }
+
+    /// Re-applies the most recently undone edit.
+    fn redo(&mut self): Option<HandEdit> {
+        let popped = self.redo_stack.pop()
+        if let Option.Some(edit) = popped {
+            self.edits.push(edit.clone())
+            return Option.Some(edit)
+        }
+        Option.None
+    }
+
+    /// Removes all edits and redo history.
+    fn clear(&mut self) {
+        self.edits.clear()
+        self.redo_stack.clear()
+    }
+
+    /// Computes a boolean mask of cells explicitly locked via `HandEdit.LockCell`.
+    fn locked_mask(&self, width: usize, height: usize): Result<List<bool>, ProcError> {
+        let total = validate_grid_dims(width, height)?
+        let mut mask = List<bool>.with_capacity(total)
+        for _ in 0..total {
+            mask.push(false)
+        }
+        for edit in self.edits.iter() {
+            if let HandEdit.LockCell(x, y) = edit {
+                let idx = cell_index(width, height, x, y)?
+                mask[idx] = true
+            }
+        }
+        Result.Ok(mask)
+    }
+
+    /// Deterministically replays all active edits on top of `level`.
+    fn apply_to(&self, level: &mut GeneratedLevel): Result<(), ProcError> {
+        for edit in self.edits.iter() {
+            match edit {
+                HandEdit.SetHeight(x, y, h) => {
+                    if !h.is_finite() {
+                        return Result.Err(
+                            ProcError.InvalidParams("HandEdit.SetHeight requires finite height".to_string()),
+                        )
+                    }
+                    let idx = cell_index(level.width, level.height, x, y)?
+                    level.heights[idx] = h
+                }
+                HandEdit.SetCell(x, y, kind) => {
+                    let idx = cell_index(level.width, level.height, x, y)?
+                    level.cells[idx] = kind
+                }
+                HandEdit.LockCell(x, y) => {
+                    let _ = cell_index(level.width, level.height, x, y)?
+                }
+                HandEdit.AddProp(id, kind_id, x, y) => {
+                    if !x.is_finite() || !y.is_finite() {
+                        return Result.Err(
+                            ProcError.InvalidParams("HandEdit.AddProp requires finite coordinates".to_string()),
+                        )
+                    }
+                    if x < 0.0 || y < 0.0 || x >= (level.width as f32) || y >= (level.height as f32) {
+                        return Result.Err(ProcError.OutOfBounds(format("prop ({x}, {y}) outside grid")))
+                    }
+                    // Replace existing prop with same ID if present.
+                    let mut existing_idx: Option<usize> = Option.None
+                    for (i, p) in level.props.iter().enumerate() {
+                        if p.id == id {
+                            existing_idx = Option.Some(i)
+                            break
+                        }
+                    }
+                    if let Option.Some(i) = existing_idx {
+                        level.props[i] = ScatteredProp { id, kind_id, x, y, locked: true }
+                    } else {
+                        if level.props.len() >= MAX_SCATTER_POINTS {
+                            return Result.Err(
+                                ProcError.LimitExceeded(format("prop count exceeds {MAX_SCATTER_POINTS}")),
+                            )
+                        }
+                        level.props.push(ScatteredProp { id, kind_id, x, y, locked: true })
+                    }
+                }
+                HandEdit.RemovePropsInRadius(rx, ry, radius) => {
+                    if !rx.is_finite() || !ry.is_finite() || !radius.is_finite() || radius < 0.0 {
+                        return Result.Err(
+                            ProcError.InvalidParams(
+                                "HandEdit.RemovePropsInRadius requires finite coords and radius >= 0".to_string(),
+                            ),
+                        )
+                    }
+                    let r_sq = radius * radius
+                    let mut kept = List<ScatteredProp>.with_capacity(level.props.len())
+                    for p in level.props.iter() {
+                        let dx = p.x - rx
+                        let dy = p.y - ry
+                        if dx * dx + dy * dy > r_sq {
+                            kept.push(p.clone())
+                        }
+                    }
+                    level.props = kept
+                }
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+/// Complete deterministic output of a `ProcGraph` evaluation.
+struct GeneratedLevel : Clone, Debug {
+    width: usize,
+    height: usize,
+    seed: u64,
+    heights: List<f32>,
+    cells: List<CellKind>,
+    props: List<ScatteredProp>,
+    eval_steps: usize,
+}
+
+priv fn fnv_byte(hash: &mut u64, b: u8) {
+    *hash = (*hash ^ (b as u64)).wrapping_mul(FNV_PRIME)
+}
+
+priv fn fnv_u64(hash: &mut u64, value: u64) {
+    let mut v = value
+    for _ in 0..8 {
+        fnv_byte(hash, (v & 0xff) as u8)
+        v = v >> 8
+    }
+}
+
+priv fn quantize_f32(v: f32): i64 {
+    if !v.is_finite() {
+        return 0
+    }
+    let scaled = (v as f64) * 1000.0
+    if scaled >= 9000000000000.0 {
+        9000000000000
+    } else if scaled <= -9000000000000.0 {
+        -9000000000000
+    } else {
+        scaled.round() as i64
+    }
+}
+
+GeneratedLevel {
+    /// Returns the flat array index for cell `(x, y)`.
+    fn index(&self, x: usize, y: usize): Result<usize, ProcError> {
+        cell_index(self.width, self.height, x, y)
+    }
+
+    /// Reads the `CellKind` at `(x, y)` if in bounds.
+    fn cell(&self, x: usize, y: usize): Option<CellKind> {
+        if x >= self.width || y >= self.height {
+            return Option.None
+        }
+        Option.Some(self.cells[y * self.width + x])
+    }
+
+    /// Reads the height at `(x, y)` if in bounds.
+    fn height_at(&self, x: usize, y: usize): Option<f32> {
+        if x >= self.width || y >= self.height {
+            return Option.None
+        }
+        Option.Some(self.heights[y * self.width + x])
+    }
+
+    /// Counts cells matching `kind`.
+    fn count_cells(&self, kind: CellKind): usize {
+        let mut count: usize = 0
+        for c in self.cells.iter() {
+            if c == kind {
+                count = count + 1
+            }
+        }
+        count
+    }
+
+    /// Computes a deterministic FNV-1a 64-bit hash over dimensions, quantized
+    /// heights, cell kinds, and canonically sorted props.
+    fn content_hash(&self): u64 {
+        let mut hash = FNV_OFFSET_BASIS
+        fnv_u64(&mut hash, self.width as u64)
+        fnv_u64(&mut hash, self.height as u64)
+        for h in self.heights.iter() {
+            fnv_u64(&mut hash, quantize_f32(h) as u64)
+        }
+        for c in self.cells.iter() {
+            fnv_byte(&mut hash, cell_tag(c))
+        }
+        let mut sorted_props = self.props.clone()
+        sorted_props.sort_by(|a: &ScatteredProp, b: &ScatteredProp|: Ordering {
+            a.id
+                .cmp(&b.id)
+                .then(a.kind_id.cmp(&b.kind_id))
+                .then(quantize_f32(a.x).cmp(&quantize_f32(b.x)))
+                .then(quantize_f32(a.y).cmp(&quantize_f32(b.y)))
+        })
+        fnv_u64(&mut hash, sorted_props.len() as u64)
+        for p in sorted_props.iter() {
+            fnv_u64(&mut hash, p.id)
+            fnv_u64(&mut hash, p.kind_id as u64)
+            fnv_u64(&mut hash, quantize_f32(p.x) as u64)
+            fnv_u64(&mut hash, quantize_f32(p.y) as u64)
+            fnv_byte(&mut hash, if p.locked { 1 } else { 0 })
+        }
+        hash
+    }
+}
+
+priv fn validate_grid_dims(width: usize, height: usize): Result<usize, ProcError> {
+    if width == 0 || height == 0 || width > MAX_GRID_SIZE || height > MAX_GRID_SIZE {
+        return Result.Err(
+            ProcError.InvalidGrid(format("grid size ({width}x{height}) must be in 1..={MAX_GRID_SIZE}")),
+        )
+    }
+    Result.Ok(width * height)
+}
+
+priv fn cell_index(width: usize, height: usize, x: usize, y: usize): Result<usize, ProcError> {
+    if x >= width || y >= height {
+        return Result.Err(ProcError.OutOfBounds(format("cell ({x}, {y}) outside {width}x{height}")))
+    }
+    Result.Ok(y * width + x)
+}
+
+priv fn charge_budget(steps: &mut usize, amount: usize, budget: usize): Result<(), ProcError> {
+    let next = (*steps).wrapping_add(amount)
+    if next < *steps || next > budget {
+        *steps = next
+        return Result.Err(ProcError.BudgetExceeded(next))
+    }
+    *steps = next
+    Result.Ok(())
+}
+
+priv fn sync_terrain_cells(cells: &mut List<CellKind>, heights: &List<f32>, water_level: f32) {
+    for i in 0..cells.len() {
+        let cur = cells[i]
+        if cur == CellKind.Empty || cur == CellKind.Ground || cur == CellKind.Water {
+            cells[i] = if heights[i] < water_level { CellKind.Water } else { CellKind.Ground }
+        }
+    }
+}
+
+priv struct BspRect : Copy, Clone, Debug {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+BspRect {
+    fn center(&self): (usize, usize) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
+}
+
+priv struct BspNode : Clone, Debug {
+    rect: BspRect,
+    room: Option<BspRect>,
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+priv fn carve_h_corridor(
+    cells: &mut List<CellKind>,
+    width: usize,
+    height: usize,
+    x0: usize,
+    x1: usize,
+    y: usize,
+    corridor_w: usize,
+    steps: &mut usize,
+    budget: usize,
+): Result<(), ProcError> {
+    let start_x = if x0 <= x1 { x0 } else { x1 }
+    let end_x = if x0 <= x1 { x1 } else { x0 }
+    let half = corridor_w / 2
+    for x in start_x..=end_x {
+        for dy in 0..corridor_w {
+            let cy_signed = (y as i64) + (dy as i64) - (half as i64)
+            if cy_signed >= 0 && cy_signed < (height as i64) && x < width {
+                charge_budget(steps, 1, budget)?
+                let cy = cy_signed as usize
+                cells[cy * width + x] = CellKind.Floor
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn carve_v_corridor(
+    cells: &mut List<CellKind>,
+    width: usize,
+    height: usize,
+    y0: usize,
+    y1: usize,
+    x: usize,
+    corridor_w: usize,
+    steps: &mut usize,
+    budget: usize,
+): Result<(), ProcError> {
+    let start_y = if y0 <= y1 { y0 } else { y1 }
+    let end_y = if y0 <= y1 { y1 } else { y0 }
+    let half = corridor_w / 2
+    for y in start_y..=end_y {
+        for dx in 0..corridor_w {
+            let cx_signed = (x as i64) + (dx as i64) - (half as i64)
+            if cx_signed >= 0 && cx_signed < (width as i64) && y < height {
+                charge_budget(steps, 1, budget)?
+                let cx = cx_signed as usize
+                cells[y * width + cx] = CellKind.Floor
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn pick_subtree_room_center(tree: &List<BspNode>, idx: usize): (usize, usize) {
+    let node = &tree[idx]
+    if let Option.Some(room) = node.room {
+        return room.center()
+    }
+    if let Option.Some(l) = node.left {
+        return pick_subtree_room_center(tree, l)
+    }
+    if let Option.Some(r) = node.right {
+        return pick_subtree_room_center(tree, r)
+    }
+    node.rect.center()
+}
+
+priv fn eval_dungeon_bsp(
+    width: usize,
+    height: usize,
+    node_seed: u64,
+    min_room_size: u32,
+    max_rooms: u32,
+    corridor_width: u32,
+    cells: &mut List<CellKind>,
+    steps: &mut usize,
+    budget: usize,
+): Result<(), ProcError> {
+    let mut rng = SeededRng.new(node_seed)
+    let min_room = min_room_size as usize
+    let corr_w = corridor_width as usize
+    let max_r = max_rooms as usize
+
+    // Reserve a 1-cell border wall when grid dimensions allow it.
+    let (pad_x, pad_y, inner_w, inner_h) = if width >= min_room + 2 && height >= min_room + 2 {
+        (1 as usize, 1 as usize, width - 2, height - 2)
+    } else {
+        (0 as usize, 0 as usize, width, height)
+    }
+
+    if inner_w < min_room || inner_h < min_room {
+        return Result.Err(
+            ProcError.InvalidParams(
+                format("grid ({width}x{height}) too small for DungeonBsp min_room_size {min_room_size}"),
+            ),
+        )
+    }
+
+    let mut tree = List<BspNode>.new()
+    tree.push(BspNode {
+        rect: BspRect { x: pad_x, y: pad_y, w: inner_w, h: inner_h },
+        room: Option.None,
+        left: Option.None,
+        right: Option.None,
+    })
+
+    // Partition leaves until max_rooms reached or no leaf can be split safely.
+    let mut leaf_count: usize = 1
+    let min_split_dim = min_room * 2 + 1
+    while leaf_count < max_r {
+        // Choose largest splittable leaf for balanced rooms.
+        let mut target: Option<usize> = Option.None
+        let mut best_area: usize = 0
+        for (i, node) in tree.iter().enumerate() {
+            if node.left.is_none() && node.right.is_none() {
+                let can_x = node.rect.w >= min_split_dim
+                let can_y = node.rect.h >= min_split_dim
+                if can_x || can_y {
+                    let area = node.rect.w * node.rect.h
+                    if area > best_area {
+                        best_area = area
+                        target = Option.Some(i)
+                    }
+                }
+            }
+        }
+        let split_idx = match target {
+            Option.Some(idx) => idx,
+            Option.None => break,
+        }
+        charge_budget(steps, 1, budget)?
+        let r = tree[split_idx].rect
+        let can_x = r.w >= min_split_dim
+        let can_y = r.h >= min_split_dim
+        let split_vertical = if can_x && can_y {
+            if r.w > r.h {
+                true
+            } else if r.h > r.w {
+                false
+            } else {
+                (rng.next_u64() & 1) == 0
+            }
+        } else {
+            can_x
+        }
+
+        let (left_rect, right_rect) = if split_vertical {
+            let min_cut = min_room
+            let max_cut = r.w - min_room - 1
+            let cut = rng.range_i32(min_cut as i32, (max_cut + 1) as i32) as usize
+            (
+                BspRect { x: r.x, y: r.y, w: cut, h: r.h },
+                BspRect { x: r.x + cut + 1, y: r.y, w: r.w - cut - 1, h: r.h },
+            )
+        } else {
+            let min_cut = min_room
+            let max_cut = r.h - min_room - 1
+            let cut = rng.range_i32(min_cut as i32, (max_cut + 1) as i32) as usize
+            (
+                BspRect { x: r.x, y: r.y, w: r.w, h: cut },
+                BspRect { x: r.x, y: r.y + cut + 1, w: r.w, h: r.h - cut - 1 },
+            )
+        }
+        let l_idx = tree.len()
+        tree.push(BspNode { rect: left_rect, room: Option.None, left: Option.None, right: Option.None })
+        let r_idx = tree.len()
+        tree.push(BspNode { rect: right_rect, room: Option.None, left: Option.None, right: Option.None })
+        tree[split_idx].left = Option.Some(l_idx)
+        tree[split_idx].right = Option.Some(r_idx)
+        leaf_count = leaf_count + 1
+    }
+
+    // Fill Empty cells with Wall to frame the dungeon cleanly.
+    let mut had_non_empty = false
+    for c in cells.iter() {
+        if c != CellKind.Empty {
+            had_non_empty = true
+            break
+        }
+    }
+    if !had_non_empty {
+        for i in 0..cells.len() {
+            charge_budget(steps, 1, budget)?
+            cells[i] = CellKind.Wall
+        }
+    }
+
+    // Place a room inside each leaf and carve Floor cells.
+    for i in 0..tree.len() {
+        if tree[i].left.is_none() && tree[i].right.is_none() {
+            let r = tree[i].rect
+            let room_w = if r.w > min_room { rng.range_i32(min_room as i32, (r.w + 1) as i32) as usize } else { r.w }
+            let room_h = if r.h > min_room { rng.range_i32(min_room as i32, (r.h + 1) as i32) as usize } else { r.h }
+            let ox = if r.w > room_w { rng.range_i32(0, (r.w - room_w + 1) as i32) as usize } else { 0 }
+            let oy = if r.h > room_h { rng.range_i32(0, (r.h - room_h + 1) as i32) as usize } else { 0 }
+            let room = BspRect { x: r.x + ox, y: r.y + oy, w: room_w, h: room_h }
+            tree[i].room = Option.Some(room)
+
+            for ry in room.y..(room.y + room.h) {
+                for rx in room.x..(room.x + room.w) {
+                    charge_budget(steps, 1, budget)?
+                    cells[ry * width + rx] = CellKind.Floor
+                }
+            }
+        }
+    }
+
+    // Connect sibling subtrees bottom-up so the dungeon is guaranteed connected.
+    let mut rev_i = tree.len()
+    while rev_i > 0 {
+        rev_i = rev_i - 1
+        let left_opt = tree[rev_i].left
+        let right_opt = tree[rev_i].right
+        if let (Option.Some(l_idx), Option.Some(r_idx)) = (left_opt, right_opt) {
+            let (ax, ay) = pick_subtree_room_center(&tree, l_idx)
+            let (bx, by) = pick_subtree_room_center(&tree, r_idx)
+            let horiz_first = (rng.next_u64() & 1) == 0
+            if horiz_first {
+                carve_h_corridor(cells, width, height, ax, bx, ay, corr_w, steps, budget)?
+                carve_v_corridor(cells, width, height, ay, by, bx, corr_w, steps, budget)?
+            } else {
+                carve_v_corridor(cells, width, height, ay, by, ax, corr_w, steps, budget)?
+                carve_h_corridor(cells, width, height, ax, bx, by, corr_w, steps, budget)?
+            }
+        }
+    }
+
+    // Ensure every Floor cell on a hybrid terrain+dungeon map is bordered by Wall where Ground/Water/Empty.
+    if had_non_empty {
+        let snapshot = cells.clone()
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * width + x
+                if snapshot[idx] != CellKind.Floor
+                    && snapshot[idx] != CellKind.Road
+                    && snapshot[idx] != CellKind.Building {
+                    let mut touches_floor = false
+                    let y0 = if y > 0 { y - 1 } else { 0 }
+                    let y1 = if y + 1 < height { y + 1 } else { height - 1 }
+                    let x0 = if x > 0 { x - 1 } else { 0 }
+                    let x1 = if x + 1 < width { x + 1 } else { width - 1 }
+                    for ny in y0..=y1 {
+                        for nx in x0..=x1 {
+                            if snapshot[ny * width + nx] == CellKind.Floor {
+                                touches_floor = true
+                                break
+                            }
+                        }
+                        if touches_floor {
+                            break
+                        }
+                    }
+                    if touches_floor {
+                        charge_budget(steps, 1, budget)?
+                        cells[idx] = CellKind.Wall
+                    }
+                }
+            }
+        }
+    }
+
+    Result.Ok(())
+}
+
+priv fn route_road_astar(
+    width: usize,
+    height: usize,
+    heights: &List<f32>,
+    cells: &List<CellKind>,
+    start: (usize, usize),
+    goal: (usize, usize),
+    max_slope: f32,
+    steps: &mut usize,
+    budget: usize,
+): Result<List<usize>, ProcError> {
+    let total = width * height
+    let start_idx = start.1 * width + start.0
+    let goal_idx = goal.1 * width + goal.0
+    if start_idx == goal_idx {
+        let mut single = List<usize>.new()
+        single.push(start_idx)
+        return Result.Ok(single)
+    }
+
+    let inf: f32 = 1000000000.0
+    let mut g_score = List<f32>.with_capacity(total)
+    let mut came_from = List<Option<usize>>.with_capacity(total)
+    let mut closed = List<bool>.with_capacity(total)
+    for _ in 0..total {
+        g_score.push(inf)
+        came_from.push(Option.None)
+        closed.push(false)
+    }
+
+    g_score[start_idx] = 0.0
+    let mut open = List<(usize, f32)>.new()
+    let h0 = ((goal.0 as i64 - start.0 as i64).abs() + (goal.1 as i64 - start.1 as i64).abs()) as f32
+    open.push((start_idx, h0))
+
+    let mut found = false
+    while !open.is_empty() {
+        // Pick lowest (f, idx) deterministically.
+        let mut best_pos: usize = 0
+        for i in 1..open.len() {
+            let (ci, cf) = open[i]
+            let (bi, bf) = open[best_pos]
+            if cf < bf || (cf == bf && ci < bi) {
+                best_pos = i
+            }
+        }
+        let (cur, _) = open.swap_remove(best_pos)
+        if closed[cur] {
+            continue
+        }
+        charge_budget(steps, 1, budget)?
+        if cur == goal_idx {
+            found = true
+            break
+        }
+        closed[cur] = true
+        let cx = cur % width
+        let cy = cur / width
+        let cur_h = heights[cur]
+
+        let dirs: [(i64, i64); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+        for (dx, dy) in dirs {
+            let nx_s = (cx as i64) + dx
+            let ny_s = (cy as i64) + dy
+            if nx_s < 0 || ny_s < 0 || nx_s >= (width as i64) || ny_s >= (height as i64) {
+                continue
+            }
+            let nx = nx_s as usize
+            let ny = ny_s as usize
+            let n_idx = ny * width + nx
+            if closed[n_idx] {
+                continue
+            }
+            let n_cell = cells[n_idx]
+            if n_cell == CellKind.Wall || n_cell == CellKind.Water || n_cell == CellKind.Building {
+                continue
+            }
+            let slope = (heights[n_idx] - cur_h).abs()
+            if slope > max_slope {
+                continue
+            }
+            let step_cost: f32 = if n_cell == CellKind.Road { 0.5 } else { 1.0 + slope }
+            let tentative = g_score[cur] + step_cost
+            if tentative < g_score[n_idx] {
+                came_from[n_idx] = Option.Some(cur)
+                g_score[n_idx] = tentative
+                let heur = ((goal.0 as i64 - nx as i64).abs() + (goal.1 as i64 - ny as i64).abs()) as f32
+                open.push((n_idx, tentative + heur))
+            }
+        }
+    }
+
+    let mut path = List<usize>.new()
+    if !found {
+        return Result.Ok(path)
+    }
+    let mut cur = goal_idx
+    path.push(cur)
+    while let Option.Some(prev) = came_from[cur] {
+        cur = prev
+        path.push(cur)
+        if cur == start_idx {
+            break
+        }
+    }
+    Result.Ok(path)
+}
+
+priv fn eval_road_network(
+    width: usize,
+    height: usize,
+    node_seed: u64,
+    poi_count: u32,
+    max_slope: f32,
+    heights: &List<f32>,
+    cells: &mut List<CellKind>,
+    steps: &mut usize,
+    budget: usize,
+): Result<(), ProcError> {
+    if poi_count < 2 {
+        return Result.Ok(())
+    }
+    let mut rng = SeededRng.new(node_seed)
+
+    // Gather walkable candidates.
+    let mut candidates = List<(usize, usize)>.new()
+    for y in 0..height {
+        for x in 0..width {
+            let c = cells[y * width + x]
+            if c == CellKind.Ground || c == CellKind.Floor || c == CellKind.Empty || c == CellKind.Road {
+                candidates.push((x, y))
+            }
+        }
+    }
+    if candidates.len() < 2 {
+        return Result.Ok(())
+    }
+
+    // Select well-spaced deterministic POIs.
+    let target_pois = if (poi_count as usize) < candidates.len() { poi_count as usize } else { candidates.len() }
+    let mut pois = List<(usize, usize)>.with_capacity(target_pois)
+    let first_idx = rng.range_i32(0, candidates.len() as i32) as usize
+    pois.push(candidates[first_idx])
+
+    while pois.len() < target_pois {
+        charge_budget(steps, 1, budget)?
+        let mut best_cand: Option<(usize, usize)> = Option.None
+        let mut best_score: i64 = -1
+        let sample_cap: usize = if candidates.len() > 64 { 64 } else { candidates.len() }
+        for _ in 0..sample_cap {
+            let ci = rng.range_i32(0, candidates.len() as i32) as usize
+            let p = candidates[ci]
+            let mut min_d_sq: i64 = 9000000000000
+            for existing in pois.iter() {
+                let dx = (p.0 as i64) - (existing.0 as i64)
+                let dy = (p.1 as i64) - (existing.1 as i64)
+                let d_sq = dx * dx + dy * dy
+                if d_sq < min_d_sq {
+                    min_d_sq = d_sq
+                }
+            }
+            if min_d_sq > best_score {
+                best_score = min_d_sq
+                best_cand = Option.Some(p)
+            }
+        }
+        match best_cand {
+            Option.Some(p) if best_score > 0 => pois.push(p),
+            _ => break,
+        }
+    }
+
+    if pois.len() < 2 {
+        return Result.Ok(())
+    }
+
+    // Connect POIs with Prim's MST for minimal connected road network.
+    let n = pois.len()
+    let mut in_tree = List<bool>.with_capacity(n)
+    for _ in 0..n {
+        in_tree.push(false)
+    }
+    in_tree[0] = true
+
+    for _ in 1..n {
+        let mut best_u: usize = 0
+        let mut best_v: usize = 0
+        let mut best_d: i64 = 9000000000000
+        let mut found_edge = false
+        for u in 0..n {
+            if !in_tree[u] {
+                continue
+            }
+            for v in 0..n {
+                if in_tree[v] {
+                    continue
+                }
+                let dx = (pois[u].0 as i64) - (pois[v].0 as i64)
+                let dy = (pois[u].1 as i64) - (pois[v].1 as i64)
+                let d = dx * dx + dy * dy
+                if !found_edge || d < best_d {
+                    best_d = d
+                    best_u = u
+                    best_v = v
+                    found_edge = true
+                }
+            }
+        }
+        if !found_edge {
+            break
+        }
+        in_tree[best_v] = true
+        let path = route_road_astar(
+            width,
+            height,
+            heights,
+            &*cells,
+            pois[best_u],
+            pois[best_v],
+            max_slope,
+            steps,
+            budget,
+        )?
+        for idx in path.iter() {
+            if cells[idx] != CellKind.Building {
+                cells[idx] = CellKind.Road
+            }
+        }
+    }
+
+    Result.Ok(())
+}
+
+priv fn eval_building_lots(
+    width: usize,
+    height: usize,
+    node_seed: u64,
+    min_lot_size: u32,
+    max_slope: f32,
+    avoid_roads: bool,
+    heights: &List<f32>,
+    cells: &mut List<CellKind>,
+    steps: &mut usize,
+    budget: usize,
+): Result<(), ProcError> {
+    let lot = min_lot_size as usize
+    if lot > width || lot > height {
+        return Result.Ok(())
+    }
+    let mut rng = SeededRng.new(node_seed)
+
+    // Collect candidate origins and shuffle deterministically via Fisher-Yates.
+    let max_x = width - lot + 1
+    let max_y = height - lot + 1
+    let mut origins = List<(usize, usize)>.with_capacity(max_x * max_y)
+    for y in 0..max_y {
+        for x in 0..max_x {
+            origins.push((x, y))
+        }
+    }
+    let mut i = origins.len()
+    while i > 1 {
+        i = i - 1
+        let j = rng.range_i32(0, (i + 1) as i32) as usize
+        let tmp = origins[i]
+        origins[i] = origins[j]
+        origins[j] = tmp
+    }
+
+    for (ox, oy) in origins.iter() {
+        charge_budget(steps, 1, budget)?
+        let mut min_h = heights[oy * width + ox]
+        let mut max_h = min_h
+        let mut ok = true
+        for dy in 0..lot {
+            for dx in 0..lot {
+                let c = cells[(oy + dy) * width + (ox + dx)]
+                if c == CellKind.Water || c == CellKind.Wall || c == CellKind.Building {
+                    ok = false
+                    break
+                }
+                if avoid_roads && c == CellKind.Road {
+                    ok = false
+                    break
+                }
+                let h = heights[(oy + dy) * width + (ox + dx)]
+                if h < min_h {
+                    min_h = h
+                }
+                if h > max_h {
+                    max_h = h
+                }
+            }
+            if !ok {
+                break
+            }
+        }
+        if !ok || (max_h - min_h) > max_slope {
+            continue
+        }
+        for dy in 0..lot {
+            for dx in 0..lot {
+                cells[(oy + dy) * width + (ox + dx)] = CellKind.Building
+            }
+        }
+    }
+
+    Result.Ok(())
+}
+
+priv fn eval_scatter_props(
+    width: usize,
+    height: usize,
+    node_id: u32,
+    node_seed: u64,
+    kind_id: u32,
+    density: f32,
+    min_spacing: f32,
+    min_height: f32,
+    max_height: f32,
+    avoid_roads: bool,
+    heights: &List<f32>,
+    cells: &List<CellKind>,
+    props: &mut List<ScatteredProp>,
+    steps: &mut usize,
+    budget: usize,
+): Result<(), ProcError> {
+    if density <= 0.0 || props.len() >= MAX_SCATTER_POINTS {
+        return Result.Ok(())
+    }
+
+    // Spatial hash grid for O(1) minimum-spacing checks.
+    let bin_size = if min_spacing > 1.0 { min_spacing } else { 1.0 }
+    let bins_w = ((width as f32) / bin_size).ceil() as usize + 1
+    let bins_h = ((height as f32) / bin_size).ceil() as usize + 1
+    let mut bins = List<List<usize>>.with_capacity(bins_w * bins_h)
+    for _ in 0..(bins_w * bins_h) {
+        bins.push(List<usize>.new())
+    }
+    for (pi, p) in props.iter().enumerate() {
+        let bx = (p.x / bin_size).floor() as usize
+        let by = (p.y / bin_size).floor() as usize
+        if bx < bins_w && by < bins_h {
+            bins[by * bins_w + bx].push(pi)
+        }
+    }
+
+    let min_spacing_sq = min_spacing * min_spacing
+    for y in 0..height {
+        for x in 0..width {
+            charge_budget(steps, 1, budget)?
+            if props.len() >= MAX_SCATTER_POINTS {
+                return Result.Ok(())
+            }
+            let idx = y * width + x
+            let c = cells[idx]
+            if c == CellKind.Water || c == CellKind.Wall || c == CellKind.Building {
+                continue
+            }
+            if avoid_roads && c == CellKind.Road {
+                continue
+            }
+            let h = heights[idx]
+            if h < min_height || h > max_height {
+                continue
+            }
+
+            // Per-cell derived seed keeps unrelated cells independent.
+            let mut cell_rng = SeededRng.new(derive_cell_seed(node_seed, x, y))
+            if cell_rng.next_f32_unit() > density {
+                continue
+            }
+            let px = (x as f32) + cell_rng.next_f32_unit() * 0.999
+            let py = (y as f32) + cell_rng.next_f32_unit() * 0.999
+            let bx = (px / bin_size).floor() as usize
+            let by = (py / bin_size).floor() as usize
+
+            let mut too_close = false
+            if min_spacing > 0.0 {
+                let bx0 = if bx > 0 { bx - 1 } else { 0 }
+                let by0 = if by > 0 { by - 1 } else { 0 }
+                let bx1 = if bx + 1 < bins_w { bx + 1 } else { bins_w - 1 }
+                let by1 = if by + 1 < bins_h { by + 1 } else { bins_h - 1 }
+                for nby in by0..=by1 {
+                    for nbx in bx0..=bx1 {
+                        for prop_idx in bins[nby * bins_w + nbx].iter() {
+                            let existing = &props[prop_idx]
+                            let dx = existing.x - px
+                            let dy = existing.y - py
+                            if dx * dx + dy * dy < min_spacing_sq {
+                                too_close = true
+                                break
+                            }
+                        }
+                        if too_close {
+                            break
+                        }
+                    }
+                    if too_close {
+                        break
+                    }
+                }
+            }
+            if too_close {
+                continue
+            }
+
+            let id = ((node_id as u64) << 32) | ((y as u64) << 16) | (x as u64)
+            let new_idx = props.len()
+            props.push(ScatteredProp { id, kind_id, x: px, y: py, locked: false })
+            if bx < bins_w && by < bins_h {
+                bins[by * bins_w + bx].push(new_idx)
+            }
+        }
+    }
+
+    Result.Ok(())
+}
+
+/// Evaluates `graph` deterministically within `budget` work steps, then
+/// replays `edits` so hand edits always survive seed or graph changes.
+fn generate_level(
+    graph: &ProcGraph,
+    width: usize,
+    height: usize,
+    seed: u64,
+    edits: &HandEditLayer,
+    budget: usize,
+): Result<GeneratedLevel, ProcError> {
+    let total = validate_grid_dims(width, height)?
+    if budget > MAX_EVAL_BUDGET {
+        return Result.Err(
+            ProcError.LimitExceeded(format("budget {budget} exceeds MAX_EVAL_BUDGET ({MAX_EVAL_BUDGET})")),
+        )
+    }
+    let order = graph.topological_order()?
+
+    let mut heights = List<f32>.with_capacity(total)
+    let mut cells = List<CellKind>.with_capacity(total)
+    for _ in 0..total {
+        heights.push(0.0)
+        cells.push(CellKind.Empty)
+    }
+    let mut props = List<ScatteredProp>.new()
+    let mut height_outputs = Map<u32, List<f32>>.new()
+    let mut steps: usize = 0
+
+    for node_id in order.iter() {
+        let node = match graph.get_node(node_id) {
+            Option.Some(n) => n,
+            Option.None => return Result.Err(ProcError.MissingNode(node_id)),
+        }
+        if !node.enabled {
+            continue
+        }
+        // Independent per-node seed derivation prevents cross-node scrambling.
+        let node_seed = derive_seed(seed, node.id as u64)
+        match node.kind {
+            ProcNodeKind.TerrainFbm { scale, octaves, persistence, lacunarity, amplitude } => {
+                let mut field = List<f32>.with_capacity(total)
+                for y in 0..height {
+                    for x in 0..width {
+                        charge_budget(&mut steps, octaves as usize, budget)?
+                        let val = fbm_2d(
+                            node_seed,
+                            (x as f64) / scale,
+                            (y as f64) / scale,
+                            octaves,
+                            persistence,
+                            lacunarity,
+                        )?
+                        field.push((val * (amplitude as f64)) as f32)
+                    }
+                }
+                heights = field.clone()
+                height_outputs.insert(node.id, field)
+                sync_terrain_cells(&mut cells, &heights, amplitude * 0.25)
+            }
+            ProcNodeKind.HeightClamp { input, min_h, max_h } => {
+                let src = match height_outputs.get(&input) {
+                    Option.Some(f) => f,
+                    Option.None => return Result.Err(
+                        ProcError.MissingNode(input),
+                    ),
+                }
+                let mut out = List<f32>.with_capacity(total)
+                for i in 0..total {
+                    charge_budget(&mut steps, 1, budget)?
+                    let v = src[i]
+                    let clamped = if v < min_h { min_h } else if v > max_h { max_h } else { v }
+                    out.push(clamped)
+                }
+                heights = out.clone()
+                height_outputs.insert(node.id, out)
+                let water_level = min_h + (max_h - min_h) * 0.25
+                sync_terrain_cells(&mut cells, &heights, water_level)
+            }
+            ProcNodeKind.HeightBlend { node_a, node_b, weight } => {
+                let src_a = match height_outputs.get(&node_a) {
+                    Option.Some(f) => f,
+                    Option.None => return Result.Err(ProcError.MissingNode(node_a)),
+                }
+                let src_b = match height_outputs.get(&node_b) {
+                    Option.Some(f) => f,
+                    Option.None => return Result.Err(ProcError.MissingNode(node_b)),
+                }
+                let inv_w = 1.0 - weight
+                let mut out = List<f32>.with_capacity(total)
+                for i in 0..total {
+                    charge_budget(&mut steps, 1, budget)?
+                    out.push(src_a[i] * inv_w + src_b[i] * weight)
+                }
+                heights = out.clone()
+                height_outputs.insert(node.id, out)
+                sync_terrain_cells(&mut cells, &heights, 0.25)
+            }
+            ProcNodeKind.DungeonBsp { min_room_size, max_rooms, corridor_width } => {
+                eval_dungeon_bsp(
+                    width,
+                    height,
+                    node_seed,
+                    min_room_size,
+                    max_rooms,
+                    corridor_width,
+                    &mut cells,
+                    &mut steps,
+                    budget,
+                )?
+            }
+            ProcNodeKind.RoadNetwork { poi_count, max_slope } => {
+                eval_road_network(
+                    width,
+                    height,
+                    node_seed,
+                    poi_count,
+                    max_slope,
+                    &heights,
+                    &mut cells,
+                    &mut steps,
+                    budget,
+                )?
+            }
+            ProcNodeKind.BuildingLots { min_lot_size, max_slope, avoid_roads } => {
+                eval_building_lots(
+                    width,
+                    height,
+                    node_seed,
+                    min_lot_size,
+                    max_slope,
+                    avoid_roads,
+                    &heights,
+                    &mut cells,
+                    &mut steps,
+                    budget,
+                )?
+            }
+            ProcNodeKind.ScatterProps { kind_id, density, min_spacing, min_height, max_height, avoid_roads } => {
+                eval_scatter_props(
+                    width,
+                    height,
+                    node.id,
+                    node_seed,
+                    kind_id,
+                    density,
+                    min_spacing,
+                    min_height,
+                    max_height,
+                    avoid_roads,
+                    &heights,
+                    &cells,
+                    &mut props,
+                    &mut steps,
+                    budget,
+                )?
+            }
+        }
+    }
+
+    let mut level = GeneratedLevel {
+        width,
+        height,
+        seed,
+        heights,
+        cells,
+        props,
+        eval_steps: steps,
+    }
+    edits.apply_to(&mut level)?
+    Result.Ok(level)
+}
+
+/// Regenerates only cells and non-locked props inside `region`, keeping all
+/// untouched cells outside `region`, all `LockCell` cells, and all `HandEdit`s.
+fn regenerate_region(
+    existing: &GeneratedLevel,
+    graph: &ProcGraph,
+    region: DirtyRect,
+    seed: u64,
+    edits: &HandEditLayer,
+    budget: usize,
+): Result<GeneratedLevel, ProcError> {
+    let _ = validate_grid_dims(existing.width, existing.height)?
+    if region.width == 0 || region.height == 0 {
+        return Result.Err(ProcError.InvalidParams("DirtyRect width and height must be > 0".to_string()))
+    }
+    if region.x + region.width > existing.width || region.y + region.height > existing.height {
+        return Result.Err(
+            ProcError.OutOfBounds(
+                format(
+                    "DirtyRect ({}, {}, {}x{}) exceeds level ({}x{})",
+                    region.x,
+                    region.y,
+                    region.width,
+                    region.height,
+                    existing.width,
+                    existing.height,
+                ),
+            ),
+        )
+    }
+
+    let empty_edits = HandEditLayer.new()
+    let fresh = generate_level(graph, existing.width, existing.height, seed, &empty_edits, budget)?
+    let locked = edits.locked_mask(existing.width, existing.height)?
+
+    let mut result = (*existing).clone()
+    result.seed = seed
+    result.eval_steps = fresh.eval_steps
+
+    for y in region.y..(region.y + region.height) {
+        for x in region.x..(region.x + region.width) {
+            let idx = y * existing.width + x
+            if !locked[idx] {
+                result.heights[idx] = fresh.heights[idx]
+                result.cells[idx] = fresh.cells[idx]
+            }
+        }
+    }
+
+    // Preserve props outside the dirty rect and all locked props; replace non-locked props inside.
+    let mut merged_props = List<ScatteredProp>.new()
+    for p in existing.props.iter() {
+        if p.locked || !region.contains_point(p.x, p.y) {
+            merged_props.push(p.clone())
+        }
+    }
+    for p in fresh.props.iter() {
+        if region.contains_point(p.x, p.y) {
+            if merged_props.len() >= MAX_SCATTER_POINTS {
+                break
+            }
+            let mut exists = false
+            for m in merged_props.iter() {
+                if m.id == p.id {
+                    exists = true
+                    break
+                }
+            }
+            if !exists {
+                merged_props.push(p.clone())
+            }
+        }
+    }
+    result.props = merged_props
+
+    edits.apply_to(&mut result)?
+    Result.Ok(result)
+}

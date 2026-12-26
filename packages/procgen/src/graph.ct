@@ -1,0 +1,443 @@
+//! Editable, bounded DAG node graph for procedural level generation with
+//! cycle detection, type checking, deterministic topological ordering, and
+//! canonical JSON serialization.
+priv use json
+
+priv use noise.{MAX_FBM_OCTAVES, ProcError, validate_fbm_params}
+
+const MAX_GRAPH_NODES: usize = 256
+const MAX_GRID_SIZE: usize = 256
+const MAX_SCATTER_POINTS: usize = 16384
+const MAX_EVAL_BUDGET: usize = 262144
+const MAX_GRAPH_JSON_BYTES: usize = 1024 * 1024
+const PROC_GRAPH_VERSION: u32 = 1
+
+/// Procedural generation operations supported inside a `ProcGraph`.
+enum ProcNodeKind : Clone, Serialize, Deserialize, Debug {
+    TerrainFbm {
+        scale: f64,
+        octaves: u32,
+        persistence: f64,
+        lacunarity: f64,
+        amplitude: f32,
+    },
+    HeightClamp {
+        input: u32,
+        min_h: f32,
+        max_h: f32,
+    },
+    HeightBlend {
+        node_a: u32,
+        node_b: u32,
+        weight: f32,
+    },
+    DungeonBsp {
+        min_room_size: u32,
+        max_rooms: u32,
+        corridor_width: u32,
+    },
+    RoadNetwork {
+        poi_count: u32,
+        max_slope: f32,
+    },
+    BuildingLots {
+        min_lot_size: u32,
+        max_slope: f32,
+        avoid_roads: bool,
+    },
+    ScatterProps {
+        kind_id: u32,
+        density: f32,
+        min_spacing: f32,
+        min_height: f32,
+        max_height: f32,
+        avoid_roads: bool,
+    },
+}
+
+/// Returns `true` when the node outputs a heightfield suitable as input to
+/// `HeightClamp` or `HeightBlend`.
+fn is_heightfield_node(kind: &ProcNodeKind): bool {
+    match *kind {
+        ProcNodeKind.TerrainFbm { .. } => true,
+        ProcNodeKind.HeightClamp { .. } => true,
+        ProcNodeKind.HeightBlend { .. } => true,
+        _ => false,
+    }
+}
+
+/// Returns the upstream node IDs referenced by `kind`.
+fn node_dependencies(kind: &ProcNodeKind): List<u32> {
+    let mut deps = List<u32>.new()
+    match *kind {
+        ProcNodeKind.HeightClamp { input, .. } => { deps.push(input) }
+        ProcNodeKind.HeightBlend { node_a, node_b, .. } => {
+            deps.push(node_a)
+            if node_b != node_a {
+                deps.push(node_b)
+            }
+        }
+        _ => {}
+    }
+    deps
+}
+
+/// Validates node parameters independent of graph topology.
+fn validate_node_kind(kind: &ProcNodeKind): Result<(), ProcError> {
+    match *kind {
+        ProcNodeKind.TerrainFbm { scale, octaves, persistence, lacunarity, amplitude } => {
+            if !scale.is_finite() || scale <= 0.0 || scale > 4096.0 {
+                return Result.Err(
+                    ProcError.InvalidParams("TerrainFbm scale must be finite and in (0.0, 4096.0]".to_string()),
+                )
+            }
+            if octaves == 0 || octaves > MAX_FBM_OCTAVES {
+                return Result.Err(
+                    ProcError.InvalidParams(format("TerrainFbm octaves must be in 1..={MAX_FBM_OCTAVES}")),
+                )
+            }
+            validate_fbm_params(octaves, persistence, lacunarity)?
+            if !amplitude.is_finite() || amplitude <= 0.0 || amplitude > 10000.0 {
+                return Result.Err(
+                    ProcError.InvalidParams("TerrainFbm amplitude must be finite and in (0.0, 10000.0]".to_string()),
+                )
+            }
+        }
+        ProcNodeKind.HeightClamp { min_h, max_h, .. } => {
+            if !min_h.is_finite() || !max_h.is_finite() || min_h > max_h {
+                return Result.Err(ProcError.InvalidParams("HeightClamp requires finite min_h <= max_h".to_string()))
+            }
+        }
+        ProcNodeKind.HeightBlend { weight, .. } => {
+            if !weight.is_finite() || weight < 0.0 || weight > 1.0 {
+                return Result.Err(
+                    ProcError.InvalidParams("HeightBlend weight must be finite and in [0.0, 1.0]".to_string()),
+                )
+            }
+        }
+        ProcNodeKind.DungeonBsp { min_room_size, max_rooms, corridor_width } => {
+            if min_room_size < 2 || min_room_size > 128 {
+                return Result.Err(ProcError.InvalidParams("DungeonBsp min_room_size must be in 2..=128".to_string()))
+            }
+            if max_rooms == 0 || max_rooms > 256 {
+                return Result.Err(ProcError.InvalidParams("DungeonBsp max_rooms must be in 1..=256".to_string()))
+            }
+            if corridor_width == 0 || corridor_width > 16 {
+                return Result.Err(ProcError.InvalidParams("DungeonBsp corridor_width must be in 1..=16".to_string()))
+            }
+        }
+        ProcNodeKind.RoadNetwork { poi_count, max_slope } => {
+            if poi_count > 128 {
+                return Result.Err(ProcError.InvalidParams("RoadNetwork poi_count must be <= 128".to_string()))
+            }
+            if !max_slope.is_finite() || max_slope < 0.0 {
+                return Result.Err(
+                    ProcError.InvalidParams("RoadNetwork max_slope must be finite and >= 0.0".to_string()),
+                )
+            }
+        }
+        ProcNodeKind.BuildingLots { min_lot_size, max_slope, .. } => {
+            if min_lot_size == 0 || min_lot_size > 64 {
+                return Result.Err(ProcError.InvalidParams("BuildingLots min_lot_size must be in 1..=64".to_string()))
+            }
+            if !max_slope.is_finite() || max_slope < 0.0 {
+                return Result.Err(
+                    ProcError.InvalidParams("BuildingLots max_slope must be finite and >= 0.0".to_string()),
+                )
+            }
+        }
+        ProcNodeKind.ScatterProps { density, min_spacing, min_height, max_height, .. } => {
+            if !density.is_finite() || density < 0.0 || density > 1.0 {
+                return Result.Err(
+                    ProcError.InvalidParams("ScatterProps density must be finite and in [0.0, 1.0]".to_string()),
+                )
+            }
+            if !min_spacing.is_finite() || min_spacing < 0.0 {
+                return Result.Err(
+                    ProcError.InvalidParams("ScatterProps min_spacing must be finite and >= 0.0".to_string()),
+                )
+            }
+            if !min_height.is_finite() || !max_height.is_finite() || min_height > max_height {
+                return Result.Err(
+                    ProcError.InvalidParams("ScatterProps requires finite min_height <= max_height".to_string()),
+                )
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+/// A single node stored inside a `ProcGraph`.
+struct ProcNode : Clone, Serialize, Deserialize, Debug {
+    id: u32,
+    name: String,
+    kind: ProcNodeKind,
+    enabled: bool,
+}
+
+/// Editable procedural generation DAG with stable monotonic node IDs.
+/// Nodes are kept sorted by `id` for canonical JSON output and determinism.
+struct ProcGraph : Clone, Serialize, Deserialize, Debug {
+    version: u32,
+    next_id: u32,
+    nodes: List<ProcNode>,
+}
+
+priv fn find_node_index(nodes: &List<ProcNode>, id: u32): Option<usize> {
+    for (i, n) in nodes.iter().enumerate() {
+        if n.id == id {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn validate_and_sort_nodes(nodes: &List<ProcNode>): Result<List<u32>, ProcError> {
+    if nodes.len() > MAX_GRAPH_NODES {
+        return Result.Err(ProcError.LimitExceeded(format("graph node count exceeds {MAX_GRAPH_NODES}")))
+    }
+
+    // Build id -> index lookup and check duplicate IDs + parameters.
+    let mut id_to_idx = Map<u32, usize>.new()
+    for (i, node) in nodes.iter().enumerate() {
+        if id_to_idx.contains_key(&node.id) {
+            return Result.Err(ProcError.InvalidParams(format("duplicate node id {node.id}")))
+        }
+        validate_node_kind(&node.kind)?
+        id_to_idx.insert(node.id, i)
+    }
+
+    let count = nodes.len()
+    let mut indegree = List<usize>.with_capacity(count)
+    let mut dependents = List<List<usize>>.with_capacity(count)
+    for _ in 0..count {
+        indegree.push(0)
+        dependents.push(List<usize>.new())
+    }
+
+    // Validate missing references and heightfield input types, populate adjacency.
+    for (i, node) in nodes.iter().enumerate() {
+        let deps = node_dependencies(&node.kind)
+        for dep_id in deps.iter() {
+            let dep_idx = match id_to_idx.get(&dep_id) {
+                Option.Some(idx) => *idx,
+                Option.None => return Result.Err(ProcError.MissingNode(dep_id)),
+            }
+            if !is_heightfield_node(&nodes[dep_idx].kind) {
+                return Result.Err(
+                    ProcError.TypeMismatch(
+                        format("node {node.id} requires heightfield input, but node {dep_id} is not a heightfield"),
+                    ),
+                )
+            }
+            indegree[i] = indegree[i] + 1
+            dependents[dep_idx].push(i)
+        }
+    }
+
+    // Deterministic Kahn's algorithm: always pick the ready node with smallest id.
+    let mut done = List<bool>.with_capacity(count)
+    for _ in 0..count {
+        done.push(false)
+    }
+    let mut order = List<u32>.with_capacity(count)
+
+    for _ in 0..count {
+        let mut best: Option<usize> = Option.None
+        for i in 0..count {
+            if !done[i] && indegree[i] == 0 {
+                best = match best {
+                    Option.None => Option.Some(i),
+                    Option.Some(cur) => {
+                        if nodes[i].id < nodes[cur].id {
+                            Option.Some(i)
+                        } else {
+                            Option.Some(cur)
+                        }
+                    }
+                }
+            }
+        }
+        let chosen = match best {
+            Option.Some(idx) => idx,
+            Option.None => {
+                // Report the lowest-id remaining node involved in a cycle.
+                let mut cycle_id: u32 = 0
+                let mut found = false
+                for i in 0..count {
+                    if !done[i] && (!found || nodes[i].id < cycle_id) {
+                        cycle_id = nodes[i].id
+                        found = true
+                    }
+                }
+                return Result.Err(ProcError.CycleDetected(cycle_id))
+            }
+        }
+        done[chosen] = true
+        order.push(nodes[chosen].id)
+        for dep_next in dependents[chosen].iter() {
+            indegree[dep_next] = indegree[dep_next] - 1
+        }
+    }
+
+    Result.Ok(order)
+}
+
+ProcGraph {
+    /// Creates an empty procedural generation graph.
+    fn new(): ProcGraph {
+        ProcGraph {
+            version: PROC_GRAPH_VERSION,
+            next_id: 1,
+            nodes: List<ProcNode>.new(),
+        }
+    }
+
+    /// Returns the number of nodes in the graph.
+    fn len(&self): usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` if the graph contains no nodes.
+    fn is_empty(&self): bool {
+        self.nodes.is_empty()
+    }
+
+    /// Looks up a node by its stable ID.
+    fn get_node(&self, id: u32): Option<&ProcNode> {
+        match find_node_index(&self.nodes, id) {
+            Option.Some(idx) => Option.Some(&self.nodes[idx]),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Adds a validated node to the graph and returns its stable ID.
+    fn add_node(&mut self, name: str, kind: ProcNodeKind): Result<u32, ProcError> {
+        if self.nodes.len() >= MAX_GRAPH_NODES {
+            return Result.Err(ProcError.LimitExceeded(format("graph node count exceeds {MAX_GRAPH_NODES}")))
+        }
+        let id = self.next_id
+        if id == 0 {
+            return Result.Err(ProcError.LimitExceeded("graph node id space exhausted".to_string()))
+        }
+        let mut candidate = self.nodes.clone()
+        candidate.push(ProcNode {
+            id,
+            name: name.to_string(),
+            kind,
+            enabled: true,
+        })
+        let _ = validate_and_sort_nodes(&candidate)?
+        self.nodes = candidate
+        self.next_id = self.next_id.wrapping_add(1)
+        Result.Ok(id)
+    }
+
+    /// Updates an existing node's kind, rejecting missing nodes, invalid
+    /// parameters, type mismatches, and DAG cycles.
+    fn update_node(&mut self, id: u32, kind: ProcNodeKind): Result<(), ProcError> {
+        let idx = match find_node_index(&self.nodes, id) {
+            Option.Some(i) => i,
+            Option.None => return Result.Err(ProcError.MissingNode(id)),
+        }
+        let mut candidate = self.nodes.clone()
+        candidate[idx].kind = kind
+        let _ = validate_and_sort_nodes(&candidate)?
+        self.nodes = candidate
+        Result.Ok(())
+    }
+
+    /// Renames an existing node without altering its ID or derived seed.
+    fn rename_node(&mut self, id: u32, name: str): Result<(), ProcError> {
+        let idx = match find_node_index(&self.nodes, id) {
+            Option.Some(i) => i,
+            Option.None => return Result.Err(ProcError.MissingNode(id)),
+        }
+        self.nodes[idx].name = name.to_string()
+        Result.Ok(())
+    }
+
+    /// Enables or disables a node while preserving its ID and connections.
+    fn set_enabled(&mut self, id: u32, enabled: bool): Result<(), ProcError> {
+        let idx = match find_node_index(&self.nodes, id) {
+            Option.Some(i) => i,
+            Option.None => return Result.Err(ProcError.MissingNode(id)),
+        }
+        self.nodes[idx].enabled = enabled
+        Result.Ok(())
+    }
+
+    /// Removes a node if no downstream node depends on it.
+    fn remove_node(&mut self, id: u32): Result<(), ProcError> {
+        let idx = match find_node_index(&self.nodes, id) {
+            Option.Some(i) => i,
+            Option.None => return Result.Err(ProcError.MissingNode(id)),
+        }
+        for node in self.nodes.iter() {
+            if node.id != id {
+                let deps = node_dependencies(&node.kind)
+                if deps.contains(&id) {
+                    return Result.Err(
+                        ProcError.InvalidParams(format("cannot remove node {id}: referenced by node {node.id}")),
+                    )
+                }
+            }
+        }
+        self.nodes.remove(idx)
+        Result.Ok(())
+    }
+
+    /// Validates all nodes, references, types, and acyclicity, returning the
+    /// canonical topological evaluation order of node IDs.
+    fn topological_order(&self): Result<List<u32>, ProcError> {
+        if self.version != PROC_GRAPH_VERSION {
+            return Result.Err(
+                ProcError.InvalidParams(
+                    format("unsupported graph version {self.version}, expected {PROC_GRAPH_VERSION}"),
+                ),
+            )
+        }
+        validate_and_sort_nodes(&self.nodes)
+    }
+
+    /// Validates the full graph structure and parameters.
+    fn validate(&self): Result<(), ProcError> {
+        let _ = self.topological_order()?
+        Result.Ok(())
+    }
+
+    /// Serializes the graph to canonical JSON with nodes sorted by ascending ID.
+    fn to_json(&self): Result<String, ProcError> {
+        self.validate()?
+        let mut canonical = (*self).clone()
+        canonical.nodes.sort_by(|a: &ProcNode, b: &ProcNode|: Ordering { a.id.cmp(&b.id) })
+        let text = json.to_string(&canonical).map_err(|e| ProcError.Serialization(format("{e}")))?
+        if text.len() > MAX_GRAPH_JSON_BYTES {
+            return Result.Err(ProcError.LimitExceeded(format("serialized graph exceeds {MAX_GRAPH_JSON_BYTES} bytes")))
+        }
+        Result.Ok(text)
+    }
+
+    /// Parses and validates a canonical graph JSON document.
+    fn from_json(source: str): Result<ProcGraph, ProcError> {
+        if source.len() > MAX_GRAPH_JSON_BYTES {
+            return Result.Err(ProcError.LimitExceeded(format("graph JSON exceeds {MAX_GRAPH_JSON_BYTES} bytes")))
+        }
+        let _ = json.Document
+            .parse_with_limits(source, json.Limits.new(MAX_GRAPH_JSON_BYTES, 32, 200000))
+            .map_err(|e| ProcError.Serialization(format("{e}")))?
+        let mut graph = json.from_str<ProcGraph>(source).map_err(|e| ProcError.Serialization(format("{e}")))?
+        graph.nodes.sort_by(|a: &ProcNode, b: &ProcNode|: Ordering { a.id.cmp(&b.id) })
+        let mut max_id: u32 = 0
+        for node in graph.nodes.iter() {
+            if node.id > max_id {
+                max_id = node.id
+            }
+        }
+        if graph.next_id <= max_id {
+            graph.next_id = max_id.wrapping_add(1)
+        }
+        graph.validate()?
+        Result.Ok(graph)
+    }
+}
