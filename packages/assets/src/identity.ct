@@ -1,0 +1,274 @@
+priv use std.fmt.{Debug, Formatter}
+
+priv use crypto.Sha256
+priv use uuid.Uuid
+
+const MAX_SIDECAR: usize = 16_384
+const MAX_SOURCE: usize = 8_388_608
+const MAX_DEPENDENCIES: usize = 64
+const MAX_ASSETS: usize = 512
+
+error enum AssetError : Clone, Eq, Debug {
+    BadId "asset ID must be a non-nil, non-max UUID",
+    BadMetadata "invalid sidecar, provenance, or format version",
+    Unsupported "no registered importer for this source format",
+    Limit "asset input, cache or import work exceeds its budget",
+    Duplicate "asset ID, path or dependency is repeated",
+    Missing "required asset is not registered",
+    Cycle "asset dependency cycle",
+    InvalidSource "source is not a valid input for this importer",
+    Stale "discarded a build from an older catalog revision",
+    BadPack "shipping pack failed its framing or integrity checks",
+    Io "asset I/O failed",
+    QueueFull "background import queue is full",
+    Closed "background importer has stopped",
+}
+
+/// Stable UUID from the sidecar, never a path, content digest or runtime slot.
+struct AssetId : Copy, Clone, Eq, Hash, Ord, Debug {
+    priv value: Uuid,
+}
+AssetId {
+    fn generate(): AssetId {
+        AssetId { value: Uuid.v4() }
+    }
+    fn parse(text: str): Result<AssetId, AssetError> {
+        if text.len() != 36 {
+            return Result.Err(AssetError.BadId)
+        }
+        let value = Uuid.parse(text).map_err(|_e|: AssetError { AssetError.BadId })?
+        if value.is_nil() || value.is_max() {
+            return Result.Err(AssetError.BadId)
+        }
+        Result.Ok(AssetId { value })
+    }
+    fn text(self): String {
+        self.value.to_string()
+    }
+    fn bytes(self): List<u8> {
+        self.value.to_bytes()
+    }
+}
+
+/// Registered M2 payload types. Raw bytes are explicitly requested, never a
+/// silent fallback for an unknown format. Shaders are source, not a GPU pipeline.
+enum AssetKind : Copy, Clone, Eq, Hash, Debug {
+    Bytes,
+    Text,
+    Shader,
+    Rgba,
+    Scene,
+    Prefab,
+}
+AssetKind {
+    fn label(self): str {
+        match self {
+            .Bytes => "bytes",
+            .Text => "text",
+            .Shader => "wgsl",
+            .Rgba => "rgba8",
+            .Scene => "scene",
+            .Prefab => "prefab",
+        }
+    }
+    fn parse(s: str): Result<AssetKind, AssetError> {
+        match s {
+            "bytes" => Result.Ok(.Bytes),
+            "text" => Result.Ok(.Text),
+            "wgsl" => Result.Ok(.Shader),
+            "rgba8" => Result.Ok(.Rgba),
+            "scene" => Result.Ok(.Scene),
+            "prefab" => Result.Ok(.Prefab),
+            _ => Result.Err(AssetError.Unsupported),
+        }
+    }
+}
+
+/// SHA-256 from the official crypto package. Fixed-size bytes, not a process-
+/// seeded hash map key, are used for cache identity and archive validation.
+struct Digest : Copy, Clone, Eq, Hash {
+    priv value: [u8; 32],
+}
+Digest {
+    fn of(data: [u8]): Digest {
+        let mut h = Sha256.new()
+        h.update(data)
+        Digest.finish(&mut h)
+    }
+    fn finish(h: &mut Sha256): Digest {
+        let data = h.finish()
+        let mut value: [u8; 32] = [0; 32]
+        for i in 0..32 as usize {
+            value[i] = data[i]
+        }
+        Digest { value }
+    }
+    fn bytes(&self): [u8] {
+        self.value[0..32]
+    }
+    fn hex(&self): String {
+        let mut bytes = List<u8>.with_capacity(32)
+        bytes.extend_from_slice(self.bytes())
+        bytes.to_hex()
+    }
+}
+
+Digest : Debug {
+    fn debug(&self, out: &mut Formatter) {
+        out.write_str(self.hex().as_str())
+    }
+}
+
+fn bounded_label(text: str): bool {
+    if text.is_empty() || text.len() > 512 {
+        return false
+    }
+    for b in text.as_bytes() {
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Human-editable sidecar. Ordered dependency IDs are part of the import key;
+/// filename, source credit and license are not. Provenance is still preserved
+/// when packaging or moving the source. v1 requires exactly one of each field.
+struct Sidecar : Clone, Eq, Debug {
+    priv stable: AssetId,
+    priv format: AssetKind,
+    priv origin: String,
+    priv license_name: String,
+    priv links: List<AssetId>,
+}
+Sidecar {
+    fn new(id: AssetId, kind: AssetKind, source: str, license: str): Result<Sidecar, AssetError> {
+        if !bounded_label(source) || !bounded_label(license) {
+            return Result.Err(AssetError.BadMetadata)
+        }
+        Result.Ok(
+            Sidecar {
+                stable: id,
+                format: kind,
+                origin: source.to_string(),
+                license_name: license.to_string(),
+                links: List<AssetId>.new(),
+            },
+        )
+    }
+    fn id(&self): AssetId {
+        self.stable
+    }
+    fn kind(&self): AssetKind {
+        self.format
+    }
+    fn source(&self): str {
+        self.origin.as_str()
+    }
+    fn license(&self): str {
+        self.license_name.as_str()
+    }
+    fn dependencies(&self): [AssetId] {
+        self.links.as_slice()
+    }
+    fn depends_on(&mut self, id: AssetId): Result<(), AssetError> {
+        if id == self.stable {
+            return Result.Err(AssetError.Cycle)
+        }
+        if self.links.len() >= MAX_DEPENDENCIES {
+            return Result.Err(AssetError.Limit)
+        }
+        if self.links.contains(&id) {
+            return Result.Err(AssetError.Duplicate)
+        }
+        self.links.push(id)
+        Result.Ok(())
+    }
+    fn encode(&self): String {
+        let id = self.stable.text()
+        let kind = self.format.label()
+        let mut out: String = "sprout-meta 1\nid {id}\nkind {kind}\nsource {self.origin}\nlicense {self.license_name}\n"
+        for d in self.links {
+            let dep = d.text()
+            out.push_str("dep {dep}\n")
+        }
+        out
+    }
+    fn parse(text: str): Result<Sidecar, AssetError> {
+        if text.len() > MAX_SIDECAR {
+            return Result.Err(AssetError.Limit)
+        }
+        let mut lines = text.lines()
+        if lines.next() != Option.Some("sprout-meta 1") {
+            return Result.Err(AssetError.BadMetadata)
+        }
+        let mut id: Option<AssetId> = .None
+        let mut kind: Option<AssetKind> = .None
+        let mut origin: Option<str> = .None
+        let mut license: Option<str> = .None
+        let mut links = List<AssetId>.new()
+        for line in lines {
+            let at = line.find_str(" ").ok_or(AssetError.BadMetadata)?
+            let value = line[at + 1..line.len()]
+            match line[0..at] {
+                "id" => {
+                    if id.is_some() {
+                        return Result.Err(AssetError.BadMetadata)
+                    }
+                    id = Option.Some(AssetId.parse(value)?)
+                }
+                "kind" => {
+                    if kind.is_some() {
+                        return Result.Err(AssetError.BadMetadata)
+                    }
+                    kind = Option.Some(AssetKind.parse(value)?)
+                }
+                "source" => {
+                    if origin.is_some() {
+                        return Result.Err(AssetError.BadMetadata)
+                    }
+                    origin = Option.Some(value)
+                }
+                "license" => {
+                    if license.is_some() {
+                        return Result.Err(AssetError.BadMetadata)
+                    }
+                    license = Option.Some(value)
+                }
+                "dep" => {
+                    if links.len() >= MAX_DEPENDENCIES {
+                        return Result.Err(AssetError.Limit)
+                    }
+                    links.push(AssetId.parse(value)?)
+                }
+                _ => return Result.Err(AssetError.BadMetadata),
+            }
+        }
+        let mut out = Sidecar.new(
+            id.ok_or(AssetError.BadMetadata)?,
+            kind.ok_or(AssetError.BadMetadata)?,
+            origin.ok_or(AssetError.BadMetadata)?,
+            license.ok_or(AssetError.BadMetadata)?,
+        )?
+        for dep in links {
+            out.depends_on(dep)?
+        }
+        Result.Ok(out)
+    }
+}
+
+test "sidecar IDs and provenance round-trip independently of location" {
+    let id = AssetId.parse("67e55044-10b1-426f-9247-bb680e5fe0c8")?
+    let dep = AssetId.parse("00000000-0000-4000-8000-000000000001")?
+    let mut m = Sidecar.new(id, AssetKind.Text, "Sprout original", "CC0-1.0")?
+    m.depends_on(dep)?
+    assert_eq(Sidecar.parse(m.encode().as_str())?, m)?
+    assert_eq(m.depends_on(dep), Result.Err(AssetError.Duplicate))?
+    assert_eq(m.depends_on(id), Result.Err(AssetError.Cycle))?
+    assert(AssetId.parse("00000000-0000-0000-0000-000000000000").is_err())?
+    assert(AssetKind.parse("unknown").is_err())?
+    assert_eq(
+        Digest.of("abc".as_bytes()).hex().as_str(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )?
+}

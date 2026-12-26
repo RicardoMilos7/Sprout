@@ -1,0 +1,180 @@
+priv use std.fs.File
+priv use std.sync.Shared
+
+priv use crypto.Sha256
+
+priv use identity.{AssetError, AssetKind, Digest, MAX_DEPENDENCIES, MAX_SIDECAR, MAX_SOURCE, Sidecar}
+
+fn read_bounded(path: str, cap: usize): Result<List<u8>, AssetError> {
+    let mut f = File.open(path).map_err(|_e|: AssetError { AssetError.Io })?
+    let mut bytes = List<u8>.new()
+    loop {
+        // Read one byte beyond the limit to distinguish an exact fit from overflow,
+        // even if the file grows between open and read.
+        let left = cap + 1 - bytes.len()
+        let n = f.read(&mut bytes, left.min(64 * 1024)).map_err(|_e|: AssetError { AssetError.Io })?
+        if bytes.len() > cap {
+            return Result.Err(AssetError.Limit)
+        }
+        if n == 0 {
+            break
+        }
+    }
+    Result.Ok(bytes)
+}
+
+/// Owned input to one import. Disk reads are explicitly blocking and intended
+/// only for the loading worker or build tools, never for a frame callback.
+struct Source : Clone {
+    meta: Sidecar,
+    path: String,
+    priv data: Shared<List<u8>>,
+    priv digest: Digest,
+}
+Source {
+    fn new(path: str, meta: Sidecar, bytes: List<u8>): Result<Source, AssetError> {
+        if path.is_empty() || path.len() > 4096 || path.as_bytes().contains(&0) {
+            return Result.Err(AssetError.BadMetadata)
+        }
+        if bytes.len() > MAX_SOURCE {
+            return Result.Err(AssetError.Limit)
+        }
+        let digest = Digest.of(bytes.as_slice())
+        Result.Ok(Source { meta, path: path.to_string(), data: Shared.new(bytes), digest })
+    }
+    fn read(path: str): Result<Source, AssetError> {
+        if path.is_empty() || path.len() > 4096 || path.as_bytes().contains(&0) {
+            return Result.Err(AssetError.BadMetadata)
+        }
+        let metadata = read_bounded("{path}.sproutmeta", MAX_SIDECAR)?
+        let text = str.from_utf8(metadata.as_slice()).map_err(|_e|: AssetError { AssetError.BadMetadata })?
+        let meta = Sidecar.parse(text)?
+        Source.new(path, meta, read_bounded(path, MAX_SOURCE)?)
+    }
+    fn bytes(&self): [u8] {
+        self.data.get().as_slice()
+    }
+    fn source_hash(&self): Digest {
+        self.digest
+    }
+}
+
+/// Runtime SRG1 texture: 4-byte magic, little-endian width and height, then
+/// exactly width*height*4 RGBA8 bytes. Rows run from top to bottom.
+struct RgbaView {
+    width: u32,
+    height: u32,
+    pixels: [u8],
+}
+fn rgba(data: [u8]): Result<RgbaView, AssetError> {
+    if data.len() < 12 || data[0] != 83 || data[1] != 82 || data[2] != 71 || data[3] != 49 {
+        return Result.Err(AssetError.InvalidSource)
+    }
+    let w = u32le(data, 4)
+    let h = u32le(data, 8)
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return Result.Err(AssetError.Limit)
+    }
+    let bytes = (w as u64) * (h as u64) * 4
+    if bytes > MAX_SOURCE as u64 {
+        return Result.Err(AssetError.Limit)
+    }
+    if data.len() - 12 != bytes as usize {
+        return Result.Err(AssetError.InvalidSource)
+    }
+    Result.Ok(RgbaView { width: w, height: h, pixels: data[12..data.len()] })
+}
+fn u32le(bytes: [u8], at: usize): u32 {
+    (bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) | ((bytes[at + 3] as u32) << 24)
+}
+fn add_u32(out: &mut List<u8>, v: u32) {
+    for k in 0..4 as u32 {
+        out.push(((v >> (k * 8)) & 255) as u8)
+    }
+}
+
+/// Stable domain, importer ABI v1, normalized language, source digest, and
+/// ordered dependency IDs + compiled keys. All variable fields have a length,
+/// fixed-width terminator or fixed byte length, so concatenation is unambiguous.
+fn cache_key(meta: &Sidecar, source_hash: Digest, deps: [Digest]): Result<Digest, AssetError> {
+    if deps.len() != meta.dependencies().len() || deps.len() > MAX_DEPENDENCIES {
+        return Result.Err(AssetError.BadMetadata)
+    }
+    let mut hash = Sha256.new()
+    hash.update("sprout-import:1:".as_bytes())
+    hash.update(meta.kind().label().as_bytes())
+    let sep: [u8; 1] = [0]
+    hash.update(sep[0..1])
+    hash.update(source_hash.bytes())
+    for i in 0..deps.len() {
+        let id = meta.dependencies()[i].bytes()
+        hash.update(id.as_slice())
+        hash.update(deps[i].bytes())
+    }
+    Result.Ok(Digest.finish(&mut hash))
+}
+
+fn import_payload(source: &Source): Result<Shared<List<u8>>, AssetError> {
+    let data = source.bytes()
+    match source.meta.kind() {
+        .Bytes => {}
+        .Rgba => {
+            let _ = rgba(data)?
+        }
+        .Text | .Shader => {
+            let text = str.from_utf8(data).map_err(|_e|: AssetError { AssetError.InvalidSource })?
+            if text.as_bytes().contains(&0) {
+                return Result.Err(AssetError.InvalidSource)
+            }
+            // Normalize cross-platform source line endings once, not every frame.
+            if text.contains("\r") {
+                let mut out = List<u8>.with_capacity(data.len())
+                let mut i: usize = 0
+                while i < data.len() {
+                    if data[i] == 13 {
+                        out.push(10)
+                        if i + 1 < data.len() && data[i + 1] == 10 {
+                            i += 1
+                        }
+                    } else {
+                        out.push(data[i])
+                    }
+                    i += 1
+                }
+                return Result.Ok(Shared.new(out))
+            }
+        }
+        // Never treat unimplemented layouts as valid blobs.
+        .Scene | .Prefab => return Result.Err(AssetError.Unsupported),
+    }
+    Result.Ok(source.data.clone())
+}
+
+struct Artifact : Clone {
+    priv kind_tag: AssetKind,
+    priv key_hash: Digest,
+    priv payload: Shared<List<u8>>,
+}
+Artifact {
+    fn new(kind: AssetKind, key: Digest, payload: Shared<List<u8>>): Artifact {
+        Artifact { kind_tag: kind, key_hash: key, payload }
+    }
+    fn kind(&self): AssetKind {
+        self.kind_tag
+    }
+    fn key(&self): Digest {
+        self.key_hash
+    }
+    fn bytes(&self): [u8] {
+        self.payload.get().as_slice()
+    }
+    fn rekey(&self, key: Digest): Artifact {
+        Artifact.new(self.kind_tag, key, self.payload.clone())
+    }
+    fn texture(&self): Result<RgbaView, AssetError> {
+        if self.kind_tag != AssetKind.Rgba {
+            return Result.Err(AssetError.Unsupported)
+        }
+        rgba(self.bytes())
+    }
+}
