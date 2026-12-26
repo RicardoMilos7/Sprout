@@ -46,3 +46,7 @@ The second command rejects changes of identity, OS/kernel, compiler, workload
 or sample count. It fails on more than a 10% regression in either median or
 p99. A hosted runner cannot be compared to `sprout-m0-linux-01`; hosted CI
 instead compares the before and after workload on the same job instance.
+
+## M2 graphics diagnostic profile
+
+The reference VM is Debian 13 on AMD EPYC 9V74, nine available logical CPUs. Pinned Carrot `831b822ad5d1`, wgpu-native v29.0.1.1 and Mesa lavapipe 25.0.7 (LLVM 19.1.7), Vulkan **software** adapter, `LP_NUM_THREADS=4`. Offscreen RGBA8 drawable 1920×1080; a 400×250 grid of 100,000 distinct visible 4px-square sprites; 12 warmup and 100 measured queue-completion-fenced frames. Record p50/p99, worst frame, draw counts and allocation observations. This measures software GPU/API behavior, not physical hardware 60 FPS or displayed scanout. No claim that this VM is a hardware reference; run the same scene on a documented real GPU for the gate.

@@ -97,3 +97,10 @@ on Linux x86-64. No additional Carrot heap requests in the 999 further frames.
 The standalone `games/input-demo` workspace consumer also ran the generated
 browser Wasm under Node, printing `move=-1; serve edge=true`. No physical
 keyboard, controller or touchscreen tests are claimed by those replays.
+
+Final checks: 11/11 native debug (with operation counters), 11/11 native
+release and 11/11 `wasm32-browser` test blocks under Node. The actual ASan +
+UBSan test dispatcher also ran all 11 entries successfully on Linux; host
+LeakSanitizer's process-inspection restriction required
+`ASAN_OPTIONS=detect_leaks=0` for direct execution. No LSan pass is claimed,
+and the regular sanitizer CI remains enabled.
