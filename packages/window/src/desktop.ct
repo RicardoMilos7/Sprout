@@ -21,7 +21,7 @@ error enum WindowFailure {
 priv struct Entry {
     id: WindowId,
     target: Option<Texture>,
-    surface: Surface,
+    surface: Option<Surface>,
     state: DrawableState,
 }
 
@@ -53,12 +53,22 @@ struct DesktopWindows {
 DesktopWindows {
     fn open(): Result<DesktopWindows, WindowFailure> {
         let host = NativeEventLoop.open_auto().map_err(|e| WindowFailure.Window(format("{}", e)))?
-        let device = Device.open(Backend.Auto).map_err(gpu_problem)?
-        Result.Ok(DesktopWindows { entries: .new(), device, host })
+        DesktopWindows.from_native(host)
     }
 
     fn open_on(backend: BackendKind): Result<DesktopWindows, WindowFailure> {
         let host = NativeEventLoop.open(backend).map_err(|e| WindowFailure.Window(format("{}", e)))?
+        DesktopWindows.from_native(host)
+    }
+
+    priv fn from_native(host: NativeEventLoop): Result<DesktopWindows, WindowFailure> {
+        if host.backend() == BackendKind.Headless {
+            return Result.Err(
+                WindowFailure.Window(
+                    "headless has no presentable native window; use an offscreen GPU target".to_string(),
+                ),
+            )
+        }
         let device = Device.open(Backend.Auto).map_err(gpu_problem)?
         Result.Ok(DesktopWindows { entries: .new(), device, host })
     }
@@ -96,7 +106,7 @@ DesktopWindows {
                     Entry {
                         id,
                         target: Option.None,
-                        surface,
+                        surface: Option.Some(surface),
                         state: DrawableState.new(self.host.backend() == BackendKind.Wayland),
                     },
                 )
@@ -122,6 +132,18 @@ DesktopWindows {
     fn set_visible(&self, id: WindowId, visible: bool): Result<(), WindowFailure> {
         let _ = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
         self.host.set_visible(id, visible).map_err(|e| WindowFailure.Window(format("{}", e)))
+    }
+
+    /// This asks the OS/window manager; success does not claim it complied.
+    /// On Wayland a minimized window is restored by the compositor's controls.
+    fn request_minimize(&self, id: WindowId): Result<(), WindowFailure> {
+        let _ = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
+        self.host.request_minimize(id).map_err(|e| WindowFailure.Window(format("{}", e)))
+    }
+
+    fn request_restore(&mut self, id: WindowId): Result<(), WindowFailure> {
+        let _ = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
+        self.host.restore_window(id).map_err(|e| WindowFailure.Window(format("{}", e)))
     }
 
     /// The caller decides when to accept CloseRequested. Destroyed events
@@ -154,8 +176,14 @@ DesktopWindows {
 
     fn close(&mut self, id: WindowId): Result<(), WindowFailure> {
         let i = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
+        // A failed native close still has a host-owned ID. Keep a tombstone
+        // with no GPU references so the caller can retry closing it.
+        self.entries[i].target = Option.None
+        self.entries[i].surface = Option.None
+        self.entries[i].state.mark_lost()
+        self.host.close_window(id).map_err(|e| WindowFailure.Window(format("{}", e)))?
         drop(self.entries.remove(i))
-        self.host.close_window(id).map_err(|e| WindowFailure.Window(format("{}", e)))
+        Result.Ok(())
     }
 
     /// Explicit, bounded recovery. Persistent failure returns to the caller
@@ -163,9 +191,13 @@ DesktopWindows {
     /// keep their surface and target; device loss remains a host-wide error.
     fn recover(&mut self, id: WindowId): Result<(), WindowFailure> {
         let i = self.locate(id) orelse return Result.Err(WindowFailure.Unknown(id.as_u64()))
-        let replacement = create_surface(&mut self.host, id, &self.device)?
+        // DXGI in particular must not own two swapchains for the same HWND.
+        // On failure the entry stays explicitly lost and is safe to retry.
+        self.entries[i].state.mark_lost()
         self.entries[i].target = Option.None
-        self.entries[i].surface = replacement
+        self.entries[i].surface = Option.None
+        let replacement = create_surface(&mut self.host, id, &self.device)?
+        self.entries[i].surface = Option.Some(replacement)
         self.entries[i].state.recovered()
         Result.Ok(())
     }
@@ -181,7 +213,16 @@ DesktopWindows {
         let metrics = self.host.metrics(id).map_err(|e| WindowFailure.Window(format("{}", e)))?
         let w = metrics.size.width
         let h = metrics.size.height
-        draw_index(&mut self.entries, &mut self.device, i, metrics.visible, w, h, render)
+        let visible = if metrics.visible && w > 0 && h > 0 {
+            // Some window systems keep their old nonzero client size while
+            // minimized. Query the observed native flag instead of guessing
+            // from keyboard focus or marking a minimize request as accepted.
+            let (_, _, _, _, flags) = self.host.geometry(id).map_err(|e| WindowFailure.Window(format("{}", e)))?
+            (flags & 2) == 0
+        } else {
+            false
+        }
+        draw_index(&mut self.entries, &mut self.device, i, visible, w, h, render)
     }
 }
 
@@ -197,12 +238,29 @@ priv fn draw_index<F: FnOnce(&mut Device, &Texture): Result<(), GpuError>>(
     render: F,
 ): Result<FrameOutcome, WindowFailure> {
     let entry = &mut entries[i]
+    let mut surface = entry.surface.take() orelse return Result.Ok(FrameOutcome.NeedsRecovery)
+    // Move the small surface owner here, then restore it on every Result path
+    // (including renderer failure). No GPU reference is created or released.
+    let outcome = draw_entry(entry, &mut surface, &mut *device, visible, w, h, render)
+    entry.surface = Option.Some(surface)
+    outcome
+}
+
+priv fn draw_entry<F: FnOnce(&mut Device, &Texture): Result<(), GpuError>>(
+    entry: &mut Entry,
+    surface: &mut Surface,
+    device: &mut Device,
+    visible: bool,
+    w: u32,
+    h: u32,
+    render: F,
+): Result<FrameOutcome, WindowFailure> {
     match entry.state.plan(visible, w, h) {
         FramePlan.Recover => return Result.Ok(FrameOutcome.NeedsRecovery),
         FramePlan.WaitForConfigure => return Result.Ok(FrameOutcome.WaitingForConfigure),
         FramePlan.AlreadySuspended => return Result.Ok(FrameOutcome.Suspended),
         FramePlan.Suspend => {
-            if let Result.Err(e) = entry.surface.resize(&mut *device, 0, 0) {
+            if let Result.Err(e) = surface.resize(&mut *device, 0, 0) {
                 entry.state.mark_lost()
                 return Result.Err(gpu_problem(e))
             }
@@ -212,7 +270,7 @@ priv fn draw_index<F: FnOnce(&mut Device, &Texture): Result<(), GpuError>>(
         }
         FramePlan.Resize => {
             let candidate = device.render_target(w, h).map_err(gpu_problem)?
-            if let Result.Err(e) = entry.surface.resize(&mut *device, w, h) {
+            if let Result.Err(e) = surface.resize(&mut *device, w, h) {
                 entry.state.mark_lost()
                 return Result.Err(gpu_problem(e))
             }
@@ -223,7 +281,7 @@ priv fn draw_index<F: FnOnce(&mut Device, &Texture): Result<(), GpuError>>(
     }
     if let Option.Some(target) = entry.target {
         render(&mut *device, &target).map_err(gpu_problem)?
-        match entry.surface.try_present(&mut *device, &target) {
+        match surface.try_present(&mut *device, &target) {
             Result.Ok(FrameStatus.Presented) => Result.Ok(FrameOutcome.Presented),
             Result.Ok(FrameStatus.Suspended) => Result.Ok(FrameOutcome.Suspended),
             Result.Ok(FrameStatus.Occluded) => Result.Ok(FrameOutcome.Occluded),
@@ -237,4 +295,10 @@ priv fn draw_index<F: FnOnce(&mut Device, &Texture): Result<(), GpuError>>(
         entry.state.mark_lost()
         Result.Err(WindowFailure.Gpu("no render target after configuration".to_string()))
     }
+}
+
+test "an explicitly headless native transport never becomes a claimed presenting desktop" {
+    let headless = NativeEventLoop.open_headless()?
+    let result = DesktopWindows.from_native(headless)
+    assert(format("{}", result.unwrap_err()).contains("headless has no presentable native window"))?
 }
