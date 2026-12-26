@@ -87,3 +87,51 @@ running on the VM. The sharded map removes global callback serialization and
 reduces contact-cache record size, but **neither 60 FPS nor zero native
 allocations has been demonstrated**. Isolated Carrot and native p99 runs are
 still needed before claiming a frame-budget win.
+
+## Explicit solver capacity budgets
+
+Use `tuned` as an optional final argument to select 131,072 body pairs,
+32,768 contact constraints and an 8 MiB *initial* scratch reserve. The
+standard mode remains conservative; the explicit tuning does not silently
+trade correctness for speed. Both modes validate all states, events, active
+bodies and actual Jolt update errors throughout the exact same workload:
+
+```sh
+carrot run games/physics-bench --release -- parallel tuned
+carrot run games/physics-bench --release -- parallel8 tuned
+sprout_physics2d_bench 4 tuned
+```
+
+Carrot pin `857d02a0e024`, Jolt 5.3.0, shared Linux x86-64 VM: actual
+persistent Sprout workers, same executable, 180 warmup + 201 measured
+frames in each mode. Native diagnostic uses the same scene and ABI with
+persistent C++ test pumps; it also checks the final-state byte hash.
+Peak RSS is Linux child process `getrusage(RUSAGE_CHILDREN).ru_maxrss` from
+separate Python subprocess invocations, not requested allocation bytes.
+
+| Four workers | Conservative default | Explicit tuned | Change |
+| --- | ---: | ---: | ---: |
+| Carrot step + readback p50 | 23.154 ms | 19.149 ms | -17.3% |
+| Carrot step + readback p99 | 163.940 ms | 81.022 ms | -50.6% |
+| Carrot peak RSS | 74,288 KiB | 42,736 KiB | -42.5% |
+| Carrot missed 16.67 ms frames | 165/201 | 162/201 | -3 frames |
+| Native ABI step + readback p50 | 38.971 ms | 28.733 ms | -26.3% |
+| Native ABI step + readback p99 | 210.019 ms | 117.055 ms | -44.3% |
+| Native ABI peak RSS | 73,468 KiB | 42,112 KiB | -42.7% |
+| Warm scratch reserve | 120 MiB | 28 MiB | -76.7% |
+| Bridge contact-buffer capacity | 40 MiB | 12 MiB | -70.0% |
+
+Every run retained 5,000 active bodies, exactly 11,911 peak contacts, zero
+out-of-plane coordinates and 403 Jolt allocation requests for 20,132,768
+bytes. The native ABI final-state hash was identical (`e590cd4d05dbc1b2`).
+The memory reduction is a demonstrated configuration improvement with
+observable Jolt solver failures when the chosen limits are exceeded (the
+regression test deliberately overlaps 100 bodies at low limits). Shared-host
+latency varies substantially. These timings do not qualify a 16.67 ms p99
+budget; use isolated hardware and production scenes to choose capacities.
+
+Eight persistent Sprout workers with tuned capacity in another shared-host
+run: step + readback p50 **17.183 ms**, p99 **48.977 ms**, worst 150.123 ms;
+113/201 misses, RSS 43,248 KiB, same 5,000 active / 11,911 peak contacts /
+zero Z / 403 requests and 20,132,768 bytes. This is closer to the frame
+target, but still does not satisfy it.

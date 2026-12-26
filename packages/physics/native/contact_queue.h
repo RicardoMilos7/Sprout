@@ -108,6 +108,11 @@ public:
     }
     uint32_t size() const { return uint32_t(std::min(max_size, next.load(std::memory_order_relaxed))); }
     bool lost() const { return overflow.load(std::memory_order_relaxed); }
+    uint64_t reserved_bytes() const {
+        uint64_t bytes=uint64_t(events.capacity()) * sizeof(Event);
+        for (const auto &shard : shards) bytes += uint64_t(shard.cache.capacity()) * sizeof(Entry);
+        return bytes;
+    }
     const Event *data() const { return events.data(); }
 
     void OnContactAdded(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold,

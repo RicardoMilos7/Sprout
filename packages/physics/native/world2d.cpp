@@ -173,6 +173,7 @@ public:
         if (arena->OwnsMemory(address)) arena->Free(address, size);
         else fallback.Free(address, size);
     }
+    size_t reserved_size() const { return arena->GetSize(); }
     void retain_peak() {
         // PhysicsSystem.Update has joined all temporary allocations at this
         // point. Do not resize a live arena or weaken the fallback bound.
@@ -313,6 +314,17 @@ struct JointSlot {
 };
 } // namespace sprout_jolt_detail
 
+namespace sprout_jolt_detail {
+sp2_limits default_limits(uint32_t bodies) {
+    return {std::max(1024U,bodies*32U),std::max(1024U,bodies*24U),1024U*1024U+bodies*8192U};
+}
+bool valid_limits(const sp2_limits &l) {
+    return l.max_body_pairs>=1024U && l.max_body_pairs<=262144U
+        && l.max_contact_constraints>=1024U && l.max_contact_constraints<=196608U
+        && l.scratch_initial_bytes>=1024U*1024U && l.scratch_initial_bytes<=384U*1024U*1024U;
+}
+}
+
 template<class Queue>
 struct NativeWorld {
     // Registration precedes all Jolt allocations and outlives every object.
@@ -320,6 +332,7 @@ struct NativeWorld {
     JPH::ObjectLayerPairFilterTable pairs{2};
     JPH::BroadPhaseLayerInterfaceTable layers{2, 2};
     std::unique_ptr<JPH::ObjectVsBroadPhaseLayerFilterTable> broad;
+    sp2_limits limits;
     Queue contacts;
     ScratchArena scratch;
     JPH::JobSystemSingleThreaded jobs{JPH::cMaxPhysicsJobs};
@@ -334,17 +347,18 @@ struct NativeWorld {
     std::vector<uint32_t> retired_slots;
     uint64_t tick = 0;
 
-    static uint32_t contact_limit(uint32_t count) { return std::max(1024U, count * 24U); }
     explicit NativeWorld(const sp2_config &c, float gravity_z = 0)
-        : contacts(registration.id, c.events, contact_limit(c.bodies)),
-          scratch(1024U * 1024U + c.bodies * 8192U),
+        : NativeWorld(c, default_limits(c.bodies), gravity_z) {}
+    NativeWorld(const sp2_config &c,const sp2_limits &capacity,float gravity_z = 0)
+        : limits(capacity), contacts(registration.id,c.events,capacity.max_contact_constraints),
+          scratch(capacity.scratch_initial_bytes),
           bodies(c.bodies), joints(c.joints) {
         pairs.EnableCollision(fixed_layer, moving_layer);
         pairs.EnableCollision(moving_layer, moving_layer);
         layers.MapObjectToBroadPhaseLayer(fixed_layer, JPH::BroadPhaseLayer(0));
         layers.MapObjectToBroadPhaseLayer(moving_layer, JPH::BroadPhaseLayer(1));
         broad = std::make_unique<JPH::ObjectVsBroadPhaseLayerFilterTable>(layers, 2, pairs, 2);
-        system.Init(c.bodies, 0, std::max(1024U, c.bodies * 32U), contact_limit(c.bodies), layers, *broad, pairs);
+        system.Init(c.bodies,0,limits.max_body_pairs,limits.max_contact_constraints,layers,*broad,pairs);
         system.SetGravity(JPH::Vec3(c.gravity_x, c.gravity_y, gravity_z));
         retired_slots.reserve(c.bodies);
         system.SetContactListener(&contacts);
@@ -362,6 +376,9 @@ struct NativeWorld {
             if (body.alive) api.RemoveBody(body.id);
             if (body.alive || body.retired) api.DestroyBody(body.id);
         }
+    }
+    sp2_resources resources() const {
+        return {limits.max_body_pairs,limits.max_contact_constraints,uint64_t(scratch.reserved_size()),contacts.reserved_bytes()};
     }
     BodySlot *get(const sp2_handle &h) {
         if (h.world != registration.id || h.slot >= bodies.size()) return nullptr;
@@ -412,6 +429,15 @@ int32_t sp2_create(const sp2_config *config, sp2_world **out) {
     } catch (...) { return SP2_NATIVE; }
 }
 
+int32_t sp2_create_tuned(const sp2_config *config,const sp2_limits *limits,sp2_world **out) {
+    if (!config || !limits || !out || !valid_config(*config) || !valid_limits(*limits)) return SP2_ARGUMENT;
+    try { *out=new sp2_world(*config,*limits);return SP2_OK; }
+    catch (...) { return SP2_NATIVE; }
+}
+int32_t sp2_resource_stats(sp2_world *world,sp2_resources *out) {
+    if (!world || !out || world->parallel_workers) return SP2_ARGUMENT;
+    *out=world->resources();return SP2_OK;
+}
 void sp2_destroy(sp2_world *world) { delete world; }
 
 int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out) {

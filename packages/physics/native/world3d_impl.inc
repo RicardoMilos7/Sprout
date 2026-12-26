@@ -58,7 +58,8 @@ struct sp3_world final : NativeWorld<Contacts3D> {
     std::vector<CharacterSlot> characters;
     JPH::CharacterVsCharacterCollisionSimple character_collisions;
     uint32_t next_character_id = 1;
-    explicit sp3_world(const sp3_config &c) : NativeWorld<Contacts3D>(common_config(c), c.gravity.z),
+    explicit sp3_world(const sp3_config &c) : sp3_world(c,default_limits(c.bodies)) {}
+    sp3_world(const sp3_config &c,const sp2_limits &limits) : NativeWorld<Contacts3D>(common_config(c),limits,c.gravity.z),
         characters(std::min(c.bodies,256U)) { character_collisions.mCharacters.reserve(characters.size()); }
     ~sp3_world() {
         for (auto &slot : characters) if (slot.character) {
@@ -77,6 +78,15 @@ int32_t sp3_create(const sp3_config *config, sp3_world **out) {
     if (!config || !out || !valid_config(common_config(*config)) || !valid_vec(config->gravity,1000)) return SP2_ARGUMENT;
     try { *out = new sp3_world(*config); return SP2_OK; }
     catch (...) { return SP2_NATIVE; }
+}
+int32_t sp3_create_tuned(const sp3_config *config,const sp2_limits *limits,sp3_world **out) {
+    if (!config || !limits || !out || !valid_config(common_config(*config)) || !valid_vec(config->gravity,1000) || !valid_limits(*limits)) return SP2_ARGUMENT;
+    try { *out=new sp3_world(*config,*limits);return SP2_OK; }
+    catch (...) { return SP2_NATIVE; }
+}
+int32_t sp3_resource_stats(sp3_world *world,sp2_resources *out) {
+    if (!world || !out || world->parallel_workers) return SP2_ARGUMENT;
+    *out=world->resources();return SP2_OK;
 }
 void sp3_destroy(sp3_world *world) { delete world; }
 

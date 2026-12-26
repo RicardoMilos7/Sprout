@@ -50,6 +50,7 @@ typedef struct sp3_hit {
    obligations described in world2d.h apply. All memory loans are synchronous.
    Body/joint identities are scoped to one world, even across 2D and 3D. */
 int32_t sp3_create(const sp3_config *config, sp3_world **out);
+int32_t sp3_create_tuned(const sp3_config *config, const sp2_limits *limits, sp3_world **out);
 void sp3_destroy(sp3_world *world);
 int32_t sp3_spawn(sp3_world *world, const sp3_body_desc *desc, sp2_handle *out);
 int32_t sp3_remove(sp3_world *world, const sp2_handle *body);
@@ -63,6 +64,7 @@ int32_t sp3_parallel_begin(sp3_world *world, uint32_t ticks, uint32_t workers, u
 int32_t sp3_parallel_worker(sp3_world *world, uint32_t role);
 int32_t sp3_parallel_end(sp3_world *world, sp2_step_report *out, uint32_t *worker_jobs);
 int32_t sp3_allocation_stats(sp3_world *world, sp2_alloc_stats *out);
+int32_t sp3_resource_stats(sp3_world *world, sp2_resources *out);
 int32_t sp3_contacts(sp3_world *world, uint32_t offset, sp3_contact *out, uint32_t capacity, uint32_t *written);
 int32_t sp3_joint_create(sp3_world *world, const sp3_joint_desc *desc, sp2_handle *out);
 int32_t sp3_joint_remove(sp3_world *world, const sp2_handle *joint);

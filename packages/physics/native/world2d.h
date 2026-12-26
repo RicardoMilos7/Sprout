@@ -23,6 +23,15 @@ typedef struct sp2_config {
     float gravity_x, gravity_y;
 } sp2_config;
 
+/* Explicit solver budgets, shared by both dimensions. scratch_initial_bytes
+   is an initial reserve (the adaptive arena may grow), not a hard cap. */
+typedef struct sp2_limits {
+    uint32_t max_body_pairs, max_contact_constraints, scratch_initial_bytes;
+} sp2_limits;
+typedef struct sp2_resources {
+    uint32_t max_body_pairs, max_contact_constraints;
+    uint64_t scratch_reserved_bytes, contact_buffer_bytes;
+} sp2_resources;
 typedef struct sp2_body_desc {
     float x, y, angle, half_x, half_y, density, friction, restitution;
     float gravity_scale;
@@ -73,6 +82,7 @@ typedef struct sp2_line {
    Each output pointer must be aligned, writable and non-overlapping with input.
    The safe Carrot API enforces these obligations and never exposes the pointer. */
 int32_t sp2_create(const sp2_config *config, sp2_world **out);
+int32_t sp2_create_tuned(const sp2_config *config, const sp2_limits *limits, sp2_world **out);
 void sp2_destroy(sp2_world *world);
 int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out);
 int32_t sp2_remove(sp2_world *world, const sp2_handle *body);
@@ -89,6 +99,7 @@ int32_t sp2_parallel_begin(sp2_world *world, uint32_t ticks, uint32_t workers, u
 int32_t sp2_parallel_worker(sp2_world *world, uint32_t role);
 int32_t sp2_parallel_end(sp2_world *world, sp2_step_report *out, uint32_t *worker_jobs);
 int32_t sp2_allocation_stats(sp2_world *world, sp2_alloc_stats *out);
+int32_t sp2_resource_stats(sp2_world *world, sp2_resources *out);
 int32_t sp2_contacts(sp2_world *world, uint32_t offset, sp2_contact *out,
                      uint32_t capacity, uint32_t *written);
 int32_t sp2_joint_create(sp2_world *world, const sp2_joint_desc *desc, sp2_handle *out);

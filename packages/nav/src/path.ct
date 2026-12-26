@@ -92,6 +92,72 @@ priv struct OpenNode : Copy {
     poly: usize,
 }
 
+// One record per polygon. Entries from older searches are logically empty;
+// only touched records need reset. Keep portal indices, not copied portal data.
+priv struct SearchNode : Copy, Clone {
+    epoch: u32,
+    g: f32,
+    closed: bool,
+    prev: usize,
+    portal: usize,
+    entry: Vec2f,
+}
+
+SearchNode {
+    priv fn empty(epoch: u32): SearchNode {
+        SearchNode { epoch, g: 1e30, closed: false, prev: usize.MAX, portal: usize.MAX, entry: Vec2f.new(0.0, 0.0) }
+    }
+}
+
+/// Reusable A* scratch owned by a caller (one per concurrent worker). It never
+/// borrows a mesh beyond a query or keeps results alive. Reusing the workspace
+/// with a rebuilt or entirely different mesh is allowed; every call begins a
+/// fresh search epoch, so no geometry or visited entry is reused accidentally.
+struct PathWorkspace {
+    priv epoch: u32,
+    priv nodes: List<SearchNode>,
+    priv open: List<OpenNode>,
+}
+
+PathWorkspace {
+    fn new(): PathWorkspace {
+        PathWorkspace { epoch: 0, nodes: .new(), open: .new() }
+    }
+
+    priv fn reset(&mut self, count: usize) {
+        self.open.clear()
+        if self.epoch == u32.MAX {
+            // No wrapped timestamp can match a previous search.
+            self.nodes.clear()
+            self.epoch = 0
+        }
+        self.epoch += 1
+        if self.nodes.len() < count {
+            let additional = count - self.nodes.len()
+            self.nodes.reserve_exact(additional)
+            while self.nodes.len() < count {
+                self.nodes.push(SearchNode.empty(0))
+            }
+        }
+    }
+
+    priv fn state(&self, index: usize): SearchNode {
+        let n = self.nodes[index]
+        if n.epoch == self.epoch {
+            n
+        } else {
+            SearchNode.empty(self.epoch)
+        }
+    }
+
+    /// Same deterministic result as find_path_with_options. The workspace
+    /// retains search memory at the largest queried mesh size, not the result
+    /// or its geometry (returned waypoint lists remain separately owned).
+    fn find(&mut self, mesh: &NavMesh, start: Vec2f, goal: Vec2f, options: PathOptions): PathResult {
+        find_path_impl(mesh, start, goal, options, self)
+    }
+}
+
 priv fn open_less(a: OpenNode, b: OpenNode): bool {
     match a.f.total_cmp(b.f) {
         .Less => true,
@@ -433,6 +499,17 @@ fn find_path_with_options(
     goal: Vec2f,
     options: PathOptions,
 ): PathResult {
+    let mut scratch = PathWorkspace.new()
+    scratch.find(mesh, start, goal, options)
+}
+
+priv fn find_path_impl(
+    mesh: &NavMesh,
+    start: Vec2f,
+    goal: Vec2f,
+    options: PathOptions,
+    scratch: &mut PathWorkspace,
+): PathResult {
     if !vec_finite(start) || !vec_finite(goal) || !options.clearance.is_finite() || options.clearance < 0.0 {
         return PathResult.InvalidQuery
     }
@@ -459,66 +536,56 @@ fn find_path_with_options(
 
     let count = mesh.polys.len()
     let expansion_limit = if options.max_expansions == 0 { count } else { options.max_expansions.min(count) }
-    let inf: f32 = 1e30
-    let mut g_score: List<f32> = .with_capacity(count)
-    let mut closed: List<bool> = .with_capacity(count)
-    let mut came_from: List<Option<usize>> = .with_capacity(count)
-    let mut came_portal: List<Option<NavPortal>> = .with_capacity(count)
-    let mut entry_pt: List<Vec2f> = .with_capacity(count)
-    let mut i: usize = 0
-    while i < count {
-        g_score.push(inf)
-        closed.push(false)
-        came_from.push(Option.None)
-        came_portal.push(Option.None)
-        entry_pt.push(mesh.polys[i].center)
-        i = i + 1
-    }
-
-    g_score[start_poly] = 0.0
-    entry_pt[start_poly] = start
-    let mut open: List<OpenNode> = .new()
+    scratch.reset(count)
+    let mut initial = SearchNode.empty(scratch.epoch)
+    initial.g = 0.0
+    initial.entry = start
+    scratch.nodes[start_poly] = initial
     let h0 = vec_dist(goal, mesh.polys[start_poly].closest_point(goal))
-    heap_push(&mut open, OpenNode { f: h0, g: 0.0, poly: start_poly })
+    heap_push(&mut scratch.open, OpenNode { f: h0, g: 0.0, poly: start_poly })
 
     let mut found = false
     let mut expanded: usize = 0
-    while let Option.Some(cur) = heap_pop(&mut open) {
-        if closed[cur.poly] {
+    while let Option.Some(cur) = heap_pop(&mut scratch.open) {
+        let current = scratch.state(cur.poly)
+        if current.closed {
             continue
         }
-        closed[cur.poly] = true
+        scratch.nodes[cur.poly].closed = true
         if cur.poly == goal_poly {
             found = true
             break
         }
-        expanded = expanded + 1
+        expanded += 1
         if expanded >= expansion_limit {
             break
         }
-        let u_entry = entry_pt[cur.poly]
-        for portal in mesh.polys[cur.poly].neighbors.iter() {
+        let u_entry = current.entry
+        for pi in 0..mesh.polys[cur.poly].neighbors.len() {
+            let portal = mesh.polys[cur.poly].neighbors[pi]
             let v = portal.neighbor
-            if closed[v] {
+            let old = scratch.state(v)
+            if old.closed {
                 continue
             }
             let cross_pt = closest_point_on_segment(u_entry, portal.a, portal.b)
             let tentative_g = cur.g + vec_dist(u_entry, cross_pt)
-            let better = match tentative_g.total_cmp(g_score[v]) {
+            let better = match tentative_g.total_cmp(old.g) {
                 .Less => true,
-                .Equal => match came_from[v] {
-                    .Some(prev) => cur.poly < prev,
-                    .None => true,
-                }
+                .Equal => old.prev == usize.MAX || cur.poly < old.prev,
                 .Greater => false,
             }
             if better {
-                g_score[v] = tentative_g
-                came_from[v] = Option.Some(cur.poly)
-                came_portal[v] = Option.Some(portal)
-                entry_pt[v] = cross_pt
+                scratch.nodes[v] = SearchNode {
+                    epoch: scratch.epoch,
+                    g: tentative_g,
+                    closed: false,
+                    prev: cur.poly,
+                    portal: pi,
+                    entry: cross_pt,
+                }
                 let h = vec_dist(goal, mesh.polys[v].closest_point(goal))
-                heap_push(&mut open, OpenNode { f: tentative_g + h, g: tentative_g, poly: v })
+                heap_push(&mut scratch.open, OpenNode { f: tentative_g + h, g: tentative_g, poly: v })
             }
         }
     }
@@ -533,14 +600,12 @@ fn find_path_with_options(
     let mut cur_poly = goal_poly
     rev_polys.push(cur_poly)
     while cur_poly != start_poly {
-        let prev = match came_from[cur_poly] {
-            .Some(p) => p,
-            .None => return PathResult.Unreachable,
+        let state = scratch.state(cur_poly)
+        let prev = state.prev
+        if prev == usize.MAX || state.portal == usize.MAX {
+            return PathResult.Unreachable
         }
-        let portal = match came_portal[cur_poly] {
-            .Some(p) => p,
-            .None => return PathResult.Unreachable,
-        }
+        let portal = mesh.polys[prev].neighbors[state.portal]
         rev_portals.push(portal)
         rev_polys.push(prev)
         cur_poly = prev
@@ -617,4 +682,18 @@ fn find_path_with_options(
     } else {
         PathResult.Found(shortcut_path(mesh, fallback.as_slice()))
     }
+}
+
+test "path epoch rollover invalidates old records" {
+    let mut scratch = PathWorkspace.new()
+    scratch.reset(5)
+    scratch.nodes[3] = SearchNode { epoch: 1, closed: true, g: 2.5, prev: 1, portal: 0, entry: Vec2f.new(1.0, 2.0) }
+    scratch.epoch = u32.MAX
+    scratch.reset(2)
+    assert_eq(scratch.epoch, 1)?
+    scratch.reset(5)
+    let old = scratch.state(3)
+    assert(!old.closed)?
+    assert_eq(old.prev, usize.MAX)?
+    assert_eq(old.g, 1e30)?
 }

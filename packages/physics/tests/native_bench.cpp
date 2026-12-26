@@ -59,11 +59,15 @@ uint64_t ns(Clock::duration d) { return std::chrono::duration_cast<std::chrono::
 }
 int main(int argc, char **argv) {
     constexpr unsigned count = 5000, cap = 131072, warmup = 180, samples = 201;
-    const unsigned workers = argc == 2 ? std::strtoul(argv[1], nullptr, 10) : 1;
+    const unsigned workers = argc >= 2 ? std::strtoul(argv[1], nullptr, 10) : 1;
+    const bool tuned = argc == 3 && std::strcmp(argv[2],"tuned")==0;
+    require(argc<=3 && (argc<3 || tuned),"optional third arg must be tuned");
     require(workers == 1 || workers == 4 || workers == 8, "workers must be 1, 4, or 8");
     sp2_world *world = nullptr;
     const sp2_config config{6000, 0, cap, 0.0f, -9.81f};
-    require(sp2_create(&config, &world) == SP2_OK, "create failed");
+    const sp2_limits limits{131072,32768,8U*1024U*1024U};
+    const auto rc=tuned?sp2_create_tuned(&config,&limits,&world):sp2_create(&config,&world);
+    require(rc==SP2_OK,"create failed");
     {
     Pumps pumps(world, workers);
     const sp2_body_desc floor{0,-0.5f,0,65,0.5f,1,0.4f,0,1,SP2_BOX,SP2_STATIC,0,0,1,0};
@@ -115,7 +119,10 @@ int main(int argc, char **argv) {
         for (size_t i=0;i<sizeof(s);++i) { hash ^= p[i]; hash *= 1099511628211ull; }
     }
     std::sort(step.begin(), step.end()); std::sort(total.begin(), total.end());
-    std::printf("workers=%u bodies=%u active_min=%u contacts_max=%u max_z=%g state_hash=%016llx\n", workers,count,min_active,max_contacts,double(max_z),(unsigned long long)hash);
+    sp2_resources resources{};
+    require(sp2_resource_stats(world,&resources)==SP2_OK,"resource stats failed");
+    std::printf("workers=%u tuned=%u bodies=%u active_min=%u contacts_max=%u max_z=%g state_hash=%016llx\n", workers,unsigned(tuned),count,min_active,max_contacts,double(max_z),(unsigned long long)hash);
+    std::printf("solver_pairs=%u solver_constraints=%u scratch_reserved_bytes=%llu contact_buffer_bytes=%llu\n",resources.max_body_pairs,resources.max_contact_constraints,(unsigned long long)resources.scratch_reserved_bytes,(unsigned long long)resources.contact_buffer_bytes);
     std::printf("native_alloc_requests=%llu native_alloc_bytes=%llu\n",(unsigned long long)(end.requests-start.requests),(unsigned long long)(end.bytes-start.bytes));
     std::printf("step_ns_p50=%llu step_ns_p99=%llu step_ns_worst=%llu\n",(unsigned long long)step[100],(unsigned long long)step[198],(unsigned long long)step[200]);
     std::printf("including_readback_ns_p50=%llu including_readback_ns_p99=%llu worst=%llu misses=%u\n",(unsigned long long)total[100],(unsigned long long)total[198],(unsigned long long)total[200],misses);

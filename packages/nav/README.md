@@ -45,3 +45,24 @@ carrot lint packages/nav --deny-warnings
 carrot test packages/nav
 python scripts/unsafe_inventory.py
 ```
+
+## Repeated path searches
+
+The ordinary `find_path*` functions automatically use compact A* state.
+For many queries per frame, retain an independent `PathWorkspace` per worker:
+
+```carrot
+use sprout_nav.{PathOptions, PathWorkspace}
+let mut scratch = PathWorkspace.new()
+let route = scratch.find(&mesh, start, goal, PathOptions.default())
+// Later queries, even on a newly rebuilt mesh, reuse scratch storage but never
+// reuse an obsolete visited flag, score or portal. route still owns its points.
+```
+
+A workspace retains memory for the largest mesh it has searched (bounded by
+mesh construction limits). Each search logically clears old records with a
+fresh generation, including after rollover; it stores the predecessor's portal
+index rather than copying all portal endpoints into a full-size array. Queries
+still return independent owned waypoint lists and smoothing may allocate. Do
+not share one mutable workspace between concurrent jobs.
+[Benchmark and allocation measurements](bench/README.md).

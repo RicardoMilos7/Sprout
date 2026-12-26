@@ -200,3 +200,22 @@ rotational response to off-center impulses, stale identity/batch safety,
 native constraints and ray/sphere casts. Carrot tests add serial/parallel
 trajectory parity, actual worker-function execution and event capacity
 regressions. Desktop runtime and mobile SDK claims require their own tests.
+
+### Explicit solver memory budgets (2D and 3D)
+
+`World2D.new_with_limits(config, limits)` and `World3D.new_with_limits` let
+callers choose `WorldLimits { max_body_pairs, max_contact_constraints,
+scratch_initial_bytes }` for a known scene. `WorldLimits.standard(bodies)`
+reproduces the conservative original defaults; ordinary `new()` is
+unchanged. Limits are checked before native creation (1,024–262,144 pairs,
+1,024–196,608 constraints, 1–384 MiB initial scratch). A dense-scene solver
+capacity failure is reported through `StepReport.update_errors`, never
+converted into a nominal successful update. The world may already have
+advanced an incomplete step: do not treat it as a valid deterministic state.
+
+`native_resources()` returns the actual configured solver pair/constraint
+caps, retained scratch reserve and bridge contact-array bytes. These bytes
+are not whole-process RSS. The adaptive scratch arena may grow above the
+initial request. See the [5,000-body reference scene](../../games/physics-bench/README.md#explicit-solver-capacity-budgets)
+for real matching-state memory evidence (42.5% lower process peak RSS with
+explicit scene-specific limits) and honest tail-latency limitations.
