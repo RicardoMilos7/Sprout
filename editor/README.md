@@ -62,6 +62,9 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
   the shortcuts. Changes apply at once. They are stored for your user account,
   not in the project. If that file cannot be read, Studio says so and starts
   with the defaults.
+- Assets and Console are open below the scene at first. Close any tab with its
+  **×** or a middle click. Right-click a tab, or the space beside the tabs, to
+  turn panels on and off; a reopened panel returns to its place.
 - Drag tabs to dock them, resize dividers, and reopen panes from **View**.
   Windows smaller than 900×550 switch to compact tabs without changing the
   saved docking. **File → Save layout** persists `.sprout-dock` separately from
@@ -113,7 +116,7 @@ This 1180×760 reference is the native binary’s Radish software capture. The
 garden's swatches, layer name, dimensions and cursor value all come from the
 same level document the painting controls edit.
 
-Open the **Tile map** tab below the scene, then **Open level**. The sample project includes an
+Right-click the tabs below the scene and turn on **Tile map**, then **Open level**. The sample project includes an
 original garden in `editor/demo/level.sprout.json`. In an empty project,
 **New level** creates a 24×16 document with four tile IDs; nothing is written
 until **Save level**. It never replaces a project file that already exists.
