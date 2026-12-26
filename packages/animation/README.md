@@ -69,3 +69,21 @@ In the native Release metric test (single codegen unit; carrot#2126), one
 and 1,000 evaluated frames both made **11 heap requests / 1,860 bytes**, all
 in setup. No additional heap requests or bytes occurred in the reused-frame
 path. This is measured CPU palette generation, not GPU skinning throughput.
+
+
+### Direct affine bone transforms
+
+Build the previous and current `games/animation-bench` Release executables
+using the pinned toolchain and alternate their execution on the same logical
+CPU. Each run compares all 192 matrices for 201 frames after 24 warmups.
+The direct TRS implementation avoids two generic matrix multiplications by
+scaling the three rotation columns and writing the translation column.
+A separate oracle compares 1,024 varied finite poses with the old general
+product, including negative and zero scales.
+
+Eight CPU-0 paired executions: all eight reusable-path medians improved.
+Pooled p50 **72.479 → 49.564 µs** (31.6% lower) and p99
+**139.620 → 96.375 µs**; the owning-path p50 also fell **77.662 → 53.966 µs**.
+The host was shared and one pair's after p99 was worse than its before value.
+This measures CPU-side skinning preparation, not a graphics frame.
+[All raw samples](bench/trs-linux-2026-12-26.csv). Native tests: 23/23 both profiles.
