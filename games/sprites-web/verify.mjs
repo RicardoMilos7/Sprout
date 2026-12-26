@@ -13,12 +13,12 @@ export async function verify() {
     if (app.run() !== 0) throw new Error("Wasm entry point failed");
     let ticket = app.callExport("begin"), turns=0;
     while (ticket > 0) {
-      if (++turns > 5) throw new Error("unexpected WebGPU phase");
+      if (++turns > 6) throw new Error("unexpected WebGPU phase");
       if (await app.waitTask(ticket) !== 1) throw new Error("WebGPU promise failed");
       ticket = app.callExport("advance");
     }
     const report = output.join("").trim();
-    if (ticket !== 0 || turns !== 5 || !report.includes("512 exact pixels") || errors.join("")) {
+    if (ticket !== 0 || turns !== 6 || !report.includes("512 exact pixels") || errors.join("")) {
       throw new Error("WebGPU oracle failed: " + JSON.stringify({ticket,turns,report,errors}));
     }
     // Snapshot synchronously: the browser may recycle the drawing buffer
