@@ -1,0 +1,489 @@
+//! Deterministic local crowd steering with pairwise separation, right-hand
+//! tangential deadlock avoidance, obstacle sliding, walkability-checked
+//! depenetration, and optional stuck/repath tracking.
+priv use mesh.{NavMesh, vec_add, vec_dist, vec_dist_sq, vec_finite, vec_scale, vec_sub}
+use sprout_math.Vec2f
+
+struct NavAgent : Clone, Debug {
+    id: u32,
+    position: Vec2f,
+    velocity: Vec2f,
+    radius: f32,
+    max_speed: f32,
+    path: List<Vec2f>,
+    waypoint_index: usize,
+}
+
+NavAgent {
+    fn new(id: u32, position: Vec2f, radius: f32, max_speed: f32): NavAgent {
+        NavAgent {
+            id,
+            position,
+            velocity: Vec2f.new(0.0, 0.0),
+            radius,
+            max_speed,
+            path: List<Vec2f>.new(),
+            waypoint_index: 0,
+        }
+    }
+
+    fn set_path(&mut self, path: List<Vec2f>) {
+        self.path = path
+        self.waypoint_index = 0
+    }
+
+    fn clear_path(&mut self) {
+        self.path.clear()
+        self.waypoint_index = 0
+        self.velocity = Vec2f.new(0.0, 0.0)
+    }
+
+    fn has_arrived(&self): bool {
+        self.waypoint_index >= self.path.len()
+    }
+
+    fn current_goal(&self): Option<Vec2f> {
+        self.path.last().map(|p: &Vec2f|: Vec2f { *p })
+    }
+
+    fn remaining_distance(&self): f32 {
+        if self.waypoint_index >= self.path.len() {
+            return 0.0
+        }
+        let mut total = vec_dist(self.position, self.path[self.waypoint_index])
+        let mut i = self.waypoint_index
+        while i + 1 < self.path.len() {
+            total = total + vec_dist(self.path[i], self.path[i + 1])
+            i = i + 1
+        }
+        total
+    }
+}
+
+struct CrowdConfig : Copy, Clone, Debug {
+    neighbor_dist: f32,
+    avoidance_weight: f32,
+    arrival_radius: f32,
+}
+
+CrowdConfig {
+    fn default(): CrowdConfig {
+        CrowdConfig { neighbor_dist: 1.5, avoidance_weight: 1.5, arrival_radius: 0.15 }
+    }
+}
+
+/// Persistent rolling progress tracker for stuck & oscillation detection.
+struct CrowdTracker : Clone, Debug {
+    priv anchor_pos: List<Vec2f>,
+    priv stuck_time: List<f32>,
+    priv mesh_version: u64,
+    stuck_timeout: f32,
+    min_progress_dist: f32,
+}
+
+CrowdTracker {
+    fn new(stuck_timeout: f32, min_progress_dist: f32): CrowdTracker {
+        CrowdTracker {
+            anchor_pos: List<Vec2f>.new(),
+            stuck_time: List<f32>.new(),
+            mesh_version: 0,
+            stuck_timeout: stuck_timeout.max(0.1),
+            min_progress_dist: min_progress_dist.max(0.01),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.anchor_pos.clear()
+        self.stuck_time.clear()
+    }
+}
+
+struct CrowdReport : Clone, Debug {
+    active_agents: usize,
+    arrived_agents: usize,
+    stuck_agents: List<u32>,
+    repath_needed: List<u32>,
+    max_overlap: f32,
+    total_distance_moved: f32,
+}
+
+priv struct AgentSnapshot : Copy {
+    id: u32,
+    position: Vec2f,
+    radius: f32,
+    desired_dir: Vec2f,
+    has_target: bool,
+}
+
+priv fn clamp_magnitude(v: Vec2f, max_len: f32): Vec2f {
+    if max_len <= 0.0 || !max_len.is_finite() {
+        return Vec2f.new(0.0, 0.0)
+    }
+    let len_sq = v.x * v.x + v.y * v.y
+    if len_sq <= max_len * max_len || len_sq <= 1e-12 {
+        return v
+    }
+    vec_scale(v, max_len / len_sq.sqrt())
+}
+
+priv fn deterministic_tie_dir(id_a: u32, id_b: u32, idx_a: usize, idx_b: usize): Vec2f {
+    let sign: f32 = if id_a < id_b || (id_a == id_b && idx_a < idx_b) { -1.0 } else { 1.0 }
+    let pair = (idx_a + idx_b) % 4
+    match pair {
+        0 => Vec2f.new(sign, 0.0),
+        1 => Vec2f.new(0.0, sign),
+        2 => Vec2f.new(sign * 0.70710677, sign * 0.70710677),
+        _ => Vec2f.new(sign * 0.70710677, -sign * 0.70710677),
+    }
+}
+
+priv fn can_move(mesh: &NavMesh, from: Vec2f, to: Vec2f): bool {
+    vec_finite(to) && mesh.is_walkable(to) && mesh.segment_clear(from, to)
+}
+
+/// Move from `pos` by `vel * dt`, sliding along X or Y if the full step
+/// would leave walkable space or cross an obstacle.
+priv fn slide_move(mesh: &NavMesh, pos: Vec2f, vel: Vec2f, dt: f32): (Vec2f, Vec2f) {
+    let next = vec_add(pos, vec_scale(vel, dt))
+    if can_move(mesh, pos, next) {
+        return (next, vel)
+    }
+    let slide_x = Vec2f.new(next.x, pos.y)
+    let slide_y = Vec2f.new(pos.x, next.y)
+    let ok_x = can_move(mesh, pos, slide_x)
+    let ok_y = can_move(mesh, pos, slide_y)
+    if ok_x && (!ok_y || vel.x.abs() >= vel.y.abs()) {
+        return (slide_x, Vec2f.new(vel.x, 0.0))
+    }
+    if ok_y {
+        return (slide_y, Vec2f.new(0.0, vel.y))
+    }
+    // Half-step fallback helps agents ease cleanly into tight corners without sticking.
+    let half = vec_add(pos, vec_scale(vel, dt * 0.5))
+    if can_move(mesh, pos, half) {
+        return (half, vec_scale(vel, 0.5))
+    }
+    (pos, Vec2f.new(0.0, 0.0))
+}
+
+priv fn step_crowd_substep(mesh: &NavMesh, agents: &mut List<NavAgent>, config: CrowdConfig, dt: f32) {
+    let count = agents.len()
+    let arrival_r = if config.arrival_radius.is_finite() && config.arrival_radius > 0.0 {
+        config.arrival_radius
+    } else {
+        0.0
+    }
+    let neighbor_dist = if config.neighbor_dist.is_finite() && config.neighbor_dist > 0.0 {
+        config.neighbor_dist
+    } else {
+        0.0
+    }
+    let avoid_weight = if config.avoidance_weight.is_finite() && config.avoidance_weight > 0.0 {
+        config.avoidance_weight
+    } else {
+        0.0
+    }
+
+    // Snapshot agent state before computing forces so updates are synchronous
+    // and deterministic regardless of iteration order.
+    let mut snapshots: List<AgentSnapshot> = .with_capacity(count)
+    let mut desired_vels: List<Vec2f> = .with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let pos = agents[i].position
+        let max_speed = if agents[i].max_speed.is_finite() && agents[i].max_speed > 0.0 {
+            agents[i].max_speed
+        } else {
+            0.0
+        }
+        let path_len = agents[i].path.len()
+
+        // Advance waypoints within arrival_radius, or skip a waypoint that we
+        // have cleanly passed when the next waypoint is directly visible.
+        while agents[i].waypoint_index < path_len {
+            let wp_idx = agents[i].waypoint_index
+            let wp = agents[i].path[wp_idx]
+            if vec_dist(pos, wp) <= arrival_r {
+                agents[i].waypoint_index = wp_idx + 1
+                continue
+            }
+            if wp_idx + 1 < path_len {
+                let next_wp = agents[i].path[wp_idx + 1]
+                let to_next = vec_sub(next_wp, wp)
+                let from_wp = vec_sub(pos, wp)
+                let passed = from_wp.x * to_next.x + from_wp.y * to_next.y > 0.0
+                if passed && mesh.segment_clear(pos, next_wp) {
+                    agents[i].waypoint_index = wp_idx + 1
+                    continue
+                }
+            }
+            break
+        }
+
+        let mut desired = Vec2f.new(0.0, 0.0)
+        let mut desired_dir = Vec2f.new(0.0, 0.0)
+        let has_target = agents[i].waypoint_index < path_len && max_speed > 0.0
+        if has_target {
+            let wp = agents[i].path[agents[i].waypoint_index]
+            let to_wp = vec_sub(wp, pos)
+            let dist = (to_wp.x * to_wp.x + to_wp.y * to_wp.y).sqrt()
+            if dist > 1e-6 {
+                desired_dir = vec_scale(to_wp, 1.0 / dist)
+                let speed = max_speed.min(dist / dt)
+                desired = vec_scale(desired_dir, speed)
+            }
+        }
+        desired_vels.push(desired)
+        snapshots.push(AgentSnapshot {
+            id: agents[i].id,
+            position: pos,
+            radius: agents[i].radius.max(0.0),
+            desired_dir,
+            has_target,
+        })
+        i = i + 1
+    }
+
+    let mut next_positions: List<Vec2f> = .with_capacity(count)
+    let mut next_velocities: List<Vec2f> = .with_capacity(count)
+
+    i = 0
+    while i < count {
+        let a_snap = snapshots[i]
+        let max_speed = if agents[i].max_speed.is_finite() && agents[i].max_speed > 0.0 {
+            agents[i].max_speed
+        } else {
+            0.0
+        }
+
+        // Pairwise local separation with deterministic right-hand tangential
+        // passing bias to prevent head-on corridor deadlocks.
+        let mut separation = Vec2f.new(0.0, 0.0)
+        if avoid_weight > 0.0 {
+            let mut j: usize = 0
+            while j < count {
+                if j != i {
+                    let b_snap = snapshots[j]
+                    let min_sep = a_snap.radius + b_snap.radius
+                    let range = neighbor_dist.max(min_sep)
+                    let diff = vec_sub(a_snap.position, b_snap.position)
+                    let dist_sq = diff.x * diff.x + diff.y * diff.y
+                    if range > 0.0 && dist_sq < range * range {
+                        let dist = dist_sq.sqrt()
+                        let dir = if dist <= 1e-5 {
+                            deterministic_tie_dir(a_snap.id, b_snap.id, i, j)
+                        } else {
+                            vec_scale(diff, 1.0 / dist)
+                        }
+                        let strength = if min_sep > 0.0 && dist < min_sep {
+                            1.0 + (min_sep - dist) / min_sep
+                        } else if range > min_sep {
+                            (range - dist) / (range - min_sep)
+                        } else {
+                            0.0
+                        }
+                        separation = vec_add(separation, vec_scale(dir, strength))
+
+                        // Right-hand passing bias when moving toward a neighbor.
+                        if a_snap.has_target && strength > 0.0 {
+                            let approach = -(a_snap.desired_dir.x * dir.x + a_snap.desired_dir.y * dir.y)
+                            if approach > 0.2 {
+                                let right_tangent = Vec2f.new(-dir.y, dir.x)
+                                let bias = if !b_snap.has_target {
+                                    0.45 * strength * approach
+                                } else {
+                                    0.65 * strength * approach
+                                }
+                                separation = vec_add(separation, vec_scale(right_tangent, bias))
+                            }
+                        }
+                    }
+                }
+                j = j + 1
+            }
+        }
+
+        let steer = vec_add(desired_vels[i], vec_scale(separation, avoid_weight * max_speed))
+        let vel = clamp_magnitude(steer, max_speed)
+        let (moved_pos, moved_vel) = slide_move(mesh, a_snap.position, vel, dt)
+        next_positions.push(moved_pos)
+        next_velocities.push(moved_vel)
+        i = i + 1
+    }
+
+    // Bounded deterministic depenetration pass ensuring overlapping pairs separate
+    // without ever pushing an agent into a blocked cell.
+    let mut pass: usize = 0
+    while pass < 4 {
+        i = 0
+        while i < count {
+            let mut j = i + 1
+            while j < count {
+                let min_sep = snapshots[i].radius + snapshots[j].radius
+                if min_sep > 0.0 {
+                    let diff = vec_sub(next_positions[i], next_positions[j])
+                    let dist_sq = diff.x * diff.x + diff.y * diff.y
+                    if dist_sq < min_sep * min_sep {
+                        let dist = dist_sq.sqrt()
+                        let dir = if dist <= 1e-5 {
+                            deterministic_tie_dir(snapshots[i].id, snapshots[j].id, i, j)
+                        } else {
+                            vec_scale(diff, 1.0 / dist)
+                        }
+                        let overlap = min_sep - dist
+                        let push = overlap * 0.5
+                        let cand_i = vec_add(next_positions[i], vec_scale(dir, push))
+                        let cand_j = vec_sub(next_positions[j], vec_scale(dir, push))
+                        let ok_i = can_move(mesh, next_positions[i], cand_i)
+                        let ok_j = can_move(mesh, next_positions[j], cand_j)
+                        if ok_i && ok_j {
+                            next_positions[i] = cand_i
+                            next_positions[j] = cand_j
+                        } else if ok_i {
+                            let full_i = vec_add(next_positions[i], vec_scale(dir, overlap))
+                            if can_move(mesh, next_positions[i], full_i) {
+                                next_positions[i] = full_i
+                            } else {
+                                next_positions[i] = cand_i
+                            }
+                        } else if ok_j {
+                            let full_j = vec_sub(next_positions[j], vec_scale(dir, overlap))
+                            if can_move(mesh, next_positions[j], full_j) {
+                                next_positions[j] = full_j
+                            } else {
+                                next_positions[j] = cand_j
+                            }
+                        }
+                    }
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+
+    i = 0
+    while i < count {
+        if vec_dist_sq(agents[i].position, next_positions[i]) <= 1e-12 {
+            agents[i].velocity = Vec2f.new(0.0, 0.0)
+        } else {
+            agents[i].position = next_positions[i]
+            agents[i].velocity = next_velocities[i]
+        }
+        i = i + 1
+    }
+}
+
+/// Advance all agents synchronously by `dt` seconds.
+/// Large `dt` values are deterministically substepped (at most `0.05`s per
+/// substep, capped at 8 substeps) to prevent obstacle tunneling.
+fn step_crowd(mesh: &NavMesh, agents: &mut List<NavAgent>, config: CrowdConfig, dt: f32) {
+    if !dt.is_finite() || dt <= 0.0 || agents.is_empty() {
+        return
+    }
+    let max_sub_dt: f32 = 0.05
+    let raw_steps = (dt / max_sub_dt).ceil() as usize
+    let steps = raw_steps.max(1).min(8)
+    let sub_dt = dt / (steps as f32)
+    let mut s: usize = 0
+    while s < steps {
+        step_crowd_substep(mesh, agents, config, sub_dt)
+        s = s + 1
+    }
+}
+
+/// Advance the crowd and update stuck/repath diagnostics in `tracker`.
+fn step_crowd_tracked(
+    mesh: &NavMesh,
+    agents: &mut List<NavAgent>,
+    tracker: &mut CrowdTracker,
+    config: CrowdConfig,
+    dt: f32,
+): CrowdReport {
+    let count = agents.len()
+    let mut prev_pos: List<Vec2f> = .with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        prev_pos.push(agents[i].position)
+        i = i + 1
+    }
+
+    // Resize tracker storage if agent count changed.
+    while tracker.anchor_pos.len() < count {
+        let idx = tracker.anchor_pos.len()
+        tracker.anchor_pos.push(agents[idx].position)
+        tracker.stuck_time.push(0.0)
+    }
+    while tracker.anchor_pos.len() > count {
+        let _ = tracker.anchor_pos.pop()
+        let _ = tracker.stuck_time.pop()
+    }
+
+    let mesh_changed = tracker.mesh_version != 0 && tracker.mesh_version != mesh.version()
+    tracker.mesh_version = mesh.version()
+
+    step_crowd(mesh, agents, config, dt)
+
+    let mut active_agents: usize = 0
+    let mut arrived_agents: usize = 0
+    let mut stuck_agents: List<u32> = .new()
+    let mut repath_needed: List<u32> = .new()
+    let mut total_distance_moved: f32 = 0.0
+    let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 }
+
+    i = 0
+    while i < count {
+        let pos = agents[i].position
+        total_distance_moved = total_distance_moved + vec_dist(prev_pos[i], pos)
+        if agents[i].has_arrived() {
+            arrived_agents = arrived_agents + 1
+            tracker.anchor_pos[i] = pos
+            tracker.stuck_time[i] = 0.0
+        } else {
+            active_agents = active_agents + 1
+            let moved_from_anchor = vec_dist(pos, tracker.anchor_pos[i])
+            if moved_from_anchor >= tracker.min_progress_dist {
+                tracker.anchor_pos[i] = pos
+                tracker.stuck_time[i] = 0.0
+            } else {
+                tracker.stuck_time[i] = tracker.stuck_time[i] + safe_dt
+            }
+
+            let wp = agents[i].path[agents[i].waypoint_index]
+            let blocked_segment = !mesh.segment_clear(pos, wp)
+            let is_stuck = tracker.stuck_time[i] >= tracker.stuck_timeout
+            if is_stuck {
+                stuck_agents.push(agents[i].id)
+            }
+            if is_stuck || blocked_segment || (mesh_changed && !mesh.is_walkable(wp)) {
+                repath_needed.push(agents[i].id)
+            }
+        }
+        i = i + 1
+    }
+
+    let mut max_overlap: f32 = 0.0
+    i = 0
+    while i < count {
+        let mut j = i + 1
+        while j < count {
+            let min_sep = agents[i].radius.max(0.0) + agents[j].radius.max(0.0)
+            let overlap = min_sep - vec_dist(agents[i].position, agents[j].position)
+            if overlap > max_overlap {
+                max_overlap = overlap
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    CrowdReport {
+        active_agents,
+        arrived_agents,
+        stuck_agents,
+        repath_needed,
+        max_overlap,
+        total_distance_moved,
+    }
+}

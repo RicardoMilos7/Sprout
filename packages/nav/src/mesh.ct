@@ -1,0 +1,1100 @@
+//! Bounded 2D convex navigation mesh and dynamic grid builder.
+//! Coordinates follow `sprout_math.Vec2f` (+X right, +Y up).
+use sprout_math.Vec2f
+
+const MAX_GRID_DIM: usize = 256
+const MAX_NAV_CELLS: usize = 4096
+const MAX_NAV_POLYS: usize = 4096
+const MAX_POLY_VERTICES: usize = 16
+
+error enum NavError {
+    InvalidGrid "navigation grid dimensions or cell size are invalid",
+    InvalidPolygon "navigation polygon is degenerate, non-convex, or invalid",
+    OutOfBounds "navigation grid coordinates are out of bounds",
+    LimitExceeded "navigation mesh size exceeds supported bounds",
+    NonFinite "navigation coordinates or parameters must be finite",
+}
+
+struct NavPortal : Copy, Clone, Debug {
+    neighbor: usize,
+    a: Vec2f,
+    b: Vec2f,
+}
+
+struct NavPoly : Clone, Debug {
+    vertices: List<Vec2f>,
+    center: Vec2f,
+    area: f32,
+    neighbors: List<NavPortal>,
+}
+
+struct NavMesh : Clone, Debug {
+    polys: List<NavPoly>,
+    origin: Vec2f,
+    cell_size: f32,
+    width: usize,
+    height: usize,
+    blocked: List<bool>,
+    cell_to_poly: List<Option<usize>>,
+    version: u64,
+}
+
+struct NavGridBuilder : Clone, Debug {
+    width: usize,
+    height: usize,
+    cell_size: f32,
+    origin: Vec2f,
+    blocked: List<bool>,
+    dirty: bool,
+    version: u64,
+}
+
+// Package-internal 2D vector helpers (sprout_math.Vec2f intentionally stays minimal).
+priv fn vec_finite(v: Vec2f): bool {
+    v.x.is_finite() && v.y.is_finite()
+}
+
+priv fn vec_add(a: Vec2f, b: Vec2f): Vec2f {
+    Vec2f.new(a.x + b.x, a.y + b.y)
+}
+
+priv fn vec_sub(a: Vec2f, b: Vec2f): Vec2f {
+    Vec2f.new(a.x - b.x, a.y - b.y)
+}
+
+priv fn vec_scale(v: Vec2f, s: f32): Vec2f {
+    Vec2f.new(v.x * s, v.y * s)
+}
+
+priv fn vec_cross(a: Vec2f, b: Vec2f): f32 {
+    a.x * b.y - a.y * b.x
+}
+
+priv fn vec_dist_sq(a: Vec2f, b: Vec2f): f32 {
+    let d = vec_sub(b, a)
+    d.x * d.x + d.y * d.y
+}
+
+priv fn vec_dist(a: Vec2f, b: Vec2f): f32 {
+    vec_dist_sq(a, b).sqrt()
+}
+
+priv fn closest_point_on_segment(p: Vec2f, a: Vec2f, b: Vec2f): Vec2f {
+    let ab = vec_sub(b, a)
+    let len_sq = ab.x * ab.x + ab.y * ab.y
+    if len_sq <= 1e-12 {
+        return a
+    }
+    let ap = vec_sub(p, a)
+    let raw_t = (ap.x * ab.x + ap.y * ab.y) / len_sq
+    let t: f32 = if raw_t < 0.0 { 0.0 } else if raw_t > 1.0 { 1.0 } else { raw_t }
+    vec_add(a, vec_scale(ab, t))
+}
+
+priv fn compute_polygon_area_and_center(verts: [Vec2f]): Result<(f32, Vec2f), NavError> {
+    let n = verts.len()
+    if n < 3 || n > MAX_POLY_VERTICES {
+        return Result.Err(NavError.InvalidPolygon)
+    }
+    let mut i: usize = 0
+    while i < n {
+        if !vec_finite(verts[i]) {
+            return Result.Err(NavError.NonFinite)
+        }
+        i = i + 1
+    }
+    let mut signed_area2: f64 = 0.0
+    let mut cx: f64 = 0.0
+    let mut cy: f64 = 0.0
+    let mut has_pos = false
+    let mut has_neg = false
+    i = 0
+    while i < n {
+        let a = verts[i]
+        let b = verts[(i + 1) % n]
+        let c = verts[(i + 2) % n]
+        let e1x = (b.x as f64) - (a.x as f64)
+        let e1y = (b.y as f64) - (a.y as f64)
+        let e2x = (c.x as f64) - (b.x as f64)
+        let e2y = (c.y as f64) - (b.y as f64)
+        if e1x * e1x + e1y * e1y <= 1e-12 {
+            return Result.Err(NavError.InvalidPolygon)
+        }
+        let cross2 = (a.x as f64) * (b.y as f64) - (b.x as f64) * (a.y as f64)
+        signed_area2 = signed_area2 + cross2
+        cx = cx + ((a.x as f64) + (b.x as f64)) * cross2
+        cy = cy + ((a.y as f64) + (b.y as f64)) * cross2
+
+        let turn = e1x * e2y - e1y * e2x
+        if turn > 1e-9 {
+            has_pos = true
+        } else if turn < -1e-9 {
+            has_neg = true
+        }
+        i = i + 1
+    }
+    if has_pos && has_neg {
+        return Result.Err(NavError.InvalidPolygon)
+    }
+    if signed_area2 <= 1e-9 {
+        return Result.Err(NavError.InvalidPolygon)
+    }
+    let area = (signed_area2 * 0.5) as f32
+    let inv = 1.0 / (3.0 * signed_area2)
+    let center = Vec2f.new((cx * inv) as f32, (cy * inv) as f32)
+    if !area.is_finite() || !vec_finite(center) {
+        return Result.Err(NavError.NonFinite)
+    }
+    Result.Ok((area, center))
+}
+
+/// Compute the overlapping collinear sub-segment of edges `[a1, a2]` and `[b1, b2]`.
+priv fn shared_edge_overlap(a1: Vec2f, a2: Vec2f, b1: Vec2f, b2: Vec2f, eps: f32): Option<(Vec2f, Vec2f)> {
+    let dir = vec_sub(a2, a1)
+    let len_sq = dir.x * dir.x + dir.y * dir.y
+    if len_sq <= eps * eps {
+        return Option.None
+    }
+    let len = len_sq.sqrt()
+    let ux = dir.x / len
+    let uy = dir.y / len
+
+    // Both endpoints of edge B must lie on the infinite line of edge A.
+    let d1 = ((b1.x - a1.x) * (-uy) + (b1.y - a1.y) * ux).abs()
+    let d2 = ((b2.x - a1.x) * (-uy) + (b2.y - a1.y) * ux).abs()
+    if d1 > eps || d2 > eps {
+        return Option.None
+    }
+
+    let t1 = (b1.x - a1.x) * ux + (b1.y - a1.y) * uy
+    let t2 = (b2.x - a1.x) * ux + (b2.y - a1.y) * uy
+    let b_min = t1.min(t2)
+    let b_max = t1.max(t2)
+    let lo = b_min.max(0.0)
+    let hi = b_max.min(len)
+    if hi - lo <= eps {
+        return Option.None
+    }
+    let p_a = Vec2f.new(a1.x + ux * lo, a1.y + uy * lo)
+    let p_b = Vec2f.new(a1.x + ux * hi, a1.y + uy * hi)
+    Option.Some((p_a, p_b))
+}
+
+NavPoly {
+    /// Construct a validated counter-clockwise convex polygon, computing area and centroid.
+    fn new(vertices: List<Vec2f>): Result<NavPoly, NavError> {
+        let (area, center) = compute_polygon_area_and_center(vertices.as_slice())?
+        Result.Ok(NavPoly { vertices, center, area, neighbors: List<NavPortal>.new() })
+    }
+
+    fn contains_point(&self, pos: Vec2f): bool {
+        if !vec_finite(pos) || self.vertices.len() < 3 {
+            return false
+        }
+        let n = self.vertices.len()
+        let eps: f32 = 1e-4
+        let mut i: usize = 0
+        while i < n {
+            let a = self.vertices[i]
+            let b = self.vertices[(i + 1) % n]
+            let edge = vec_sub(b, a)
+            let to_p = vec_sub(pos, a)
+            let edge_len = (edge.x * edge.x + edge.y * edge.y).sqrt()
+            if edge_len <= 1e-12 {
+                return false
+            }
+            if vec_cross(edge, to_p) < -eps * edge_len {
+                return false
+            }
+            i = i + 1
+        }
+        true
+    }
+
+    fn closest_point(&self, pos: Vec2f): Vec2f {
+        if self.contains_point(pos) {
+            return pos
+        }
+        let n = self.vertices.len()
+        if n == 0 {
+            return self.center
+        }
+        let mut best = closest_point_on_segment(pos, self.vertices[0], self.vertices[1 % n])
+        let mut best_d2 = vec_dist_sq(pos, best)
+        let mut i: usize = 1
+        while i < n {
+            let cand = closest_point_on_segment(pos, self.vertices[i], self.vertices[(i + 1) % n])
+            let d2 = vec_dist_sq(pos, cand)
+            if d2 < best_d2 {
+                best = cand
+                best_d2 = d2
+            }
+            i = i + 1
+        }
+        best
+    }
+}
+
+NavMesh {
+    /// Construct a standalone navigation mesh from validated convex polygons.
+    /// Neighbors must be valid indices into `polys`.
+    fn from_polys(polys: List<NavPoly>): Result<NavMesh, NavError> {
+        if polys.len() > MAX_NAV_POLYS {
+            return Result.Err(NavError.LimitExceeded)
+        }
+        let count = polys.len()
+        let mut i: usize = 0
+        while i < count {
+            let p = &polys[i]
+            let _ = compute_polygon_area_and_center(p.vertices.as_slice())?
+            if !p.area.is_finite() || p.area <= 0.0 || !vec_finite(p.center) {
+                return Result.Err(NavError.InvalidPolygon)
+            }
+            for portal in p.neighbors.iter() {
+                if portal.neighbor >= count || portal.neighbor == i {
+                    return Result.Err(NavError.InvalidPolygon)
+                }
+                if !vec_finite(portal.a) || !vec_finite(portal.b) {
+                    return Result.Err(NavError.NonFinite)
+                }
+                if vec_dist_sq(portal.a, portal.b) <= 1e-12 {
+                    return Result.Err(NavError.InvalidPolygon)
+                }
+            }
+            i = i + 1
+        }
+        Result.Ok(NavMesh {
+            polys,
+            origin: Vec2f.new(0.0, 0.0),
+            cell_size: 0.0,
+            width: 0,
+            height: 0,
+            blocked: List<bool>.new(),
+            cell_to_poly: List<Option<usize>>.new(),
+            version: 1,
+        })
+    }
+
+    /// Construct a navigation mesh from convex polygons and automatically wire
+    /// symmetric portal links for all shared collinear overlapping edges.
+    fn from_polys_auto_link(polys: List<NavPoly>): Result<NavMesh, NavError> {
+        if polys.len() > MAX_NAV_POLYS {
+            return Result.Err(NavError.LimitExceeded)
+        }
+        let mut linked = polys
+        let count = linked.len()
+        let mut i: usize = 0
+        while i < count {
+            let (area, center) = compute_polygon_area_and_center(linked[i].vertices.as_slice())?
+            linked[i].area = area
+            linked[i].center = center
+            linked[i].neighbors = List<NavPortal>.new()
+            i = i + 1
+        }
+
+        let eps: f32 = 1e-4
+        i = 0
+        while i < count {
+            let mut j = i + 1
+            while j < count {
+                let va_len = linked[i].vertices.len()
+                let vb_len = linked[j].vertices.len()
+                let mut ea: usize = 0
+                while ea < va_len {
+                    let a1 = linked[i].vertices[ea]
+                    let a2 = linked[i].vertices[(ea + 1) % va_len]
+                    let mut eb: usize = 0
+                    while eb < vb_len {
+                        let b1 = linked[j].vertices[eb]
+                        let b2 = linked[j].vertices[(eb + 1) % vb_len]
+                        if let Option.Some((pa, pb)) = shared_edge_overlap(a1, a2, b1, b2, eps) {
+                            linked[i].neighbors.push(NavPortal { neighbor: j, a: pa, b: pb })
+                            linked[j].neighbors.push(NavPortal { neighbor: i, a: pb, b: pa })
+                        }
+                        eb = eb + 1
+                    }
+                    ea = ea + 1
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+
+        i = 0
+        while i < count {
+            linked[i].neighbors.sort_by(|a: &NavPortal, b: &NavPortal|: Ordering { a.neighbor.cmp(&b.neighbor) })
+            i = i + 1
+        }
+        NavMesh.from_polys(linked)
+    }
+
+    fn is_grid_backed(&self): bool {
+        self.width > 0 && self.height > 0 && self.cell_size > 0.0
+    }
+
+    fn version(&self): u64 {
+        self.version
+    }
+
+    fn poly_count(&self): usize {
+        self.polys.len()
+    }
+
+    fn poly(&self, index: usize): Option<&NavPoly> {
+        self.polys.get(index)
+    }
+
+    fn total_walkable_area(&self): f32 {
+        let mut total: f32 = 0.0
+        for p in self.polys.iter() {
+            total = total + p.area
+        }
+        total
+    }
+
+    /// World-space bounding box `(min, max)` covering all walkable polygons.
+    fn bounds(&self): Option<(Vec2f, Vec2f)> {
+        if self.polys.is_empty() {
+            return Option.None
+        }
+        let first = self.polys[0].vertices[0]
+        let mut min_x = first.x
+        let mut min_y = first.y
+        let mut max_x = first.x
+        let mut max_y = first.y
+        for p in self.polys.iter() {
+            for v in p.vertices.iter() {
+                if v.x < min_x {
+                    min_x = v.x
+                }
+                if v.y < min_y {
+                    min_y = v.y
+                }
+                if v.x > max_x {
+                    max_x = v.x
+                }
+                if v.y > max_y {
+                    max_y = v.y
+                }
+            }
+        }
+        Option.Some((Vec2f.new(min_x, min_y), Vec2f.new(max_x, max_y)))
+    }
+
+    fn is_cell_blocked(&self, x: usize, y: usize): bool {
+        if x >= self.width || y >= self.height {
+            return true
+        }
+        self.blocked[y * self.width + x]
+    }
+
+    fn cell_index(&self, pos: Vec2f): Option<(usize, usize)> {
+        if !self.is_grid_backed() || !vec_finite(pos) {
+            return Option.None
+        }
+        let eps = self.cell_size * 1e-5
+        let max_x = self.origin.x + (self.width as f32) * self.cell_size
+        let max_y = self.origin.y + (self.height as f32) * self.cell_size
+        if pos.x < self.origin.x - eps || pos.x > max_x + eps || pos.y < self.origin.y - eps || pos.y > max_y + eps {
+            return Option.None
+        }
+        let fx = (pos.x - self.origin.x) / self.cell_size
+        let fy = (pos.y - self.origin.y) / self.cell_size
+        let mut cx = if fx <= 0.0 { 0 as usize } else { fx.floor() as usize }
+        let mut cy = if fy <= 0.0 { 0 as usize } else { fy.floor() as usize }
+        if cx >= self.width {
+            cx = self.width - 1
+        }
+        if cy >= self.height {
+            cy = self.height - 1
+        }
+        Option.Some((cx, cy))
+    }
+
+    fn find_poly(&self, pos: Vec2f): Option<usize> {
+        if !vec_finite(pos) || self.polys.is_empty() {
+            return Option.None
+        }
+        if self.is_grid_backed() {
+            let (cx, cy) = self.cell_index(pos)?
+            return self.cell_to_poly[cy * self.width + cx]
+        }
+        let mut i: usize = 0
+        while i < self.polys.len() {
+            if self.polys[i].contains_point(pos) {
+                return Option.Some(i)
+            }
+            i = i + 1
+        }
+        Option.None
+    }
+
+    fn is_walkable(&self, pos: Vec2f): bool {
+        self.find_poly(pos).is_some()
+    }
+
+    fn nearest_walkable_point(&self, pos: Vec2f): Option<(usize, Vec2f)> {
+        if !vec_finite(pos) || self.polys.is_empty() {
+            return Option.None
+        }
+        if let Option.Some(idx) = self.find_poly(pos) {
+            return Option.Some((idx, pos))
+        }
+        let mut best_poly: usize = 0
+        let mut best_pt = self.polys[0].closest_point(pos)
+        let mut best_d2 = vec_dist_sq(pos, best_pt)
+        let mut i: usize = 1
+        while i < self.polys.len() {
+            let cand = self.polys[i].closest_point(pos)
+            let d2 = vec_dist_sq(pos, cand)
+            if d2 < best_d2 {
+                best_poly = i
+                best_pt = cand
+                best_d2 = d2
+            }
+            i = i + 1
+        }
+        Option.Some((best_poly, best_pt))
+    }
+
+    /// Deterministic connected-component id for each polygon in `self.polys`.
+    fn connected_components(&self): List<usize> {
+        let count = self.polys.len()
+        let unset: usize = count + 1
+        let mut comp: List<usize> = .with_capacity(count)
+        let mut i: usize = 0
+        while i < count {
+            comp.push(unset)
+            i = i + 1
+        }
+        let mut next_comp: usize = 0
+        let mut queue: List<usize> = .new()
+        i = 0
+        while i < count {
+            if comp[i] != unset {
+                i = i + 1
+                continue
+            }
+            comp[i] = next_comp
+            queue.clear()
+            queue.push(i)
+            let mut head: usize = 0
+            while head < queue.len() {
+                let u = queue[head]
+                head = head + 1
+                for portal in self.polys[u].neighbors.iter() {
+                    let v = portal.neighbor
+                    if comp[v] == unset {
+                        comp[v] = next_comp
+                        queue.push(v)
+                    }
+                }
+            }
+            next_comp = next_comp + 1
+            i = i + 1
+        }
+        comp
+    }
+
+    /// Fast connectivity check between two walkable world points.
+    fn is_connected(&self, a: Vec2f, b: Vec2f): bool {
+        let start = match self.find_poly(a) {
+            .Some(idx) => idx,
+            .None => return false,
+        }
+        let goal = match self.find_poly(b) {
+            .Some(idx) => idx,
+            .None => return false,
+        }
+        if start == goal {
+            return true
+        }
+        let count = self.polys.len()
+        let mut visited: List<bool> = .with_capacity(count)
+        let mut i: usize = 0
+        while i < count {
+            visited.push(false)
+            i = i + 1
+        }
+        visited[start] = true
+        let mut queue: List<usize> = .new()
+        queue.push(start)
+        let mut head: usize = 0
+        while head < queue.len() {
+            let u = queue[head]
+            head = head + 1
+            for portal in self.polys[u].neighbors.iter() {
+                let v = portal.neighbor
+                if v == goal {
+                    return true
+                }
+                if !visited[v] {
+                    visited[v] = true
+                    queue.push(v)
+                }
+            }
+        }
+        false
+    }
+
+    /// Cast a segment from `start` toward `end`. Returns `Option.None` if the
+    /// entire segment is clear, or `Option.Some(hit)` with the first blocked
+    /// boundary point encountered (returning `start` if `start` is blocked).
+    fn raycast(&self, start: Vec2f, end: Vec2f): Option<Vec2f> {
+        if !vec_finite(start) || !vec_finite(end) {
+            return Option.Some(start)
+        }
+        if !self.is_grid_backed() {
+            let dist = vec_dist(start, end)
+            let steps = ((dist * 16.0).ceil() as usize).max(1).min(1024)
+            let mut last_ok = start
+            if self.find_poly(start).is_none() {
+                return Option.Some(start)
+            }
+            let mut s: usize = 1
+            while s <= steps {
+                let t = (s as f32) / (steps as f32)
+                let p = Vec2f.new(start.x + (end.x - start.x) * t, start.y + (end.y - start.y) * t)
+                if self.find_poly(p).is_none() {
+                    return Option.Some(last_ok)
+                }
+                last_ok = p
+                s = s + 1
+            }
+            return Option.None
+        }
+
+        let (x0, y0) = match self.cell_index(start) {
+            .Some(c) => c,
+            .None => return Option.Some(start),
+        }
+        if self.is_cell_blocked(x0, y0) {
+            return Option.Some(start)
+        }
+        let target_cell = self.cell_index(end)
+        let ax = ((start.x - self.origin.x) / self.cell_size) as f64
+        let ay = ((start.y - self.origin.y) / self.cell_size) as f64
+        let bx = ((end.x - self.origin.x) / self.cell_size) as f64
+        let by = ((end.y - self.origin.y) / self.cell_size) as f64
+        let dx = bx - ax
+        let dy = by - ay
+        if dx.abs() <= 1e-12 && dy.abs() <= 1e-12 {
+            return Option.None
+        }
+
+        let mut cx = x0 as i64
+        let mut cy = y0 as i64
+        let step_x: i64 = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 }
+        let step_y: i64 = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 }
+        let big = 1e30
+        let mut t_max_x = if step_x > 0 {
+            ((cx + 1) as f64 - ax) / dx
+        } else if step_x < 0 {
+            (cx as f64 - ax) / dx
+        } else {
+            big
+        }
+        let mut t_max_y = if step_y > 0 {
+            ((cy + 1) as f64 - ay) / dy
+        } else if step_y < 0 {
+            (cy as f64 - ay) / dy
+        } else {
+            big
+        }
+        let t_delta_x = if step_x != 0 { 1.0 / dx.abs() } else { big }
+        let t_delta_y = if step_y != 0 { 1.0 / dy.abs() } else { big }
+
+        let eps = 1e-9
+        let max_steps = (self.width + self.height) * 2 + 4
+        let mut iter: usize = 0
+        while iter < max_steps {
+            iter = iter + 1
+            let next_t = t_max_x.min(t_max_y)
+            if next_t > 1.0 + eps {
+                return Option.None
+            }
+            if let Option.Some((tx, ty)) = target_cell {
+                if cx == tx as i64 && cy == ty as i64 && !self.is_cell_blocked(tx, ty) {
+                    return Option.None
+                }
+            }
+            let hit_t = next_t.max(0.0).min(1.0) as f32
+            let hit_pt = Vec2f.new(start.x + (end.x - start.x) * hit_t, start.y + (end.y - start.y) * hit_t)
+            if (t_max_x - t_max_y).abs() <= eps {
+                let nx = cx + step_x
+                let ny = cy + step_y
+                if nx < 0 || ny < 0 || nx >= self.width as i64 || ny >= self.height as i64 {
+                    return Option.Some(hit_pt)
+                }
+                if self.is_cell_blocked(cx as usize, ny as usize)
+                    || self.is_cell_blocked(nx as usize, cy as usize)
+                    || self.is_cell_blocked(nx as usize, ny as usize) {
+                    return Option.Some(hit_pt)
+                }
+                cx = nx
+                cy = ny
+                t_max_x = t_max_x + t_delta_x
+                t_max_y = t_max_y + t_delta_y
+            } else if t_max_x < t_max_y {
+                cx = cx + step_x
+                t_max_x = t_max_x + t_delta_x
+                if cx < 0 || cx >= self.width as i64 || self.is_cell_blocked(cx as usize, cy as usize) {
+                    return Option.Some(hit_pt)
+                }
+            } else {
+                cy = cy + step_y
+                t_max_y = t_max_y + t_delta_y
+                if cy < 0 || cy >= self.height as i64 || self.is_cell_blocked(cx as usize, cy as usize) {
+                    return Option.Some(hit_pt)
+                }
+            }
+        }
+        Option.Some(end)
+    }
+
+    /// Returns true when the segment `[a, b]` stays strictly within walkable space
+    /// without crossing blocked cells or cutting diagonally between blocked corners.
+    fn segment_clear(&self, a: Vec2f, b: Vec2f): bool {
+        if !vec_finite(a) || !vec_finite(b) {
+            return false
+        }
+        if !self.is_grid_backed() {
+            return self.raycast(a, b).is_none()
+        }
+        let (x0, y0) = match self.cell_index(a) {
+            .Some(c) => c,
+            .None => return false,
+        }
+        let (x1, y1) = match self.cell_index(b) {
+            .Some(c) => c,
+            .None => return false,
+        }
+        if self.is_cell_blocked(x0, y0) || self.is_cell_blocked(x1, y1) {
+            return false
+        }
+        if x0 == x1 && y0 == y1 {
+            return true
+        }
+        self.raycast(a, b).is_none()
+    }
+}
+
+priv struct GridRect : Copy {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+NavGridBuilder {
+    fn new(width: usize, height: usize, cell_size: f32, origin: Vec2f): Result<NavGridBuilder, NavError> {
+        if width == 0 || height == 0 {
+            return Result.Err(NavError.InvalidGrid)
+        }
+        if !cell_size.is_finite() || !vec_finite(origin) {
+            return Result.Err(NavError.NonFinite)
+        }
+        if cell_size <= 0.0 {
+            return Result.Err(NavError.InvalidGrid)
+        }
+        if width > MAX_GRID_DIM || height > MAX_GRID_DIM || width * height > MAX_NAV_CELLS {
+            return Result.Err(NavError.LimitExceeded)
+        }
+        let total = width * height
+        let mut blocked: List<bool> = .with_capacity(total)
+        let mut i: usize = 0
+        while i < total {
+            blocked.push(false)
+            i = i + 1
+        }
+        Result.Ok(NavGridBuilder {
+            width,
+            height,
+            cell_size,
+            origin,
+            blocked,
+            dirty: true,
+            version: 0,
+        })
+    }
+
+    fn width(&self): usize {
+        self.width
+    }
+
+    fn height(&self): usize {
+        self.height
+    }
+
+    fn cell_size(&self): f32 {
+        self.cell_size
+    }
+
+    fn origin(&self): Vec2f {
+        self.origin
+    }
+
+    fn is_dirty(&self): bool {
+        self.dirty
+    }
+
+    fn blocked_count(&self): usize {
+        let mut n: usize = 0
+        for b in self.blocked.iter() {
+            if b {
+                n = n + 1
+            }
+        }
+        n
+    }
+
+    fn is_blocked(&self, x: usize, y: usize): Result<bool, NavError> {
+        if x >= self.width || y >= self.height {
+            return Result.Err(NavError.OutOfBounds)
+        }
+        Result.Ok(self.blocked[y * self.width + x])
+    }
+
+    fn set_blocked(&mut self, x: usize, y: usize, blocked: bool): Result<(), NavError> {
+        if x >= self.width || y >= self.height {
+            return Result.Err(NavError.OutOfBounds)
+        }
+        let idx = y * self.width + x
+        if self.blocked[idx] != blocked {
+            self.blocked[idx] = blocked
+            self.dirty = true
+        }
+        Result.Ok(())
+    }
+
+    /// Block or unblock a half-open rectangle of cells `[x0, x1) x [y0, y1)`.
+    fn set_rect_blocked(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        blocked: bool,
+    ): Result<usize, NavError> {
+        if x0 > x1 || y0 > y1 || x1 > self.width || y1 > self.height {
+            return Result.Err(NavError.OutOfBounds)
+        }
+        let mut changed: usize = 0
+        let mut y = y0
+        while y < y1 {
+            let mut x = x0
+            while x < x1 {
+                let idx = y * self.width + x
+                if self.blocked[idx] != blocked {
+                    self.blocked[idx] = blocked
+                    changed = changed + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        if changed > 0 {
+            self.dirty = true
+        }
+        Result.Ok(changed)
+    }
+
+    /// Mark all cells overlapping the world-space AABB `[min_pt, max_pt]`.
+    /// Returns the number of cells whose state changed.
+    fn patch_world_rect(&mut self, min_pt: Vec2f, max_pt: Vec2f, blocked: bool): Result<usize, NavError> {
+        if !vec_finite(min_pt) || !vec_finite(max_pt) {
+            return Result.Err(NavError.NonFinite)
+        }
+        let lo_x = min_pt.x.min(max_pt.x)
+        let hi_x = min_pt.x.max(max_pt.x)
+        let lo_y = min_pt.y.min(max_pt.y)
+        let hi_y = min_pt.y.max(max_pt.y)
+        let grid_max_x = self.origin.x + (self.width as f32) * self.cell_size
+        let grid_max_y = self.origin.y + (self.height as f32) * self.cell_size
+        if hi_x <= self.origin.x || lo_x >= grid_max_x || hi_y <= self.origin.y || lo_y >= grid_max_y {
+            return Result.Ok(0)
+        }
+        let fx0 = ((lo_x - self.origin.x) / self.cell_size).floor().max(0.0)
+        let fy0 = ((lo_y - self.origin.y) / self.cell_size).floor().max(0.0)
+        let fx1 = ((hi_x - self.origin.x) / self.cell_size).ceil().min(self.width as f32)
+        let fy1 = ((hi_y - self.origin.y) / self.cell_size).ceil().min(self.height as f32)
+        let x0 = (fx0 as usize).min(self.width)
+        let y0 = (fy0 as usize).min(self.height)
+        let x1 = (fx1 as usize).min(self.width)
+        let y1 = (fy1 as usize).min(self.height)
+        if x1 <= x0 || y1 <= y0 {
+            return Result.Ok(0)
+        }
+        self.set_rect_blocked(x0, y0, x1, y1, blocked)
+    }
+
+    fn clear_all(&mut self) {
+        let mut changed = false
+        let mut i: usize = 0
+        while i < self.blocked.len() {
+            if self.blocked[i] {
+                self.blocked[i] = false
+                changed = true
+            }
+            i = i + 1
+        }
+        if changed {
+            self.dirty = true
+        }
+    }
+
+    fn cell_center(&self, x: usize, y: usize): Result<Vec2f, NavError> {
+        if x >= self.width || y >= self.height {
+            return Result.Err(NavError.OutOfBounds)
+        }
+        let cx = self.origin.x + (x as f32 + 0.5) * self.cell_size
+        let cy = self.origin.y + (y as f32 + 0.5) * self.cell_size
+        Result.Ok(Vec2f.new(cx, cy))
+    }
+
+    fn world_to_cell(&self, pos: Vec2f): Option<(usize, usize)> {
+        if !vec_finite(pos) {
+            return Option.None
+        }
+        let fx = (pos.x - self.origin.x) / self.cell_size
+        let fy = (pos.y - self.origin.y) / self.cell_size
+        if fx < 0.0 || fy < 0.0 {
+            return Option.None
+        }
+        let cx = fx.floor() as usize
+        let cy = fy.floor() as usize
+        if cx >= self.width || cy >= self.height {
+            return Option.None
+        }
+        Option.Some((cx, cy))
+    }
+
+    /// Rebuild `target` only when cells changed since the last `build_if_dirty` call.
+    /// Returns `true` if `target` was rebuilt and its `version` incremented.
+    fn build_if_dirty(&mut self, target: &mut NavMesh): Result<bool, NavError> {
+        if !self.dirty {
+            return Result.Ok(false)
+        }
+        self.version = self.version + 1
+        let mut rebuilt = self.build()?
+        rebuilt.version = self.version
+        *target = rebuilt
+        self.dirty = false
+        Result.Ok(true)
+    }
+
+    /// Deterministically merge walkable cells into maximal axis-aligned convex
+    /// polygons and wire exact shared portal edges between neighbors.
+    fn build(&self): Result<NavMesh, NavError> {
+        let total = self.width * self.height
+        let mut cell_to_poly: List<Option<usize>> = .with_capacity(total)
+        let mut i: usize = 0
+        while i < total {
+            cell_to_poly.push(Option.None)
+            i = i + 1
+        }
+        let mut rects: List<GridRect> = .new()
+        let mut polys: List<NavPoly> = .new()
+
+        let mut y: usize = 0
+        while y < self.height {
+            let mut x: usize = 0
+            while x < self.width {
+                let idx = y * self.width + x
+                if self.blocked[idx] || cell_to_poly[idx].is_some() {
+                    x = x + 1
+                    continue
+                }
+                // Extend horizontally as far as walkable & unassigned.
+                let mut x1 = x + 1
+                while x1 < self.width {
+                    let r_idx = y * self.width + x1
+                    if self.blocked[r_idx] || cell_to_poly[r_idx].is_some() {
+                        break
+                    }
+                    x1 = x1 + 1
+                }
+                // Extend vertically while the entire span [x, x1) stays walkable & unassigned.
+                let mut y1 = y + 1
+                while y1 < self.height {
+                    let mut row_ok = true
+                    let mut rx = x
+                    while rx < x1 {
+                        let u_idx = y1 * self.width + rx
+                        if self.blocked[u_idx] || cell_to_poly[u_idx].is_some() {
+                            row_ok = false
+                            break
+                        }
+                        rx = rx + 1
+                    }
+                    if !row_ok {
+                        break
+                    }
+                    y1 = y1 + 1
+                }
+                let poly_id = polys.len()
+                if poly_id >= MAX_NAV_POLYS {
+                    return Result.Err(NavError.LimitExceeded)
+                }
+                let mut ry = y
+                while ry < y1 {
+                    let mut rx = x
+                    while rx < x1 {
+                        cell_to_poly[ry * self.width + rx] = Option.Some(poly_id)
+                        rx = rx + 1
+                    }
+                    ry = ry + 1
+                }
+                let min_x = self.origin.x + (x as f32) * self.cell_size
+                let max_x = self.origin.x + (x1 as f32) * self.cell_size
+                let min_y = self.origin.y + (y as f32) * self.cell_size
+                let max_y = self.origin.y + (y1 as f32) * self.cell_size
+                let verts = List.from([
+                    Vec2f.new(min_x, min_y),
+                    Vec2f.new(max_x, min_y),
+                    Vec2f.new(max_x, max_y),
+                    Vec2f.new(min_x, max_y),
+                ])
+                let center = Vec2f.new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
+                let area = (max_x - min_x) * (max_y - min_y)
+                if !vec_finite(center) || !area.is_finite() {
+                    return Result.Err(NavError.NonFinite)
+                }
+                rects.push(GridRect { x0: x, y0: y, x1, y1 })
+                polys.push(NavPoly { vertices: verts, center, area, neighbors: List<NavPortal>.new() })
+                x = x1
+            }
+            y = y + 1
+        }
+
+        // Build exact shared portal edges from grid cell adjacency.
+        let mut pid: usize = 0
+        while pid < rects.len() {
+            let r = rects[pid]
+            let mut portals: List<NavPortal> = .new()
+
+            // Bottom edge (y = r.y0, neighbor at y = r.y0 - 1)
+            if r.y0 > 0 {
+                let ny = r.y0 - 1
+                let mut rx = r.x0
+                while rx < r.x1 {
+                    match cell_to_poly[ny * self.width + rx] {
+                        .Some(nid) => {
+                            let start_x = rx
+                            rx = rx + 1
+                            while rx < r.x1 {
+                                match cell_to_poly[ny * self.width + rx] {
+                                    .Some(n2) if n2 == nid => rx = rx + 1,
+                                    _ => break,
+                                }
+                            }
+                            let py = self.origin.y + (r.y0 as f32) * self.cell_size
+                            portals.push(NavPortal {
+                                neighbor: nid,
+                                a: Vec2f.new(self.origin.x + (start_x as f32) * self.cell_size, py),
+                                b: Vec2f.new(self.origin.x + (rx as f32) * self.cell_size, py),
+                            })
+                        }
+                        .None => rx = rx + 1,
+                    }
+                }
+            }
+
+            // Right edge (x = r.x1, neighbor at x = r.x1)
+            if r.x1 < self.width {
+                let nx = r.x1
+                let mut ry = r.y0
+                while ry < r.y1 {
+                    match cell_to_poly[ry * self.width + nx] {
+                        .Some(nid) => {
+                            let start_y = ry
+                            ry = ry + 1
+                            while ry < r.y1 {
+                                match cell_to_poly[ry * self.width + nx] {
+                                    .Some(n2) if n2 == nid => ry = ry + 1,
+                                    _ => break,
+                                }
+                            }
+                            let px = self.origin.x + (r.x1 as f32) * self.cell_size
+                            portals.push(NavPortal {
+                                neighbor: nid,
+                                a: Vec2f.new(px, self.origin.y + (start_y as f32) * self.cell_size),
+                                b: Vec2f.new(px, self.origin.y + (ry as f32) * self.cell_size),
+                            })
+                        }
+                        .None => ry = ry + 1,
+                    }
+                }
+            }
+
+            // Top edge (y = r.y1, neighbor at y = r.y1)
+            if r.y1 < self.height {
+                let ny = r.y1
+                let mut rx = r.x0
+                while rx < r.x1 {
+                    match cell_to_poly[ny * self.width + rx] {
+                        .Some(nid) => {
+                            let start_x = rx
+                            rx = rx + 1
+                            while rx < r.x1 {
+                                match cell_to_poly[ny * self.width + rx] {
+                                    .Some(n2) if n2 == nid => rx = rx + 1,
+                                    _ => break,
+                                }
+                            }
+                            let py = self.origin.y + (r.y1 as f32) * self.cell_size
+                            portals.push(NavPortal {
+                                neighbor: nid,
+                                a: Vec2f.new(self.origin.x + (rx as f32) * self.cell_size, py),
+                                b: Vec2f.new(self.origin.x + (start_x as f32) * self.cell_size, py),
+                            })
+                        }
+                        .None => rx = rx + 1,
+                    }
+                }
+            }
+
+            // Left edge (x = r.x0, neighbor at x = r.x0 - 1)
+            if r.x0 > 0 {
+                let nx = r.x0 - 1
+                let mut ry = r.y0
+                while ry < r.y1 {
+                    match cell_to_poly[ry * self.width + nx] {
+                        .Some(nid) => {
+                            let start_y = ry
+                            ry = ry + 1
+                            while ry < r.y1 {
+                                match cell_to_poly[ry * self.width + nx] {
+                                    .Some(n2) if n2 == nid => ry = ry + 1,
+                                    _ => break,
+                                }
+                            }
+                            let px = self.origin.x + (r.x0 as f32) * self.cell_size
+                            portals.push(NavPortal {
+                                neighbor: nid,
+                                a: Vec2f.new(px, self.origin.y + (ry as f32) * self.cell_size),
+                                b: Vec2f.new(px, self.origin.y + (start_y as f32) * self.cell_size),
+                            })
+                        }
+                        .None => ry = ry + 1,
+                    }
+                }
+            }
+
+            portals.sort_by(|a: &NavPortal, b: &NavPortal|: Ordering { a.neighbor.cmp(&b.neighbor) })
+            polys[pid].neighbors = portals
+            pid = pid + 1
+        }
+
+        Result.Ok(NavMesh {
+            polys,
+            origin: self.origin,
+            cell_size: self.cell_size,
+            width: self.width,
+            height: self.height,
+            blocked: self.blocked.clone(),
+            cell_to_poly,
+            version: self.version + 1,
+        })
+    }
+}

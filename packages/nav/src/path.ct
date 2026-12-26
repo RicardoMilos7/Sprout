@@ -1,0 +1,620 @@
+//! Deterministic A* pathfinding over navigation mesh polygons with
+//! guarded funnel string-pulling and obstacle-validated line-of-sight smoothing.
+priv use mesh.{
+    MAX_NAV_POLYS,
+    NavMesh,
+    NavPortal,
+    closest_point_on_segment,
+    vec_add,
+    vec_cross,
+    vec_dist,
+    vec_dist_sq,
+    vec_finite,
+    vec_scale,
+    vec_sub,
+}
+use sprout_math.Vec2f
+
+enum PathResult : Clone, Debug {
+    Found(List<Vec2f>),
+    Unreachable,
+    InvalidQuery,
+}
+
+PathResult {
+    fn is_found(&self): bool {
+        match *self {
+            .Found(_) => true,
+            _ => false,
+        }
+    }
+
+    fn waypoints(&self): Option<[Vec2f]> {
+        match *self {
+            .Found(pts) => Option.Some(pts.as_slice()),
+            _ => Option.None,
+        }
+    }
+
+    fn len(&self): usize {
+        match *self {
+            .Found(pts) => pts.len(),
+            _ => 0 as usize,
+        }
+    }
+}
+
+struct PathOptions : Copy, Clone, Debug {
+    clearance: f32,
+    smooth: bool,
+    max_expansions: usize,
+}
+
+PathOptions {
+    fn default(): PathOptions {
+        PathOptions { clearance: 0.0, smooth: true, max_expansions: MAX_NAV_POLYS }
+    }
+}
+
+/// Compute total Euclidean length of a polyline path.
+fn path_length(pts: [Vec2f]): f32 {
+    let mut total: f32 = 0.0
+    let mut i: usize = 0
+    while i + 1 < pts.len() {
+        total = total + vec_dist(pts[i], pts[i + 1])
+        i = i + 1
+    }
+    total
+}
+
+/// Verify that every waypoint in `pts` is finite and walkable, and every
+/// consecutive segment stays clear of obstacles.
+fn validate_path(mesh: &NavMesh, pts: [Vec2f]): bool {
+    if pts.is_empty() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < pts.len() {
+        if !vec_finite(pts[i]) || !mesh.is_walkable(pts[i]) {
+            return false
+        }
+        if i + 1 < pts.len() && !mesh.segment_clear(pts[i], pts[i + 1]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv struct OpenNode : Copy {
+    f: f32,
+    g: f32,
+    poly: usize,
+}
+
+priv fn open_less(a: OpenNode, b: OpenNode): bool {
+    match a.f.total_cmp(b.f) {
+        .Less => true,
+        .Greater => false,
+        .Equal => match a.g.total_cmp(b.g) {
+            .Less => true,
+            .Greater => false,
+            .Equal => a.poly < b.poly,
+        }
+    }
+}
+
+priv fn heap_push(heap: &mut List<OpenNode>, node: OpenNode) {
+    let mut i = heap.len()
+    heap.push(node)
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if open_less(heap[i], heap[parent]) {
+            let tmp = heap[parent]
+            heap[parent] = heap[i]
+            heap[i] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(heap: &mut List<OpenNode>): Option<OpenNode> {
+    if heap.is_empty() {
+        return Option.None
+    }
+    let top = heap[0]
+    let last = heap.pop()?
+    if !heap.is_empty() {
+        heap[0] = last
+        let n = heap.len()
+        let mut i: usize = 0
+        while true {
+            let left = i * 2 + 1
+            let right = left + 1
+            let mut smallest = i
+            if left < n && open_less(heap[left], heap[smallest]) {
+                smallest = left
+            }
+            if right < n && open_less(heap[right], heap[smallest]) {
+                smallest = right
+            }
+            if smallest == i {
+                break
+            }
+            let tmp = heap[i]
+            heap[i] = heap[smallest]
+            heap[smallest] = tmp
+            i = smallest
+        }
+    }
+    Option.Some(top)
+}
+
+priv fn tri_area2(a: Vec2f, b: Vec2f, c: Vec2f): f32 {
+    vec_cross(vec_sub(b, a), vec_sub(c, a))
+}
+
+priv fn points_equal(a: Vec2f, b: Vec2f): bool {
+    vec_dist_sq(a, b) <= 1e-10
+}
+
+priv fn push_unique_point(out: &mut List<Vec2f>, p: Vec2f) {
+    if let Option.Some(last) = out.last() {
+        if points_equal(*last, p) {
+            return
+        }
+    }
+    out.push(p)
+}
+
+/// Orient and slightly inset a portal edge so pulled corners remain strictly
+/// inside walkable space rather than sitting directly on blocked cell boundaries.
+priv fn inset_portal(
+    portal: NavPortal,
+    from_center: Vec2f,
+    to_center: Vec2f,
+    requested_inset: f32,
+): (Vec2f, Vec2f) {
+    let dir = vec_sub(to_center, from_center)
+    let mid = vec_scale(vec_add(portal.a, portal.b), 0.5)
+    let (raw_left, raw_right) = if vec_cross(dir, vec_sub(portal.a, mid)) >= 0.0 {
+        (portal.a, portal.b)
+    } else {
+        (portal.b, portal.a)
+    }
+    let span = vec_sub(raw_right, raw_left)
+    let len = (span.x * span.x + span.y * span.y).sqrt()
+    if len <= 1e-6 {
+        return (mid, mid)
+    }
+    let margin = requested_inset.max(0.0).min(len * 0.45)
+    if margin <= 0.0 {
+        return (raw_left, raw_right)
+    }
+    let unit = vec_scale(span, margin / len)
+    (vec_add(raw_left, unit), vec_sub(raw_right, unit))
+}
+
+/// Simple Stupid Funnel algorithm with degeneracy guards preventing infinite loops
+/// on collinear or coincident portal endpoints.
+priv fn funnel_smooth(
+    start: Vec2f,
+    goal: Vec2f,
+    lefts: [Vec2f],
+    rights: [Vec2f],
+): List<Vec2f> {
+    let mut path: List<Vec2f> = .new()
+    push_unique_point(&mut path, start)
+
+    let count = lefts.len()
+    if count == 0 {
+        push_unique_point(&mut path, goal)
+        return path
+    }
+
+    let mut apex = start
+    let mut left = start
+    let mut right = start
+    let mut apex_idx: usize = 0
+    let mut left_idx: usize = 0
+    let mut right_idx: usize = 0
+
+    let max_iters = (count + 2) * (count + 2) + 8
+    let mut iter: usize = 0
+    let mut i: usize = 0
+    while i <= count && iter < max_iters {
+        iter = iter + 1
+        let p_left = if i < count { lefts[i] } else { goal }
+        let p_right = if i < count { rights[i] } else { goal }
+
+        // Update right boundary.
+        let mut restart = false
+        if tri_area2(apex, right, p_right) >= 0.0 {
+            if points_equal(apex, right) || points_equal(apex, left) || tri_area2(apex, left, p_right) < 0.0 {
+                right = p_right
+                right_idx = i
+            } else {
+                // Right crossed over left: tighten funnel and emit left.
+                push_unique_point(&mut path, left)
+                apex = left
+                apex_idx = left_idx
+                left = apex
+                right = apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1
+                restart = true
+            }
+        }
+        if restart {
+            continue
+        }
+
+        // Update left boundary.
+        if tri_area2(apex, left, p_left) <= 0.0 {
+            if points_equal(apex, left) || points_equal(apex, right) || tri_area2(apex, right, p_left) > 0.0 {
+                left = p_left
+                left_idx = i
+            } else {
+                // Left crossed over right: tighten funnel and emit right.
+                push_unique_point(&mut path, right)
+                apex = right
+                apex_idx = right_idx
+                left = apex
+                right = apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1
+                continue
+            }
+        }
+
+        i = i + 1
+    }
+
+    push_unique_point(&mut path, goal)
+    path
+}
+
+/// Clamp a point strictly inside an axis-aligned rectangle or convex polygon
+/// by nudging away from boundary edges by up to `margin`.
+priv fn nudge_into_poly(mesh: &NavMesh, poly_idx: usize, p: Vec2f, margin: f32): Vec2f {
+    let poly = &mesh.polys[poly_idx]
+    if margin <= 0.0 || poly.vertices.len() < 3 {
+        return p
+    }
+    if mesh.is_grid_backed() && poly.vertices.len() == 4 {
+        let min_x = poly.vertices[0].x
+        let max_x = poly.vertices[2].x
+        let min_y = poly.vertices[0].y
+        let max_y = poly.vertices[2].y
+        let mx = margin.min((max_x - min_x) * 0.45)
+        let my = margin.min((max_y - min_y) * 0.45)
+        let x = p.x.max(min_x + mx).min(max_x - mx)
+        let y = p.y.max(min_y + my).min(max_y - my)
+        return Vec2f.new(x, y)
+    }
+    // For general convex polygons, pull slightly toward the centroid.
+    let to_c = vec_sub(poly.center, p)
+    let len = (to_c.x * to_c.x + to_c.y * to_c.y).sqrt()
+    if len <= 1e-6 {
+        return p
+    }
+    let step = margin.min(len * 0.25)
+    vec_add(p, vec_scale(to_c, step / len))
+}
+
+/// Find the closest interior point on either side of a portal edge that stays
+/// clear of blocked cell boundaries.
+priv fn nudge_point_off_obstacles(mesh: &NavMesh, p: Vec2f, margin: f32): Vec2f {
+    if !mesh.is_grid_backed() || margin <= 0.0 {
+        return p
+    }
+    let cs = mesh.cell_size
+    let m = margin.min(cs * 0.45)
+    let (cx, cy) = match mesh.cell_index(p) {
+        .Some(c) => c,
+        .None => return p,
+    }
+    if mesh.is_cell_blocked(cx, cy) {
+        return p
+    }
+    let min_x = mesh.origin.x + (cx as f32) * cs
+    let max_x = min_x + cs
+    let min_y = mesh.origin.y + (cy as f32) * cs
+    let max_y = min_y + cs
+    let mut x = p.x
+    let mut y = p.y
+    let blk_l = cx == 0 || mesh.is_cell_blocked(cx - 1, cy)
+    let blk_r = cx + 1 >= mesh.width || mesh.is_cell_blocked(cx + 1, cy)
+    let blk_d = cy == 0 || mesh.is_cell_blocked(cx, cy - 1)
+    let blk_u = cy + 1 >= mesh.height || mesh.is_cell_blocked(cx, cy + 1)
+    if blk_l && x < min_x + m {
+        x = min_x + m
+    }
+    if blk_r && x > max_x - m {
+        x = max_x - m
+    }
+    if blk_d && y < min_y + m {
+        y = min_y + m
+    }
+    if blk_u && y > max_y - m {
+        y = max_y - m
+    }
+    // Push out of diagonal blocked corners if still hugging one.
+    if x - min_x < m && y - min_y < m && cx > 0 && cy > 0 && mesh.is_cell_blocked(cx - 1, cy - 1) {
+        x = min_x + m
+        y = min_y + m
+    }
+    if max_x - x < m && y - min_y < m && cx + 1 < mesh.width && cy > 0 && mesh.is_cell_blocked(cx + 1, cy - 1) {
+        x = max_x - m
+        y = min_y + m
+    }
+    if x - min_x < m && max_y - y < m && cx > 0 && cy + 1 < mesh.height && mesh.is_cell_blocked(cx - 1, cy + 1) {
+        x = min_x + m
+        y = max_y - m
+    }
+    if max_x - x < m
+        && max_y - y < m
+        && cx + 1 < mesh.width
+        && cy + 1 < mesh.height
+        && mesh.is_cell_blocked(cx + 1, cy + 1) {
+        x = max_x - m
+        y = max_y - m
+    }
+    let cand = Vec2f.new(x, y)
+    if mesh.is_walkable(cand) {
+        cand
+    } else {
+        p
+    }
+}
+
+/// Remove redundant intermediate waypoints whenever the straight segment
+/// between two waypoints is fully clear of obstacles.
+priv fn shortcut_path(mesh: &NavMesh, raw: [Vec2f]): List<Vec2f> {
+    if raw.len() <= 2 {
+        let mut out: List<Vec2f> = .new()
+        for p in raw {
+            push_unique_point(&mut out, p)
+        }
+        return out
+    }
+    let mut out: List<Vec2f> = .new()
+    let mut cur: usize = 0
+    out.push(raw[cur])
+    while cur + 1 < raw.len() {
+        let mut next = raw.len() - 1
+        while next > cur + 1 {
+            if mesh.segment_clear(raw[cur], raw[next]) {
+                break
+            }
+            next = next - 1
+        }
+        push_unique_point(&mut out, raw[next])
+        cur = next
+    }
+    out
+}
+
+/// Find a deterministic, smoothed walkable path from `start` to `goal`.
+fn find_path(mesh: &NavMesh, start: Vec2f, goal: Vec2f): PathResult {
+    find_path_with_options(mesh, start, goal, PathOptions.default())
+}
+
+/// Find a path with explicit corner clearance inset from portal endpoints.
+fn find_path_with_clearance(mesh: &NavMesh, start: Vec2f, goal: Vec2f, clearance: f32): PathResult {
+    let opts = PathOptions { clearance, smooth: true, max_expansions: MAX_NAV_POLYS }
+    find_path_with_options(mesh, start, goal, opts)
+}
+
+/// Snap `start` and `goal` to the nearest walkable points on `mesh` before searching.
+fn find_path_nearest(mesh: &NavMesh, start: Vec2f, goal: Vec2f): PathResult {
+    if !vec_finite(start) || !vec_finite(goal) {
+        return PathResult.InvalidQuery
+    }
+    let (_, s) = match mesh.nearest_walkable_point(start) {
+        .Some(v) => v,
+        .None => return PathResult.Unreachable,
+    }
+    let (_, g) = match mesh.nearest_walkable_point(goal) {
+        .Some(v) => v,
+        .None => return PathResult.Unreachable,
+    }
+    find_path(mesh, s, g)
+}
+
+/// Full configurable deterministic A* pathfinding over navigation mesh polygons.
+fn find_path_with_options(
+    mesh: &NavMesh,
+    start: Vec2f,
+    goal: Vec2f,
+    options: PathOptions,
+): PathResult {
+    if !vec_finite(start) || !vec_finite(goal) || !options.clearance.is_finite() || options.clearance < 0.0 {
+        return PathResult.InvalidQuery
+    }
+    let start_poly = match mesh.find_poly(start) {
+        .Some(idx) => idx,
+        .None => return PathResult.Unreachable,
+    }
+    let goal_poly = match mesh.find_poly(goal) {
+        .Some(idx) => idx,
+        .None => return PathResult.Unreachable,
+    }
+    if start_poly == goal_poly {
+        let mut out: List<Vec2f> = .new()
+        push_unique_point(&mut out, start)
+        push_unique_point(&mut out, goal)
+        return PathResult.Found(out)
+    }
+    if options.clearance == 0.0 && options.smooth && mesh.segment_clear(start, goal) {
+        let mut out: List<Vec2f> = .new()
+        push_unique_point(&mut out, start)
+        push_unique_point(&mut out, goal)
+        return PathResult.Found(out)
+    }
+
+    let count = mesh.polys.len()
+    let expansion_limit = if options.max_expansions == 0 { count } else { options.max_expansions.min(count) }
+    let inf: f32 = 1e30
+    let mut g_score: List<f32> = .with_capacity(count)
+    let mut closed: List<bool> = .with_capacity(count)
+    let mut came_from: List<Option<usize>> = .with_capacity(count)
+    let mut came_portal: List<Option<NavPortal>> = .with_capacity(count)
+    let mut entry_pt: List<Vec2f> = .with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        g_score.push(inf)
+        closed.push(false)
+        came_from.push(Option.None)
+        came_portal.push(Option.None)
+        entry_pt.push(mesh.polys[i].center)
+        i = i + 1
+    }
+
+    g_score[start_poly] = 0.0
+    entry_pt[start_poly] = start
+    let mut open: List<OpenNode> = .new()
+    let h0 = vec_dist(goal, mesh.polys[start_poly].closest_point(goal))
+    heap_push(&mut open, OpenNode { f: h0, g: 0.0, poly: start_poly })
+
+    let mut found = false
+    let mut expanded: usize = 0
+    while let Option.Some(cur) = heap_pop(&mut open) {
+        if closed[cur.poly] {
+            continue
+        }
+        closed[cur.poly] = true
+        if cur.poly == goal_poly {
+            found = true
+            break
+        }
+        expanded = expanded + 1
+        if expanded >= expansion_limit {
+            break
+        }
+        let u_entry = entry_pt[cur.poly]
+        for portal in mesh.polys[cur.poly].neighbors.iter() {
+            let v = portal.neighbor
+            if closed[v] {
+                continue
+            }
+            let cross_pt = closest_point_on_segment(u_entry, portal.a, portal.b)
+            let tentative_g = cur.g + vec_dist(u_entry, cross_pt)
+            let better = match tentative_g.total_cmp(g_score[v]) {
+                .Less => true,
+                .Equal => match came_from[v] {
+                    .Some(prev) => cur.poly < prev,
+                    .None => true,
+                }
+                .Greater => false,
+            }
+            if better {
+                g_score[v] = tentative_g
+                came_from[v] = Option.Some(cur.poly)
+                came_portal[v] = Option.Some(portal)
+                entry_pt[v] = cross_pt
+                let h = vec_dist(goal, mesh.polys[v].closest_point(goal))
+                heap_push(&mut open, OpenNode { f: tentative_g + h, g: tentative_g, poly: v })
+            }
+        }
+    }
+
+    if !found {
+        return PathResult.Unreachable
+    }
+
+    // Reconstruct corridor polygons and portals from goal back to start.
+    let mut rev_polys: List<usize> = .new()
+    let mut rev_portals: List<NavPortal> = .new()
+    let mut cur_poly = goal_poly
+    rev_polys.push(cur_poly)
+    while cur_poly != start_poly {
+        let prev = match came_from[cur_poly] {
+            .Some(p) => p,
+            .None => return PathResult.Unreachable,
+        }
+        let portal = match came_portal[cur_poly] {
+            .Some(p) => p,
+            .None => return PathResult.Unreachable,
+        }
+        rev_portals.push(portal)
+        rev_polys.push(prev)
+        cur_poly = prev
+    }
+
+    let portal_count = rev_portals.len()
+    let base_inset = if mesh.is_grid_backed() { mesh.cell_size * 0.2 } else { 0.0 }
+    let portal_inset = options.clearance.max(base_inset)
+    let mut lefts: List<Vec2f> = .with_capacity(portal_count)
+    let mut rights: List<Vec2f> = .with_capacity(portal_count)
+    let mut k = portal_count
+    while k > 0 {
+        k = k - 1
+        let from_poly = rev_polys[k + 1]
+        let to_poly = rev_polys[k]
+        let (l, r) = inset_portal(
+            rev_portals[k],
+            mesh.polys[from_poly].center,
+            mesh.polys[to_poly].center,
+            portal_inset,
+        )
+        lefts.push(l)
+        rights.push(r)
+    }
+
+    if !options.smooth {
+        let mut raw: List<Vec2f> = .new()
+        push_unique_point(&mut raw, start)
+        let mut j: usize = 0
+        while j < lefts.len() {
+            let from_poly = rev_polys[portal_count - j]
+            let to_poly = rev_polys[portal_count - 1 - j]
+            let mid = vec_scale(vec_add(lefts[j], rights[j]), 0.5)
+            push_unique_point(&mut raw, nudge_into_poly(mesh, from_poly, mid, portal_inset))
+            push_unique_point(&mut raw, nudge_into_poly(mesh, to_poly, mid, portal_inset))
+            j = j + 1
+        }
+        push_unique_point(&mut raw, goal)
+        return PathResult.Found(raw)
+    }
+
+    let mut smoothed = funnel_smooth(start, goal, lefts.as_slice(), rights.as_slice())
+    if mesh.is_grid_backed() && smoothed.len() > 2 {
+        let mut s_idx: usize = 1
+        while s_idx + 1 < smoothed.len() {
+            smoothed[s_idx] = nudge_point_off_obstacles(mesh, smoothed[s_idx], portal_inset)
+            s_idx = s_idx + 1
+        }
+    }
+    let result_pts = if options.clearance > 0.0 { smoothed } else { shortcut_path(mesh, smoothed.as_slice()) }
+
+    // Guarantee every emitted segment is obstacle-clear; fall back to interior
+    // polygon-entry waypoints (always strictly inside each convex polygon).
+    if validate_path(mesh, result_pts.as_slice()) {
+        return PathResult.Found(result_pts)
+    }
+
+    let mut fallback: List<Vec2f> = .new()
+    push_unique_point(&mut fallback, start)
+    let mut j: usize = 0
+    while j < lefts.len() {
+        let from_poly = rev_polys[portal_count - j]
+        let to_poly = rev_polys[portal_count - 1 - j]
+        let mid = vec_scale(vec_add(lefts[j], rights[j]), 0.5)
+        let entry_a = nudge_into_poly(mesh, from_poly, mid, portal_inset)
+        let entry_b = nudge_into_poly(mesh, to_poly, mid, portal_inset)
+        push_unique_point(&mut fallback, entry_a)
+        push_unique_point(&mut fallback, entry_b)
+        j = j + 1
+    }
+    push_unique_point(&mut fallback, goal)
+    if options.clearance > 0.0 {
+        PathResult.Found(fallback)
+    } else {
+        PathResult.Found(shortcut_path(mesh, fallback.as_slice()))
+    }
+}
