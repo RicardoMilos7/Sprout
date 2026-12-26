@@ -104,8 +104,8 @@ def main():
                                  data=after, expected=1))["code"] == "invalid_params"
         assert json.loads(invoke("query", "scene", data=b" " * (8388608 + 1), expected=1))["code"] == "scene_limit"
         assert json.loads(invoke("edit", "undo", data=orig, expected=2))["code"] == "usage"
-        for command, argument in [("import", "test.asset"), ("export", "web")]:
-            assert json.loads(invoke(command, argument, expected=3))["code"] == "unsupported"
+        assert json.loads(invoke("import", "test.asset", expected=2))["code"] == "usage"
+        assert json.loads(invoke("export", "web", expected=3))["code"] == "unsupported"
 
         # Trusted local scaffolding accepts a name, not a path, and never
         # overwrites an existing project. Generated files run against Sprout.
@@ -134,6 +134,8 @@ def main():
         subprocess.run([sys.executable, ROOT / "packages/remote/tests/check_stdio.py", binary],
                        check=True, cwd=ROOT, env=env)
         subprocess.run([sys.executable, ROOT / "packages/remote/tests/check_loopback.py", binary],
+                       check=True, cwd=ROOT, env=env)
+        subprocess.run([sys.executable, ROOT / "cli/tests/check_import.py", binary],
                        check=True, cwd=ROOT, env=env)
     print("Sprout CLI: schema, scene round-trip, batch replay, rejected inputs, scaffold, build/run/test and failure exit passed.")
 

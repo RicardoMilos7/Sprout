@@ -1,0 +1,173 @@
+//! Cook explicitly selected licensed source records into the real SPK1
+//! package. The assets package validates the entire graph, canonical payloads,
+//! content hashes and mount before any file is published.
+priv use json
+priv use sprout_asset_import.{defer_authoring, defer_source}
+priv use sprout_assets.{
+    AssetError,
+    AssetId,
+    AssetStore,
+    Digest,
+    MAX_ASSETS,
+    MAX_BATCH,
+    MAX_SIDECAR,
+    MAX_SOURCE,
+    Pack,
+    Source,
+}
+priv use sprout_commands.CommandError
+
+priv use project_io.{ProjectRoot, file_error}
+
+priv fn asset_error(e: AssetError, where_: str): CommandError {
+    file_error(
+        "asset_import",
+        where_,
+        format("{}", e).as_str(),
+        "check the bounded source format, sidecar kind/ID/license and explicit dependency closure",
+    )
+}
+
+priv struct ImportReceipt : Serialize {
+    output: String,
+    format: String,
+    assets: usize,
+    bytes: usize,
+    sha256: String,
+    ids: List<String>,
+    decoded: usize,
+    resident_bytes: usize,
+    cleanup_pending: Option<String>,
+}
+
+priv fn read_input(root: &ProjectRoot, relative: str, authoring: bool, input_bytes: &mut usize): Result<
+    Source,
+    CommandError,
+> {
+    let source_path = root.existing_file(relative)?
+    let sidecar = format("{}.sproutmeta", relative)
+    let sidecar_path = root.existing_file(sidecar.as_str())?
+    // Validate the sidecar separately before the shared native reader opens
+    // either chosen path. Metadata checks are an additional early cap; the
+    // shared reader independently enforces bounded reads even if files grow.
+    let m = fs
+        .metadata(source_path.as_str())
+        .map_err(|_| file_error("read_file", relative, "source metadata missing", "check source file"))?
+    let s = fs
+        .metadata(sidecar_path.as_str())
+        .map_err(
+            |_| file_error("read_file", sidecar.as_str(), "sidecar metadata missing", "check adjacent .sproutmeta"),
+        )?
+    if m.size > MAX_SOURCE as u64
+        || s.size > MAX_SIDECAR as u64
+        || m.size + s.size > (MAX_BATCH - *input_bytes) as u64 {
+        return Result.Err(
+            file_error(
+                "asset_limit",
+                relative,
+                "input or batch exceeds the asset byte budget",
+                "split large imports into smaller complete packs",
+            ),
+        )
+    }
+    let raw = sprout_asset_io.read_source(source_path.as_str()).map_err(|e| asset_error(e, relative))?
+    let n = raw.bytes().len() + raw.meta.encode().len()
+    if n > MAX_BATCH - *input_bytes {
+        return Result.Err(
+            file_error(
+                "asset_limit",
+                relative,
+                "actual source bytes exceed batch limit",
+                "split large imports into smaller complete packs",
+            ),
+        )
+    }
+    *input_bytes += n
+    if authoring {
+        defer_authoring(raw).map_err(|e| asset_error(e, relative))
+    } else {
+        defer_source(raw).map_err(|e| asset_error(e, relative))
+    }
+}
+
+/// One atomic pack for the explicit source/dependency closure; no directory
+/// scanning, no source modification and no implicit sidecar creation.
+fn import_pack(root_dir: str, output: str, paths: &List<String>, authoring: &List<String>): Result<
+    String,
+    CommandError,
+> {
+    let count = paths.len() + authoring.len()
+    if count == 0 || count > MAX_ASSETS {
+        return Result.Err(
+            file_error(
+                "usage",
+                "/assets",
+                "provide 1–512 explicit asset paths (including all dependencies)",
+                "run sprout import --help",
+            ),
+        )
+    }
+    let root = ProjectRoot.open(root_dir)?
+    let _ = root.output_path(output, ".spk")?
+    let mut sources = List<Source>.with_capacity(count)
+    let mut ids = List<AssetId>.with_capacity(count)
+    let mut input_bytes: usize = 0
+    for p in paths.iter() {
+        let source = read_input(&root, p.as_str(), false, &mut input_bytes)?
+        ids.push(source.meta.id())
+        sources.push(source)
+    }
+    for p in authoring.iter() {
+        let source = read_input(&root, p.as_str(), true, &mut input_bytes)?
+        ids.push(source.meta.id())
+        sources.push(source)
+    }
+    let mut store = AssetStore.new(MAX_BATCH).map_err(|e| asset_error(e, "/assets"))?
+    let built = store.prepare(sources.as_slice()).map_err(|e| asset_error(e, "/assets"))?
+    let report = store.publish(built).map_err(|e| asset_error(e, "/assets"))?
+    ids.sort()
+    let pack_bytes = Pack.build(&store, ids.as_slice()).map_err(|e| asset_error(e, "/pack"))?
+    // Re-open and mount using independent store validation before publishing.
+    let pack = Pack.open(pack_bytes.as_slice()).map_err(|e| asset_error(e, "/pack"))?
+    let mut validation = AssetStore.new(MAX_BATCH).map_err(|e| asset_error(e, "/pack"))?
+    let _ = pack.mount(&mut validation).map_err(|e| asset_error(e, "/pack"))?
+    if pack.len() != count || validation.len() != count {
+        return Result.Err(
+            file_error(
+                "asset_pack",
+                "/pack",
+                "validated pack count differs from selected input count",
+                "inspect the source graph",
+            ),
+        )
+    }
+    let hash = Digest.of(pack_bytes.as_slice()).hex()
+    let mut id_text = List<String>.with_capacity(ids.len())
+    for id in ids {
+        id_text.push(id.text())
+    }
+    let n = pack_bytes.len()
+    let cleanup = root.publish_bytes(output, ".spk", pack_bytes.as_slice())?
+    json
+        .to_string(
+            &ImportReceipt {
+                output: output.to_string(),
+                format: "SPK1".to_string(),
+                assets: count,
+                bytes: n,
+                sha256: hash,
+                ids: id_text,
+                decoded: report.decoded,
+                resident_bytes: report.resident,
+                cleanup_pending: cleanup,
+            },
+        )
+        .map_err(
+            |_| file_error(
+                "encode_result",
+                "/pack",
+                "pack published but receipt encoding failed",
+                "inspect the requested output file",
+            ),
+        )
+}

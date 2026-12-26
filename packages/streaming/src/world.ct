@@ -3,10 +3,13 @@
 
 use sprout_math.Vec3f
 
+/// Largest supported explicit cell cube radius (65³ cells per center).
+const MAX_STREAM_LOAD_RADIUS: i32 = 32
+
 /// Errors returned when validating streaming, budget, or LOD configuration.
 error enum StreamingError : Copy, Clone, Eq, Debug {
     InvalidCellSize "cell size must be finite and strictly positive",
-    InvalidRadii "streaming radii must satisfy load_radius >= 0, unload_radius > load_radius, and proxy_radius >= 0",
+    InvalidRadii "streaming radii must satisfy 0 <= load_radius <= 32, unload_radius > load_radius, and proxy_radius >= 0",
     NonFinite "coordinates or streaming parameters must be finite",
     SectorOverflow "sector coordinate exceeded i32 range",
     InvalidBudget "budget configuration is invalid",
@@ -51,10 +54,20 @@ SectorCoord {
             (self.z as i64 - other.z as i64).abs()
     }
 
+    /// Saturates only when the exact squared distance cannot fit i64.
     fn squared_distance(&self, other: &SectorCoord): i64 {
-        let dx = self.x as i64 - other.x as i64
-        let dy = self.y as i64 - other.y as i64
-        let dz = self.z as i64 - other.z as i64
+        let d = self.wide_squared_distance(other)
+        if d > i64.MAX as i128 {
+            i64.MAX
+        } else {
+            d as i64
+        }
+    }
+
+    priv fn wide_squared_distance(&self, other: &SectorCoord): i128 {
+        let dx = self.x as i128 - other.x as i128
+        let dy = self.y as i128 - other.y as i128
+        let dz = self.z as i128 - other.z as i128
         dx * dx + dy * dy + dz * dz
     }
 }
@@ -333,7 +346,7 @@ WorldStreamerConfig {
         if !cell_size.is_finite() || cell_size <= 0.0 {
             return Result.Err(StreamingError.InvalidCellSize)
         }
-        if load_radius < 0 || unload_radius <= load_radius || proxy_radius < 0 {
+        if load_radius < 0 || load_radius > MAX_STREAM_LOAD_RADIUS || unload_radius <= load_radius || proxy_radius < 0 {
             return Result.Err(StreamingError.InvalidRadii)
         }
         if !prefetch_lead_time.is_finite() || prefetch_lead_time < 0.0 {
@@ -357,12 +370,23 @@ WorldStreamerConfig {
 priv struct LoadCandidate : Copy, Clone {
     coord: SectorCoord,
     is_prefetch: bool,
-    dist_sq: i64,
+    dist_sq: i128,
 }
 
 priv struct UnloadCandidate : Copy, Clone {
     coord: SectorCoord,
-    dist_sq: i64,
+    dist_sq: i128,
+}
+
+// This key is committed only when the prior update had no remaining work.
+// Local viewer coordinates and speed are relevant through the derived sectors;
+// the exact same desired/hysteresis regions cannot admit any more work.
+priv struct SettledKey : Copy, Clone, Eq {
+    center: SectorCoord,
+    prefetch: Option<SectorCoord>,
+    load_radius: i32,
+    unload_radius: i32,
+    proxy_radius: i32,
 }
 
 /// Manages sector-based cell residency, velocity-driven prefetch, strict
@@ -375,6 +399,7 @@ struct WorldStreamer {
     priv cell_entities: Map<SectorCoord, Set<u64>>,
     priv attached_entities: Set<u64>,
     priv pending_loads: usize,
+    priv settled: Option<SettledKey>,
 }
 
 WorldStreamer {
@@ -395,6 +420,7 @@ WorldStreamer {
             cell_entities: Map<SectorCoord, Set<u64>>.new(),
             attached_entities: Set<u64>.new(),
             pending_loads: 0,
+            settled: Option.None,
         })
     }
 
@@ -403,7 +429,10 @@ WorldStreamer {
     }
 
     fn cell_state(&self, coord: SectorCoord): CellState {
-        self.cells.get(&coord).map(|s: &CellState|: CellState { *s }) orelse CellState.Unloaded
+        match self.cells.get(&coord) {
+            Option.Some(state) => *state,
+            Option.None => CellState.Unloaded,
+        }
     }
 
     fn loaded_cell_count(&self): usize {
@@ -439,7 +468,10 @@ WorldStreamer {
     }
 
     fn entity_cell(&self, entity_id: u64): Option<SectorCoord> {
-        self.entity_home.get(&entity_id).map(|c: &SectorCoord|: SectorCoord { *c })
+        match self.entity_home.get(&entity_id) {
+            Option.Some(coord) => Option.Some(*coord),
+            Option.None => Option.None,
+        }
     }
 
     priv fn count_state(&self, target: CellState): usize {
@@ -535,20 +567,19 @@ WorldStreamer {
         }
     }
 
-    priv fn collect_prefetch_centers(&self, viewer: &WorldPos, velocity: Vec3f): List<SectorCoord> {
-        let mut centers: List<SectorCoord> = .new()
+    priv fn prefetch_center(&self, viewer: &WorldPos, velocity: Vec3f): Option<SectorCoord> {
         if self.config.prefetch_lead_time <= 0.0 {
-            return centers
+            return Option.None
         }
         if !velocity.x.is_finite() || !velocity.y.is_finite() || !velocity.z.is_finite() {
-            return centers
+            return Option.None
         }
         let speed_sq =
             (velocity.x as f64) * (velocity.x as f64) +
             (velocity.y as f64) * (velocity.y as f64) +
             (velocity.z as f64) * (velocity.z as f64)
         if speed_sq <= 0.0001 {
-            return centers
+            return Option.None
         }
         let lead = self.config.prefetch_lead_time as f64
         let raw_dx = velocity.x as f64 * lead
@@ -565,28 +596,62 @@ WorldStreamer {
         )
         let pred_sector = predicted.sector
         if pred_sector != viewer.sector {
-            centers.push(pred_sector)
+            Option.Some(pred_sector)
+        } else {
+            Option.None
         }
-        centers
     }
 
     priv fn is_in_prefetch_zone(
         &self,
         coord: SectorCoord,
         viewer_sector: SectorCoord,
-        prefetch_centers: [SectorCoord],
+        prefetch: Option<SectorCoord>,
     ): bool {
         let d_viewer = coord.chebyshev_distance(&viewer_sector)
         if d_viewer <= self.config.load_radius as i64 {
             return false
         }
-        let r = self.config.load_radius as i64
-        for center in prefetch_centers {
-            if coord.chebyshev_distance(&center) <= r {
-                return true
-            }
+        if let Option.Some(other) = prefetch {
+            return coord.chebyshev_distance(&other) <= self.config.load_radius as i64
         }
         false
+    }
+
+    // Saturation at i32 endpoints made the old offset cube contain duplicate
+    // coordinates. Enumerating its clipped inclusive box is exactly its set
+    // of unique cells, without building any temporary hash set. i64 loop
+    // bounds avoid overflow on inclusive i32.MAX endpoints.
+    priv fn gather_loads(
+        &self,
+        around: SectorCoord,
+        viewer: SectorCoord,
+        prefetch: bool,
+        out: &mut List<LoadCandidate>,
+    ) {
+        let r = self.config.load_radius
+        let lo = around.offset(-r, -r, -r)
+        let hi = around.offset(r, r, r)
+        for z in lo.z as i64..=hi.z as i64 {
+            for y in lo.y as i64..=hi.y as i64 {
+                for x in lo.x as i64..=hi.x as i64 {
+                    let c = SectorCoord.new(x as i32, y as i32, z as i32)
+                    if prefetch && c.chebyshev_distance(&viewer) <= r as i64 {
+                        continue
+                    }
+                    let state = self.cell_state(c)
+                    if (prefetch && state == CellState.Unloaded) || (!prefetch && state != CellState.Loaded) {
+                        out.push(
+                            LoadCandidate {
+                                coord: c,
+                                is_prefetch: prefetch,
+                                dist_sq: c.wide_squared_distance(&viewer),
+                            },
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /// Advances world streaming by one frame for the given viewer position and
@@ -594,62 +659,41 @@ WorldStreamer {
     /// load/unload budgets.
     fn update(&mut self, viewer_pos: &WorldPos, velocity: Vec3f): List<CellHandoffEvent> {
         let mut events: List<CellHandoffEvent> = .new()
+        // Configuration is public and may be edited directly by a game. Reject
+        // malformed or exponentially expensive cubes before enumerating them.
+        if WorldStreamerConfig
+            .new(
+                self.config.cell_size,
+                self.config.load_radius,
+                self.config.unload_radius,
+                self.config.proxy_radius,
+                self.config.prefetch_lead_time,
+                self.config.max_loads_per_frame,
+                self.config.max_unloads_per_frame,
+            )
+            .is_err() {
+            self.settled = Option.None
+            return events
+        }
         let viewer = viewer_pos.normalize(self.config.cell_size)
         let center = viewer.sector
-        let load_r = self.config.load_radius
         let unload_r = self.config.unload_radius as i64
         let proxy_r = self.config.proxy_radius as i64
-        let prefetch_centers = self.collect_prefetch_centers(&viewer, velocity)
-
-        let mut desired_active: Set<SectorCoord> = .new()
-        for dz in -load_r..=load_r {
-            for dy in -load_r..=load_r {
-                for dx in -load_r..=load_r {
-                    let c = center.offset(dx, dy, dz)
-                    desired_active.insert(c)
-                }
-            }
+        let prefetch = self.prefetch_center(&viewer, velocity)
+        let key = SettledKey {
+            center,
+            prefetch,
+            load_radius: self.config.load_radius,
+            unload_radius: self.config.unload_radius,
+            proxy_radius: self.config.proxy_radius,
         }
-
-        let mut desired_prefetch: Set<SectorCoord> = .new()
-        for pcenter in prefetch_centers.iter() {
-            for dz in -load_r..=load_r {
-                for dy in -load_r..=load_r {
-                    for dx in -load_r..=load_r {
-                        let c = pcenter.offset(dx, dy, dz)
-                        if !desired_active.contains(&c) {
-                            desired_prefetch.insert(c)
-                        }
-                    }
-                }
-            }
+        if self.settled == Option.Some(key) {
+            return events
         }
-
-        // Gather load/promote candidates from desired active and prefetch sets.
         let mut load_candidates: List<LoadCandidate> = .new()
-        for c in desired_active.iter() {
-            let state = self.cell_state(*c)
-            match state {
-                CellState.Loaded => {}
-                CellState.Prefetching | CellState.ProxyOnly | CellState.Unloaded => {
-                    load_candidates.push(LoadCandidate {
-                        coord: *c,
-                        is_prefetch: false,
-                        dist_sq: c.squared_distance(&center),
-                    })
-                }
-            }
-        }
-        for c in desired_prefetch.iter() {
-            let state = self.cell_state(*c)
-            match state {
-                CellState.Unloaded => { load_candidates.push(LoadCandidate {
-                        coord: *c,
-                        is_prefetch: true,
-                        dist_sq: c.squared_distance(&center),
-                    }) }
-                CellState.Prefetching | CellState.Loaded | CellState.ProxyOnly => {}
-            }
+        self.gather_loads(center, center, false, &mut load_candidates)
+        if let Option.Some(other) = prefetch {
+            self.gather_loads(other, center, true, &mut load_candidates)
         }
 
         // Closest active loads first; prefetch cells fill remaining frame budget.
@@ -658,16 +702,13 @@ WorldStreamer {
         })
 
         // Gather unload/demote candidates from currently tracked cells.
-        let mut tracked: List<SectorCoord> = .new()
-        for (c, _) in self.cells.iter() {
-            tracked.push(*c)
-        }
         let mut unload_candidates: List<UnloadCandidate> = .new()
         let mut demote_candidates: List<SectorCoord> = .new()
-        for c in tracked.iter() {
-            let state = self.cell_state(c)
+        for (coord, existing) in self.cells.iter() {
+            let c = *coord
+            let state = *existing
             let d = c.chebyshev_distance(&center)
-            let in_prefetch = self.is_in_prefetch_zone(c, center, prefetch_centers.as_slice())
+            let in_prefetch = self.is_in_prefetch_zone(c, center, prefetch)
             if d <= self.config.load_radius as i64 || in_prefetch {
                 continue
             }
@@ -683,7 +724,7 @@ WorldStreamer {
             } else {
                 unload_candidates.push(UnloadCandidate {
                     coord: c,
-                    dist_sq: c.squared_distance(&center),
+                    dist_sq: c.wide_squared_distance(&center),
                 })
             }
         }
@@ -764,6 +805,9 @@ WorldStreamer {
             }
         }
         self.pending_loads = load_candidates.len() - dispatched
+        // No events means no deferred unload/demotion (positive budgets are
+        // validated); zero pending means every desired load/promotion ran.
+        self.settled = if events.is_empty() && self.pending_loads == 0 { Option.Some(key) } else { Option.None }
         events
     }
 

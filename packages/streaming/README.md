@@ -48,3 +48,21 @@ carrot lint packages/streaming --deny-warnings
 carrot test packages/streaming
 python scripts/unsafe_inventory.py
 ```
+
+## Bounded world traversal
+
+The active cell region and its single predictive region are enumerated as
+unique clipped sector coordinates, including at the signed 32-bit endpoints.
+Candidate sorting uses exact widened squared distances; public
+`SectorCoord.squared_distance` saturates to `i64.MAX` if the exact answer does
+not fit. `MAX_STREAM_LOAD_RADIUS` (32) bounds explicit cubes to at most 65³
+cells per center. `WorldStreamerConfig.new` rejects larger load radii, and
+`update` leaves existing residency unchanged when given an invalid directly
+edited configuration. Unload and proxy radii are not limited by this cube cap.
+
+A fully settled frame remembers the viewer/predicted sector and radii. When
+that key is unchanged, and no queued loads or deferred unloads remain, another
+frame does no catalog work or allocation. Crossings, predictive-region or
+radius changes and unfinished work still take the normal path. Immediate
+entity registration and unregistration preserve attachment invariants.
+[Matched traversal and settled-world benchmark](bench/README.md).
