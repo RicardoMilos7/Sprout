@@ -56,7 +56,8 @@ Marquee selection intersects the actual oriented bounds with all six
 homogeneous selection-frustum planes. It handles near/far clipping, edge-only
 intersection, and enclosing objects (no requirement that a projected corner
 lie inside). The bounded convex feasibility test has cheap center/outside
-paths and tests at most 220 plane triples only for ambiguous intersections.
+paths and clips at most 27 candidate edge lines or segments against the
+selection planes for ambiguous intersections.
 It returns unique sorted IDs and uses the camera's stable, unjittered
 projection; selected objects are not presumed visible through occlusion. The
 caller still supplies the candidates: exclude hidden or locked scene objects
@@ -97,3 +98,19 @@ Host views still own layout, selection highlighting, snap settings, and
 routing editor commands to the shared scene. The package tests dispatch actual
 Carrot window event records (synthetic inputs); they do not prove physical
 pointer capture behavior in a desktop window.
+CPU diagnostic (`carrot bench packages/editor3d '3d marquee' --release
+--sample-count 100`): AMD EPYC 9V74, nine logical CPUs, Debian 13 / Linux
+6.18.64, 9.73 GiB RAM, Carrot dev `857d02a0e024` LLVM 23.1.8. Each of 100
+samples includes creating 10,000 candidates and selecting, not a displayed
+frame. The rotated near-miss workload checks zero hits; the grid checks 144.
+
+| Workload | Prior plane triples median / p99 | Edge clipping median / p99 |
+| --- | ---: | ---: |
+| Grid | 3.948 / 7.341 ms | 4.298 / 4.577 ms |
+| 10k diagonal near misses | 13.930 / 30.179 ms | 12.331 / 13.470 ms |
+
+These are diagnostic before/after runs on the same shared VM but with changing
+background load; not a controlled latency or universality claim. The algorithm
+instead reduces the ambiguous intersection search structurally and passes an
+independent top-view separating-axis oracle on 801 rotated boxes, as well as
+near/far clipping, edge-only and enclosed-volume tests.
