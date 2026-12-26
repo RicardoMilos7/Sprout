@@ -1,0 +1,72 @@
+# Sprout game audio
+
+Use `sprout_audio` to play short assets or stream stereo PCM without tying game state to a particular output device. Mixing always produces a two-channel `audio.RtBuffer`. The **same mixer** can drive a native device, an offline test, or a browser host. The game loop never has to decode a clip on the audio thread.
+
+```carrot
+use audio.{AudioBuffer, RtBuffer}
+use sprout_audio.{Bus, GameMixer, VoiceSettings}
+
+fn main(): Result<()> {
+    let (mut mix, mut game) = GameMixer.new(48000, 16, 64)?
+    // Prepare samples (or load an AudioBuffer with the official audio package)
+    // before handing the mixer to the device.
+    let hit = AudioBuffer.from_samples(48000, 1, List.from([0.5, -0.25, 0.0]))?
+    let clip = mix.add_clip(&hit)?
+    let at = VoiceSettings.spatial(1.0, 0.0, 0.0, 1.0, 0.5)?
+    let _ = game.play_clip(clip, Bus.Effects, at)?
+
+    // Inspect an exact block without opening a device. A source at +X pans right.
+    let mut block = RtBuffer.new(48000, 2, 8)
+    mix.mix(&mut block)
+    assert_eq(block.get_frame(0, 0), 0.0)?
+    assert_eq(block.get_frame(0, 1), 0.25)?
+    Result.Ok(())
+}
+```
+
+## Control and routing
+
+- `GameMixer.new(sample_rate, voices, commands)` supports 8–192 kHz, 1–128 active voices and a command capacity of 2–4,096 (rounded up to a power of two). Prepare up to 1,024 clips and 32 stream lanes before moving the mixer into `GameAudioDevice.open`. PCM must be finite and normalized; the loader converts channel count and sample rate once, off the mixing thread.
+- Each sound belongs to `Effects`, `Music`, `Dialogue`, or `Ui`. Set `BusSettings.normal()` fields `gain`, `muted`, `low_pass`, and `high_pass`, then submit with `game.set_bus(bus, settings)?`. These are normalized one-pole coefficients, **not hertz**. Each channel has separate history. Muting keeps time and filter history advancing; the summed master output is clamped to [-1, 1].
+- `VoiceSettings.normal()` has unity gain, centered balance and no loop. Clip loops repeat on sample boundaries. `VoiceSettings.spatial(right, up, forward, reference_distance, gain)` computes listener-relative stereo balance and inverse-distance attenuation beyond the reference distance (not binaural/HRTF audio).
+- `play_clip` and `play_stream` return mixer-specific voice tokens. `update` and `stop` affect only that voice, never a new sound that reused its slot. An accepted command is queued, **not a promise that a voice slot was free**: `stats().rejected_plays` reports full banks or an already-playing stream. A full command queue returns `ControlFull`; coalesce or retry from game code instead of spinning in audio code.
+- One controller mutably owns the command writer, one mixer mutably owns the reader. Each block consumes at most 32 commands in FIFO order. Set the block size to bound control latency. The callback never logs, sleeps, joins threads, decodes, resamples, locks, or grows a collection. The SPSC command mailbox uses two published cursors and fixed typed slots. Wrong output rate/channel count (or a block over 65,536 frames) yields silence and increments `invalid_blocks`.
+
+## Streaming, shutdown and device loss
+
+```carrot
+let (mut mix, mut ctl) = GameMixer.new(48000, 8, 32)?
+let mut feed = mix.add_stream(4096)?
+let _ = ctl.play_stream(feed.id(), Bus.Dialogue, VoiceSettings.normal())?
+// On the game/decoder thread; samples are already stereo at the mixer rate.
+let accepted = feed.push(sprout_audio.Stereo { left: 0.25, right: -0.25 })
+assert(accepted)?
+feed.finish()  // queued frames drain before EOF
+```
+
+Each stream has one noncloneable writer and at most one active reader. Ring capacity is 2–1,048,576 frames (rounded up). An empty live stream contributes silence, increments `stream_underrun_frames` and can recover after refill. Full or closed rings and nonfinite/out-of-range samples reject the write without publishing half a frame. Finish or drop the writer to signal EOF. Streams aren't seekable; looping requests return an error.
+
+`RefillWorker.start(feed, owned_decoder_state, next_frame)` runs a producer on a native OS thread. (Use Carrot closure syntax as shown in [the runnable refill test](src/device_tests.ct).) It waits off the callback when full and finishes on `None`. `stop()` cancels and joins; provide deadlines for your own blocking decoder/I/O. The browser does not need or run that native worker: feed frames from the browser game loop or a host callback.
+
+For native playback, pass a prepared mixer to `GameAudioDevice.open(mix, audio.StreamConfig.new(48000, 2, 128))?`; keep `ctl` in your game loop. `poll_removed()` handles the official backend's loss notification by stopping/joining the stream. Reopen using a **new mixer and newly registered handles**. Shutdown can also be requested with `ctl.shutdown()` (new commands rejected, next block silent), followed by `device.close()` on the control thread. A Null endpoint is allowed only when explicitly selected; it is useful for paced callback tests, not evidence of audible hardware.
+
+## Run and verify
+
+From the repository root with its pinned compiler:
+
+```sh
+carrot run games/audio-demo --locked -- --offline                  # no file or device
+carrot run games/audio-demo --locked -- --offline contact.wav      # optional PCM16/WAVE
+carrot run games/audio-demo --locked -- --null                     # real thread, no sound
+carrot run games/audio-demo --locked -- --play                     # your audible system device
+carrot test packages/audio --lib --locked
+carrot test packages/audio --lib --release --locked
+carrot test packages/audio --lib --target wasm32-browser --locked
+python3 scripts/frame_allocations.py
+```
+
+The [contact-click demo](../../games/audio-demo) generates original nonmusical PCM; no recordings or third-party assets are distributed. The reference render is 1,024 stereo frames at 48 kHz: impulse L/R = 0.25/0.5, rebound at frame 96 = -0.125/-0.25, then silence from frame 192. The browser example in that directory uses the same prepared Carrot mixer.
+
+On the pinned Linux x64 build, Release one-block and 1,000-block probes both took **24 heap allocations / 5,217 bytes including identical setup**: zero additional heap events or bytes for 16,000 frames. The gate submits controls, writes the stream, and mixes four filtered/routed clip voices and one stream. These are allocation metrics, not all-platform timing guarantees. Three tests explicitly require native threads (refill/cancel, concurrent FIFO, paced Null/simulated removal); browser Wasm passes the portable PCM tests and does not claim to run those three.
+
+The test suite does not prove a physical speaker worked or a real device was unplugged. Mobile native output is **BLOCKED(carrot#2118)** on the [pinned Carrot backend](https://github.com/RicardoMilos7/carrot/issues/2118): keep the explicit OS sinks and physical-device checklist in the [platform spike](../../spikes/platforms), not an implicit silent backend.

@@ -1,0 +1,135 @@
+//! SPSC mailbox for small, Copy mixer commands. Unlike the native MPMC queue,
+//! this never spins, yields to an OS, or allocates. The typed payload never
+//! crosses a C boundary and retains exact fields; a browser uses the same API.
+priv use std.alloc.{Allocator, Global}
+priv use std.atomic.AtomicUsize
+priv use std.sync.Shared
+
+priv use control.{MixCommand, Source}
+priv use mix_types.{Bus, BusSettings, VoiceSettings}
+
+priv struct Slots {
+    backing: CPtr<MixCommand>,
+    cap: usize,
+    read_at: AtomicUsize,
+    write_at: AtomicUsize,
+}
+// SAFETY: the aligned allocation lives until both uniquely owned endpoints drop.
+unsafe Slots : Send {}
+// SAFETY: only the writer changes a free slot, only the reader copies a published slot; sequentially consistent cursors synchronize reuse.
+unsafe Slots : Sync {}
+Slots : Drop {
+    fn drop(&mut self) {
+        let mut allocator = Global {}
+        // SAFETY: final Shared release makes every slot unreachable; the concrete Copy payload has no destructor. Free the original layout.
+        unsafe { allocator.deallocate(self.backing as CPtr<u8>, self.cap * MixCommand.size(), MixCommand.align()) }
+    }
+}
+
+struct CommandWriter {
+    priv inner: Shared<Slots>,
+}
+struct CommandReader {
+    priv inner: Shared<Slots>,
+}
+
+fn command_pipe(capacity: usize): (CommandWriter, CommandReader) {
+    // Constructor callers have an upper bound; keep it true even when invoked
+    // directly. A power-of-two mask continues to work after usize overflow.
+    let mut cap: usize = 2
+    while cap < capacity && cap < 4096 {
+        cap *= 2
+    }
+    let mut allocator = Global {}
+    // SAFETY: 2..4096 concrete commands fit in usize on supported 32/64-bit targets. The slots are read only after a writer initializes them.
+    let inner = unsafe {
+        let p = allocator.allocate(cap * MixCommand.size(), MixCommand.align()) as CPtr<MixCommand>
+        if p.is_null() {
+            panic("cannot reserve mixer control slots")
+        }
+        Shared.new(Slots { backing: p, cap, read_at: AtomicUsize.new(0), write_at: AtomicUsize.new(0) })
+    }
+    (CommandWriter { inner: inner.clone() }, CommandReader { inner })
+}
+CommandWriter {
+    fn push(&mut self, cmd: MixCommand): bool {
+        let q = self.inner.get()
+        let end = q.write_at.load()
+        if end.wrapping_sub(q.read_at.load()) >= q.cap {
+            return false
+        }
+        let i = end & (q.cap - 1)
+        // SAFETY: i < cap; exactly one noncloneable writer holds &mut self, and this slot is either uninitialized or released by the reader.
+        unsafe { __write(q.backing + i, cmd) }
+        q.write_at.store(end.wrapping_add(1))
+        true
+    }
+}
+CommandReader {
+    fn pop(&mut self): Option<MixCommand> {
+        let q = self.inner.get()
+        let at = q.read_at.load()
+        if at == q.write_at.load() {
+            return Option.None
+        }
+        let i = at & (q.cap - 1)
+        // SAFETY: observing publication proves slot i initialized. Only this reader can consume it and the writer cannot reuse it before read_at advances.
+        let c = unsafe { __read(q.backing + i) }
+        q.read_at.store(at.wrapping_add(1))
+        Option.Some(c)
+    }
+}
+
+test "wire slots preserve full token width, parameter bits and FIFO at cursor overflow" {
+    let (mut w, mut r) = command_pipe(4)
+    // Set empty cursors beside overflow so the test uses real wraparound.
+    w.inner.get().read_at.store(usize.MAX - 1)
+    w.inner.get().write_at.store(usize.MAX - 1)
+    let id: u64 = 0x100000507
+    let mut fx = BusSettings.normal()
+    fx.gain = 1.25
+    fx.low_pass = 0.25
+    fx.high_pass = 0.875
+    fx.muted = true
+    let v = VoiceSettings { gain: 0.75, pan: -0.375, looping: true }
+    assert(w.push(MixCommand.Play(id, Source.Clip(513), Bus.Dialogue, v)))?
+    assert(w.push(MixCommand.BusFx(Bus.Music, fx)))?
+    assert(w.push(MixCommand.Update(id, VoiceSettings.normal())))?
+    assert(w.push(MixCommand.Stop(id)))?
+    assert(!w.push(MixCommand.StopAll))?
+    match r.pop() {
+        Option.Some(MixCommand.Play(token, Source.Clip(i), b, p)) => {
+            assert_eq(token, id)?
+            assert_eq(i, 513)?
+            assert_eq(b, Bus.Dialogue)?
+            assert_eq(p.gain.to_bits(), v.gain.to_bits())?
+            assert_eq(p.pan.to_bits(), v.pan.to_bits())?
+            assert(p.looping)?
+        }
+        _ => panic("wrong first command"),
+    }
+    match r.pop() {
+        Option.Some(MixCommand.BusFx(b, s)) => {
+            assert_eq(b, Bus.Music)?
+            assert(s.muted)?
+            assert_eq(s.gain, 1.25)?
+            assert_eq(s.low_pass, 0.25)?
+            assert_eq(s.high_pass, 0.875)?
+        }
+        _ => panic("wrong bus command"),
+    }
+    assert(w.push(MixCommand.StopAll))?
+    match r.pop() {
+        Option.Some(MixCommand.Update(n, _)) => assert_eq(n, id)?,
+        _ => panic("wrong update"),
+    }
+    match r.pop() {
+        Option.Some(MixCommand.Stop(n)) => assert_eq(n, id)?,
+        _ => panic("wrong stop"),
+    }
+    match r.pop() {
+        Option.Some(MixCommand.StopAll) => {}
+        _ => panic("wrong stop all"),
+    }
+    assert(r.pop().is_none())?
+}

@@ -52,7 +52,7 @@ def check():
                    single_unit=True, max_allocs=5, max_bytes=25504, rounds="1000 frames")
         check_case(exe, ["packages/audio", "audio allocation probe", "--lib"],
                    "audio allocation probe one block", "audio allocation probe one thousand blocks",
-                   single_unit=True, max_allocs=24, max_bytes=6761, rounds="1000 blocks")
+                   single_unit=True, max_allocs=24, max_bytes=5217, rounds="1000 blocks")
 
 
 if __name__ == "__main__":
