@@ -72,7 +72,11 @@ device and native execution evidence separate from cross-compilation.
 `python3 scripts/check.py --profile debug` (or `release`) runs the pinned
 toolchain checks, including formatting, every member's lint and tests, and an
 executed public example. Set `CARROT_BIN` to an absolute path if multiple
-compilers are installed. Tests do not reuse cached passing results.
+compilers are installed. Tests do not reuse cached passing results. The native
+gate validates the exact declared workspace membership, checks each locked
+target and launches each package's tests in a separate process. Hosted CI
+uses a dedicated compiler cache, pruning regenerable library variants at
+package boundaries when its explicitly configured disk budget is exceeded.
 
 CI runs both profiles on native Linux x64, Windows x64 MSVC and Apple Silicon
 macOS; it runs undefined-behavior checks on all three and ASan on Linux (Carrot

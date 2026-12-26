@@ -12,7 +12,7 @@ GPU benchmark or a window-system test.
 Launch the native Radish editor from the repository root:
 
 ```sh
-carrot run editor/desktop -- --project editor/demo
+carrot run editor/desktop --locked -- --project editor/demo
 ```
 
 Open your own directory by changing `--project`. Its canonical edit scene is
@@ -78,6 +78,12 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
 
 ### Paint a tile level
 
+![Actual Studio tile canvas showing an 18-by-11 garden, its four palette IDs and paint controls](studio-tiles.png)
+
+This 1180×760 reference is the native binary’s Radish software capture. The
+garden's swatches, layer name, dimensions and cursor value all come from the
+same level document the painting controls edit.
+
 Open **View → Tile map**, then **Open level**. The sample project includes an
 original garden in `editor/demo/level.sprout.json`. In an empty project,
 **New level** creates a 24×16 document with four tile IDs; nothing is written
@@ -102,21 +108,21 @@ From the repo root, these diagnostics exercise distinct paths:
 
 ```sh
 # Real engine viewports + Radish chrome, no window required; fails if GPU is unavailable.
-carrot run editor/desktop -- --project editor/demo --gpu-capture studio-2d.png
-carrot run editor/desktop -- --project editor/demo --gpu-capture-3d studio-3d.png
-carrot run editor/desktop -- --project editor/demo --gpu-smoke
+carrot run editor/desktop --locked -- --project editor/demo --gpu-capture studio-2d.png
+carrot run editor/desktop --locked -- --project editor/demo --gpu-capture-3d studio-3d.png
+carrot run editor/desktop --locked -- --project editor/demo --gpu-smoke
 
 # Software Radish-only reference. It does NOT prove GPU scene submission.
-carrot run editor/desktop -- --project editor/demo --capture studio-cpu.png
+carrot run editor/desktop --locked -- --project editor/demo --capture studio-cpu.png
 # Project-local tile document loaded into the actual Radish pane; fails if absent or malformed.
-carrot run editor/desktop -- --project editor/demo --tile-capture studio-tiles.png
+carrot run editor/desktop --locked -- --project editor/demo --tile-capture studio-tiles.png
 
 # Spawn and control the actual isolated preview, then verify the edit scene stayed unchanged.
-carrot run editor/desktop -- --project editor/demo --play-smoke
-carrot test editor/desktop
+carrot run editor/desktop --locked -- --project editor/demo --play-smoke
+carrot test editor/desktop --locked
 
 # Requires a real window system (or a CI display). Succeeds only after both tabs present.
-carrot run editor/desktop -- --project editor/demo --window-smoke
+carrot run editor/desktop --locked -- --project editor/demo --window-smoke
 ```
 
 The GPU smoke test verifies the visible colors of all three starter objects
