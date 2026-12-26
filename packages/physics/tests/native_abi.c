@@ -15,6 +15,28 @@ static sp2_body_desc box(float x, float y, float hx, float hy, uint32_t motion) 
     return d;
 }
 
+static int batch_case(void) {
+    sp2_world *w=NULL;const sp2_config cfg={4,0,64,0,0};
+    CHECK(sp2_create(&cfg,&w)==SP2_OK);
+    sp2_body_desc descs[]={box(1,2,.2f,.2f,SP2_DYNAMIC),box(3,4,.2f,.2f,SP2_STATIC),box(5,6,.2f,.2f,SP2_KINEMATIC),box(7,8,.2f,.2f,SP2_DYNAMIC)};
+    sp2_handle out[4],original;memset(out,0x55,sizeof(out));unsigned char before[sizeof(out)];memcpy(before,out,sizeof(out));
+    sp2_body_desc bad=descs[1];descs[1].half_x=0;
+    CHECK(sp2_spawn_batch(w,descs,4,out)==SP2_ARGUMENT && memcmp(before,out,sizeof(out))==0);
+    descs[1]=bad;
+    CHECK(sp2_spawn(w,&descs[0],&original)==SP2_OK);
+    CHECK(sp2_spawn_batch(w,descs,4,out)==SP2_LIMIT && memcmp(before,out,sizeof(out))==0);
+    CHECK(sp2_spawn_batch(w,descs+1,3,out)==SP2_OK);
+    sp2_body_state states[3];CHECK(sp2_states(w,out,states,3)==SP2_OK);
+    for (unsigned j=0;j<3;++j) CHECK(states[j].x==descs[j+1].x && states[j].y==descs[j+1].y);
+    CHECK(!states[0].active && states[1].active && states[2].active);
+    CHECK(sp2_remove(w,&out[0])==SP2_OK);
+    CHECK(sp2_spawn_batch(w,descs,1,out+3)==SP2_LIMIT);
+    sp2_step_report report={0};CHECK(sp2_step(w,1,&report)==SP2_OK && !report.update_errors);
+    CHECK(sp2_spawn_batch(w,descs,1,out+3)==SP2_OK);
+    CHECK(sp2_states(w,out,states,3)==SP2_STALE);
+    CHECK(sp2_spawn_batch(w,NULL,0,NULL)==SP2_OK);
+    sp2_destroy(w);return 0;
+}
 int main(void) {
     sp2_world *a = NULL, *b = NULL;
     sp2_config cfg = {16, 8, 256, 0, -9.81f};
@@ -69,5 +91,6 @@ int main(void) {
     // Global Jolt types remain valid until the last world is destroyed.
     CHECK(sp2_step(b, 1, &report) == SP2_OK);
     sp2_destroy(b);
+    CHECK(batch_case()==0);
     return 0;
 }

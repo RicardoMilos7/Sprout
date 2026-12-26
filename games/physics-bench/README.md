@@ -187,3 +187,37 @@ Every run had the exact same final byte hash, active/contact counts, planar
 invariant and allocation totals. This is measured reduction in median
 queue/solver overhead on shared-host runs, not a demonstrated tail-latency
 or 60 FPS gate pass.
+
+### Bulk level loading: real public API batch spawn
+
+```sh
+carrot run games/physics-bench --release -- spawn
+```
+
+This mode repeats 17 pairs, alternating individual primitive spawning and
+`World2D.spawn_batch`, with identical prebuilt 5,000 descriptors, tuned
+native capacities, same ground and first serial 60-Hz Jolt step. It verifies
+all ordered first-step body positions, orientation, linear/angular
+velocities, off-plane values and activation/sensor invariants against the
+first reference run. Descriptor/source preparation and state readback are
+outside the timers; output and raw-layout conversion are included. Initial
+world construction/floor spawn are also identical and excluded.
+
+Observed Linux native actual Carrot API / pinned Jolt:
+
+| Median of 17 alternating pairs | Individual spawn | Native Jolt bulk spawn | |
+| --- | ---: | ---: | ---: |
+| Spawn only | 2.751 ms | 3.036 ms | 10.4% slower |
+| Spawn + first fixed solver step | 130.803 ms | 4.670 ms | **28.0× faster** |
+
+Every first-step state matched exactly. Jolt's actual
+`AddBodiesPrepare`/`AddBodiesFinalize` avoids the deep incrementally built
+broadphase that the single-body path has to repair in its first Update.
+This is a demonstrated **level startup** improvement, not a steady-state
+frame budget pass. A scene starting with dense contacts/constraints can
+have different first-step costs and needs its own solver limits/oracle.
+
+A second independent 17-pair run reproduced the result: spawn only
+2.694→2.968 ms, spawn + first step **126.708→4.527 ms (28.0×)**, again
+with exact first-step state and active/sensor checks. The benchmark reports
+host-specific timings; the semantic oracle is independent of timing.

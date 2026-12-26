@@ -1,5 +1,7 @@
 # GPU HDR attachment: control and issue-ready residual repro
 
+Tracked upstream as [Carrot #2130](https://github.com/RicardoMilos7/carrot/issues/2130).
+
 **Environment:** Carrot 0.12.1 dev, commit `857d02a0e024878bbed5e9980da79ab6d0d890e8`; official `gpu` pinned by the standalone lock; Linux x86-64, wgpu-native v29.0.1.1 + Vulkan llvmpipe (Mesa 25.0.7). This is a narrow residual of [Carrot #1712](https://github.com/RicardoMilos7/carrot/issues/1712), not a claim that its entire API is absent. [Sprout Stage A #42](https://github.com/RicardoMilos7/Sprout/issues/42) needs a true linear radiance intermediate.
 
 With Carrot on PATH and its native GPU provider installed:

@@ -94,40 +94,49 @@ int32_t sp3_resource_stats(sp3_world *world,sp2_resources *out) {
 }
 void sp3_destroy(sp3_world *world) { delete world; }
 
+namespace sprout_jolt_detail {
+JPH::Body *make_body3d(JPH::BodyInterface &api,const sp3_body_desc &d) {
+    JPH::Ref<JPH::ConvexShape> shape;
+    if (d.shape == SP3_BOX) {
+        const float convex = std::min({0.025f,d.half_extents.x*0.1f,d.half_extents.y*0.1f,d.half_extents.z*0.1f});
+        shape = new JPH::BoxShape(vector3(d.half_extents), convex);
+    } else if (d.shape == SP3_CAPSULE && d.half_extents.y > 0) {
+        shape = new JPH::CapsuleShape(d.half_extents.y,d.half_extents.x);
+    } else {
+        shape = new JPH::SphereShape(d.half_extents.x);
+    }
+    const auto motion = d.motion == SP2_STATIC ? JPH::EMotionType::Static
+                      : d.motion == SP2_KINEMATIC ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic;
+    JPH::BodyCreationSettings settings(shape,position3(d.position),rotation3(d.rotation),motion,
+        motion == JPH::EMotionType::Static ? fixed_layer : moving_layer);
+    settings.mAllowedDOFs = d.lock_rotation
+        ? (JPH::EAllowedDOFs::TranslationX | JPH::EAllowedDOFs::TranslationY | JPH::EAllowedDOFs::TranslationZ)
+        : JPH::EAllowedDOFs::All;
+    settings.mLinearVelocity = vector3(d.linear_velocity);
+    settings.mAngularVelocity = d.lock_rotation ? JPH::Vec3::sZero() : vector3(d.angular_velocity);
+    settings.mIsSensor = d.sensor != 0;
+    settings.mCollideKinematicVsNonDynamic = motion == JPH::EMotionType::Kinematic;
+    settings.mMotionQuality = d.ccd ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
+    settings.mAllowSleeping = d.allow_sleep != 0;
+    settings.mFriction = d.friction; settings.mRestitution = d.restitution;
+    settings.mGravityFactor = d.gravity_scale;
+    if (motion == JPH::EMotionType::Dynamic) {
+        settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        settings.mMassPropertiesOverride.mMass = d.mass;
+    }
+    return api.CreateBody(settings);
+}
+void primitive_slot3d(BodySlot &slot,const sp3_body_desc &d) {
+    slot.shape=d.shape;slot.motion=d.motion;slot.sensor=d.sensor;slot.mesh_triangles=0;
+}
+} // namespace sprout_jolt_detail
+
 int32_t sp3_spawn(sp3_world *world, const sp3_body_desc *desc, sp2_handle *out) {
     if (!world || !desc || !out || !valid_body3(*desc)) return SP2_ARGUMENT;
     const auto &d = *desc;
     try {
-        JPH::Ref<JPH::ConvexShape> shape;
-        if (d.shape == SP3_BOX) {
-            const float convex = std::min({0.025f,d.half_extents.x*0.1f,d.half_extents.y*0.1f,d.half_extents.z*0.1f});
-            shape = new JPH::BoxShape(vector3(d.half_extents), convex);
-        } else if (d.shape == SP3_CAPSULE && d.half_extents.y > 0) {
-            shape = new JPH::CapsuleShape(d.half_extents.y,d.half_extents.x);
-        } else {
-            shape = new JPH::SphereShape(d.half_extents.x);
-        }
-        const auto motion = d.motion == SP2_STATIC ? JPH::EMotionType::Static
-                          : d.motion == SP2_KINEMATIC ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic;
-        JPH::BodyCreationSettings settings(shape,position3(d.position),rotation3(d.rotation),motion,
-            motion == JPH::EMotionType::Static ? fixed_layer : moving_layer);
-        settings.mAllowedDOFs = d.lock_rotation
-            ? (JPH::EAllowedDOFs::TranslationX | JPH::EAllowedDOFs::TranslationY | JPH::EAllowedDOFs::TranslationZ)
-            : JPH::EAllowedDOFs::All;
-        settings.mLinearVelocity = vector3(d.linear_velocity);
-        settings.mAngularVelocity = d.lock_rotation ? JPH::Vec3::sZero() : vector3(d.angular_velocity);
-        settings.mIsSensor = d.sensor != 0;
-        settings.mCollideKinematicVsNonDynamic = motion == JPH::EMotionType::Kinematic;
-        settings.mMotionQuality = d.ccd ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
-        settings.mAllowSleeping = d.allow_sleep != 0;
-        settings.mFriction = d.friction; settings.mRestitution = d.restitution;
-        settings.mGravityFactor = d.gravity_scale;
-        if (motion == JPH::EMotionType::Dynamic) {
-            settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
-            settings.mMassPropertiesOverride.mMass = d.mass;
-        }
-        auto &api = world->system.GetBodyInterface();
-        auto *body = api.CreateBody(settings);
+        auto &api=world->system.GetBodyInterface();
+        auto *body=make_body3d(api,d);
         if (!body) return SP2_LIMIT;
         const auto id = body->GetID();
         const auto i = id.GetIndex();
@@ -137,10 +146,14 @@ int32_t sp3_spawn(sp3_world *world, const sp3_body_desc *desc, sp2_handle *out) 
         ++slot.generation;
         slot.id = id; slot.alive = true; slot.shape = d.shape; slot.motion = d.motion; slot.sensor = d.sensor;
         body->SetUserData((uint64_t(slot.generation) << 32) | i);
-        api.AddBody(id, motion == JPH::EMotionType::Static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+        api.AddBody(id, d.motion == SP2_STATIC ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
         *out = {world->registration.id,i,slot.generation};
         return SP2_OK;
     } catch (...) { return SP2_NATIVE; }
+}
+
+int32_t sp3_spawn_batch(sp3_world *world,const sp3_body_desc *descs,uint32_t count,sp2_handle *out) {
+    return spawn_primitive_batch(world,descs,count,out,valid_body3,make_body3d,primitive_slot3d);
 }
 static_assert(sizeof(sp3_mesh_desc)==40 && sizeof(sp3_triangle)==12);
 int32_t sp3_spawn_mesh(sp3_world *world,const sp3_mesh_desc *desc,

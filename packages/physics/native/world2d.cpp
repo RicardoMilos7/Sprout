@@ -488,37 +488,104 @@ int32_t sp2_resource_stats(sp2_world *world,sp2_resources *out) {
 }
 void sp2_destroy(sp2_world *world) { delete world; }
 
+namespace sprout_jolt_detail {
+JPH::Body *make_body2d(JPH::BodyInterface &api,const sp2_body_desc &d) {
+    JPH::Ref<JPH::ConvexShape> shape;
+    if (d.shape == SP2_BOX) {
+        const float convex = std::min({0.025f, d.half_x * 0.1f, d.half_y * 0.1f});
+        shape = new JPH::BoxShape(JPH::Vec3(d.half_x, d.half_y, 0.5f), convex);
+    } else {
+        // With both centers plane-locked, a sphere's XY section is a circle.
+        shape = new JPH::SphereShape(d.half_x);
+    }
+    shape->SetDensity(d.density);
+    const auto motion = d.motion == SP2_STATIC ? JPH::EMotionType::Static
+                      : d.motion == SP2_KINEMATIC ? JPH::EMotionType::Kinematic
+                      : JPH::EMotionType::Dynamic;
+    JPH::BodyCreationSettings settings(shape, JPH::RVec3(d.x, d.y, 0),
+        JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), d.angle), motion,
+        motion == JPH::EMotionType::Static ? fixed_layer : moving_layer);
+    settings.mAllowedDOFs = d.lock_rotation
+        ? (JPH::EAllowedDOFs::TranslationX | JPH::EAllowedDOFs::TranslationY)
+        : JPH::EAllowedDOFs::Plane2D;
+    settings.mIsSensor = d.sensor != 0;
+    settings.mCollideKinematicVsNonDynamic = motion == JPH::EMotionType::Kinematic;
+    settings.mMotionQuality = d.ccd ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
+    settings.mAllowSleeping = d.allow_sleep != 0;
+    settings.mFriction = d.friction;
+    settings.mRestitution = d.restitution;
+    settings.mGravityFactor = d.gravity_scale;
+    return api.CreateBody(settings);
+}
+void primitive_slot2d(BodySlot &slot,const sp2_body_desc &d) {
+    slot.shape=d.shape;slot.motion=d.motion;slot.sensor=d.sensor;slot.mesh_triangles=0;
+    slot.half_x=d.half_x;slot.half_y=d.half_y;
+}
+
+// Jolt can add a group of already-created bodies to its broadphase much
+// more efficiently than N independent additions. The logical handle table
+// is committed only after all recoverable admission checks and native bulk
+// finalization succeed; original descriptor ordering is never reshuffled.
+template<class World,class Desc,class Validate,class Make,class Metadata>
+int32_t spawn_primitive_batch(World *world,const Desc *descs,uint32_t count,sp2_handle *out,
+    Validate validate,Make make,Metadata metadata) {
+    if (!world || world->parallel_workers || (!descs && count) || (!out && count)) return SP2_ARGUMENT;
+    if (!count) return SP2_OK;
+    if (count>world->bodies.size()) return SP2_LIMIT;
+    for (uint32_t i=0;i<count;++i) if (!validate(descs[i])) return SP2_ARGUMENT;
+    const auto available=std::count_if(world->bodies.begin(),world->bodies.end(),[](const BodySlot &slot) {
+        return !slot.alive && !slot.retired && slot.generation!=UINT32_MAX;
+    });
+    if (size_t(available)<count) return SP2_LIMIT;
+    auto &api=world->system.GetBodyInterface();
+    std::vector<JPH::Body *> original;
+    std::vector<JPH::BodyID> broadphase_ids;
+    auto rollback=[&] {
+        while (!original.empty()) {
+            auto *body=original.back();original.pop_back();
+            const auto id=body->GetID();
+            if (api.IsAdded(id)) api.RemoveBody(id);
+            api.DestroyBody(id);
+        }
+    };
+    try {
+        original.reserve(count);broadphase_ids.reserve(count);
+        for (uint32_t i=0;i<count;++i) {
+            auto *body=make(api,descs[i]);
+            if (!body) { rollback();return SP2_LIMIT; }
+            original.push_back(body);
+            const auto id=body->GetID();const auto slot_index=id.GetIndex();
+            if (slot_index>=world->bodies.size()) { rollback();return SP2_NATIVE; }
+            const auto &slot=world->bodies[slot_index];
+            if (slot.alive || slot.retired || slot.generation==UINT32_MAX) { rollback();return SP2_LIMIT; }
+            body->SetUserData((uint64_t(slot.generation+1U)<<32)|slot_index);
+            broadphase_ids.push_back(id);
+        }
+        // Prepare may rearrange IDs; Finalize must receive that exact array.
+        // Activation skips static bodies by Jolt's BodyManager contract.
+        auto prepared=api.AddBodiesPrepare(broadphase_ids.data(),int(count));
+        api.AddBodiesFinalize(broadphase_ids.data(),int(count),prepared,JPH::EActivation::Activate);
+        for (uint32_t i=0;i<count;++i) {
+            const auto id=original[i]->GetID();const auto slot_index=id.GetIndex();
+            auto &slot=world->bodies[slot_index];
+            ++slot.generation;slot.id=id;slot.alive=true;metadata(slot,descs[i]);
+            out[i]={world->registration.id,slot_index,slot.generation};
+        }
+        return SP2_OK;
+    } catch (...) {
+        // Native allocation failure before publication: destroy all complete
+        // created bodies. Jolt's internal fatal OOM policy is not overridable.
+        rollback();return SP2_NATIVE;
+    }
+}
+} // namespace sprout_jolt_detail
+
 int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out) {
     if (!world || !desc || !out || !valid_body(*desc)) return SP2_ARGUMENT;
     const auto &d = *desc;
     try {
-        JPH::Ref<JPH::ConvexShape> shape;
-        if (d.shape == SP2_BOX) {
-            const float convex = std::min({0.025f, d.half_x * 0.1f, d.half_y * 0.1f});
-            shape = new JPH::BoxShape(JPH::Vec3(d.half_x, d.half_y, 0.5f), convex);
-        } else {
-            // With both centers plane-locked, a sphere's XY section is a circle.
-            shape = new JPH::SphereShape(d.half_x);
-        }
-        shape->SetDensity(d.density);
-        const auto motion = d.motion == SP2_STATIC ? JPH::EMotionType::Static
-                          : d.motion == SP2_KINEMATIC ? JPH::EMotionType::Kinematic
-                          : JPH::EMotionType::Dynamic;
-        JPH::BodyCreationSettings settings(shape, JPH::RVec3(d.x, d.y, 0),
-            JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), d.angle), motion,
-            motion == JPH::EMotionType::Static ? fixed_layer : moving_layer);
-        settings.mAllowedDOFs = d.lock_rotation
-            ? (JPH::EAllowedDOFs::TranslationX | JPH::EAllowedDOFs::TranslationY)
-            : JPH::EAllowedDOFs::Plane2D;
-        settings.mIsSensor = d.sensor != 0;
-        settings.mCollideKinematicVsNonDynamic = motion == JPH::EMotionType::Kinematic;
-        settings.mMotionQuality = d.ccd ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
-        settings.mAllowSleeping = d.allow_sleep != 0;
-        settings.mFriction = d.friction;
-        settings.mRestitution = d.restitution;
-        settings.mGravityFactor = d.gravity_scale;
-        auto &api = world->system.GetBodyInterface();
-        auto *body = api.CreateBody(settings);
+        auto &api=world->system.GetBodyInterface();
+        auto *body=make_body2d(api,d);
         if (!body) return SP2_LIMIT;
         const auto id = body->GetID();
         const auto slot_index = id.GetIndex();
@@ -544,6 +611,10 @@ int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out) 
         *out = {world->registration.id, slot_index, slot.generation};
         return SP2_OK;
     } catch (...) { return SP2_NATIVE; }
+}
+
+int32_t sp2_spawn_batch(sp2_world *world,const sp2_body_desc *descs,uint32_t count,sp2_handle *out) {
+    return spawn_primitive_batch(world,descs,count,out,valid_body,make_body2d,primitive_slot2d);
 }
 
 namespace sprout_jolt_detail {

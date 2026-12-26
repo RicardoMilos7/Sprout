@@ -85,6 +85,10 @@ int32_t sp2_create(const sp2_config *config, sp2_world **out);
 int32_t sp2_create_tuned(const sp2_config *config, const sp2_limits *limits, sp2_world **out);
 void sp2_destroy(sp2_world *world);
 int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out);
+/* Primitive batch: validate every descriptor and slot capacity before add;
+   output handles remain untouched on invalid/capacity rejection, and keep
+   original input order even though Jolt reorders its broadphase IDs. */
+int32_t sp2_spawn_batch(sp2_world *world,const sp2_body_desc *descs,uint32_t count,sp2_handle *out);
 int32_t sp2_remove(sp2_world *world, const sp2_handle *body);
 int32_t sp2_states(sp2_world *world, const sp2_handle *bodies, sp2_body_state *out, uint32_t count);
 int32_t sp2_velocity(sp2_world *world, const sp2_handle *body, float vx, float vy, float spin);

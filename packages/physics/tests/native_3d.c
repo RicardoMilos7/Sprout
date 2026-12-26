@@ -55,6 +55,31 @@ static int mesh_case(void) {
     CHECK(sp3_step(w,1,&report)==SP2_OK && !report.update_errors);
     sp3_destroy(w);return 0;
 }
+static int batch_case3(void) {
+    sp3_world *w=NULL;const sp3_config cfg={4,0,64,{0,0,0}};
+    CHECK(sp3_create(&cfg,&w)==SP2_OK);
+    sp3_body_desc descs[]={body((sp3_vec){1,2,3},(sp3_vec){.2f,.2f,.2f},SP3_BOX,SP2_DYNAMIC),
+        body((sp3_vec){4,5,6},(sp3_vec){.2f,.2f,.2f},SP3_SPHERE,SP2_STATIC),
+        body((sp3_vec){7,8,9},(sp3_vec){.2f,.3f,.2f},SP3_CAPSULE,SP2_KINEMATIC),
+        body((sp3_vec){10,11,12},(sp3_vec){.2f,.2f,.2f},SP3_SPHERE,SP2_DYNAMIC)};
+    sp2_handle out[4],original;memset(out,0x55,sizeof(out));unsigned char before[sizeof(out)];memcpy(before,out,sizeof(out));
+    descs[3].rotation.w=0;
+    CHECK(sp3_spawn_batch(w,descs,4,out)==SP2_ARGUMENT && memcmp(before,out,sizeof(out))==0);
+    descs[3].rotation.w=1;
+    CHECK(sp3_spawn(w,&descs[0],&original)==SP2_OK);
+    CHECK(sp3_spawn_batch(w,descs,4,out)==SP2_LIMIT && memcmp(before,out,sizeof(out))==0);
+    CHECK(sp3_spawn_batch(w,descs+1,3,out)==SP2_OK);
+    sp3_body_state states[3];CHECK(sp3_states(w,out,states,3)==SP2_OK);
+    for (unsigned j=0;j<3;++j) CHECK(states[j].position.x==descs[j+1].position.x && states[j].position.y==descs[j+1].position.y && states[j].position.z==descs[j+1].position.z);
+    CHECK(!states[0].active && states[1].active && states[2].active);
+    CHECK(sp3_remove(w,&out[0])==SP2_OK);
+    CHECK(sp3_spawn_batch(w,descs,1,out+3)==SP2_LIMIT);
+    sp2_step_report report={0};CHECK(sp3_step(w,1,&report)==SP2_OK && !report.update_errors);
+    CHECK(sp3_spawn_batch(w,descs,1,out+3)==SP2_OK);
+    CHECK(sp3_states(w,out,states,3)==SP2_STALE);
+    CHECK(sp3_spawn_batch(w,NULL,0,NULL)==SP2_OK);
+    sp3_destroy(w);return 0;
+}
 int main(void) {
     sp2_world *plane = NULL;
     const sp2_config plane_cfg={8,0,64,0,-9.81f};
@@ -115,6 +140,6 @@ int main(void) {
     // Global type/allocator registry remains alive for the other dimension and world.
     CHECK(sp2_step(plane,1,&report)==SP2_OK && sp3_step(other,1,&report)==SP2_OK);
     sp2_destroy(plane);sp3_destroy(other);
-    CHECK(mesh_case()==0);
+    CHECK(mesh_case()==0);CHECK(batch_case3()==0);
     return 0;
 }

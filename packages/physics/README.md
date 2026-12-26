@@ -258,3 +258,30 @@ are not whole-process RSS. The adaptive scratch arena may grow above the
 initial request. See the [5,000-body reference scene](../../games/physics-bench/README.md#explicit-solver-capacity-budgets)
 for real matching-state memory evidence (42.5% lower process peak RSS with
 explicit scene-specific limits) and honest tail-latency limitations.
+
+### Load primitives in a batch
+
+Both dimensions support `world.spawn_batch(descriptors.as_slice())` to
+create multiple primitive bodies in one FFI crossing. Real Jolt bulk
+broadphase preparation/finalization publishes the group; the returned
+handles retain descriptor order even though Jolt reshuffles its internal
+body-ID array. All input descriptors and available body-slot capacity are
+checked first. An invalid suffix or exhausted/retired slot cannot leave a
+partially spawned prefix. Retired IDs become available only after a normal
+successful step. Jolt's fatal out-of-memory behavior is not replaced by a
+fictional transaction guarantee. Static meshes, joints and virtual
+characters use their respective native creation APIs.
+
+```carrot
+let descs = List.from([
+    BodyDesc.circle_at(0.0, 3.0, 0.4),
+    BodyDesc.circle_at(2.0, 4.0, 0.5),
+])
+let handles = world.spawn_batch(descs.as_slice()).unwrap()
+```
+
+The 5,000-body reference scene's [`spawn` benchmark](../../games/physics-bench/README.md#bulk-level-loading-real-public-api-batch-spawn)
+measured 28.0× faster spawn + first Jolt Update across 17 alternating
+pairs with exact ordered first-step state equivalence. Shape/body and
+returned handle storage are intentionally allocated during creation; use
+object pools where dynamic spawning is a hot gameplay concern.

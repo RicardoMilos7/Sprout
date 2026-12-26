@@ -63,6 +63,7 @@ int32_t sp3_create(const sp3_config *config, sp3_world **out);
 int32_t sp3_create_tuned(const sp3_config *config, const sp2_limits *limits, sp3_world **out);
 void sp3_destroy(sp3_world *world);
 int32_t sp3_spawn(sp3_world *world, const sp3_body_desc *desc, sp2_handle *out);
+int32_t sp3_spawn_batch(sp3_world *world,const sp3_body_desc *descs,uint32_t count,sp2_handle *out);
 int32_t sp3_spawn_mesh(sp3_world *world, const sp3_mesh_desc *desc,
                        const sp3_vec *vertices,uint32_t vertex_count,
                        const sp3_triangle *triangles,uint32_t triangle_count,sp2_handle *out);
