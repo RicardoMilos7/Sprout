@@ -47,6 +47,9 @@ def check():
         check_case(exe, ["packages/jobs", "serial allocation probe", "--lib"],
                    "serial allocation probe one frame", "serial allocation probe one hundred frames",
                    single_unit=True, max_allocs=3, max_bytes=4097, rounds="100 frames")
+        check_case(exe, ["packages/input", "input allocation probe", "--lib"],
+                   "input allocation probe one frame", "input allocation probe one thousand frames",
+                   single_unit=True, max_allocs=5, max_bytes=25504, rounds="1000 frames")
 
 
 if __name__ == "__main__":

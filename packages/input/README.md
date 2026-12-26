@@ -67,9 +67,33 @@ carrot check . --tests
 carrot lint .
 carrot test .
 carrot test . --release
-carrot run . --example actions
+carrot run ../../games/input-demo
 ```
 
 This package deliberately separates deterministic event processing from OS
 device capture. Tests simulate the real official event records; a passing
 synthetic test is not a claim that physical touch/gamepad hardware was used.
+
+## Verification and allocation budget
+
+At the pinned Carrot 0.12.1 development revision `831b822ad5d1`, Linux
+tests replayed physical key edges (including stale repeat after focus loss),
+chord ordering, opposite axes, rebinding, captured pointer leave, separate
+wheel units, device disconnect, multiple touch lifecycle and 5,000
+deterministic mixed events against an independent digital-state oracle.
+
+The allocation gate measures complete 1-frame and 1,000-frame traces, including
+initial storage and binding construction:
+
+```sh
+# BLOCKED(carrot#2126): monolithic instrumentation until multi-unit reports
+# return real allocation counters. The budget remains an exact inclusive cap.
+CARROT_CODEGEN_UNITS=1 CARROT_DIRECT_ARCHIVES=0 carrot test . 'input allocation probe' \
+    --max-heap-allocs 5 --max-heap-bytes 25504 --format json
+```
+
+Both traces recorded exactly **5 requests, 25,504 bytes and 2 buffer copies**
+on Linux x86-64. No additional Carrot heap requests in the 999 further frames.
+The standalone `games/input-demo` workspace consumer also ran the generated
+browser Wasm under Node, printing `move=-1; serve edge=true`. No physical
+keyboard, controller or touchscreen tests are claimed by those replays.
