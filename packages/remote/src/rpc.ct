@@ -20,6 +20,8 @@ priv const RPC_PATH_ERROR: i32 = -32003
 priv const MAX_RPC_DEPTH: usize = 24
 priv const MAX_RPC_NODES: usize = 4096
 priv const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+priv const MAX_RESPONSE_BYTES: usize = 1024 * 1024
+priv const MAX_ID_BYTES: usize = 128
 
 priv struct RpcFailure : Clone {
     rpc_code: i32,
@@ -111,13 +113,27 @@ priv fn id_to_json(id_val: Option<Value>, max_bytes: usize): Result<String, RpcF
         Option.None => Result.Ok("null".to_string()),
         Option.Some(v) => {
             match v {
-                Value.Null | Value.String(_) | Value.Number(_) => value_to_json(&v, max_bytes),
+                Value.String(_) | Value.Number(_) => {
+                    let encoded = value_to_json(&v, max_bytes)?
+                    if encoded.len() > MAX_ID_BYTES {
+                        return Result.Err(
+                            rpc_fail(
+                                RPC_INVALID_REQUEST,
+                                "invalid_id",
+                                "/id",
+                                "request ID is too long",
+                                "use an ID at most 128 encoded bytes",
+                            ),
+                        )
+                    }
+                    Result.Ok(encoded)
+                }
                 _ => Result.Err(
                     rpc_fail(
                         RPC_INVALID_REQUEST,
                         "invalid_id",
                         "/id",
-                        "JSON-RPC id must be a string, number, or null",
+                        "JSON-RPC request id must be a non-null string or number",
                         "use a scalar request identifier",
                     ),
                 ),
@@ -312,8 +328,8 @@ priv fn method_description(name: str): str {
         "input.inject" => "Inject a deterministic input action during Play/Paused mode.",
         "logs.read" => "Read buffered headless session logs.",
         "profiler.snapshot" => "Read a deterministic profiler receipt.",
-        "screenshot.capture" => "Capture a deterministic offscreen frame receipt.",
-        "asset.validate_path" => "Validate that a relative path stays inside project_root.",
+        "screenshot.capture" => "Legacy deterministic scene-hash receipt; not a pixel screenshot.",
+        "asset.validate_path" => "Validate portable lexical project path; no filesystem access.",
         _ => "Unknown remote method.",
     }
 }
@@ -599,6 +615,12 @@ RemoteServer {
     /// Handle one JSON-RPC 2.0 or MCP request string and return a structured
     /// JSON-RPC 2.0 response string.
     fn handle_request(&mut self, request_json: str): String {
+        self.handle_authenticated(request_json, "")
+    }
+
+    /// The caller can supply a trusted transport credential out-of-band.
+    /// Empty credentials use the legacy per-request auth_token field.
+    fn handle_authenticated(&mut self, request_json: str, transport_token: str): String {
         if request_json.len() > self.config.max_request_bytes {
             return err_response(
                 "null",
@@ -619,14 +641,14 @@ RemoteServer {
         let limits = json.Limits.new(self.config.max_request_bytes, MAX_RPC_DEPTH, MAX_RPC_NODES)
         let doc = match json.Document.parse_with_limits(request_json, limits) {
             Result.Ok(d) => d,
-            Result.Err(e) => {
+            Result.Err(_) => {
                 return err_response(
                     "null",
                     &rpc_fail(
                         RPC_PARSE_ERROR,
                         "parse_error",
                         "/",
-                        format("{}", e).as_str(),
+                        "invalid JSON or parse limit exceeded",
                         "send valid bounded UTF-8 JSON without duplicate keys",
                     ),
                 )
@@ -730,7 +752,16 @@ RemoteServer {
             )
         }
 
-        let provided_token = get_string(&params, "auth_token").unwrap_or(String.new())
+        // Notifications do not have a reply and never mutate this authoring
+        // service. The transport handles its own lifecycle notifications.
+        if root.get("id").is_none() {
+            return String.new()
+        }
+        let provided_token = if transport_token.is_empty() {
+            get_string(&params, "auth_token").unwrap_or(String.new())
+        } else {
+            transport_token.to_string()
+        }
         if !verify_token(self.config.token.as_str(), provided_token.as_str()) {
             return err_response(
                 id_json.as_str(),
@@ -745,7 +776,23 @@ RemoteServer {
         }
 
         match self.dispatch_rpc(method.as_str(), &params) {
-            Result.Ok(result_json) => ok_response(id_json.as_str(), result_json.as_str()),
+            Result.Ok(result_json) => {
+                let response = ok_response(id_json.as_str(), result_json.as_str())
+                if response.len() > MAX_RESPONSE_BYTES {
+                    err_response(
+                        id_json.as_str(),
+                        &rpc_fail(
+                            RPC_COMMAND_ERROR,
+                            "response_too_large",
+                            "/",
+                            "response exceeds 1 MiB",
+                            "inspect a smaller part of the document",
+                        ),
+                    )
+                } else {
+                    response
+                }
+            }
             Result.Err(f) => err_response(id_json.as_str(), &f),
         }
     }
@@ -758,6 +805,7 @@ RemoteServer {
                     quote(MCP_PROTOCOL_VERSION),
                 ),
             ),
+            "ping" => Result.Ok(r#"{}"#.to_string()),
             "tools/list" => Result.Ok(build_tools_list()),
             "tools/call" => {
                 let tool_name = require_string(params, "name")?
@@ -972,4 +1020,176 @@ RemoteServer {
             ),
         }
     }
+}
+
+/// Bounded interactive newline-delimited transport. A connected client owns
+/// this process's stdin/stdout; it does not open a TCP or HTTP listener.
+/// The stdio client supplies an out-of-band credential for MCP to avoid
+/// advertising a bearer token in tool argument schemas. Empty token selects
+/// the legacy JSON-RPC per-request authentication mode.
+fn serve_stdio<R: Read, W: Write>(server: &mut RemoteServer, input: &mut R, out: &mut W, client_token: str): Result<
+    (),
+    RemoteError,
+> {
+    let mcp = !client_token.is_empty()
+    if !server.config().enabled || (mcp && !verify_token(server.config().token.as_str(), client_token)) {
+        return Result.Err(
+            make_remote_error(
+                "unauthorized",
+                "/",
+                "remote transport is not enabled or authenticated",
+                "supply the owner-authorized launch credentials",
+            ),
+        )
+    }
+    let limit = server.config().max_request_bytes
+    let mut chunk = List<u8>.with_capacity(4096)
+    let mut frame = List<u8>.with_capacity(4096)
+    let mut ids = List<String>.new()
+    let mut state: u32 = 0
+    let mut window = time.Instant.now()
+    let mut in_window: u32 = 0
+    let mut total: u32 = 0
+    loop {
+        chunk.clear()
+        let n = input
+            .read(&mut chunk, 4096)
+            .map_err(
+                |_| make_remote_error("read_error", "/", "failed reading transport", "restart the private client"),
+            )?
+        if n == 0 {
+            if !frame.is_empty() {
+                return Result.Err(
+                    make_remote_error(
+                        "incomplete_frame",
+                        "/",
+                        "EOF before request delimiter",
+                        "terminate each JSON request with LF",
+                    ),
+                )
+            }
+            return Result.Ok(())
+        }
+        for b in chunk.iter() {
+            if b != 10 {
+                if frame.len() == limit {
+                    return Result.Err(
+                        make_remote_error(
+                            "request_too_large",
+                            "/",
+                            "transport frame limit exceeded",
+                            "send a smaller complete request",
+                        ),
+                    )
+                }
+                frame.push(b)
+                continue
+            }
+            total += 1
+            if window.elapsed().as_millis() >= 1000 {
+                window = time.Instant.now()
+                in_window = 0
+            }
+            in_window += 1
+            if total > 4096 || in_window > 128 {
+                return Result.Err(
+                    make_remote_error(
+                        "transport_quota",
+                        "/",
+                        "transport request quota exceeded",
+                        "pace requests or start a fresh private session",
+                    ),
+                )
+            }
+            let bytes = mem.replace(&mut frame, List<u8>.with_capacity(4096))
+            let line = String
+                .from_utf8(bytes)
+                .map_err(|_| make_remote_error("invalid_utf8", "/", "request frame is not UTF-8", "send UTF-8 JSON"))?
+            if line.trim().is_empty() {
+                continue
+            }
+            let response = transport_frame(server, line.as_str(), client_token, &mut state, &mut ids)
+            if !response.is_empty() {
+                out.write_all(response.as_bytes()).map_err(|_| transport_write_error())?
+                out.write_all("\n".as_bytes()).map_err(|_| transport_write_error())?
+                out.flush().map_err(|_| transport_write_error())?
+            }
+        }
+    }
+}
+
+priv fn transport_write_error(): RemoteError {
+    make_remote_error("write_error", "/", "failed writing transport response", "close or restart the private client")
+}
+
+priv fn transport_frame(
+    server: &mut RemoteServer,
+    line: str,
+    token: str,
+    state: &mut u32,
+    ids: &mut List<String>,
+): String {
+    let limits = json.Limits.new(server.config().max_request_bytes, MAX_RPC_DEPTH, MAX_RPC_NODES)
+    let doc = match json.Document.parse_with_limits(line, limits) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return server.handle_authenticated(line, token),
+    }
+    let root = doc.root()
+    if get_string(root, "jsonrpc") != Option.Some("2.0".to_string()) {
+        return server.handle_authenticated(line, token)
+    }
+    let method = get_string(root, "method").unwrap_or(String.new())
+    let id = root.get("id")
+    if id.is_none() {
+        // Only a valid initialized notification changes the transport state;
+        // tool calls and all other notifications are inert.
+        if !token.is_empty() && *state == 1 && method.as_str() == "notifications/initialized" {
+            *state = 2
+        }
+        return String.new()
+    }
+    let encoded = match id_to_json(id, server.config().max_request_bytes) {
+        Result.Ok(s) => s,
+        Result.Err(f) => return err_response("null", &f),
+    }
+    for previous in ids.iter() {
+        if previous.as_str() == encoded.as_str() {
+            return err_response(
+                encoded.as_str(),
+                &rpc_fail(
+                    RPC_INVALID_REQUEST,
+                    "duplicate_id",
+                    "/id",
+                    "request ID was already used",
+                    "use a fresh ID for every request",
+                ),
+            )
+        }
+    }
+    ids.push(encoded.clone())
+    if !token.is_empty() {
+        if method.as_str() == "initialize" && *state == 0 {
+            let response = server.handle_authenticated(line, token)
+            if let Result.Ok(d) = json.Document.parse(response.as_str()) {
+                if d.root().get("result").is_some() {
+                    *state = 1
+                }
+            }
+            return response
+        }
+        if method.as_str() != "ping"
+            && (*state != 2 || (method.as_str() != "tools/list" && method.as_str() != "tools/call")) {
+            return err_response(
+                encoded.as_str(),
+                &rpc_fail(
+                    RPC_INVALID_REQUEST,
+                    "mcp_lifecycle",
+                    "/method",
+                    "complete initialization and use MCP tool requests",
+                    "send initialize, notifications/initialized, then tools/list or tools/call",
+                ),
+            )
+        }
+    }
+    server.handle_authenticated(line, token)
 }

@@ -1,37 +1,63 @@
 # `sprout_remote`
 
-Authenticated, loopback-only headless JSON-RPC 2.0 and MCP protocol layer over `sprout_commands`.
+Authenticated headless JSON-RPC 2.0 and private MCP stdio tools over
+`sprout_commands`. Disabled by default: neither this package nor
+`sprout remote` opens a TCP/HTTP listener. Loopback settings are validated
+but are metadata only.
 
-## Security Defaults
+## Interactive transport
 
-- **Disabled by default**: `RemoteConfig.default()` sets `enabled = false` and `bind_host = "127.0.0.1"`.
-- **Loopback only**: `RemoteConfig.validate()` allows only `127.0.0.1`, `localhost`, and `::1`.
-- **Token authentication on every call**: enabled configs require a bearer token of at least 16 bytes; every request (including MCP `initialize` and `tools/list`) is verified with constant-time comparison via `verify_token`.
-- **Bounded input**: requests exceeding `max_request_bytes` (default `262144`) are rejected before parsing; JSON parsing uses `json.Document.parse_with_limits` with duplicate-key rejection.
-- **Path containment**: `contain_path` rejects empty paths, null bytes, leading `/` or `\`, Windows drive prefixes (`C:`), alternate-stream colons, and any `..` traversal escaping `project_root`.
-- **Zero `unsafe`**: pure safe Carrot.
+Launch the installed Sprout executable with:
 
-## Modules
+    sprout remote --enable --project-root /absolute/project/path
 
-- `security.ct`: `RemoteConfig`, `RemoteError`, `is_loopback_host`, `verify_token`, `contain_path`.
-- `session.ct`: `RemoteSession`, `PlayMode` (`Edit` / `Playing` / `Paused`), isolated Play snapshots, bounded frame stepping (`step_frames`), input injection, logs, deterministic profiler snapshots, and offscreen frame receipts (`capture_screenshot`).
-- `rpc.ct`: `RemoteServer` handling JSON-RPC 2.0 (`schema.describe`, `scene.dispatch`, `scene.snapshot`, `scene.entity`, `play.start`, `play.pause`, `play.stop`, `play.step`, `input.inject`, `logs.read`, `profiler.snapshot`, `screenshot.capture`, `asset.validate_path`) and MCP (`initialize`, `tools/list`, `tools/call`).
+Set `SPROUT_REMOTE_TOKEN` to an independently generated owner credential
+(16–128 bytes) in the private launch environment, not the command line.
+Send one bounded UTF-8 JSON object followed by LF. The process replies and
+flushes immediately, without waiting for EOF. Each raw request supplies
+`params.auth_token`. For example, a trusted client constructs a request
+object with `jsonrpc: "2.0"`, a fresh request `id`, `method:
+"scene.snapshot"`, and an `auth_token` in `params` from its secret store.
 
-## Example
+For an MCP stdio client, append `--mcp-stdio` and configure the trusted
+launch to supply both `SPROUT_REMOTE_TOKEN` (server policy) and the matching
+`SPROUT_REMOTE_CLIENT_TOKEN` (client credential) privately. The parent
+process owns the pipes. Do not copy those variables into tool arguments,
+model prompts, logs or version control. The MCP client sends `initialize`
+and `notifications/initialized`, then `tools/list` and `tools/call`. This
+adapter supports the 2024-11-05 MCP wire version. It is not a network
+server, and does not promise newer MCP protocol revisions.
 
-```carrot
-use sprout_remote.{RemoteConfig, RemoteServer}
+The formerly documented `--token`, `--request` and nonzero `--port` flags
+are rejected: argv is neither a private credential store nor a safe
+interactive transport. Startup and transport errors go to stderr, not
+MCP stdout.
 
-let cfg = RemoteConfig {
-    enabled: true,
-    bind_host: "127.0.0.1".to_string(),
-    port: 7420,
-    token: "replace-with-random-token-16+".to_string(),
-    project_root: "/path/to/project".to_string(),
-    max_request_bytes: 262144,
-}
-let mut server = RemoteServer.new(cfg, "0000000000000001").unwrap()
-let resp = server.handle_request(
-    r#"{"jsonrpc":"2.0","id":1,"method":"scene.snapshot","params":{"auth_token":"replace-with-random-token-16+"}}"#,
-)
-```
+## Bounds and capabilities
+
+- At most 1 MiB per inbound frame (256 KiB by default), strict UTF-8/JSON,
+  bounded parse depth/nodes, unique IDs, 4,096 frames per transport session,
+  128 frames per one-second window, and a 1 MiB response cap.
+- Notifications do not perform authoring mutations; only non-null
+  request IDs receive responses. Invalid, duplicate or incomplete frames
+  never execute commands.
+- `asset.validate_path` performs **lexical** portable path validation only:
+  rejects traversal, absolute paths, control characters, Windows device
+  names, trailing dot/space and alternate-stream syntax. No file is opened
+  or resolved; symlink, junction and mount containment are not guaranteed.
+- `scene.dispatch` uses the real shared typed authoring commands and
+  undo/redo; `scene.snapshot` returns the canonical scene.
+- Play mode clones the edit scene, isolates edits, counts bounded frame
+  steps and records input. It does not by itself run a game loop.
+  `screenshot.capture` is a legacy **scene-hash receipt**, not rendered
+  pixels; `profiler.snapshot` reports deterministic counters, not timings.
+- No arbitrary command execution, filesystem read/write or script eval
+  tool is exposed. Zero unsafe code in the remote package.
+
+After building/installing the CLI, run the real subprocess regression:
+
+    python3 packages/remote/tests/check_stdio.py /path/to/sprout
+
+The harness generates a fresh token, tests responses before EOF, exercises
+both protocols, rejects unauthorized and duplicate requests and confirms
+that project sentinel files are untouched.

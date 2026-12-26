@@ -132,33 +132,28 @@ runtime ECS. Each individual command JSON is bounded to 4 KiB.
 ## Remote JSON-RPC 2.0 & MCP (`sprout remote`)
 
 Headless remote automation is implemented in `sprout_remote` and exposed via
-`sprout remote`. It is **disabled by default**, loopback-only (`127.0.0.1`,
-`localhost`, or `::1`), requires a bearer token of at least **16 bytes** on
-every call (constant-time verified), bounds request size
-(`--max-request-bytes`, default `262144`), and enforces path containment under
-`--project-root`.
-
-Pass a single JSON-RPC 2.0 / MCP request with `--request`, or omit `--request`
-to send newline-delimited requests on stdin:
+`sprout remote`. It is **disabled by default** and runs over private stdin/stdout;
+it opens no network listener. The trusted launcher sets `SPROUT_REMOTE_TOKEN`
+to a random 16–128 byte secret. Never put credentials in argv, version control,
+logs or model prompts.
 
 ```sh
-# Single request (returns JSON-RPC response on stdout)
-sprout remote \
-  --enable \
-  --host 127.0.0.1 \
-  --token "replace-with-random-token-16+" \
-  --project-root "$PWD" \
-  --world 0000000000000001 \
-  --request '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"auth_token":"replace-with-random-token-16+"}}'
+# Launch from a private parent process with SPROUT_REMOTE_TOKEN already set.
+sprout remote --enable --project-root "$PWD"
 ```
 
-Supported JSON-RPC methods include `schema.describe`, `scene.dispatch`,
-`scene.snapshot`, `scene.entity`, `play.start`, `play.pause`, `play.stop`,
-`play.step`, `input.inject`, `logs.read`, `profiler.snapshot`,
-`screenshot.capture`, and `asset.validate_path`. Supported MCP methods are
-`initialize`, `tools/list`, and `tools/call`. Every request requires
-`params.auth_token`. See [sprout_remote](../../packages/remote/README.md) for
-security defaults and error codes (`-32001` / `unauthorized` on invalid token).
+Send bounded newline-delimited UTF-8 JSON requests with a fresh non-null
+`id`; the process responds immediately. Raw requests supply
+`params.auth_token` from the parent's secret store. For `--mcp-stdio`
+the trusted launch environment also sets the matching
+`SPROUT_REMOTE_CLIENT_TOKEN`; initialize the connection before listing or calling
+tools. Credentials and request payloads are not command-line flags.
+
+Supported RPCs include `schema.describe`, `scene.dispatch`, `scene.snapshot`,
+`scene.entity`, and the documented play/diagnostic methods. See
+[sprout_remote](../../packages/remote/README.md) for wire examples, exact
+bounds, security behavior, and whether a tool performs a real operation or
+returns a deterministic receipt.
 
 ## Engine Packages
 

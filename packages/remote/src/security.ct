@@ -1,8 +1,12 @@
 //! Security policy, configuration validation, constant-time token comparison,
 //! and strict project-root path containment for headless remote automation.
+priv use std.fmt.{Debug, Formatter}
+
 const DEFAULT_BIND_HOST: str = "127.0.0.1"
 const DEFAULT_MAX_REQUEST_BYTES: usize = 262144
 const MIN_TOKEN_BYTES: usize = 16
+const MAX_TOKEN_BYTES: usize = 128
+const MAX_REQUEST_BYTES: usize = 1024 * 1024
 
 /// Structured diagnostic returned by remote configuration, auth, protocol, and
 /// path-containment checks. Matches the field shape of `sprout_commands.CommandError`.
@@ -24,13 +28,20 @@ fn make_remote_error(code: str, location: str, message: str, suggestion: str): R
 
 /// Configuration for the headless remote JSON-RPC / MCP server.
 /// Disabled by default (`enabled: false`) and restricted to loopback hosts.
-struct RemoteConfig : Clone, Debug {
+struct RemoteConfig : Clone {
     enabled: bool,
     bind_host: String,
     port: u16,
     token: String,
     project_root: String,
     max_request_bytes: usize,
+}
+
+// Do not leak credentials via diagnostic formatting.
+RemoteConfig : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        f.write_str(r#"RemoteConfig { token: [redacted] }"#)
+    }
 }
 
 RemoteConfig {
@@ -58,12 +69,12 @@ RemoteConfig {
                 ),
             )
         }
-        if self.max_request_bytes == 0 {
+        if self.max_request_bytes == 0 || self.max_request_bytes > MAX_REQUEST_BYTES {
             return Result.Err(
                 make_remote_error(
                     "invalid_limit",
                     "/max_request_bytes",
-                    "max_request_bytes must be greater than zero",
+                    "max_request_bytes must be in 1..1048576",
                     "use a positive byte limit such as 262144",
                 ),
             )
@@ -79,17 +90,17 @@ RemoteConfig {
                     ),
                 )
             }
-            if contains_null(self.token.as_str()) {
+            if self.token.len() > MAX_TOKEN_BYTES || contains_control(self.token.as_str()) {
                 return Result.Err(
                     make_remote_error(
                         "invalid_token",
                         "/token",
-                        "token must not contain null bytes",
+                        "token must be at most 128 bytes and contain no control characters",
                         "use a printable UTF-8 bearer token",
                     ),
                 )
             }
-            if self.project_root.is_empty() || contains_null(self.project_root.as_str()) {
+            if self.project_root.is_empty() || contains_control(self.project_root.as_str()) {
                 return Result.Err(
                     make_remote_error(
                         "invalid_project_root",
@@ -112,6 +123,9 @@ fn is_loopback_host(host: str): bool {
 /// Constant-time byte comparison with no early exit on content or length mismatch.
 /// Empty expected tokens always fail verification.
 fn verify_token(expected: str, provided: str): bool {
+    if expected.len() > MAX_TOKEN_BYTES || provided.len() > MAX_TOKEN_BYTES {
+        return false
+    }
     let eb = expected.as_bytes()
     let pb = provided.as_bytes()
     let mut diff: usize = eb.len() ^ pb.len()
@@ -126,9 +140,9 @@ fn verify_token(expected: str, provided: str): bool {
     diff == 0 && !eb.is_empty()
 }
 
-priv fn contains_null(text: str): bool {
+priv fn contains_control(text: str): bool {
     for b in text.as_bytes().iter() {
-        if b == 0 {
+        if b < 32 || b == 127 {
             return true
         }
     }
@@ -145,15 +159,7 @@ priv fn has_drive_prefix(path: str): bool {
 }
 
 priv fn normalize_root(project_root: str): String {
-    let bytes = project_root.as_bytes()
-    let mut out = String.with_capacity(bytes.len())
-    for b in bytes.iter() {
-        if b == 92 {
-            out.push('/')
-        } else {
-            out.push(b as char)
-        }
-    }
+    let out = project_root.replace("\\", "/")
     let out_bytes = out.as_bytes()
     let mut end = out_bytes.len()
     while end > 1 && out_bytes[end - 1] == 47 {
@@ -162,12 +168,13 @@ priv fn normalize_root(project_root: str): String {
     out[0..end].to_string()
 }
 
-/// Strictly enforce that `relative_path` resolves inside `project_root`.
+/// Normalize a portable lexical relative path. This does not read files,
+/// resolve links, mount points, or prove filesystem containment.
 /// Rejects empty paths, null bytes, absolute paths (`/`, `\`, Windows drive
 /// prefixes such as `C:`), alternate-stream colons, and any `..` traversal
 /// escaping `project_root`. Returns a normalized forward-slash joined path.
 fn contain_path(project_root: str, relative_path: str): Result<String, RemoteError> {
-    if project_root.is_empty() || contains_null(project_root) {
+    if project_root.is_empty() || contains_control(project_root) {
         return Result.Err(
             make_remote_error(
                 "invalid_project_root",
@@ -177,17 +184,17 @@ fn contain_path(project_root: str, relative_path: str): Result<String, RemoteErr
             ),
         )
     }
-    if relative_path.is_empty() {
+    if relative_path.is_empty() || relative_path.len() > 4096 {
         return Result.Err(
             make_remote_error(
                 "invalid_path",
                 "/path",
-                "relative path must not be empty",
+                "relative path must be between 1 and 4096 bytes",
                 "supply a project-relative asset path",
             ),
         )
     }
-    if contains_null(relative_path) {
+    if contains_control(relative_path) {
         return Result.Err(
             make_remote_error(
                 "invalid_path",
@@ -209,14 +216,7 @@ fn contain_path(project_root: str, relative_path: str): Result<String, RemoteErr
         )
     }
 
-    let mut normalized = String.with_capacity(raw_bytes.len())
-    for b in raw_bytes.iter() {
-        if b == 92 {
-            normalized.push('/')
-        } else {
-            normalized.push(b as char)
-        }
-    }
+    let normalized = relative_path.replace("\\", "/")
 
     let mut parts = List<String>.new()
     for segment in normalized.split("/") {
@@ -237,13 +237,15 @@ fn contain_path(project_root: str, relative_path: str): Result<String, RemoteErr
             let _ = parts.pop()
             continue
         }
-        if segment.contains(":") {
+        // Reject Windows aliases (also on Unix to preserve portability).
+        // A trailing dot/space could silently become ".." or another name.
+        if segment.ends_with(".") || segment.ends_with(" ") || reserved_segment(segment) {
             return Result.Err(
                 make_remote_error(
                     "invalid_path",
                     "/path",
-                    "path segment contains ':'",
-                    "use plain relative path segments without drive or stream prefixes",
+                    "path segment is not a portable filename",
+                    "use plain relative path segments without reserved Windows names",
                 ),
             )
         }
@@ -274,4 +276,37 @@ fn contain_path(project_root: str, relative_path: str): Result<String, RemoteErr
         joined.push_str(part.as_str())
     }
     Result.Ok(joined)
+}
+
+priv fn reserved_segment(segment: str): bool {
+    if segment.contains(":")
+        || segment.contains("<")
+        || segment.contains(">")
+        || segment.contains("|")
+        || segment.contains("?")
+        || segment.contains("*")
+        || segment.contains("\"") {
+        return true
+    }
+    let mut stem = String.new()
+    for b in segment.as_bytes().iter() {
+        if b == 46 {
+            break
+        }
+        let lc = if b >= 65 && b <= 90 { b + 32 } else { b }
+        // Reserved device names are ASCII. Never re-encode non-ASCII bytes.
+        if lc >= 128 {
+            return false
+        }
+        stem.push(lc as char)
+    }
+    let name = stem.as_str().trim()
+    if name == "con" || name == "prn" || name == "aux" || name == "nul" || name == "conin$" || name == "conout$" {
+        return true
+    }
+    if name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) {
+        let digit = name.as_bytes()[3]
+        return digit >= 48 && digit <= 57
+    }
+    false
 }

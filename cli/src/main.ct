@@ -14,7 +14,7 @@ priv use sprout_commands.{
     component_names,
     load_scene,
 }
-priv use sprout_remote.{DEFAULT_MAX_REQUEST_BYTES, RemoteConfig, RemoteError, RemoteServer}
+priv use sprout_remote.{DEFAULT_MAX_REQUEST_BYTES, RemoteConfig, RemoteError, RemoteServer, serve_stdio, verify_token}
 
 priv use scaffold.create_project
 
@@ -43,12 +43,13 @@ priv enum Action : Args, Deserialize {
 priv struct RemoteArgs : Args, Deserialize {
     #[Arg(help: "Explicitly enable remote JSON-RPC/MCP dispatch (disabled by default)")] enable: bool,
     #[Arg(default: "127.0.0.1", help: "Loopback host (127.0.0.1, localhost, or ::1)")] host: String,
-    #[Arg(default: "0", help: "Optional port metadata (0 for stdio dispatch)")] port: u16,
-    #[Arg(help: "Strong bearer token (>= 16 bytes) for request authentication")] token: Option<String>,
+    #[Arg(default: "0", help: "Must be 0: stdio transport opens no socket")] port: u16,
+    #[Arg(help: "Private MCP stdio lifecycle; authenticate with SPROUT_REMOTE_TOKEN and SPROUT_REMOTE_CLIENT_TOKEN")]
+    mcp_stdio: bool,
+    #[Arg(help: "Deprecated: use SPROUT_REMOTE_TOKEN; credentials are forbidden on the CLI")] token: Option<String>,
     #[Arg(help: "Canonical project root directory for path containment")] project_root: Option<String>,
     #[Arg(default: "0000000000000001", help: "Initial durable world ID (16 lowercase hex digits)")] world: String,
-    #[Arg(help: "Single JSON-RPC 2.0 / MCP request JSON (omit to read newline-delimited batch from stdin)")]
-    request: Option<String>,
+    #[Arg(help: "Deprecated: send UTF-8 LF-delimited request JSON over stdin")] request: Option<String>,
     #[Arg(help: "Maximum request size in bytes")] max_request_bytes: Option<usize>,
     #[Arg(help: "Machine-readable diagnostics")] json: bool,
 }
@@ -289,7 +290,7 @@ priv fn remote_config_from_args(a: &RemoteArgs): Result<RemoteConfig, CommandErr
                 "remote_disabled",
                 "/enable",
                 "remote JSON-RPC/MCP server is disabled by default",
-                "pass --enable along with --host, --token, and --project-root",
+                "pass --enable and --project-root; supply SPROUT_REMOTE_TOKEN via environment",
             ),
         )
     }
@@ -297,7 +298,7 @@ priv fn remote_config_from_args(a: &RemoteArgs): Result<RemoteConfig, CommandErr
         enabled: true,
         bind_host: a.host.clone(),
         port: a.port,
-        token: a.token.clone() orelse String.new(),
+        token: a.token.clone() orelse (env.get("SPROUT_REMOTE_TOKEN") orelse String.new()),
         project_root: a.project_root.clone() orelse String.new(),
         max_request_bytes: a.max_request_bytes orelse DEFAULT_MAX_REQUEST_BYTES,
     }
@@ -319,45 +320,42 @@ priv fn run_remote_requests(a: &RemoteArgs, requests: &List<String>): Result<Lis
     Result.Ok(responses)
 }
 
-priv fn remote_dispatch(a: RemoteArgs, global_json: bool): i32 {
-    let machine = global_json || a.json
-    let mut requests = List<String>.new()
-    if let Option.Some(single) = a.request.clone() {
-        requests.push(single)
-    } else {
-        let mut reader = io.stdin()
-        let raw = match reader.read_to_string() {
-            Result.Ok(text) => text,
-            Result.Err(e) => return report(
-                &fault("stdin_read", "/", format("{}", e).as_str(), "pipe newline-delimited JSON-RPC requests"),
-                machine,
-                1,
-            ),
-        }
-        for line in raw.lines() {
-            if !line.trim().is_empty() {
-                requests.push(line.to_string())
-            }
+priv fn remote_dispatch(a: RemoteArgs, _global_json: bool): i32 {
+    // All non-protocol output uses stderr. Never include request bodies or
+    // credentials in diagnostics, even if an old command-line flag was used.
+    if a.token.is_some() || a.request.is_some() || a.port != 0 {
+        eprintln(
+            "sprout remote: use private stdin/stdout and environment credentials; --token, --request and nonzero --port are unsupported",
+        )
+        return 2
+    }
+    let config = match remote_config_from_args(&a) {
+        Result.Ok(c) => c,
+        Result.Err(f) => {
+            eprintln("sprout remote: {f.code}; {f.suggestion}")
+            return 2
         }
     }
-    match run_remote_requests(&a, &requests) {
-        Result.Ok(responses) => {
-            if responses.is_empty() {
-                return report(
-                    &usage("remote requires --request JSON or newline-delimited JSON-RPC requests on stdin"),
-                    machine,
-                    2,
-                )
-            }
-            for resp in responses.iter() {
-                let status = output(resp.as_str(), 0)
-                if status != 0 {
-                    return status
-                }
-            }
-            0
+    let client = if a.mcp_stdio { env.get("SPROUT_REMOTE_CLIENT_TOKEN") orelse String.new() } else { String.new() }
+    if a.mcp_stdio && !verify_token(config.token.as_str(), client.as_str()) {
+        eprintln("sprout remote: private MCP launch authentication failed")
+        return 2
+    }
+    let mut server = match RemoteServer.new(config, a.world.as_str()) {
+        Result.Ok(s) => s,
+        Result.Err(f) => {
+            eprintln("sprout remote: {f.code}; {f.suggestion}")
+            return 2
         }
-        Result.Err(f) => report(&f, machine, if f.code.as_str() == "usage" { 2 } else { 1 }),
+    }
+    let mut input = io.stdin()
+    let mut out = io.stdout()
+    match serve_stdio(&mut server, &mut input, &mut out, client.as_str()) {
+        Result.Ok(()) => 0,
+        Result.Err(e) => {
+            eprintln("sprout remote: {e.code}; {e.suggestion}")
+            1
+        }
     }
 }
 
@@ -402,9 +400,13 @@ priv fn run_cli(): i32 {
         let _ = argv.remove(0)
     }
     let mut machine = false
+    let mut remote = false
     for arg in argv.iter() {
         if arg.as_str() == "--" {
             break
+        }
+        if arg.as_str() == "remote" {
+            remote = true
         }
         if arg.as_str() == "--json" {
             machine = true
@@ -415,6 +417,9 @@ priv fn run_cli(): i32 {
         Result.Err(e) => {
             if e.kind == ErrorKind.Help || e.kind == ErrorKind.Version {
                 output(e.message.as_str(), 0)
+            } else if remote {
+                eprintln("sprout remote: invalid arguments; use remote --help")
+                2
             } else {
                 report(&usage(e.message.as_str()), machine, 2)
             }
