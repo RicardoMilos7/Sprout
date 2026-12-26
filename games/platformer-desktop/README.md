@@ -7,6 +7,17 @@ palette and short nonmusical sound effects were authored for Sprout. The
 [course credit and license](../platformer/src/art/pea-steps.course.sproutmeta)
 travel with the level. Jolt is pinned and carries its [MIT notice](../../packages/physics/licenses/Jolt-MIT.txt).
 
+![Actual offscreen Pea Steps frame: a green pea jumping toward the second seed; HUD shows one seed and zero falls.](docs/pea-steps-tick-164.png)
+
+This is the actual GPU readback at input tick 164, not a mockup. On Linux
+x86-64, Mesa llvmpipe/Vulkan (software adapter) rendered the scene with its HUD
+and the final focusable victory modal. The raw RGBA8 SHA-256 for this capture is
+`02a6c3bd4f6baae17117d05a0521ac5561c93c79aa4bef3c80b9d9be9c1721ea`.
+Different font rasterizers and GPU adapters need not reproduce that byte hash;
+the runtime oracle checks expected geometry, compositing and sampled output.
+Five actual jump/pickup events produced positive PCM samples at 48 kHz. This
+is software-GPU and offline-audio evidence, not a physical display or speaker test.
+
 ## Run it
 
 Build the pinned native physics dependency once. From the repository root:
