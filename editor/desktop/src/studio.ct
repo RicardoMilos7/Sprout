@@ -1,0 +1,622 @@
+//! Native and headless Radish hosts share this state and every edit command.
+//! The view never touches files, launches processes or mutates authoring data.
+use std.time.Instant
+
+use radish
+use radish.{
+    Align,
+    App,
+    Dock,
+    DockEvent,
+    DockPanel,
+    Effect,
+    Element,
+    Style,
+    Theme,
+    button,
+    column,
+    column_of,
+    row,
+    text,
+    text_input,
+}
+use sprout_commands.{CommandError, Position}
+use sprout_editor.{CommandPalette, EditorModel, PaletteEntry, create_actor, rename_selected}
+
+use project.{AssetRow, Project}
+use world_view.{ViewState, world_canvas}
+
+const INITIAL_LAYOUT: str = "radish-dock-1\nsplit h 230\ntabs 0 hierarchy\nsplit v 740\nsplit h 680\ntabs 0 scene spatial\ntabs 0 inspector\ntabs 0 assets console profile project\n"
+const PAGE: usize = 12
+
+enum Msg : Clone {
+    Dock(DockEvent),
+    Open(String),
+    Menu(String),
+    Exec(String),
+    Find(String),
+    Page(i32),
+    Pick(String),
+    Extend,
+    Name(String),
+    Field(String, String),
+    Value(String),
+    Nudge(f32, f32),
+    Zoom(i32),
+    Orbit(i32),
+    Asset(usize),
+    Scanned(Result<List<AssetRow>, String>),
+    Saved(u64, Result<(), String>),
+    LayoutSaved(Result<(), String>),
+    Resize(f64, f64),
+}
+struct Studio {
+    editor: EditorModel,
+    project: Project,
+    dock: Dock,
+    menu: String,
+    palette: CommandPalette,
+    search: String,
+    first: usize,
+    extend: bool,
+    name: String,
+    field: String,
+    value: String,
+    logs: List<String>,
+    items: List<AssetRow>,
+    selected_asset: Option<usize>,
+    scanning: bool,
+    saving: bool,
+    layout_saving: bool,
+    w: f64,
+    h: f64,
+    camera: ViewState,
+    last_edit_us: u64,
+}
+fn studio_theme(): Theme {
+    let mut t = Theme.dark()
+    t.background = 0x101714ff
+    t.surface = 0x19231eff
+    t.secondary = 0x25362dff
+    t.text = 0xe9f0e7ff
+    t.muted = 0xa2b9a9ff
+    t.border = 0x344c3eff
+    t.accent = 0xb9e8a4ff
+    t.on_accent = 0x152116ff
+    t.hover = 0xceeebeff
+    t.active = 0x9aca85ff
+    t.focus = 0xf1ba7dff
+    t
+}
+priv fn panels(): List<DockPanel> {
+    List<DockPanel>.from([
+        DockPanel.new("hierarchy", "Hierarchy"),
+        DockPanel.new("scene", "2D Scene"),
+        DockPanel.new("spatial", "3D Scene"),
+        DockPanel.new("inspector", "Inspector"),
+        DockPanel.new("assets", "Assets"),
+        DockPanel.new("console", "Console"),
+        DockPanel.new("profile", "Profiler"),
+        DockPanel.new("project", "Project"),
+    ])
+}
+priv fn action(label: str, op: str): Element<Msg> {
+    button(label).on_press(Msg.Exec(op.to_string())).key(op).height(28.0)
+}
+priv fn caption(label: str): Element<Msg> {
+    text<Msg>(label).styled(Style.new().foreground(0xa2b9a9ff).font_size(12.0))
+}
+priv fn title(label: str): Element<Msg> {
+    text<Msg>(label).styled(Style.new().foreground(0xd9edc9ff).font_size(17.0))
+}
+priv fn compact(label: str, message: Msg, key: str): Element<Msg> {
+    button(label).on_press(message).key(key).height(26.0)
+}
+Studio {
+    fn new(project: Project): Result<Studio, String> {
+        let editor = project.scene()?
+        let mut dock = Dock.new(panels()).map_err(|e| format("Invalid dock panels: {}", e))?
+        let _ = dock.restore(INITIAL_LAYOUT)
+        let mut logs = List<String>.from(["Opened project. Choose an object to inspect it.".to_string()])
+        match project.layout() {
+            Result.Ok(saved) if !saved.is_empty() => {
+                match dock.restore(saved.as_str()) {
+                    Result.Ok(_) => logs.push("Restored dock layout.".to_string()),
+                    Result.Err(e) => logs.push(format("Saved dock ignored: {}", e)),
+                }
+            }
+            Result.Err(e) => logs.push(e),
+            _ => {}
+        }
+        let mut palette = CommandPalette.with_defaults()
+        let _ = palette.unregister("prefab.revert_all")
+        let _ = palette.unregister("play.toggle")
+        for (id, label) in [
+            ("entity.add", "Add Actor"),
+            ("file.layout", "Save Dock Layout"),
+            ("view.reset", "Reset Dock Layout"),
+            ("assets.scan", "Refresh Asset Catalog"),
+        ] {
+            palette
+                .register(
+                    PaletteEntry {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        category: "Studio".to_string(),
+                        shortcut: Option.None,
+                    },
+                )
+                .map_err(|e| e.message)?
+        }
+        let mut out = Studio {
+            editor,
+            project,
+            dock,
+            menu: String.new(),
+            palette,
+            search: String.new(),
+            first: 0,
+            extend: false,
+            name: String.new(),
+            field: String.new(),
+            value: String.new(),
+            logs,
+            items: .new(),
+            selected_asset: Option.None,
+            scanning: false,
+            saving: false,
+            layout_saving: false,
+            w: 1180.0,
+            h: 760.0,
+            camera: ViewState.new(),
+            last_edit_us: 0,
+        }
+        out.sync_selection()
+        Result.Ok(out)
+    }
+    fn note(&mut self, line: String) {
+        if self.logs.len() == 128 {
+            let _ = self.logs.remove(0)
+        }
+        self.logs.push(line)
+    }
+    priv fn sync_selection(&mut self) {
+        self.name = String.new()
+        self.field = String.new()
+        self.value = String.new()
+        if self.editor.selection().len() == 1 {
+            let id = self.editor.selection()[0].as_str()
+            if let Result.Ok(found) = self.editor.scene().entity(id) {
+                self.name = found.name
+            }
+        }
+        let count = self.editor.scene().count()
+        if self.first >= count {
+            self.first = (count.saturating_sub(1) / PAGE) * PAGE
+        }
+    }
+    fn is_selected(&self, id: str): bool {
+        for selected in self.editor.selection() {
+            if selected.as_str() == id {
+                return true
+            }
+        }
+        false
+    }
+    priv fn record(&mut self, result: Result<(), CommandError>, op: str, start: Instant) {
+        self.last_edit_us = start.elapsed().as_micros()
+        match result {
+            Result.Ok(()) => {
+                let revision = self.editor.version()
+                self.note(format("{} / revision {}", op, revision))
+                self.sync_selection()
+            }
+            Result.Err(e) => self.note(format("{}: {} ({})", op, e.message, e.location)),
+        }
+    }
+    priv fn activate(&mut self, id: str) {
+        let _ = self.dock.update(DockEvent.Open(id.to_string()))
+        let _ = self.dock.update(DockEvent.Activate(id.to_string()))
+        self.menu = String.new()
+    }
+    priv fn scan(&mut self): Effect<Msg> {
+        if self.scanning {
+            return Effect<Msg>.none()
+        }
+        self.scanning = true
+        let p = self.project.clone()
+        Effect<Msg>.perform(|| Msg.Scanned(p.assets()))
+    }
+    priv fn exec(&mut self, command: str): Effect<Msg> {
+        self.menu = String.new()
+        let t = Instant.now()
+        match command {
+            "file.save" => {
+                if self.saving {
+                    return Effect<Msg>.none()
+                }
+                self.saving = true
+                let p = self.project.clone()
+                let rev = self.editor.version()
+                let frozen = self.editor.scene().freeze()
+                return Effect<Msg>.perform(|| {
+                    let result = match frozen.encode() {
+                        Result.Ok(s) => p.save_scene(s.as_str()),
+                        Result.Err(e) => Result.Err(e.message),
+                    }
+                    Msg.Saved(rev, result)
+                })
+            }
+            "file.layout" => {
+                if self.layout_saving {
+                    return Effect<Msg>.none()
+                }
+                self.layout_saving = true
+                let p = self.project.clone()
+                let layout = self.dock.encode()
+                return Effect<Msg>.perform(|| Msg.LayoutSaved(p.save_layout(layout.as_str())))
+            }
+            "view.reset" => {
+                let _ = self.dock.restore(INITIAL_LAYOUT)
+                self.note("Default layout restored.".to_string())
+            }
+            "entity.add" => {
+                let r = create_actor(&mut self.editor, "New actor", Option.None, Position.origin()).map(|_| ())
+                self.record(r, "Add actor", t)
+                self.first = ((self.editor.scene().count() - 1) / PAGE) * PAGE
+            }
+            "entity.rename" => {
+                let r = rename_selected(&mut self.editor, self.name.as_str())
+                self.record(r, "Rename", t)
+            }
+            "property.apply" => {
+                let r = self.editor.set_selected_property(self.field.as_str(), self.value.as_str())
+                self.record(r, "Set reflected property", t)
+            }
+            "edit.undo" | "edit.redo" => {
+                let label = if command == "edit.undo" { "undo" } else { "redo" }
+                let r = self.editor.dispatch(label, r#"{}"#)
+                self.record(r, label, t)
+            }
+            "assets.scan" => return self.scan(),
+            "view.scene_tree" => self.activate("hierarchy"),
+            "view.inspector" => self.activate("inspector"),
+            "view.console" => self.activate("console"),
+            _ => self.note(format("Unknown action: {}", command)),
+        }
+        Effect<Msg>.none()
+    }
+}
+Studio : App<Msg> {
+    fn init_effect(&mut self): Effect<Msg> {
+        self.scan()
+    }
+    fn update_effect(&mut self, message: Msg): Effect<Msg> {
+        match message {
+            Msg.Exec(op) => return self.exec(op.as_str()),
+            Msg.Open(id) => self.activate(id.as_str()),
+            Msg.Dock(event) => {
+                let _ = self.dock.update(event)
+            }
+            Msg.Menu(s) => {
+                self.menu = if s == self.menu { String.new() } else { s }
+                self.search.clear()
+            }
+            Msg.Find(s) => self.search = s,
+            Msg.Extend => self.extend = !self.extend,
+            Msg.Pick(id) => {
+                let r = self.editor.select(id.as_str(), self.extend)
+                if let Result.Err(e) = r {
+                    self.note(e.message)
+                }
+                self.sync_selection()
+            }
+            Msg.Page(n) => {
+                if n < 0 {
+                    self.first = self.first.saturating_sub(PAGE)
+                } else if self.first + PAGE < self.editor.scene().count() {
+                    self.first += PAGE
+                }
+            }
+            Msg.Name(s) => self.name = s,
+            Msg.Field(p, v) => {
+                self.field = p
+                self.value = v
+            }
+            Msg.Value(s) => self.value = s,
+            Msg.Nudge(x, y) => {
+                let t = Instant.now()
+                let r = self.editor.translate_selected(Position { x, y, z: 0.0 })
+                self.record(r, "Translate selection", t)
+            }
+            Msg.Zoom(by) => self.camera.zoom(by),
+            Msg.Orbit(by) => self.camera.orbit(by),
+            Msg.Asset(i) => {
+                if i < self.items.len() {
+                    self.selected_asset = Option.Some(i)
+                }
+            }
+            Msg.Scanned(result) => {
+                self.scanning = false
+                match result {
+                    Result.Ok(items) => {
+                        self.items = items
+                        self.selected_asset = Option.None
+                        let n = self.items.len()
+                        self.note(format("Catalog: {} assets.", n))
+                    }
+                    Result.Err(e) => self.note(e),
+                }
+            }
+            Msg.Saved(rev, result) => {
+                self.saving = false
+                match result {
+                    Result.Ok(()) => {
+                        let _ = self.editor.mark_saved(rev)
+                        self.note(format("Saved scene.sprout.json (revision {}).", rev))
+                    }
+                    Result.Err(e) => self.note(e),
+                }
+            }
+            Msg.LayoutSaved(result) => {
+                self.layout_saving = false
+                match result {
+                    Result.Ok(()) => self.note("Dock layout saved.".to_string()),
+                    Result.Err(e) => self.note(e),
+                }
+            }
+            Msg.Resize(w, h) => {
+                self.w = w
+                self.h = h
+            }
+        }
+        Effect<Msg>.none()
+    }
+    fn view(&self): Element<Msg> {
+        self.workspace_view()
+    }
+}
+
+Studio {
+    priv fn hierarchy(&self): Element<Msg> {
+        let n = self.editor.scene().count()
+        let mut v = List<Element<Msg>>.new()
+        v.push(title("Scene hierarchy"))
+        v.push(
+            row(
+                [
+                    action("+ Actor", "entity.add"),
+                    compact(if self.extend { "Multi: on" } else { "Multi: off" }, Msg.Extend, "multi"),
+                ],
+            ).spacing(4.0),
+        )
+        v.push(caption(format("{} objects", n).as_str()))
+        for entity in self.editor.visible(self.first, PAGE) {
+            let on = self.is_selected(entity.id.as_str())
+            let label = if entity.parent.is_some() { format("  › {}", entity.name) } else { entity.name.clone() }
+            let color: u32 = if on { 0x4c7555ff } else { 0x26392dff }
+            v.push(
+                button(label.as_str())
+                    .on_press(Msg.Pick(entity.id.clone()))
+                    .key(entity.id.as_str())
+                    .named(entity.name.as_str())
+                    .background(color)
+                    .height(28.0),
+            )
+        }
+        if n > PAGE {
+            v.push(row([
+                    compact("Previous", Msg.Page(-1), "previous").disabled(self.first == 0),
+                    compact("Next", Msg.Page(1), "next").disabled(self.first + PAGE >= n),
+                ]).spacing(4.0))
+        }
+        column_of(v).padding(8.0).spacing(5.0).align_children(Align.Stretch)
+    }
+    priv fn inspect(&self): Element<Msg> {
+        let mut v = List<Element<Msg>>.new()
+        let n = self.editor.selection().len()
+        v.push(title("Object inspector"))
+        if n == 0 {
+            v.push(caption("Select an object in the hierarchy."))
+        } else {
+            v.push(caption(format("{} selected", n).as_str()))
+            let id = self.editor.selection()[0].as_str()
+            if n == 1 {
+                v.push(
+                    text_input<Msg>(self.name.as_str(), "Name")
+                        .named("Object name")
+                        .key("entity-name")
+                        .on_input(Msg.Name),
+                )
+                v.push(action("Rename", "entity.rename"))
+                if let Result.Ok(item) = self.editor.scene().entity(id) {
+                    v.push(
+                        caption(
+                            format("XYZ  {}   {}   {}", item.position.x, item.position.y, item.position.z).as_str(),
+                        ),
+                    )
+                }
+            }
+            v.push(
+                row(
+                    [
+                        compact("← X", Msg.Nudge(-0.25, 0.0), "move-left"),
+                        compact("X →", Msg.Nudge(0.25, 0.0), "move-right"),
+                    ],
+                ).spacing(4.0),
+            )
+            v.push(
+                row(
+                    [
+                        compact("↓ Y", Msg.Nudge(0.0, -0.25), "move-down"),
+                        compact("Y ↑", Msg.Nudge(0.0, 0.25), "move-up"),
+                    ],
+                ).spacing(4.0),
+            )
+            v.push(caption("REFLECTED COMPONENT"))
+            if let Result.Ok(fields) = self.editor.inspector(id) {
+                for f in fields {
+                    v.push(
+                        button(format("{}: {}", f.label, f.value_json).as_str())
+                            .on_press(Msg.Field(f.path.clone(), f.value_json.clone()))
+                            .key(format("field:{}", f.path).as_str())
+                            .named(format("Edit {}", f.label).as_str())
+                            .height(26.0),
+                    )
+                }
+            }
+            if !self.field.is_empty() {
+                v.push(caption(format("{} · JSON value", self.field).as_str()))
+                v.push(
+                    text_input<Msg>(self.value.as_str(), "JSON value")
+                        .named("Property value")
+                        .key("property-value")
+                        .on_input(Msg.Value),
+                )
+                v.push(action("Apply to selection", "property.apply"))
+            }
+        }
+        radish.scroll(column_of(v).padding(8.0).spacing(6.0).align_children(Align.Stretch)).grow()
+    }
+    priv fn viewport(&self, spatial: bool): Element<Msg> {
+        let mut tools = List<Element<Msg>>.new()
+        tools.push(caption(if spatial { "PERSPECTIVE" } else { "ORTHOGRAPHIC" }))
+        if spatial {
+            tools.push(compact("Orbit ←", Msg.Orbit(-1), "orbit-left"))
+            tools.push(compact("Orbit →", Msg.Orbit(1), "orbit-right"))
+        } else {
+            tools.push(compact("−", Msg.Zoom(-1), "zoom-out"))
+            tools.push(compact("+", Msg.Zoom(1), "zoom-in"))
+        }
+        let canvas = world_canvas<Msg>(&self.editor, &self.camera, spatial)
+        column([radish.row_of(tools).spacing(4.0).height(30.0), canvas]).spacing(2.0).align_children(Align.Stretch)
+    }
+    priv fn assets_view(&self): Element<Msg> {
+        let mut v = List<Element<Msg>>.new()
+        v.push(
+            row(
+                [
+                    title("Asset library"),
+                    action(if self.scanning { "Scanning…" } else { "Refresh" }, "assets.scan").disabled(self.scanning),
+                ],
+            ).spacing(12.0),
+        )
+        if self.items.is_empty() && !self.scanning {
+            v.push(caption("No .sproutmeta files in this project’s assets directory."))
+        }
+        for i in 0..self.items.len() {
+            let item = &self.items[i]
+            v.push(
+                compact(
+                    format("{}   ·   {}", item.file, item.kind).as_str(),
+                    Msg.Asset(i),
+                    format("asset:{}", item.id).as_str(),
+                ),
+            )
+        }
+        if let Option.Some(i) = self.selected_asset {
+            let a = &self.items[i]
+            v.push(text<Msg>(format("{}   /   {}   /   {}", a.id, a.credit, a.license).as_str()).key("asset-metadata"))
+        }
+        radish.scroll(column_of(v).padding(8.0).spacing(4.0)).grow()
+    }
+    priv fn panel(&self, id: str): Element<Msg> {
+        match id {
+            "hierarchy" => self.hierarchy(),
+            "inspector" => self.inspect(),
+            "scene" => self.viewport(false),
+            "spatial" => self.viewport(true),
+            "assets" => self.assets_view(),
+            "profile" => column(
+                [
+                    title("Command profiler"),
+                    caption("Last authoring action · elapsed wall time"),
+                    text<Msg>(format("{} μs", self.last_edit_us).as_str()),
+                    caption("Includes validation and command application; not GPU frame time."),
+                ],
+            )
+                .padding(10.0)
+                .spacing(4.0),
+            "project" => column(
+                [
+                    title("Project"),
+                    text<Msg>(self.project.root.as_str()),
+                    caption("Scene: scene.sprout.json · Layout: .sprout-dock"),
+                    action("Save layout", "file.layout").disabled(self.layout_saving),
+                    action("Reset layout", "view.reset"),
+                ],
+            )
+                .padding(10.0)
+                .spacing(4.0),
+            "console" => {
+                let mut v = List<Element<Msg>>.new()
+                v.push(title("Editor console"))
+                for i in 0..self.logs.len().min(128) {
+                    let ix = self.logs.len() - 1 - i
+                    v.push(text<Msg>(self.logs[ix].as_str()))
+                }
+                radish.scroll(column_of(v).padding(10.0).spacing(3.0)).grow()
+            }
+            _ => text<Msg>("Unknown panel"),
+        }
+    }
+    priv fn menu_view(&self): Element<Msg> {
+        let mut entries = List<Element<Msg>>.new()
+        if self.menu.as_str() == "File" {
+            entries.push(action("Save scene", "file.save").disabled(self.saving))
+            entries.push(action("Save layout", "file.layout").disabled(self.layout_saving))
+        } else if self.menu.as_str() == "View" {
+            for p in self.dock.panels().iter() {
+                entries.push(compact(p.title.as_str(), Msg.Open(p.id.clone()), format("open:{}", p.id).as_str()))
+            }
+            entries.push(action("Reset layout", "view.reset"))
+        } else if self.menu.as_str() == "Commands" {
+            entries.push(
+                text_input<Msg>(self.search.as_str(), "Search commands")
+                    .on_input(Msg.Find)
+                    .key("search-command")
+                    .named("Search commands"),
+            )
+            let matches = self.palette.search(self.search.as_str())
+            for i in 0..matches.len().min(4) {
+                let found = &matches[i]
+                entries.push(action(found.label.as_str(), found.id.as_str()))
+            }
+        }
+        radish.row_of(entries).padding(4.0).spacing(4.0).height(38.0)
+    }
+    fn workspace_view(&self): Element<Msg> {
+        let mut sections = List<Element<Msg>>.new()
+        let marked = if self.editor.dirty() { "Modified" } else { "Saved" }
+        sections.push(row([
+                text<Msg>("SPROUT").styled(Style.new().foreground(0xccecbdff).font_size(18.0)).width(91.0),
+                compact("File", Msg.Menu("File".to_string()), "file-menu"),
+                compact("View", Msg.Menu("View".to_string()), "view-menu"),
+                compact("Commands", Msg.Menu("Commands".to_string()), "commands-menu"),
+                radish.spacer<Msg>().grow(),
+                action("Undo", "edit.undo").disabled(self.editor.scene().undo_count() == 0),
+                action("Redo", "edit.redo").disabled(self.editor.scene().redo_count() == 0),
+                action(if self.saving { "Saving…" } else { "Save" }, "file.save").disabled(self.saving),
+            ]).padding(6.0).spacing(6.0).height(44.0))
+        if !self.menu.is_empty() {
+            sections.push(self.menu_view())
+        }
+        let extra: f64 = if self.menu.is_empty() { 0.0 } else { 38.0 }
+        sections.push(
+            self.dock.view<Msg, _>(
+                (self.w - 6.0).max(120.0),
+                (self.h - 84.0 - extra).max(90.0),
+                |id: str| self.panel(id),
+                Msg.Dock,
+            ),
+        )
+        let status = match self.logs.last() {
+            Option.Some(line) => line.as_str(),
+            Option.None => "",
+        }
+        sections.push(
+            row([text<Msg>(marked).key("saved-status"), caption(status)]).padding(5.0).spacing(12.0).height(30.0),
+        )
+        column_of(sections).spacing(2.0).align_children(Align.Stretch)
+    }
+}
