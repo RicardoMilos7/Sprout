@@ -21,3 +21,24 @@ Debian 13, AMD EPYC 9V74, 9 logical CPUs available, Carrot dev `831b822ad5d1` re
 | CPU prepare through GPU queue completion | 93.353 ms | 324.692 ms |
 
 100/100 frames exceeded 16.667 ms (worst 343.994 ms); **this software adapter did not meet 60 FPS**. All 100,000 cells were correct. Instance payload was 6,400,000 bytes on the CPU and 6,400,000 bytes uploaded per frame; color texture payload 8,294,400 bytes. Peak Linux process RSS was 190,088 KiB (includes llvmpipe/driver/host runtime, is not VRAM). Run on physical reference hardware before gating a product release or reporting displayed FPS.
+
+### Retained versus streamed: same visible changes
+
+Keep the command above as the streaming control. For an otherwise identical scene whose colors all change each frame, run:
+
+```sh
+SPROUT_SPRITES_BENCH=100 SPROUT_SPRITES_RETAINED=colors carrot run games/sprites-demo --release --locked
+# Optional distinct workload: neither positions nor colors change
+SPROUT_SPRITES_BENCH=100 SPROUT_SPRITES_RETAINED=static carrot run games/sprites-demo --release --locked
+```
+
+On the same software/host configuration above, six fresh release processes ran stream, retained, retained, stream, stream, retained. Each had 12 warmup and 100 completion-fenced samples; all 100,000 visible cell colors checked correctly **in every process**. Medians of the three per-process statistics (not pooled percentiles):
+
+| Per-process statistic | Stream (all colors change) | Retained (same changes) |
+| --- | ---: | ---: |
+| CPU prepare p50 / p99 | 3.588 / 19.671 ms | 0.442 / 10.029 ms |
+| Completed frame p50 / p99 | 83.106 / 365.332 ms | 42.600 / 219.205 ms |
+| Uploaded instance bytes/frame | 6,400,000 | 400,000 |
+| Process peak RSS | 184,296 KiB | 121,216 KiB |
+
+The static comparison uploaded **zero** instance bytes after warmup, with a completed-frame p50/p99 of 46.754/184.355 ms in one run. That is a different workload, not evidence that no updates are faster than updates. On this shared virtual machine **none of these runs meets 60 FPS**; do not infer monitor refresh, dedicated-GPU performance or VRAM from software-adapter timing/RSS. [Individual trials, hardware and protocol](benchmarks/lavapipe-linux.json).
