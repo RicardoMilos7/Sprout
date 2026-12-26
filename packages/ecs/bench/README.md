@@ -132,3 +132,33 @@ carrot test packages/ecs --locked --release --metrics
 Both Python comparators accept `--cpu N` on Linux. Use a CPU allowed to the
 current process; record the local fixture, compiler, host, tails and medians
 rather than comparing to the published VM numbers as a CI timing gate.
+
+### Dense motion: borrow the columns once
+
+The existing `move_100k` scene now borrows a matched archetype's two typed
+columns once, rather than looking them up for each of its 100,000 rows. The
+caller still cannot resize columns or access the world during a callback. This
+uses the same function, input, row order, per-row borrow checks and 72,298,560
+checksum as before. No new unsafe code. Rerunning that fixture as paired
+release processes (same compiler/host as above) gave:
+
+| Fixed CPU and process pairs | ECS p50, before → after | ECS p99, before → after | Plain loop p50, before → after |
+|---|---:|---:|---:|
+| [8, six pairs](linux-dense-motion-cpu8.json) | 0.383 → 0.312 ms | 0.662 → **2.450 ms** | 0.178 → 0.178 ms |
+| [3, eight pairs](linux-dense-motion-cpu3.json) | 0.372 → 0.310 ms | 1.209 → **1.103 ms** | 0.177 → 0.180 ms |
+
+Every paired process median improved (14/14). The first run **missed** the
+2 ms p99 goal; the plain loop's tail also jumped from 0.332 to 1.216 ms. The
+second passed. These shared-host results support a median improvement, not a
+universal tail-latency guarantee or a clean reference-host performance gate.
+The 32-frame heap allocation regression and every entity's result still pass.
+
+To compare, build `--release --example move_100k` at the revision just before
+the hoist and the current revision, then run:
+
+```sh
+python3 packages/ecs/bench/compare_motion.py \
+  --before path/to/before/move_100k --before-rev FULL_BEFORE_COMMIT \
+  --after path/to/after/move_100k --after-rev FULL_AFTER_COMMIT \
+  --pairs 6 --out motion.json
+```
