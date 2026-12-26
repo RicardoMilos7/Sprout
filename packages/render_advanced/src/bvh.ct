@@ -1,0 +1,685 @@
+//! Capability-gated ray tracing backend selection and flat top-down binned-SAH
+//! BVH with exact Möller-Trumbore ray-triangle intersection and slab ray-AABB
+//! tests.
+//!
+//! Node storage is flat (`List<BvhNode>`) so the exact same structure can be
+//! uploaded as a storage buffer for the `ComputeBvh` fallback backend.
+
+priv use sprout_math.Vec3f
+
+priv const MAX_FINITE_F32: f32 = 3.4028234e38
+priv const SAH_BUCKETS: usize = 12
+priv const MAX_LEAF_TRIS: usize = 4
+priv const MAX_BVH_DEPTH: usize = 32
+priv const TRI_EPS: f64 = 1e-12
+priv const AABB_PAD: f64 = 1e-9
+
+/// Runtime GPU ray-tracing feature flags reported by the graphics device.
+struct RtCapabilities : Copy, Clone, Eq, Debug {
+    hardware_ray_query: bool,
+    compute_shaders: bool,
+}
+
+/// Active ray-tracing implementation selected from device capabilities.
+enum RtBackend : Copy, Clone, Eq, Debug {
+    HardwareRayQuery,
+    ComputeBvh,
+    RasterFallback,
+}
+
+/// Select the highest-fidelity ray-tracing backend supported by `caps`.
+fn select_rt_backend(caps: RtCapabilities): RtBackend {
+    if caps.hardware_ray_query {
+        RtBackend.HardwareRayQuery
+    } else if caps.compute_shaders {
+        RtBackend.ComputeBvh
+    } else {
+        RtBackend.RasterFallback
+    }
+}
+
+/// Axis-aligned bounding box in 3D space.
+struct Aabb : Copy, Clone, Debug {
+    min: Vec3f,
+    max: Vec3f,
+}
+
+priv fn vec_sub(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn vec_add(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+priv fn vec_scale(a: Vec3f, s: f32): Vec3f {
+    Vec3f.new(a.x * s, a.y * s, a.z * s)
+}
+
+priv fn finite3(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn axis_value(v: Vec3f, axis: usize): f32 {
+    if axis == 0 {
+        v.x
+    } else if axis == 1 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+Aabb {
+    /// Returns an empty sentinel box (`min > max`) suitable for accumulation.
+    fn empty(): Aabb {
+        Aabb {
+            min: Vec3f.new(MAX_FINITE_F32, MAX_FINITE_F32, MAX_FINITE_F32),
+            max: Vec3f.new(-MAX_FINITE_F32, -MAX_FINITE_F32, -MAX_FINITE_F32),
+        }
+    }
+
+    /// Construct a validated AABB, returning `None` if bounds are non-finite or inverted.
+    fn new(lo: Vec3f, hi: Vec3f): Option<Aabb> {
+        if !finite3(lo) || !finite3(hi) || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return Option.None
+        }
+        Option.Some(Aabb { min: lo, max: hi })
+    }
+
+    fn is_empty(&self): bool {
+        self.min.x > self.max.x || self.min.y > self.max.y || self.min.z > self.max.z
+    }
+
+    fn expand_point(&mut self, p: Vec3f) {
+        if !finite3(p) {
+            return
+        }
+        if p.x < self.min.x {
+            self.min.x = p.x
+        }
+        if p.y < self.min.y {
+            self.min.y = p.y
+        }
+        if p.z < self.min.z {
+            self.min.z = p.z
+        }
+        if p.x > self.max.x {
+            self.max.x = p.x
+        }
+        if p.y > self.max.y {
+            self.max.y = p.y
+        }
+        if p.z > self.max.z {
+            self.max.z = p.z
+        }
+    }
+
+    fn union(&self, other: &Aabb): Aabb {
+        if self.is_empty() {
+            return *other
+        }
+        if other.is_empty() {
+            return *self
+        }
+        Aabb {
+            min: Vec3f.new(
+                self.min.x.min(other.min.x),
+                self.min.y.min(other.min.y),
+                self.min.z.min(other.min.z),
+            ),
+            max: Vec3f.new(
+                self.max.x.max(other.max.x),
+                self.max.y.max(other.max.y),
+                self.max.z.max(other.max.z),
+            ),
+        }
+    }
+
+    fn center(&self): Vec3f {
+        Vec3f.new(
+            (self.min.x + self.max.x) * 0.5,
+            (self.min.y + self.max.y) * 0.5,
+            (self.min.z + self.max.z) * 0.5,
+        )
+    }
+
+    fn extent(&self): Vec3f {
+        if self.is_empty() {
+            return Vec3f.new(0.0, 0.0, 0.0)
+        }
+        Vec3f.new(self.max.x - self.min.x, self.max.y - self.min.y, self.max.z - self.min.z)
+    }
+
+    fn surface_area(&self): f32 {
+        if self.is_empty() {
+            return 0.0
+        }
+        let e = self.extent()
+        2.0 * (e.x * e.y + e.y * e.z + e.z * e.x)
+    }
+
+    fn longest_axis(&self): usize {
+        let e = self.extent()
+        if e.x >= e.y && e.x >= e.z {
+            0
+        } else if e.y >= e.z {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Slab ray-AABB intersection in `f64` returning the entry distance if the
+    /// box overlaps `[t_min, t_max]`. Handles zero direction components without
+    /// producing `NaN`.
+    fn intersect_ray(&self, ray: &Ray, t_min: f32, t_max: f32): Option<f32> {
+        if self.is_empty() || !finite3(ray.origin) || !finite3(ray.direction) {
+            return Option.None
+        }
+        let mut lo = t_min as f64
+        let mut hi = t_max as f64
+        if lo > hi {
+            return Option.None
+        }
+
+        let ox = [ray.origin.x as f64, ray.origin.y as f64, ray.origin.z as f64]
+        let dx = [ray.direction.x as f64, ray.direction.y as f64, ray.direction.z as f64]
+        let bmin = [self.min.x as f64 - AABB_PAD, self.min.y as f64 - AABB_PAD, self.min.z as f64 - AABB_PAD]
+        let bmax = [self.max.x as f64 + AABB_PAD, self.max.y as f64 + AABB_PAD, self.max.z as f64 + AABB_PAD]
+
+        for axis in 0..3 as usize {
+            let d = dx[axis]
+            if d == 0.0 {
+                if ox[axis] < bmin[axis] || ox[axis] > bmax[axis] {
+                    return Option.None
+                }
+            } else {
+                let inv = 1.0 / d
+                let mut t0 = (bmin[axis] - ox[axis]) * inv
+                let mut t1 = (bmax[axis] - ox[axis]) * inv
+                if t0 > t1 {
+                    let tmp = t0
+                    t0 = t1
+                    t1 = tmp
+                }
+                if t0 > lo {
+                    lo = t0
+                }
+                if t1 < hi {
+                    hi = t1
+                }
+                if lo > hi {
+                    return Option.None
+                }
+            }
+        }
+        Option.Some(lo as f32)
+    }
+}
+
+/// A ray defined by origin and direction (need not be unit length, though unit
+/// length makes `t` equal Euclidean distance).
+struct Ray : Copy, Clone, Debug {
+    origin: Vec3f,
+    direction: Vec3f,
+}
+
+Ray {
+    fn new(origin: Vec3f, direction: Vec3f): Ray {
+        Ray { origin, direction }
+    }
+
+    fn at(&self, t: f32): Vec3f {
+        vec_add(self.origin, vec_scale(self.direction, t))
+    }
+}
+
+/// Closest ray-triangle intersection record.
+struct RayHit : Copy, Clone, Debug {
+    t: f32,
+    u: f32,
+    v: f32,
+    tri_index: u32,
+    normal: Vec3f,
+}
+
+/// Indexed-free triangle geometry stored inside a `Bvh`.
+struct Triangle : Copy, Clone, Debug {
+    v0: Vec3f,
+    v1: Vec3f,
+    v2: Vec3f,
+}
+
+Triangle {
+    fn new(v0: Vec3f, v1: Vec3f, v2: Vec3f): Triangle {
+        Triangle { v0, v1, v2 }
+    }
+
+    fn bounds(&self): Aabb {
+        let mut b = Aabb.empty()
+        b.expand_point(self.v0)
+        b.expand_point(self.v1)
+        b.expand_point(self.v2)
+        b
+    }
+
+    fn centroid(&self): Vec3f {
+        let inv3: f32 = 1.0 / 3.0
+        Vec3f.new(
+            (self.v0.x + self.v1.x + self.v2.x) * inv3,
+            (self.v0.y + self.v1.y + self.v2.y) * inv3,
+            (self.v0.z + self.v1.z + self.v2.z) * inv3,
+        )
+    }
+
+    fn geometric_normal(&self): Vec3f {
+        let e1 = vec_sub(self.v1, self.v0)
+        let e2 = vec_sub(self.v2, self.v0)
+        e1.cross(&e2).normalized() orelse Vec3f.new(0.0, 1.0, 0.0)
+    }
+
+    /// Exact double-sided Möller-Trumbore intersection computed in `f64` for
+    /// deterministic agreement with brute-force oracle queries.
+    fn intersect_ray(&self, ray: &Ray, tri_index: u32, t_min: f32, t_max: f32): Option<RayHit> {
+        let e1x = self.v1.x as f64 - self.v0.x as f64
+        let e1y = self.v1.y as f64 - self.v0.y as f64
+        let e1z = self.v1.z as f64 - self.v0.z as f64
+
+        let e2x = self.v2.x as f64 - self.v0.x as f64
+        let e2y = self.v2.y as f64 - self.v0.y as f64
+        let e2z = self.v2.z as f64 - self.v0.z as f64
+
+        let dx = ray.direction.x as f64
+        let dy = ray.direction.y as f64
+        let dz = ray.direction.z as f64
+
+        // pvec = direction x e2
+        let px = dy * e2z - dz * e2y
+        let py = dz * e2x - dx * e2z
+        let pz = dx * e2y - dy * e2x
+
+        let det = e1x * px + e1y * py + e1z * pz
+        if det.abs() < TRI_EPS || !det.is_finite() {
+            return Option.None
+        }
+        let inv_det = 1.0 / det
+
+        let tx = ray.origin.x as f64 - self.v0.x as f64
+        let ty = ray.origin.y as f64 - self.v0.y as f64
+        let tz = ray.origin.z as f64 - self.v0.z as f64
+
+        let u = (tx * px + ty * py + tz * pz) * inv_det
+        if u < 0.0 || u > 1.0 {
+            return Option.None
+        }
+
+        // qvec = tvec x e1
+        let qx = ty * e1z - tz * e1y
+        let qy = tz * e1x - tx * e1z
+        let qz = tx * e1y - ty * e1x
+
+        let v = (dx * qx + dy * qy + dz * qz) * inv_det
+        if v < 0.0 || u + v > 1.0 {
+            return Option.None
+        }
+
+        let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+        if t < t_min as f64 || t > t_max as f64 || !t.is_finite() {
+            return Option.None
+        }
+
+        let mut n = self.geometric_normal()
+        if n.dot(&ray.direction) > 0.0 {
+            n = Vec3f.new(-n.x, -n.y, -n.z)
+        }
+        Option.Some(RayHit { t: t as f32, u: u as f32, v: v as f32, tri_index, normal: n })
+    }
+}
+
+/// Flat BVH node suitable for CPU traversal and GPU compute buffer upload.
+/// When `tri_count == 0`, the node is internal and `left_or_first` /
+/// `right_child` index into `Bvh.nodes`. When `tri_count > 0`, the node is a
+/// leaf covering `tri_indices[left_or_first .. left_or_first + tri_count]`.
+struct BvhNode : Copy, Clone, Debug {
+    bounds: Aabb,
+    left_or_first: u32,
+    right_child: u32,
+    tri_count: u32,
+}
+
+priv struct SahBucket : Copy, Clone {
+    bounds: Aabb,
+    count: u32,
+}
+
+priv fn sah_split(
+    triangles: [Triangle],
+    tri_indices: [u32],
+    start: usize,
+    count: usize,
+    centroid_bounds: Aabb,
+): Option<(usize, f32)> {
+    let parent_area = centroid_bounds.surface_area()
+    if count <= MAX_LEAF_TRIS || centroid_bounds.is_empty() || parent_area <= 0.0 {
+        return Option.None
+    }
+
+    let mut best_cost: f32 = count as f32
+    let mut best_axis: usize = 0
+    let mut best_pos: f32 = 0.0
+    let mut found = false
+
+    for axis in 0..3 as usize {
+        let lo = axis_value(centroid_bounds.min, axis)
+        let hi = axis_value(centroid_bounds.max, axis)
+        let span = hi - lo
+        if span <= 1e-7 {
+            continue
+        }
+
+        let mut buckets: [SahBucket; SAH_BUCKETS] = [SahBucket { bounds: Aabb.empty(), count: 0 }; SAH_BUCKETS]
+        for i in start..start + count {
+            let tri = triangles[tri_indices[i] as usize]
+            let c = axis_value(tri.centroid(), axis)
+            let mut b = (((c - lo) / span) * SAH_BUCKETS as f32) as usize
+            if b >= SAH_BUCKETS {
+                b = SAH_BUCKETS - 1
+            }
+            buckets[b].count += 1
+            buckets[b].bounds = buckets[b].bounds.union(&tri.bounds())
+        }
+
+        // Prefix/suffix sweeps compute exact SAH cost for all SAH_BUCKETS - 1 planes.
+        let mut left_area: [f32; SAH_BUCKETS] = [0.0; SAH_BUCKETS]
+        let mut left_count: [u32; SAH_BUCKETS] = [0; SAH_BUCKETS]
+        let mut acc_box = Aabb.empty()
+        let mut acc_n: u32 = 0
+        for i in 0..SAH_BUCKETS - 1 {
+            acc_box = acc_box.union(&buckets[i].bounds)
+            acc_n += buckets[i].count
+            left_area[i] = acc_box.surface_area()
+            left_count[i] = acc_n
+        }
+
+        acc_box = Aabb.empty()
+        acc_n = 0
+        let mut total_box = Aabb.empty()
+        for i in 0..SAH_BUCKETS {
+            total_box = total_box.union(&buckets[i].bounds)
+        }
+        let total_area = total_box.surface_area().max(1e-7)
+
+        for i in 0..SAH_BUCKETS - 1 {
+            let ri = SAH_BUCKETS - 1 - i
+            acc_box = acc_box.union(&buckets[ri].bounds)
+            acc_n += buckets[ri].count
+            let split_idx = ri - 1
+            let ln = left_count[split_idx]
+            if ln == 0 || acc_n == 0 {
+                continue
+            }
+            let cost = 1.0 + (left_area[split_idx] * ln as f32 + acc_box.surface_area() * acc_n as f32) / total_area
+            if cost < best_cost {
+                best_cost = cost
+                best_axis = axis
+                best_pos = lo + span * (ri as f32 / SAH_BUCKETS as f32)
+                found = true
+            }
+        }
+    }
+
+    if found {
+        Option.Some((best_axis, best_pos))
+    } else {
+        Option.None
+    }
+}
+
+priv fn build_recursive(
+    triangles: [Triangle],
+    tri_indices: &mut List<u32>,
+    nodes: &mut List<BvhNode>,
+    start: usize,
+    count: usize,
+    depth: usize,
+): u32 {
+    let mut node_bounds = Aabb.empty()
+    let mut centroid_bounds = Aabb.empty()
+    for i in start..start + count {
+        let tri = triangles[tri_indices[i] as usize]
+        node_bounds = node_bounds.union(&tri.bounds())
+        centroid_bounds.expand_point(tri.centroid())
+    }
+
+    let node_idx = nodes.len() as u32
+    nodes.push(BvhNode { bounds: node_bounds, left_or_first: start as u32, right_child: 0, tri_count: count as u32 })
+
+    if count <= MAX_LEAF_TRIS || depth >= MAX_BVH_DEPTH {
+        return node_idx
+    }
+
+    let mut mid = start
+    if let Option.Some((axis, split_pos)) = sah_split(
+        triangles,
+        tri_indices.as_slice(),
+        start,
+        count,
+        centroid_bounds,
+    ) {
+        let mut i = start
+        let mut j = start + count
+        while i < j {
+            let c = axis_value(triangles[tri_indices[i] as usize].centroid(), axis)
+            if c < split_pos {
+                i += 1
+            } else {
+                j -= 1
+                let tmp = tri_indices[i]
+                tri_indices[i] = tri_indices[j]
+                tri_indices[j] = tmp
+            }
+        }
+        mid = i
+    }
+
+    // Fall back to midpoint partition along longest centroid axis if SAH did not separate.
+    if mid == start || mid == start + count {
+        let axis = centroid_bounds.longest_axis()
+        let split_pos = axis_value(centroid_bounds.center(), axis)
+        let mut i = start
+        let mut j = start + count
+        while i < j {
+            let c = axis_value(triangles[tri_indices[i] as usize].centroid(), axis)
+            if c < split_pos {
+                i += 1
+            } else {
+                j -= 1
+                let tmp = tri_indices[i]
+                tri_indices[i] = tri_indices[j]
+                tri_indices[j] = tmp
+            }
+        }
+        mid = i
+        if mid == start || mid == start + count {
+            mid = start + count / 2
+        }
+    }
+
+    let left_idx = build_recursive(triangles, tri_indices, nodes, start, mid - start, depth + 1)
+    let right_idx = build_recursive(triangles, tri_indices, nodes, mid, start + count - mid, depth + 1)
+    nodes[node_idx as usize].left_or_first = left_idx
+    nodes[node_idx as usize].right_child = right_idx
+    nodes[node_idx as usize].tri_count = 0
+    node_idx
+}
+
+/// Top-down binned-SAH Bounding Volume Hierarchy with median-split fallback.
+struct Bvh : Clone, Debug {
+    triangles: List<Triangle>,
+    tri_indices: List<u32>,
+    nodes: List<BvhNode>,
+}
+
+Bvh {
+    /// Build a BVH over `triangles`. Original triangle indices are preserved in
+    /// `RayHit.tri_index`.
+    fn build(triangles: [Triangle]): Bvh {
+        let mut owned_tris: List<Triangle> = .new()
+        let mut tri_indices: List<u32> = .new()
+        for i in 0..triangles.len() {
+            owned_tris.push(triangles[i])
+            tri_indices.push(i as u32)
+        }
+        let mut nodes: List<BvhNode> = .new()
+        if !owned_tris.is_empty() {
+            let count = owned_tris.len()
+            let _ = build_recursive(owned_tris.as_slice(), &mut tri_indices, &mut nodes, 0, count, 0)
+        }
+        Bvh { triangles: owned_tris, tri_indices, nodes }
+    }
+
+    fn is_empty(&self): bool {
+        self.nodes.is_empty()
+    }
+
+    fn node_count(&self): usize {
+        self.nodes.len()
+    }
+
+    fn triangle_count(&self): usize {
+        self.triangles.len()
+    }
+
+    fn root_bounds(&self): Option<Aabb> {
+        if self.nodes.is_empty() {
+            Option.None
+        } else {
+            Option.Some(self.nodes[0].bounds)
+        }
+    }
+
+    /// Return the closest hit along `ray` in `[t_min, t_max]`.
+    fn trace_closest(&self, ray: Ray, t_min: f32 = 0.0001, t_max: f32 = 1.0e30): Option<RayHit> {
+        if self.nodes.is_empty() {
+            return Option.None
+        }
+        let mut stack: [u32; 64] = [0; 64]
+        let mut sp: usize = 1
+        let mut best: Option<RayHit> = Option.None
+        let mut closest_t = t_max
+
+        while sp > 0 {
+            sp -= 1
+            let node = self.nodes[stack[sp] as usize]
+            if node.bounds.intersect_ray(&ray, t_min, closest_t).is_none() {
+                continue
+            }
+            if node.tri_count > 0 {
+                let first = node.left_or_first as usize
+                let end = first + node.tri_count as usize
+                for i in first..end {
+                    let tri_idx = self.tri_indices[i]
+                    if let Option.Some(hit) = self
+                        .triangles[tri_idx as usize]
+                        .intersect_ray(&ray, tri_idx, t_min, closest_t) {
+                        closest_t = hit.t
+                        best = Option.Some(hit)
+                    }
+                }
+            } else {
+                let left = node.left_or_first
+                let right = node.right_child
+                let t_left = self.nodes[left as usize].bounds.intersect_ray(&ray, t_min, closest_t)
+                let t_right = self.nodes[right as usize].bounds.intersect_ray(&ray, t_min, closest_t)
+                match (t_left, t_right) {
+                    (Option.Some(tl), Option.Some(tr)) => {
+                        if sp + 2 <= stack.len() {
+                            // Push farther child first so nearer child is popped next.
+                            if tl <= tr {
+                                stack[sp] = right
+                                stack[sp + 1] = left
+                            } else {
+                                stack[sp] = left
+                                stack[sp + 1] = right
+                            }
+                            sp += 2
+                        }
+                    }
+                    (Option.Some(_), Option.None) => {
+                        if sp < stack.len() {
+                            stack[sp] = left
+                            sp += 1
+                        }
+                    }
+                    (Option.None, Option.Some(_)) => {
+                        if sp < stack.len() {
+                            stack[sp] = right
+                            sp += 1
+                        }
+                    }
+                    (Option.None, Option.None) => {}
+                }
+            }
+        }
+        best
+    }
+
+    /// Shadow-ray query: returns `true` as soon as any triangle intersects `ray`
+    /// with distance in `[t_min, max_t]`.
+    fn trace_any_hit(&self, ray: Ray, max_t: f32, t_min: f32 = 0.0001): bool {
+        if self.nodes.is_empty() || max_t < t_min {
+            return false
+        }
+        let mut stack: [u32; 64] = [0; 64]
+        let mut sp: usize = 1
+
+        while sp > 0 {
+            sp -= 1
+            let node = self.nodes[stack[sp] as usize]
+            if node.bounds.intersect_ray(&ray, t_min, max_t).is_none() {
+                continue
+            }
+            if node.tri_count > 0 {
+                let first = node.left_or_first as usize
+                let end = first + node.tri_count as usize
+                for i in first..end {
+                    let tri_idx = self.tri_indices[i]
+                    if self.triangles[tri_idx as usize].intersect_ray(&ray, tri_idx, t_min, max_t).is_some() {
+                        return true
+                    }
+                }
+            } else {
+                if sp + 2 <= stack.len() {
+                    stack[sp] = node.left_or_first
+                    stack[sp + 1] = node.right_child
+                    sp += 2
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Linear brute-force oracle for validating BVH closest-hit results.
+fn brute_force_closest(triangles: [Triangle], ray: Ray, t_min: f32 = 0.0001, t_max: f32 = 1.0e30): Option<RayHit> {
+    let mut best: Option<RayHit> = Option.None
+    let mut closest_t = t_max
+    for i in 0..triangles.len() {
+        if let Option.Some(hit) = triangles[i].intersect_ray(&ray, i as u32, t_min, closest_t) {
+            closest_t = hit.t
+            best = Option.Some(hit)
+        }
+    }
+    best
+}
+
+/// Linear brute-force oracle for validating BVH shadow-ray results.
+fn brute_force_any_hit(triangles: [Triangle], ray: Ray, max_t: f32, t_min: f32 = 0.0001): bool {
+    for i in 0..triangles.len() {
+        if triangles[i].intersect_ray(&ray, i as u32, t_min, max_t).is_some() {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,339 @@
+//! Virtualized meshlet clustering, conservative normal-cone backface culling,
+//! and crack-free DAG LOD cut selection.
+
+priv use sprout_math.Vec3f
+
+/// Maximum unique vertices referenced by a single meshlet (matches common GPU
+/// mesh-shader output budgets).
+const MAX_MESHLET_VERTS: usize = 64
+
+/// Maximum triangles packed into a single meshlet.
+const MAX_MESHLET_TRIS: usize = 124
+
+/// Sentinel `parent_error` for root meshlets with no coarser parent cluster.
+const MESHLET_ROOT_ERROR: f32 = 3.4028234e38
+
+/// Enclosing bounding sphere of a meshlet's vertex positions.
+struct BoundingSphere : Copy, Clone, Debug {
+    center: Vec3f,
+    radius: f32,
+}
+
+/// Conservative backface normal cone.
+/// `axis` is the unit average triangle normal; `cutoff = sin(alpha)` where
+/// `alpha` is the maximum angle between `axis` and any triangle normal in the
+/// cluster. A value of `cutoff >= 1.0` disables backface culling.
+struct NormalCone : Copy, Clone, Debug {
+    axis: Vec3f,
+    cutoff: f32,
+}
+
+/// Compact renderable cluster produced by `build_meshlets`.
+struct Meshlet : Clone, Debug {
+    vertex_indices: List<u32>,
+    tri_indices: List<u8>,
+    bounds: BoundingSphere,
+    normal_cone: NormalCone,
+    lod_error: f32,
+    parent_error: f32,
+}
+
+Meshlet {
+    fn vertex_count(&self): usize {
+        self.vertex_indices.len()
+    }
+
+    fn triangle_count(&self): usize {
+        self.tri_indices.len() / 3
+    }
+}
+
+priv fn vec_sub(a: Vec3f, b: Vec3f): Vec3f {
+    Vec3f.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn vec_len(v: Vec3f): f32 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+priv fn spread_bits(v: u32): u32 {
+    let mut x = v & 0x3ff
+    x = (x | (x << 16)) & 0x030000ff
+    x = (x | (x << 8)) & 0x0300f00f
+    x = (x | (x << 4)) & 0x030c30c3
+    x = (x | (x << 2)) & 0x09249249
+    x
+}
+
+priv fn morton3d(p: Vec3f, lo: Vec3f, hi: Vec3f): u32 {
+    let sx = (hi.x - lo.x).max(1e-6)
+    let sy = (hi.y - lo.y).max(1e-6)
+    let sz = (hi.z - lo.z).max(1e-6)
+    let qx = (((p.x - lo.x) / sx).max(0.0).min(1.0) * 1023.0) as u32
+    let qy = (((p.y - lo.y) / sy).max(0.0).min(1.0) * 1023.0) as u32
+    let qz = (((p.z - lo.z) / sz).max(0.0).min(1.0) * 1023.0) as u32
+    spread_bits(qx) | (spread_bits(qy) << 1) | (spread_bits(qz) << 2)
+}
+
+priv struct TriKey : Copy, Clone {
+    code: u32,
+    tri_offset: usize,
+}
+
+priv fn finalize_meshlet(positions: [Vec3f], vertex_indices: List<u32>, tri_indices: List<u8>): Meshlet {
+    // Centroid-centered bounding sphere guaranteeing containment of all vertices.
+    let mut cx: f64 = 0.0
+    let mut cy: f64 = 0.0
+    let mut cz: f64 = 0.0
+    let vcount = vertex_indices.len()
+    for vi in vertex_indices.iter() {
+        let p = positions[vi as usize]
+        cx += p.x as f64
+        cy += p.y as f64
+        cz += p.z as f64
+    }
+    let inv_v = if vcount > 0 { 1.0 / vcount as f64 } else { 0.0 }
+    let center = Vec3f.new((cx * inv_v) as f32, (cy * inv_v) as f32, (cz * inv_v) as f32)
+
+    let mut max_r2: f64 = 0.0
+    for vi in vertex_indices.iter() {
+        let p = positions[vi as usize]
+        let dx = p.x as f64 - center.x as f64
+        let dy = p.y as f64 - center.y as f64
+        let dz = p.z as f64 - center.z as f64
+        let r2 = dx * dx + dy * dy + dz * dz
+        if r2 > max_r2 {
+            max_r2 = r2
+        }
+    }
+    let radius = max_r2.sqrt() as f32
+
+    // Accumulate unit triangle normals to form conservative backface cone.
+    let tcount = tri_indices.len() / 3
+    let mut nx: f64 = 0.0
+    let mut ny: f64 = 0.0
+    let mut nz: f64 = 0.0
+    let mut tri_normals: List<Vec3f> = .new()
+    for t in 0..tcount {
+        let i0 = vertex_indices[tri_indices[t * 3] as usize] as usize
+        let i1 = vertex_indices[tri_indices[t * 3 + 1] as usize] as usize
+        let i2 = vertex_indices[tri_indices[t * 3 + 2] as usize] as usize
+        let e1 = vec_sub(positions[i1], positions[i0])
+        let e2 = vec_sub(positions[i2], positions[i0])
+        if let Option.Some(n) = e1.cross(&e2).normalized() {
+            nx += n.x as f64
+            ny += n.y as f64
+            nz += n.z as f64
+            tri_normals.push(n)
+        }
+    }
+
+    let axis_opt = Vec3f.new(nx as f32, ny as f32, nz as f32).normalized()
+    let normal_cone = match axis_opt {
+        Option.Some(axis) => {
+            if tri_normals.is_empty() {
+                NormalCone { axis: Vec3f.new(0.0, 1.0, 0.0), cutoff: 1.0 }
+            } else {
+                let mut min_dot: f32 = 1.0
+                for n in tri_normals.iter() {
+                    let d = n.dot(&axis)
+                    if d < min_dot {
+                        min_dot = d
+                    }
+                }
+                if min_dot <= 0.0 {
+                    NormalCone { axis, cutoff: 1.0 }
+                } else {
+                    let cutoff = (1.0 - min_dot * min_dot).max(0.0).sqrt()
+                    NormalCone { axis, cutoff }
+                }
+            }
+        }
+        Option.None => NormalCone { axis: Vec3f.new(0.0, 1.0, 0.0), cutoff: 1.0 },
+    }
+
+    Meshlet {
+        vertex_indices,
+        tri_indices,
+        bounds: BoundingSphere { center, radius },
+        normal_cone,
+        lod_error: 0.0,
+        parent_error: MESHLET_ROOT_ERROR,
+    }
+}
+
+priv fn find_local_vertex(verts: [u32], global_idx: u32): Option<u8> {
+    for i in 0..verts.len() {
+        if verts[i] == global_idx {
+            return Option.Some(i as u8)
+        }
+    }
+    Option.None
+}
+
+/// Partition an indexed triangle mesh into spatially coherent meshlets with at
+/// most `MAX_MESHLET_VERTS` (64) unique vertices and `MAX_MESHLET_TRIS` (124)
+/// triangles per cluster. Out-of-bounds indices and trailing incomplete indices
+/// are safely skipped.
+fn build_meshlets(positions: [Vec3f], indices: [u32]): List<Meshlet> {
+    let mut out: List<Meshlet> = .new()
+    let raw_tri_count = indices.len() / 3
+    if positions.is_empty() || raw_tri_count == 0 {
+        return out
+    }
+
+    let mut lo = Vec3f.new(MESHLET_ROOT_ERROR, MESHLET_ROOT_ERROR, MESHLET_ROOT_ERROR)
+    let mut hi = Vec3f.new(-MESHLET_ROOT_ERROR, -MESHLET_ROOT_ERROR, -MESHLET_ROOT_ERROR)
+    let vlen = positions.len()
+    let mut valid_offsets: List<usize> = .new()
+    for t in 0..raw_tri_count {
+        let base = t * 3
+        let a = indices[base] as usize
+        let b = indices[base + 1] as usize
+        let c = indices[base + 2] as usize
+        if a >= vlen || b >= vlen || c >= vlen {
+            continue
+        }
+        valid_offsets.push(base)
+        for vi in [a, b, c] {
+            let p = positions[vi]
+            lo.x = lo.x.min(p.x)
+            lo.y = lo.y.min(p.y)
+            lo.z = lo.z.min(p.z)
+            hi.x = hi.x.max(p.x)
+            hi.y = hi.y.max(p.y)
+            hi.z = hi.z.max(p.z)
+        }
+    }
+    if valid_offsets.is_empty() {
+        return out
+    }
+
+    let mut keys: List<TriKey> = .new()
+    for base in valid_offsets.iter() {
+        let p0 = positions[indices[base] as usize]
+        let p1 = positions[indices[base + 1] as usize]
+        let p2 = positions[indices[base + 2] as usize]
+        let centroid = Vec3f.new((p0.x + p1.x + p2.x) / 3.0, (p0.y + p1.y + p2.y) / 3.0, (p0.z + p1.z + p2.z) / 3.0)
+        keys.push(TriKey { code: morton3d(centroid, lo, hi), tri_offset: base })
+    }
+    keys.sort_by(|a: &TriKey, b: &TriKey|: Ordering { a.code.cmp(&b.code) })
+
+    let mut cur_verts: List<u32> = .new()
+    let mut cur_tris: List<u8> = .new()
+
+    for key in keys.iter() {
+        let base = key.tri_offset
+        let g = [indices[base], indices[base + 1], indices[base + 2]]
+
+        let mut added: usize = 0
+        for gi in g {
+            if find_local_vertex(cur_verts.as_slice(), gi).is_none() {
+                // Handle duplicate vertices inside the same triangle cleanly.
+                added += 1
+            }
+        }
+        // Adjust if the triangle itself is degenerate and repeats indices.
+        if g[0] == g[1] && find_local_vertex(cur_verts.as_slice(), g[0]).is_none() {
+            added -= 1
+        }
+        if g[1] == g[2] && find_local_vertex(cur_verts.as_slice(), g[1]).is_none() {
+            added -= 1
+        }
+        if g[0] == g[2] && g[0] != g[1] && find_local_vertex(cur_verts.as_slice(), g[0]).is_none() {
+            added -= 1
+        }
+
+        if cur_tris.len() / 3 >= MAX_MESHLET_TRIS || cur_verts.len() + added > MAX_MESHLET_VERTS {
+            if !cur_tris.is_empty() {
+                out.push(finalize_meshlet(positions, cur_verts, cur_tris))
+                cur_verts = .new()
+                cur_tris = .new()
+            }
+        }
+
+        for gi in g {
+            let local = match find_local_vertex(cur_verts.as_slice(), gi) {
+                Option.Some(idx) => idx,
+                Option.None => {
+                    let idx = cur_verts.len() as u8
+                    cur_verts.push(gi)
+                    idx
+                }
+            }
+            cur_tris.push(local)
+        }
+    }
+
+    if !cur_tris.is_empty() {
+        out.push(finalize_meshlet(positions, cur_verts, cur_tris))
+    }
+    out
+}
+
+/// Returns `true` when every triangle in `m` is provably backfacing from
+/// `camera_pos` (conservative with respect to the entire bounding sphere).
+fn cull_meshlet_backface(m: &Meshlet, camera_pos: Vec3f): bool {
+    let sin_alpha = m.normal_cone.cutoff
+    if !sin_alpha.is_finite() || sin_alpha >= 1.0 || sin_alpha < 0.0 {
+        return false
+    }
+    let to_center = vec_sub(m.bounds.center, camera_pos)
+    let dist = vec_len(to_center)
+    if !dist.is_finite() || dist <= m.bounds.radius || dist <= 1e-6 {
+        return false
+    }
+    let view_dir = Vec3f.new(to_center.x / dist, to_center.y / dist, to_center.z / dist)
+    let sin_beta = (m.bounds.radius / dist).max(0.0).min(1.0)
+    let cos_beta = (1.0 - sin_beta * sin_beta).max(0.0).sqrt()
+    let cos_alpha = (1.0 - sin_alpha * sin_alpha).max(0.0).sqrt()
+
+    // Require alpha + beta < 90 deg so sin(alpha + beta) is monotonic.
+    if cos_alpha * cos_beta - sin_alpha * sin_beta <= 0.0 {
+        return false
+    }
+    let combined_cutoff = sin_alpha * cos_beta + cos_alpha * sin_beta
+    view_dir.dot(&m.normal_cone.axis) > combined_cutoff + 1e-4
+}
+
+/// Crack-free DAG LOD cut selection for a meshlet: returns `true` iff this
+/// meshlet satisfies the error budget while its parent group exceeds it
+/// (`self_error <= max_error_px < parent_error`).
+///
+/// When `m.lod_error > 0.0` and `projected_error_px` represents the projected
+/// pixel error of `m`, `parent_error` is projected proportionally. For leaf
+/// meshlets (`m.lod_error == 0.0`), `parent_error` is compared directly against
+/// `max_error_px`. Use `select_meshlet_lod_scaled` when supplying a uniform
+/// `px_per_unit` scale across all DAG levels.
+fn select_meshlet_lod(m: &Meshlet, projected_error_px: f32, max_error_px: f32): bool {
+    if !projected_error_px.is_finite() || !max_error_px.is_finite() || projected_error_px < 0.0 || max_error_px < 0.0 {
+        return false
+    }
+    if m.lod_error > m.parent_error || !m.lod_error.is_finite() {
+        return false
+    }
+    let parent_err_px = if m.lod_error > 0.0 {
+        if m.parent_error >= MESHLET_ROOT_ERROR {
+            MESHLET_ROOT_ERROR
+        } else {
+            m.parent_error * (projected_error_px / m.lod_error)
+        }
+    } else {
+        m.parent_error
+    }
+    projected_error_px <= max_error_px && max_error_px < parent_err_px
+}
+
+/// Crack-free DAG LOD cut using a uniform `px_per_unit` projection factor
+/// applied to both `m.lod_error` and `m.parent_error`.
+fn select_meshlet_lod_scaled(m: &Meshlet, px_per_unit: f32, max_error_px: f32): bool {
+    if !px_per_unit.is_finite() || px_per_unit <= 0.0 || !max_error_px.is_finite() || max_error_px < 0.0 {
+        return false
+    }
+    if m.lod_error > m.parent_error || !m.lod_error.is_finite() {
+        return false
+    }
+    let self_px = m.lod_error * px_per_unit
+    let parent_px = if m.parent_error >= MESHLET_ROOT_ERROR { MESHLET_ROOT_ERROR } else { m.parent_error * px_per_unit }
+    self_px <= max_error_px && max_error_px < parent_px
+}

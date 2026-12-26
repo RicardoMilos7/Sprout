@@ -1,0 +1,346 @@
+//! Anti-aliasing modes, Halton(2, 3) sub-pixel jitter, hysteresis-stabilized
+//! dynamic resolution scaling, CPU reference YCoCg variance-clipped temporal
+//! resolve, and image quality comparison metrics (MSE and PSNR in dB).
+
+/// Supported anti-aliasing modes spanning spatial, hardware, and temporal paths.
+enum AaMode : Copy, Clone, Eq, Debug {
+    Off,
+    Fxaa,
+    Smaa,
+    Msaa4x,
+    Taa,
+    Tsr,
+    Ssaa,
+}
+
+AaMode {
+    fn uses_temporal_history(&self): bool {
+        match *self {
+            AaMode.Taa | AaMode.Tsr => true,
+            AaMode.Off | AaMode.Fxaa | AaMode.Smaa | AaMode.Msaa4x | AaMode.Ssaa => false,
+        }
+    }
+
+    fn uses_subpixel_jitter(&self): bool {
+        match *self {
+            AaMode.Taa | AaMode.Tsr | AaMode.Ssaa => true,
+            AaMode.Off | AaMode.Fxaa | AaMode.Smaa | AaMode.Msaa4x => false,
+        }
+    }
+
+    fn display_name(&self): str {
+        match *self {
+            AaMode.Off => "Off",
+            AaMode.Fxaa => "FXAA",
+            AaMode.Smaa => "SMAA",
+            AaMode.Msaa4x => "MSAA 4x",
+            AaMode.Taa => "TAA",
+            AaMode.Tsr => "TSR",
+            AaMode.Ssaa => "SSAA",
+        }
+    }
+}
+
+/// Low-discrepancy Van der Corput radical inverse in `base` (returns `[0, 1)`).
+fn halton_radical_inverse(index: u32, base: u32): f32 {
+    if base < 2 {
+        return 0.0
+    }
+    let mut f: f64 = 1.0
+    let mut r: f64 = 0.0
+    let mut i = index
+    let b = base as f64
+    while i > 0 {
+        f /= b
+        r += f * (i % base) as f64
+        i /= base
+    }
+    r as f32
+}
+
+/// Halton(2, 3) sub-pixel camera jitter centered in `[-0.5, 0.5]`.
+/// Loops cleanly every `period` frames; returns `(0.0, 0.0)` when `period == 0`.
+fn halton_jitter(frame_index: u32, period: u32): (f32, f32) {
+    if period == 0 {
+        return (0.0, 0.0)
+    }
+    let idx = (frame_index % period) + 1
+    (halton_radical_inverse(idx, 2) - 0.5, halton_radical_inverse(idx, 3) - 0.5)
+}
+
+/// Smoothly adjusts render scale in `[min_scale, max_scale]` based on measured
+/// GPU frame time relative to a target budget, using watermark deadbands and
+/// consecutive-frame hysteresis to prevent resolution oscillation.
+struct DynamicResController : Copy, Clone, Debug {
+    target_frame_ms: f32,
+    min_scale: f32,
+    max_scale: f32,
+    current_scale: f32,
+    step_down: f32,
+    step_up: f32,
+    high_watermark_ratio: f32,
+    low_watermark_ratio: f32,
+    hysteresis_frames: u32,
+    over_budget_streak: u32,
+    under_budget_streak: u32,
+}
+
+DynamicResController {
+    fn new(
+        target_frame_ms: f32,
+        min_scale: f32 = 0.5,
+        max_scale: f32 = 1.0,
+        hysteresis_frames: u32 = 4,
+    ): DynamicResController {
+        let safe_target = if target_frame_ms.is_finite() && target_frame_ms > 0.0 { target_frame_ms } else { 16.6667 }
+        let safe_min = if min_scale.is_finite() { min_scale.max(0.25).min(1.0) } else { 0.5 }
+        let safe_max = if max_scale.is_finite() { max_scale.max(safe_min).min(2.0) } else { 1.0 }
+        let safe_hyst: u32 = if hysteresis_frames == 0 { 1 } else { hysteresis_frames }
+        DynamicResController {
+            target_frame_ms: safe_target,
+            min_scale: safe_min,
+            max_scale: safe_max,
+            current_scale: safe_max,
+            step_down: 0.05,
+            step_up: 0.025,
+            high_watermark_ratio: 1.05,
+            low_watermark_ratio: 0.85,
+            hysteresis_frames: safe_hyst,
+            over_budget_streak: 0,
+            under_budget_streak: 0,
+        }
+    }
+
+    fn scale(&self): f32 {
+        self.current_scale
+    }
+
+    fn reset(&mut self) {
+        self.current_scale = self.max_scale
+        self.over_budget_streak = 0
+        self.under_budget_streak = 0
+    }
+
+    /// Feed one frame's measured GPU time in milliseconds and return the
+    /// updated render scale.
+    fn update(&mut self, measured_gpu_ms: f32): f32 {
+        if !measured_gpu_ms.is_finite() || measured_gpu_ms < 0.0 {
+            return self.current_scale
+        }
+        let high = self.target_frame_ms * self.high_watermark_ratio
+        let low = self.target_frame_ms * self.low_watermark_ratio
+
+        if measured_gpu_ms > high {
+            self.under_budget_streak = 0
+            self.over_budget_streak += 1
+            if self.over_budget_streak >= self.hysteresis_frames {
+                self.current_scale = (self.current_scale - self.step_down).max(self.min_scale)
+                self.over_budget_streak = 0
+            }
+        } else if measured_gpu_ms < low {
+            self.over_budget_streak = 0
+            self.under_budget_streak += 1
+            if self.under_budget_streak >= self.hysteresis_frames {
+                self.current_scale = (self.current_scale + self.step_up).min(self.max_scale)
+                self.under_budget_streak = 0
+            }
+        } else {
+            self.over_budget_streak = 0
+            self.under_budget_streak = 0
+        }
+        self.current_scale
+    }
+
+    /// Compute rounded internal render dimensions (always at least `1x1`).
+    fn scaled_dimensions(&self, output_width: u32, output_height: u32): (u32, u32) {
+        let w = ((output_width as f32 * self.current_scale) + 0.5) as u32
+        let h = ((output_height as f32 * self.current_scale) + 0.5) as u32
+        (if w < 1 { 1 } else { w }, if h < 1 { 1 } else { h })
+    }
+}
+
+/// Convert linear RGB to YCoCg color space (Karis 2014).
+fn rgb_to_ycocg(rgb: [f32; 3]): [f32; 3] {
+    let r = rgb[0]
+    let g = rgb[1]
+    let b = rgb[2]
+    [0.25 * r + 0.5 * g + 0.25 * b, 0.5 * r - 0.5 * b, -0.25 * r + 0.5 * g - 0.25 * b]
+}
+
+/// Convert YCoCg back to linear RGB.
+fn ycocg_to_rgb(ycocg: [f32; 3]): [f32; 3] {
+    let y = ycocg[0]
+    let co = ycocg[1]
+    let cg = ycocg[2]
+    [y + co - cg, y + cg, y - co - cg]
+}
+
+priv fn clip_aabb(box_min: [f32; 3], box_max: [f32; 3], history: [f32; 3]): [f32; 3] {
+    let center = [
+        0.5 * (box_min[0] + box_max[0]),
+        0.5 * (box_min[1] + box_max[1]),
+        0.5 * (box_min[2] + box_max[2]),
+    ]
+    let extents = [
+        0.5 * (box_max[0] - box_min[0]) + 1e-6,
+        0.5 * (box_max[1] - box_min[1]) + 1e-6,
+        0.5 * (box_max[2] - box_min[2]) + 1e-6,
+    ]
+    let v_clip = [history[0] - center[0], history[1] - center[1], history[2] - center[2]]
+    let mut max_unit: f32 = 0.0
+    for c in 0..3 as usize {
+        let ratio = (v_clip[c] / extents[c]).abs()
+        if ratio > max_unit {
+            max_unit = ratio
+        }
+    }
+    if max_unit > 1.0 {
+        [
+            center[0] + v_clip[0] / max_unit,
+            center[1] + v_clip[1] / max_unit,
+            center[2] + v_clip[2] / max_unit,
+        ]
+    } else {
+        history
+    }
+}
+
+/// CPU reference temporal AA resolve using YCoCg variance-clipped neighborhood
+/// rejection (Salvi 2016 + Playdead ray-AABB clipping) and exponential blend.
+struct TemporalResolve : Copy, Clone, Debug {
+    alpha: f32,
+    variance_gamma: f32,
+}
+
+TemporalResolve {
+    /// `alpha` is the current-frame weight in `(0.0, 1.0]`. Lower values give
+    /// stronger temporal accumulation; `variance_gamma` controls how tightly
+    /// disoccluded history is clipped to the local 3x3 neighborhood.
+    fn new(alpha: f32 = 0.1, variance_gamma: f32 = 1.0): TemporalResolve {
+        let safe_alpha = if alpha.is_finite() { alpha.max(0.01).min(1.0) } else { 0.1 }
+        let safe_gamma = if variance_gamma.is_finite() { variance_gamma.max(0.1).min(4.0) } else { 1.0 }
+        TemporalResolve { alpha: safe_alpha, variance_gamma: safe_gamma }
+    }
+
+    /// Resolve a single pixel against its 3x3 current-frame neighborhood.
+    fn resolve_pixel(&self, current: [f32; 3], history: [f32; 3], neighborhood: [[f32; 3]; 9]): [f32; 3] {
+        let curr_y = rgb_to_ycocg(current)
+        let hist_y = rgb_to_ycocg(history)
+
+        let mut m1: [f32; 3] = [0.0; 3]
+        let mut m2: [f32; 3] = [0.0; 3]
+        for s in neighborhood {
+            let sy = rgb_to_ycocg(s)
+            for c in 0..3 as usize {
+                m1[c] += sy[c]
+                m2[c] += sy[c] * sy[c]
+            }
+        }
+
+        let inv_n: f32 = 1.0 / 9.0
+        let mut box_min: [f32; 3] = [0.0; 3]
+        let mut box_max: [f32; 3] = [0.0; 3]
+        for c in 0..3 as usize {
+            let mean = m1[c] * inv_n
+            let var = (m2[c] * inv_n - mean * mean).max(0.0)
+            let sigma = var.sqrt()
+            box_min[c] = mean - self.variance_gamma * sigma
+            box_max[c] = mean + self.variance_gamma * sigma
+        }
+
+        let clipped_hist = clip_aabb(box_min, box_max, hist_y)
+        let w = self.alpha
+        let blended = [
+            curr_y[0] * w + clipped_hist[0] * (1.0 - w),
+            curr_y[1] * w + clipped_hist[1] * (1.0 - w),
+            curr_y[2] * w + clipped_hist[2] * (1.0 - w),
+        ]
+        let rgb = ycocg_to_rgb(blended)
+        [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)]
+    }
+
+    /// Resolve a full image buffer given per-pixel screen-space motion vectors
+    /// (in pixels, pointing from current to previous position). Pass an empty
+    /// `motion_px` slice for zero motion.
+    fn resolve_frame(
+        &self,
+        current_rgb: [[f32; 3]],
+        history_rgb: [[f32; 3]],
+        width: usize,
+        height: usize,
+        motion_px: [(f32, f32)],
+    ): List<[f32; 3]> {
+        let mut out: List<[f32; 3]> = .new()
+        let count = width * height
+        if width == 0 || height == 0 || current_rgb.len() < count || history_rgb.len() < count {
+            return out
+        }
+
+        let has_motion = motion_px.len() >= count
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * width + x
+                let curr = current_rgb[idx]
+                let mut prev_x = x as f32
+                let mut prev_y = y as f32
+                if has_motion {
+                    let (mx, my) = motion_px[idx]
+                    prev_x -= mx
+                    prev_y -= my
+                }
+                // Off-screen reprojection is an explicit disocclusion.
+                if prev_x < 0.0 || prev_y < 0.0 || prev_x > (width - 1) as f32 || prev_y > (height - 1) as f32 {
+                    out.push(curr)
+                    continue
+                }
+                let hx = (prev_x + 0.5) as usize
+                let hy = (prev_y + 0.5) as usize
+                let hist = history_rgb[hy.min(height - 1) * width + hx.min(width - 1)]
+
+                let mut nb: [[f32; 3]; 9] = [[0.0; 3]; 9]
+                let mut k: usize = 0
+                for dy in 0..3 as usize {
+                    let ny: usize = if y + dy == 0 { 0 } else { (y + dy - 1).min(height - 1) }
+                    for dx in 0..3 as usize {
+                        let nx: usize = if x + dx == 0 { 0 } else { (x + dx - 1).min(width - 1) }
+                        nb[k] = current_rgb[ny * width + nx]
+                        k += 1
+                    }
+                }
+                out.push(self.resolve_pixel(curr, hist, nb))
+            }
+        }
+        out
+    }
+}
+
+/// Mean squared error across all RGB channels in `f64`.
+/// Returns `None` if buffers are empty or differ in length.
+fn compute_mse(ref_rgb: [[f32; 3]], test_rgb: [[f32; 3]]): Option<f64> {
+    if ref_rgb.is_empty() || ref_rgb.len() != test_rgb.len() {
+        return Option.None
+    }
+    let mut sum_sq: f64 = 0.0
+    for i in 0..ref_rgb.len() {
+        let a = ref_rgb[i]
+        let b = test_rgb[i]
+        for c in 0..3 as usize {
+            let d = a[c] as f64 - b[c] as f64
+            sum_sq += d * d
+        }
+    }
+    Option.Some(sum_sq / (ref_rgb.len() as f64 * 3.0))
+}
+
+/// Peak signal-to-noise ratio in decibels (`10 * log10(peak^2 / MSE)`).
+/// Returns `None` on invalid inputs and positive infinity when `MSE == 0`.
+fn compute_psnr_db(ref_rgb: [[f32; 3]], test_rgb: [[f32; 3]], peak: f64 = 1.0): Option<f64> {
+    if !peak.is_finite() || peak <= 0.0 {
+        return Option.None
+    }
+    let mse = compute_mse(ref_rgb, test_rgb)?
+    if mse == 0.0 {
+        return Option.Some(1.0 / 0.0)
+    }
+    Option.Some(10.0 * ((peak * peak) / mse).log10())
+}
