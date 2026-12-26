@@ -20,9 +20,9 @@ Advanced rendering algorithms and CPU/compute fallback foundations for Sprout
   clustering, bounding spheres, conservative normal cone backface culling, and
   crack-free DAG LOD cut selection.
 - **`gi` (#77)** — Scalable global illumination tier selection (`GiTier`) with
-  documented frame-budget cost estimates and fallback ladder, 9-band L2 RGB
+  documented frame-budget cost estimates and fallback ladder, nine-coefficient, three-band L2 RGB
   spherical harmonics (`ShCoeffs`), and trilinear `ProbeGrid` interpolation with
-  temporally smoothed dynamic bounce updates.
+  temporally smoothed **caller-supplied** coefficient updates.
 
 ## Design Note: Virtualized Geometry
 
@@ -51,19 +51,16 @@ both position and normal space.
 Global illumination must scale from mobile/web budgets to desktop hardware
 ray tracing without forcing games onto a single high-end path.
 
-| Tier | Typical Cost (1080p) | Technique | Fallback |
+| Tier | Selector budget (design estimate) | Intended technique | Lower tier |
 | --- | --- | --- | --- |
-| `Baked` | `0.2 ms` | Static lightmaps only | — |
-| `IrradianceProbes` | `0.8 ms` | 3D trilinear L2 SH `ProbeGrid` with amortized bounce updates | `Baked` |
-| `ScreenSpace` | `2.0 ms` | Half-res screen-space GI trace with temporal filter | `IrradianceProbes` |
-| `RayTraced` | `4.0 ms` | Hardware ray-traced diffuse GI with spatiotemporal denoiser | `ScreenSpace` |
+| `Baked` | `0.2 ms` | Static lightmaps | — |
+| `IrradianceProbes` | `0.8 ms` | Regular, trilinear L2 SH volume | `Baked` |
+| `ScreenSpace` | `2.0 ms` | Screen-space indirect-light trace with temporal filtering | `IrradianceProbes` |
+| `RayTraced` | `4.0 ms` | Hardware ray-traced indirect light with denoising | `ScreenSpace` |
 
-Diffuse irradiance is represented using orthonormal 9-band L2 RGB spherical
-harmonics (Ramamoorthi & Hanrahan 2001). Because irradiance evaluation is linear
-in the SH coefficients, `ProbeGrid.sample_irradiance` trilinearly interpolates
-probe coefficients before evaluating against the surface normal. Moving lights
-and dynamic geometry feed incremental bounce updates blended with temporal
-hysteresis to avoid popping and flicker.
+These are **policy inputs, not measured 1080p timings or declarations that every tier ships**. Selecting a tier does not synthesize the corresponding GPU feature. The authored diffuse probe path is wired into [the actual forward renderer](../render3d/README.md#diffuse-lighting-from-an-authored-probe-volume). The CPU helper can smooth new coefficients provided by an application or baker, but it does not calculate new bounces from moving objects. The regular grid has no per-cell visibility or specular representation. Screen-space *ambient occlusion* is available separately and is not screen-space *indirect light*.
+
+The L2 basis has three bands and **nine RGB coefficients**. Irradiance is linear in those coefficients: the CPU interpolates the coefficients before convolution; the GPU interpolates signed per-probe polynomial evaluations before clamping. The real [matched-image timing record](../../games/mesh-demo/benchmarks/lavapipe-diffuse-probes.json) distinguishes the default hemisphere, one probe, and a 27-cell volume on software Vulkan at 256×192. Those results do not set a physical-device budget.
 
 ## GPU temporal resolve
 
