@@ -1,0 +1,612 @@
+//! Per-language voice banks and Ed25519-signed, SHA-256-verified, versioned
+//! downloadable content (DLC) localization packs with safe overlay mount/unmount.
+
+priv use crypto.{constant_time_eq, ed25519_sign, ed25519_verify, sha256}
+priv use json
+
+use catalog.{LocaleCatalog, ResolveResult, StringEntry, TranslatorDocument}
+use locale.{L10nError, LocaleInfo, parse_canonical_locale}
+
+priv const DLC_SIGNING_DOMAIN: str = "sprout.l10n.dlc.v1\0"
+priv const SHA256_HEX_LEN: usize = 64
+priv const ED25519_PUBLIC_KEY_LEN: usize = 32
+priv const ED25519_SIGNATURE_HEX_LEN: usize = 128
+
+/// A single localized voice-over cue paired with its subtitle string key.
+struct VoiceEntry : Clone, Eq, Debug, Serialize, Deserialize {
+    cue_id: String,
+    audio_asset_id: String,
+    subtitle_key: String,
+    duration_ms: u64,
+}
+
+VoiceEntry {
+    /// Validates that required identifiers are non-empty.
+    fn validate(&self): Result<(), L10nError> {
+        if self.cue_id.is_empty() || self.audio_asset_id.is_empty() || self.subtitle_key.is_empty() {
+            return Result.Err(L10nError.InvalidEntry)
+        }
+        Result.Ok(())
+    }
+}
+
+/// Collection of voice-over cues for a single canonical locale.
+struct VoiceBank : Clone, Eq, Debug, Serialize, Deserialize {
+    locale: String,
+    entries: Map<String, VoiceEntry>,
+}
+
+VoiceBank {
+    /// Creates an empty voice bank for `locale_tag`.
+    fn new(locale_tag: str): Result<VoiceBank, L10nError> {
+        let canonical = parse_canonical_locale(locale_tag)?.to_tag()
+        Result.Ok(VoiceBank { locale: canonical, entries: Map<String, VoiceEntry>.new() })
+    }
+
+    /// Inserts or replaces a validated `VoiceEntry`.
+    fn insert(&mut self, entry: VoiceEntry): Result<(), L10nError> {
+        entry.validate()?
+        self.entries.insert(entry.cue_id.clone(), entry)
+        Result.Ok(())
+    }
+
+    /// Looks up a voice cue directly in this bank without fallback.
+    fn get(&self, cue_id: str): Option<&VoiceEntry> {
+        let k = cue_id.to_string()
+        self.entries.get(&k)
+    }
+
+    /// Removes a voice cue by ID.
+    fn remove(&mut self, cue_id: str): Option<VoiceEntry> {
+        let k = cue_id.to_string()
+        self.entries.remove(&k)
+    }
+
+    /// Returns the number of cues stored in this bank.
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    /// Returns true if this bank contains no cues.
+    fn is_empty(&self): bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns all cue IDs in sorted deterministic order.
+    fn cue_ids(&self): List<String> {
+        let mut out = List<String>.new()
+        for (id, _entry) in self.entries.iter() {
+            out.push((*id).clone())
+        }
+        out.sort_by(|a: &String, b: &String|: Ordering { a.as_str().cmp(&b.as_str()) })
+        out
+    }
+}
+
+/// Structured result of resolving a voice cue across locale fallbacks.
+struct VoiceResolveResult : Clone, Eq, Debug {
+    entry: VoiceEntry,
+    matched_locale: String,
+    used_fallback: bool,
+}
+
+/// Summary metadata returned for a mounted DLC pack.
+struct MountedPackInfo : Clone, Eq, Debug {
+    pack_id: String,
+    version: String,
+    locale_tag: String,
+    sha256_hex: String,
+    string_count: usize,
+    voice_count: usize,
+}
+
+/// Versioned, signed DLC localization pack bundling translated strings and
+/// per-language voice cues. Always verify via `verify_dlc_pack` (or mount
+/// through `DlcManager`) before trusting content.
+struct DlcPackManifest : Clone, Eq, Debug, Serialize, Deserialize {
+    pack_id: String,
+    version: String,
+    min_engine_version: String,
+    locale_tag: String,
+    strings_json: String,
+    voice_entries: List<VoiceEntry>,
+    sha256_hex: String,
+    signature_hex: String,
+}
+
+priv fn push_u32_be(out: &mut List<u8>, value: u32) {
+    out.push((value >> 24) as u8)
+    out.push((value >> 16) as u8)
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+}
+
+priv fn push_u64_be(out: &mut List<u8>, value: u64) {
+    out.push((value >> 56) as u8)
+    out.push((value >> 48) as u8)
+    out.push((value >> 40) as u8)
+    out.push((value >> 32) as u8)
+    out.push((value >> 24) as u8)
+    out.push((value >> 16) as u8)
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+}
+
+priv fn push_lp_str(out: &mut List<u8>, text: str) {
+    let raw = text.as_bytes()
+    push_u32_be(out, raw.len() as u32)
+    out.extend_from_slice(raw)
+}
+
+priv fn is_valid_lower_hex(text: str, expected_len: usize): bool {
+    if text.len() != expected_len {
+        return false
+    }
+    let raw = text.as_bytes()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let is_digit = b >= 48 && b <= 57
+        let is_lower_hex = b >= 97 && b <= 102
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_label(text: str): bool {
+    if text.is_empty() || text.len() > 128 {
+        return false
+    }
+    let raw = text.as_bytes()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_semver(text: str): Result<(u64, u64, u64), L10nError> {
+    let trimmed = text.trim()
+    let mut parts = List<str>.new()
+    for part in trimmed.split(".") {
+        parts.push(part)
+    }
+    if parts.len() != 3 {
+        return Result.Err(L10nError.InvalidManifest)
+    }
+    let major = u64.parse(parts[0]).map_err(|_e|: L10nError { L10nError.InvalidManifest })?
+    let minor = u64.parse(parts[1]).map_err(|_e|: L10nError { L10nError.InvalidManifest })?
+    let patch = u64.parse(parts[2]).map_err(|_e|: L10nError { L10nError.InvalidManifest })?
+    Result.Ok((major, minor, patch))
+}
+
+/// Compares two strict `major.minor.patch` semantic version strings.
+fn compare_semver(lhs: str, rhs: str): Result<Ordering, L10nError> {
+    let (a0, a1, a2) = parse_semver(lhs)?
+    let (b0, b1, b2) = parse_semver(rhs)?
+    let o0 = a0.cmp(&b0)
+    if o0 != Ordering.Equal {
+        return Result.Ok(o0)
+    }
+    let o1 = a1.cmp(&b1)
+    if o1 != Ordering.Equal {
+        return Result.Ok(o1)
+    }
+    Result.Ok(a2.cmp(&b2))
+}
+
+DlcPackManifest {
+    /// Produces the canonical, domain-separated, length-prefixed binary payload
+    /// covering every pack content field (excluding `sha256_hex` and `signature_hex`).
+    fn content_bytes(&self): List<u8> {
+        let mut out = List<u8>.new()
+        out.extend_from_slice(DLC_SIGNING_DOMAIN.as_bytes())
+        push_lp_str(&mut out, self.pack_id)
+        push_lp_str(&mut out, self.version)
+        push_lp_str(&mut out, self.min_engine_version)
+        push_lp_str(&mut out, self.locale_tag)
+        push_lp_str(&mut out, self.strings_json)
+        push_u32_be(&mut out, self.voice_entries.len() as u32)
+        for entry in self.voice_entries.iter() {
+            push_lp_str(&mut out, entry.cue_id)
+            push_lp_str(&mut out, entry.audio_asset_id)
+            push_lp_str(&mut out, entry.subtitle_key)
+            push_u64_be(&mut out, entry.duration_ms)
+        }
+        out
+    }
+
+    /// Computes the lowercase hex SHA-256 digest of `content_bytes()`.
+    fn compute_content_sha256_hex(&self): String {
+        let bytes = self.content_bytes()
+        sha256(bytes.as_slice()).to_hex()
+    }
+
+    /// Produces the bytes signed by Ed25519 (content bytes plus `sha256_hex`).
+    fn signing_payload(&self): List<u8> {
+        let mut out = self.content_bytes()
+        push_lp_str(&mut out, self.sha256_hex)
+        out
+    }
+
+    /// Validates pack identifiers, semver strings, BCP 47 locale tag, and
+    /// voice cue uniqueness without checking digest or signature.
+    fn validate_structure(&self): Result<(), L10nError> {
+        if !is_valid_label(self.pack_id.as_str()) {
+            return Result.Err(L10nError.InvalidManifest)
+        }
+        let _ = parse_semver(self.version.as_str())?
+        let _ = parse_semver(self.min_engine_version.as_str())?
+        let _ = parse_canonical_locale(self.locale_tag.as_str())?
+        let mut seen = Set<String>.new()
+        for entry in self.voice_entries.iter() {
+            entry.validate()?
+            if seen.contains(&entry.cue_id) {
+                return Result.Err(L10nError.InvalidManifest)
+            }
+            seen.insert(entry.cue_id.clone())
+        }
+        Result.Ok(())
+    }
+
+    /// Serializes this manifest to JSON.
+    fn to_json(&self): Result<String, L10nError> {
+        json.to_string(self).map_err(|_e|: L10nError { L10nError.InvalidJson })
+    }
+
+    /// Deserializes a manifest from JSON without verifying its signature.
+    fn from_json(text: str): Result<DlcPackManifest, L10nError> {
+        match json.from_str<DlcPackManifest>(text) {
+            Result.Ok(m) => Result.Ok(m),
+            Result.Err(_e) => Result.Err(L10nError.InvalidJson),
+        }
+    }
+}
+
+/// Computes `sha256_hex` and signs `manifest` using a 32-byte Ed25519 seed.
+fn sign_dlc_pack(manifest: &mut DlcPackManifest, seed: [u8]): Result<(), L10nError> {
+    manifest.validate_structure()?
+    manifest.sha256_hex = manifest.compute_content_sha256_hex()
+    let payload = manifest.signing_payload()
+    let sig = ed25519_sign(seed, payload.as_slice()).map_err(|_e|: L10nError { L10nError.InvalidSignature })?
+    manifest.signature_hex = sig.to_hex()
+    Result.Ok(())
+}
+
+/// Strictly verifies a DLC pack's structure, engine version compatibility,
+/// SHA-256 content digest, and Ed25519 signature before mounting.
+fn verify_dlc_pack(
+    manifest: &DlcPackManifest,
+    trusted_public_key: [u8],
+    engine_version: str,
+): Result<(), L10nError> {
+    manifest.validate_structure()?
+    let cmp = compare_semver(engine_version, manifest.min_engine_version.as_str())?
+    if cmp == Ordering.Less {
+        return Result.Err(L10nError.IncompatibleVersion)
+    }
+    if !is_valid_lower_hex(manifest.sha256_hex.as_str(), SHA256_HEX_LEN) {
+        return Result.Err(L10nError.HashMismatch)
+    }
+    let expected_hash = manifest.compute_content_sha256_hex()
+    if !constant_time_eq(expected_hash.as_bytes(), manifest.sha256_hex.as_bytes()) {
+        return Result.Err(L10nError.HashMismatch)
+    }
+    if trusted_public_key.len() != ED25519_PUBLIC_KEY_LEN {
+        return Result.Err(L10nError.InvalidSignature)
+    }
+    if !is_valid_lower_hex(manifest.signature_hex.as_str(), ED25519_SIGNATURE_HEX_LEN) {
+        return Result.Err(L10nError.InvalidSignature)
+    }
+    let sig_bytes = match hex_decode(manifest.signature_hex.as_str()) {
+        Result.Ok(b) => b,
+        Result.Err(_e) => return Result.Err(L10nError.InvalidSignature),
+    }
+    let payload = manifest.signing_payload()
+    if !ed25519_verify(trusted_public_key, payload.as_slice(), sig_bytes.as_slice()) {
+        return Result.Err(L10nError.InvalidSignature)
+    }
+    Result.Ok(())
+}
+
+/// Resolves `cue_id` across `banks` using CLDR locale fallbacks and
+/// `default_locale`, returning match and fallback metadata.
+fn lookup_voice_with_fallback(
+    banks: &Map<String, VoiceBank>,
+    locale_tag: str,
+    default_locale: str,
+    cue_id: str,
+): Option<VoiceResolveResult> {
+    let requested_canonical = match parse_canonical_locale(locale_tag) {
+        Result.Ok(loc) => loc.to_tag(),
+        Result.Err(_) => locale_tag.to_string(),
+    }
+    let mut chain = List<String>.new()
+    if let Result.Ok(info) = LocaleInfo.from_tag(locale_tag) {
+        for cand in info.fallback_tags().iter() {
+            push_unique_tag(&mut chain, cand.as_str())
+        }
+    } else {
+        push_unique_tag(&mut chain, locale_tag)
+    }
+    if let Result.Ok(def_info) = LocaleInfo.from_tag(default_locale) {
+        for cand in def_info.fallback_tags().iter() {
+            push_unique_tag(&mut chain, cand.as_str())
+        }
+    } else {
+        push_unique_tag(&mut chain, default_locale)
+    }
+
+    for cand in chain.iter() {
+        if let Option.Some(bank) = banks.get(&cand) {
+            if let Option.Some(entry) = bank.get(cue_id) {
+                return Option.Some(
+                    VoiceResolveResult {
+                        entry: (*entry).clone(),
+                        matched_locale: cand.clone(),
+                        used_fallback: cand.as_str() != requested_canonical.as_str(),
+                    },
+                )
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn push_unique_tag(list: &mut List<String>, value: str) {
+    for item in list.iter() {
+        if item.as_str() == value {
+            return
+        }
+    }
+    list.push(value.to_string())
+}
+
+priv fn parse_and_validate_dlc_strings(pack: &DlcPackManifest): Result<usize, L10nError> {
+    let pack_locale = parse_canonical_locale(pack.locale_tag.as_str())?.to_tag()
+    let doc = match json.from_str<TranslatorDocument>(pack.strings_json.as_str()) {
+        Result.Ok(d) => d,
+        Result.Err(_e) => return Result.Err(L10nError.InvalidJson),
+    }
+    let doc_locale = parse_canonical_locale(doc.locale.as_str())?.to_tag()
+    if doc_locale != pack_locale {
+        return Result.Err(L10nError.LocaleMismatch)
+    }
+    let mut scratch = LocaleCatalog.new(pack_locale.as_str())?
+    scratch.import_translator_json(pack.strings_json.as_str())
+}
+
+priv fn merge_voice_bank(dst: &mut Map<String, VoiceBank>, locale_tag: str, entries: &List<VoiceEntry>) {
+    let canonical = match parse_canonical_locale(locale_tag) {
+        Result.Ok(l) => l.to_tag(),
+        Result.Err(_) => return,
+    }
+    if !dst.contains_key(&canonical) {
+        if let Result.Ok(bank) = VoiceBank.new(canonical.as_str()) {
+            dst.insert(canonical.clone(), bank)
+        }
+    }
+    if let Option.Some(bank) = dst.get_mut(&canonical) {
+        for entry in entries.iter() {
+            let _ = bank.insert(entry.clone())
+        }
+    }
+}
+
+/// Manages base localization content and overlays verified, signed, versioned
+/// multilingual DLC packs without mutating base state. Rejected packs never
+/// alter the active catalog or voice banks.
+struct DlcManager {
+    priv engine_version: String,
+    priv trusted_public_key: List<u8>,
+    priv base_catalog: LocaleCatalog,
+    priv base_voices: Map<String, VoiceBank>,
+    priv mounted_packs: Map<String, DlcPackManifest>,
+    priv mount_order: List<String>,
+    priv effective_catalog: LocaleCatalog,
+    priv effective_voices: Map<String, VoiceBank>,
+}
+
+DlcManager {
+    /// Creates a new manager pinned to `engine_version` and `trusted_public_key`.
+    fn new(
+        engine_version: str,
+        trusted_public_key: List<u8>,
+        base_catalog: LocaleCatalog,
+    ): Result<DlcManager, L10nError> {
+        let _ = parse_semver(engine_version)?
+        let effective_catalog = base_catalog.clone()
+        Result.Ok(
+            DlcManager {
+                engine_version: engine_version.to_string(),
+                trusted_public_key,
+                base_catalog,
+                base_voices: Map<String, VoiceBank>.new(),
+                mounted_packs: Map<String, DlcPackManifest>.new(),
+                mount_order: List<String>.new(),
+                effective_catalog,
+                effective_voices: Map<String, VoiceBank>.new(),
+            },
+        )
+    }
+
+    /// Registers or replaces a base-game voice bank and refreshes overlays.
+    fn set_base_voice_bank(&mut self, bank: VoiceBank): Result<(), L10nError> {
+        let canonical = parse_canonical_locale(bank.locale.as_str())?.to_tag()
+        let mut stored = bank
+        stored.locale = canonical.clone()
+        self.base_voices.insert(canonical, stored)
+        self.rebuild_effective()
+        Result.Ok(())
+    }
+
+    /// Inserts or replaces a base-game string entry and refreshes overlays.
+    fn set_base_entry(&mut self, locale_tag: str, entry: StringEntry): Result<(), L10nError> {
+        self.base_catalog.insert_entry(locale_tag, entry)?
+        self.rebuild_effective()
+        Result.Ok(())
+    }
+
+    priv fn rebuild_effective(&mut self) {
+        let mut cat = self.base_catalog.clone()
+        let mut voices = Map<String, VoiceBank>.new()
+        for (tag, bank) in self.base_voices.iter() {
+            voices.insert((*tag).clone(), (*bank).clone())
+        }
+        for pack_id in self.mount_order.iter() {
+            if let Option.Some(pack) = self.mounted_packs.get(&pack_id) {
+                let mut overlay = match LocaleCatalog.new(cat.default_locale()) {
+                    Result.Ok(c) => c,
+                    Result.Err(_) => continue,
+                }
+                if overlay.import_translator_json(pack.strings_json.as_str()).is_ok() {
+                    cat.merge_overlay(&overlay)
+                }
+                merge_voice_bank(&mut voices, pack.locale_tag.as_str(), &pack.voice_entries)
+            }
+        }
+        self.effective_catalog = cat
+        self.effective_voices = voices
+    }
+
+    /// Verifies and mounts a DLC pack as a non-destructive overlay.
+    /// Rejects unsigned, tampered, version-incompatible, malformed, or duplicate
+    /// packs without mutating base or previously mounted state.
+    fn mount_pack(&mut self, pack: DlcPackManifest): Result<MountedPackInfo, L10nError> {
+        verify_dlc_pack(&pack, self.trusted_public_key.as_slice(), self.engine_version.as_str())?
+        if self.mounted_packs.contains_key(&pack.pack_id) {
+            return Result.Err(L10nError.PackAlreadyMounted)
+        }
+        let string_count = parse_and_validate_dlc_strings(&pack)?
+        let canonical_locale = parse_canonical_locale(pack.locale_tag.as_str())?.to_tag()
+        let info = MountedPackInfo {
+            pack_id: pack.pack_id.clone(),
+            version: pack.version.clone(),
+            locale_tag: canonical_locale,
+            sha256_hex: pack.sha256_hex.clone(),
+            string_count,
+            voice_count: pack.voice_entries.len(),
+        }
+        self.mount_order.push(pack.pack_id.clone())
+        self.mounted_packs.insert(pack.pack_id.clone(), pack)
+        self.rebuild_effective()
+        Result.Ok(info)
+    }
+
+    /// Cleanly unmounts a DLC pack and restores the effective catalog and voice
+    /// banks from base content plus remaining mounted packs.
+    fn unmount_pack(&mut self, pack_id: str): Result<(), L10nError> {
+        let key = pack_id.to_string()
+        if !self.mounted_packs.contains_key(&key) {
+            return Result.Err(L10nError.PackNotFound)
+        }
+        let _ = self.mounted_packs.remove(&key)
+        self.mount_order.retain(|id: &String|: bool { id.as_str() != pack_id })
+        self.rebuild_effective()
+        Result.Ok(())
+    }
+
+    /// Atomically verifies and reloads an already-mounted (or new) DLC pack.
+    /// If verification fails, the previously mounted version stays intact.
+    fn reload_pack(&mut self, pack: DlcPackManifest): Result<MountedPackInfo, L10nError> {
+        verify_dlc_pack(&pack, self.trusted_public_key.as_slice(), self.engine_version.as_str())?
+        let string_count = parse_and_validate_dlc_strings(&pack)?
+        let canonical_locale = parse_canonical_locale(pack.locale_tag.as_str())?.to_tag()
+        let info = MountedPackInfo {
+            pack_id: pack.pack_id.clone(),
+            version: pack.version.clone(),
+            locale_tag: canonical_locale,
+            sha256_hex: pack.sha256_hex.clone(),
+            string_count,
+            voice_count: pack.voice_entries.len(),
+        }
+        if !self.mounted_packs.contains_key(&pack.pack_id) {
+            self.mount_order.push(pack.pack_id.clone())
+        }
+        self.mounted_packs.insert(pack.pack_id.clone(), pack)
+        self.rebuild_effective()
+        Result.Ok(info)
+    }
+
+    /// Returns true if `pack_id` is currently mounted.
+    fn is_mounted(&self, pack_id: str): bool {
+        let k = pack_id.to_string()
+        self.mounted_packs.contains_key(&k)
+    }
+
+    /// Returns the number of currently mounted DLC packs.
+    fn mount_count(&self): usize {
+        self.mount_order.len()
+    }
+
+    /// Lists metadata for all currently mounted packs in mount order.
+    fn mounted_packs(&self): List<MountedPackInfo> {
+        let mut out = List<MountedPackInfo>.new()
+        for pack_id in self.mount_order.iter() {
+            if let Option.Some(pack) = self.mounted_packs.get(&pack_id) {
+                let string_count = match json.from_str<TranslatorDocument>(pack.strings_json.as_str()) {
+                    Result.Ok(doc) => doc.entries.len(),
+                    Result.Err(_) => 0,
+                }
+                let canonical_locale = match parse_canonical_locale(pack.locale_tag.as_str()) {
+                    Result.Ok(l) => l.to_tag(),
+                    Result.Err(_) => pack.locale_tag.clone(),
+                }
+                out.push(
+                    MountedPackInfo {
+                        pack_id: pack.pack_id.clone(),
+                        version: pack.version.clone(),
+                        locale_tag: canonical_locale,
+                        sha256_hex: pack.sha256_hex.clone(),
+                        string_count,
+                        voice_count: pack.voice_entries.len(),
+                    },
+                )
+            }
+        }
+        out
+    }
+
+    /// Returns the active merged catalog (base + mounted DLC overlays).
+    fn catalog(&self): &LocaleCatalog {
+        &self.effective_catalog
+    }
+
+    /// Returns the untouched base catalog.
+    fn base_catalog(&self): &LocaleCatalog {
+        &self.base_catalog
+    }
+
+    /// Translates `key` through the active merged catalog.
+    fn translate(
+        &self,
+        locale: str,
+        key: str,
+        count: Option<i64>,
+        args: &Map<String, String>,
+    ): ResolveResult {
+        self.effective_catalog.translate(locale, key, count, args)
+    }
+
+    /// Returns the active merged voice bank for `locale_tag`, if present.
+    fn voice_bank(&self, locale_tag: str): Option<&VoiceBank> {
+        let canonical = match parse_canonical_locale(locale_tag) {
+            Result.Ok(l) => l.to_tag(),
+            Result.Err(_) => locale_tag.to_string(),
+        }
+        self.effective_voices.get(&canonical)
+    }
+
+    /// Resolves `cue_id` across active voice banks using locale fallbacks.
+    fn resolve_voice(&self, locale_tag: str, cue_id: str): Option<VoiceResolveResult> {
+        lookup_voice_with_fallback(
+            &self.effective_voices,
+            locale_tag,
+            self.effective_catalog.default_locale(),
+            cue_id,
+        )
+    }
+}

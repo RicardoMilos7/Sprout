@@ -1,0 +1,932 @@
+//! String catalog, CLDR plural selection (via official `i18n`), translator
+//! JSON import/export round-trip, Fluent bundle bridge, and pre-ship readiness
+//! auditing for missing keys, placeholder mismatches, and UI length overflows.
+
+priv use i18n.{Bundle, Catalog, plural_category}
+priv use i18n.PluralCategory as I18nPluralCategory
+priv use json
+
+use locale.{L10nError, LocaleInfo, ScriptKind, TextDirection, parse_canonical_locale}
+
+const TRANSLATOR_SCHEMA_VERSION: u32 = 1
+
+/// CLDR cardinal plural categories backed by Carrot's official `i18n` rules.
+enum PluralCategory : Copy, Clone, Eq, Hash, Debug, Serialize, Deserialize {
+    Zero,
+    One,
+    Two,
+    Few,
+    Many,
+    Other,
+}
+
+PluralCategory {
+    /// Returns the canonical lowercase CLDR keyword.
+    fn as_str(self): str {
+        match self {
+            PluralCategory.Zero => "zero",
+            PluralCategory.One => "one",
+            PluralCategory.Two => "two",
+            PluralCategory.Few => "few",
+            PluralCategory.Many => "many",
+            PluralCategory.Other => "other",
+        }
+    }
+
+    /// Parses a lowercase CLDR plural keyword.
+    fn from_str(s: str): Option<PluralCategory> {
+        match s {
+            "zero" => Option.Some(PluralCategory.Zero),
+            "one" => Option.Some(PluralCategory.One),
+            "two" => Option.Some(PluralCategory.Two),
+            "few" => Option.Some(PluralCategory.Few),
+            "many" => Option.Some(PluralCategory.Many),
+            "other" => Option.Some(PluralCategory.Other),
+            _ => Option.None,
+        }
+    }
+
+    /// Selects the CLDR cardinal plural category for `count` in `locale_tag`
+    /// using Carrot's official `i18n.plural_category`.
+    fn select(locale_tag: str, count: i64): Result<PluralCategory, L10nError> {
+        let loc = parse_canonical_locale(locale_tag)?
+        Result.Ok(from_i18n_plural(plural_category(&loc, count)))
+    }
+
+    /// Canonical display/export order for all six CLDR categories.
+    fn all(): [PluralCategory; 6] {
+        [
+            PluralCategory.Zero,
+            PluralCategory.One,
+            PluralCategory.Two,
+            PluralCategory.Few,
+            PluralCategory.Many,
+            PluralCategory.Other,
+        ]
+    }
+}
+
+priv fn from_i18n_plural(cat: I18nPluralCategory): PluralCategory {
+    match cat {
+        I18nPluralCategory.Zero => PluralCategory.Zero,
+        I18nPluralCategory.One => PluralCategory.One,
+        I18nPluralCategory.Two => PluralCategory.Two,
+        I18nPluralCategory.Few => PluralCategory.Few,
+        I18nPluralCategory.Many => PluralCategory.Many,
+        I18nPluralCategory.Other => PluralCategory.Other,
+    }
+}
+
+/// A single localizable string entry with per-plural-category templates,
+/// optional UI character budget (`max_chars`), and translator context notes.
+struct StringEntry : Clone, Eq, Debug, Serialize, Deserialize {
+    key: String,
+    forms: Map<String, String>,
+    max_chars: Option<usize>,
+    context: String,
+}
+
+StringEntry {
+    /// Creates an empty entry for `key`.
+    fn new(key: str, context: str = "", max_chars: Option<usize> = Option.None): StringEntry {
+        StringEntry {
+            key: key.to_string(),
+            forms: Map<String, String>.new(),
+            max_chars,
+            context: context.to_string(),
+        }
+    }
+
+    /// Creates a non-plural entry storing `text` under `PluralCategory.Other`.
+    fn simple(
+        key: str,
+        text: str,
+        context: str = "",
+        max_chars: Option<usize> = Option.None,
+    ): StringEntry {
+        let mut forms = Map<String, String>.new()
+        forms.insert(PluralCategory.Other.as_str().to_string(), text.to_string())
+        StringEntry {
+            key: key.to_string(),
+            forms,
+            max_chars,
+            context: context.to_string(),
+        }
+    }
+
+    /// Inserts or replaces a plural form in place.
+    fn set_form(&mut self, category: PluralCategory, text: str) {
+        self.forms.insert(category.as_str().to_string(), text.to_string())
+    }
+
+    /// Builder helper to attach a plural form and return `self`.
+    fn with_form(self, category: PluralCategory, text: str): StringEntry {
+        let mut me = self
+        me.set_form(category, text)
+        me
+    }
+
+    /// Looks up the template for an exact plural category.
+    fn get_form(&self, category: PluralCategory): Option<&String> {
+        let k = category.as_str().to_string()
+        self.forms.get(&k)
+    }
+
+    /// Returns true if this entry defines `category`.
+    fn has_form(&self, category: PluralCategory): bool {
+        let k = category.as_str().to_string()
+        self.forms.contains_key(&k)
+    }
+
+    /// Returns the preferred default template (`Other`, then `One`, then first in canonical order).
+    fn default_form(&self): Option<&String> {
+        let other_k = PluralCategory.Other.as_str().to_string()
+        if let Option.Some(v) = self.forms.get(&other_k) {
+            return Option.Some(v)
+        }
+        let one_k = PluralCategory.One.as_str().to_string()
+        if let Option.Some(v) = self.forms.get(&one_k) {
+            return Option.Some(v)
+        }
+        for cat in PluralCategory.all() {
+            let k = cat.as_str().to_string()
+            if let Option.Some(v) = self.forms.get(&k) {
+                return Option.Some(v)
+            }
+        }
+        Option.None
+    }
+
+    /// Returns all defined plural categories in canonical order.
+    fn form_categories(&self): List<PluralCategory> {
+        let mut out = List<PluralCategory>.new()
+        for cat in PluralCategory.all() {
+            if self.has_form(cat) {
+                out.push(cat)
+            }
+        }
+        out
+    }
+
+    /// Validates that key is non-empty, at least one form exists, and all form
+    /// keys are valid CLDR plural category names.
+    fn validate(&self): Result<(), L10nError> {
+        if self.key.is_empty() {
+            return Result.Err(L10nError.InvalidEntry)
+        }
+        if self.forms.is_empty() {
+            return Result.Err(L10nError.InvalidEntry)
+        }
+        for (cat_name, _text) in self.forms.iter() {
+            if PluralCategory.from_str(cat_name.as_str()).is_none() {
+                return Result.Err(L10nError.InvalidEntry)
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+/// Structured result of resolving and formatting a localized string.
+struct ResolveResult : Clone, Eq, Debug {
+    text: String,
+    matched_locale: String,
+    used_fallback: bool,
+    missing: bool,
+    plural_category: Option<PluralCategory>,
+}
+
+/// Canonical JSON interchange document for translator export/import workflows.
+struct TranslatorDocument : Clone, Eq, Debug, Serialize, Deserialize {
+    schema_version: u32,
+    locale: String,
+    direction: TextDirection,
+    script: ScriptKind,
+    entries: List<StringEntry>,
+}
+
+/// Placeholder mismatch reported by `LocaleCatalog.audit_ship_readiness`.
+struct PlaceholderMismatch : Clone, Eq, Debug, Serialize, Deserialize {
+    key: String,
+    form: String,
+    missing_placeholders: List<String>,
+    extra_placeholders: List<String>,
+}
+
+/// UI character-length overflow reported by `LocaleCatalog.audit_ship_readiness`.
+struct LengthOverflow : Clone, Eq, Debug, Serialize, Deserialize {
+    key: String,
+    form: String,
+    char_len: usize,
+    max_chars: usize,
+}
+
+/// Pre-ship localization completeness and safety audit report.
+struct AuditReport : Clone, Eq, Debug, Serialize, Deserialize {
+    base_locale: String,
+    target_locale: String,
+    missing_keys: List<String>,
+    extra_keys: List<String>,
+    placeholder_mismatches: List<PlaceholderMismatch>,
+    length_overflows: List<LengthOverflow>,
+}
+
+AuditReport {
+    /// Returns true iff no missing keys, extra keys, placeholder mismatches, or
+    /// UI string-length overflows were detected.
+    fn is_ship_ready(&self): bool {
+        self.missing_keys.is_empty()
+            && self.extra_keys.is_empty()
+            && self.placeholder_mismatches.is_empty()
+            && self.length_overflows.is_empty()
+    }
+
+    /// Returns the total number of findings across all audit categories.
+    fn issue_count(&self): usize {
+        self.missing_keys.len() +
+            self.extra_keys.len() +
+            self.placeholder_mismatches.len() +
+            self.length_overflows.len()
+    }
+}
+
+priv fn push_unique_str(list: &mut List<String>, value: str) {
+    for existing in list.iter() {
+        if existing.as_str() == value {
+            return
+        }
+    }
+    list.push(value.to_string())
+}
+
+priv fn sort_strings(list: &mut List<String>) {
+    list.sort_by(|a: &String, b: &String|: Ordering { a.as_str().cmp(&b.as_str()) })
+}
+
+priv fn contains_str(list: &List<String>, value: str): bool {
+    for item in list.iter() {
+        if item.as_str() == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts sorted, unique `{name}` placeholder names from a template string.
+/// Escaped `{{` and `}}` sequences are treated as literal braces and ignored.
+fn extract_placeholders(template: str): List<String> {
+    let mut out = List<String>.new()
+    let bytes = template.as_bytes()
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == ('{' as u8) {
+            if i + 1 < bytes.len() && bytes[i + 1] == ('{' as u8) {
+                i = i + 2
+                continue
+            }
+            let start = i + 1
+            let mut end = start
+            while end < bytes.len() && bytes[end] != ('}' as u8) {
+                end = end + 1
+            }
+            if end < bytes.len() && end > start {
+                let name = template[start..end].trim()
+                if !name.is_empty() {
+                    push_unique_str(&mut out, name)
+                }
+                i = end + 1
+                continue
+            }
+        } else if b == ('}' as u8) && i + 1 < bytes.len() && bytes[i + 1] == ('}' as u8) {
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    sort_strings(&mut out)
+    out
+}
+
+/// Substitutes `{name}` placeholders from `args` (and `{count}` from `count`
+/// when supplied and not overridden in `args`). Escaped `{{`/`}}` collapse to
+/// single braces. Unresolved placeholders remain intact for visibility.
+fn interpolate_template(template: str, count: Option<i64>, args: &Map<String, String>): String {
+    let mut out = String.with_capacity(template.len())
+    let bytes = template.as_bytes()
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == ('{' as u8) {
+            if i + 1 < bytes.len() && bytes[i + 1] == ('{' as u8) {
+                out.push('{')
+                i = i + 2
+                continue
+            }
+            let start = i + 1
+            let mut end = start
+            while end < bytes.len() && bytes[end] != ('}' as u8) {
+                end = end + 1
+            }
+            if end < bytes.len() && end > start {
+                let raw_name = template[start..end]
+                let name = raw_name.trim()
+                let key = name.to_string()
+                if let Option.Some(val) = args.get(&key) {
+                    out.push_str(val.as_str())
+                } else if name == "count" {
+                    if let Option.Some(n) = count {
+                        out.push_str(n.to_string())
+                    } else {
+                        out.push('{')
+                        out.push_str(raw_name)
+                        out.push('}')
+                    }
+                } else {
+                    out.push('{')
+                    out.push_str(raw_name)
+                    out.push('}')
+                }
+                i = end + 1
+                continue
+            }
+            out.push('{')
+            i = i + 1
+            continue
+        }
+        if b == ('}' as u8) && i + 1 < bytes.len() && bytes[i + 1] == ('}' as u8) {
+            out.push('}')
+            i = i + 2
+            continue
+        }
+        let ch_start = i
+        i = i + 1
+        while i < bytes.len() && bytes[i] >= 0x80 && bytes[i] < 0xC0 {
+            i = i + 1
+        }
+        out.push_str(template[ch_start..i])
+    }
+    out
+}
+
+priv fn template_to_ftl_pattern(template: str): String {
+    let mut out = String.with_capacity(template.len())
+    let bytes = template.as_bytes()
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == ('{' as u8) {
+            if i + 1 < bytes.len() && bytes[i + 1] == ('{' as u8) {
+                out.push_str(r#"{ "{" }"#)
+                i = i + 2
+                continue
+            }
+            let start = i + 1
+            let mut end = start
+            while end < bytes.len() && bytes[end] != ('}' as u8) {
+                end = end + 1
+            }
+            if end < bytes.len() && end > start {
+                let name = template[start..end].trim()
+                if !name.is_empty() {
+                    out.push('{')
+                    out.push(' ')
+                    out.push('$')
+                    out.push_str(name)
+                    out.push(' ')
+                    out.push('}')
+                    i = end + 1
+                    continue
+                }
+            }
+        } else if b == ('}' as u8) && i + 1 < bytes.len() && bytes[i + 1] == ('}' as u8) {
+            out.push_str(r#"{ "}" }"#)
+            i = i + 2
+            continue
+        }
+        let ch_start = i
+        i = i + 1
+        while i < bytes.len() && bytes[i] >= 0x80 && bytes[i] < 0xC0 {
+            i = i + 1
+        }
+        out.push_str(template[ch_start..i])
+    }
+    out
+}
+
+priv fn sanitize_ftl_id(key: str): String {
+    let mut out = String.with_capacity(key.len())
+    let bytes = key.as_bytes()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let is_alpha = (b >= ('a' as u8) && b <= ('z' as u8)) || (b >= ('A' as u8) && b <= ('Z' as u8))
+        let is_digit = b >= ('0' as u8) && b <= ('9' as u8)
+        if is_alpha || is_digit || b == ('-' as u8) || b == ('_' as u8) {
+            out.push(b as char)
+        } else {
+            out.push('-')
+        }
+    }
+    if out.is_empty() {
+        "msg".to_string()
+    } else {
+        out
+    }
+}
+
+priv fn entry_to_ftl_line(entry: &StringEntry): String {
+    let id = sanitize_ftl_id(entry.key.as_str())
+    let cats = entry.form_categories()
+    if cats.len() == 1 && cats[0] == PluralCategory.Other {
+        let text = match entry.get_form(PluralCategory.Other) {
+            Option.Some(t) => t.as_str(),
+            Option.None => "",
+        }
+        return format("{id} = {}", template_to_ftl_pattern(text))
+    }
+    let mut out = format("{id} = {{ $count ->\n")
+    let mut has_other = false
+    for cat in cats.iter() {
+        if cat == PluralCategory.Other {
+            has_other = true
+        }
+        let text = match entry.get_form(cat) {
+            Option.Some(t) => t.as_str(),
+            Option.None => "",
+        }
+        let prefix = if cat == PluralCategory.Other { "   *" } else { "    " }
+        out.push_str(format("{prefix}[{}] {}\n", cat.as_str(), template_to_ftl_pattern(text)))
+    }
+    if !has_other {
+        if let Option.Some(def) = entry.default_form() {
+            out.push_str(format("   *[other] {}\n", template_to_ftl_pattern(def.as_str())))
+        }
+    }
+    out.push('}')
+    out
+}
+
+priv fn parse_canonical_tag_or_fallback(tag: str): String {
+    match parse_canonical_locale(tag) {
+        Result.Ok(loc) => loc.to_tag(),
+        Result.Err(_) => tag.to_string(),
+    }
+}
+
+/// Multi-locale string catalog supporting CLDR plural rules, fallback chains,
+/// translator JSON export/import, Fluent `i18n.Bundle`/`i18n.Catalog` bridging,
+/// and pre-ship readiness auditing.
+struct LocaleCatalog : Clone, Debug {
+    priv default_locale: String,
+    priv locales: Map<String, LocaleInfo>,
+    priv tables: Map<String, Map<String, StringEntry>>,
+}
+
+LocaleCatalog {
+    /// Creates a new catalog with `default_locale` as the final fallback.
+    fn new(default_locale: str): Result<LocaleCatalog, L10nError> {
+        let info = LocaleInfo.from_tag(default_locale)?
+        let tag = info.tag.clone()
+        let mut locales = Map<String, LocaleInfo>.new()
+        locales.insert(tag.clone(), info)
+        let mut tables = Map<String, Map<String, StringEntry>>.new()
+        tables.insert(tag.clone(), Map<String, StringEntry>.new())
+        Result.Ok(LocaleCatalog { default_locale: tag, locales, tables })
+    }
+
+    /// Returns the canonical default locale tag.
+    fn default_locale(&self): str {
+        self.default_locale.as_str()
+    }
+
+    /// Registers or updates metadata for a locale.
+    fn register_locale(&mut self, info: LocaleInfo): Result<(), L10nError> {
+        let loc = parse_canonical_locale(info.tag.as_str())?
+        let canonical = loc.to_tag()
+        let mut stored = info
+        stored.tag = canonical.clone()
+        self.locales.insert(canonical.clone(), stored)
+        if !self.tables.contains_key(&canonical) {
+            self.tables.insert(canonical, Map<String, StringEntry>.new())
+        }
+        Result.Ok(())
+    }
+
+    /// Returns registered `LocaleInfo` for `locale_tag`, resolving canonical aliases.
+    fn locale_info(&self, locale_tag: str): Option<&LocaleInfo> {
+        let canonical = parse_canonical_tag_or_fallback(locale_tag)
+        self.locales.get(&canonical)
+    }
+
+    /// Returns all registered locale tags in sorted deterministic order.
+    fn locale_tags(&self): List<String> {
+        let mut out = List<String>.new()
+        for (tag, _info) in self.locales.iter() {
+            out.push((*tag).clone())
+        }
+        sort_strings(&mut out)
+        out
+    }
+
+    /// Inserts or replaces a validated `StringEntry` for `locale_tag`.
+    fn insert_entry(&mut self, locale_tag: str, entry: StringEntry): Result<(), L10nError> {
+        entry.validate()?
+        let info = LocaleInfo.from_tag(locale_tag)?
+        let canonical = info.tag.clone()
+        if !self.locales.contains_key(&canonical) {
+            self.locales.insert(canonical.clone(), info)
+        }
+        if !self.tables.contains_key(&canonical) {
+            self.tables.insert(canonical.clone(), Map<String, StringEntry>.new())
+        }
+        if let Option.Some(table) = self.tables.get_mut(&canonical) {
+            table.insert(entry.key.clone(), entry)
+        }
+        Result.Ok(())
+    }
+
+    /// Convenience helper to insert a single non-plural string.
+    fn insert_simple(
+        &mut self,
+        locale_tag: str,
+        key: str,
+        text: str,
+        context: str = "",
+        max_chars: Option<usize> = Option.None,
+    ): Result<(), L10nError> {
+        self.insert_entry(locale_tag, StringEntry.simple(key, text, context: context, max_chars: max_chars))
+    }
+
+    /// Looks up a raw `StringEntry` in `locale_tag` without applying fallback.
+    fn get_entry(&self, locale_tag: str, key: str): Option<&StringEntry> {
+        let canonical = parse_canonical_tag_or_fallback(locale_tag)
+        let k = key.to_string()
+        match self.tables.get(&canonical) {
+            Option.Some(table) => table.get(&k),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Removes a single entry from `locale_tag`.
+    fn remove_entry(&mut self, locale_tag: str, key: str): Option<StringEntry> {
+        let canonical = parse_canonical_tag_or_fallback(locale_tag)
+        let k = key.to_string()
+        match self.tables.get_mut(&canonical) {
+            Option.Some(table) => table.remove(&k),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns the number of entries stored directly under `locale_tag`.
+    fn entry_count(&self, locale_tag: str): usize {
+        let canonical = parse_canonical_tag_or_fallback(locale_tag)
+        match self.tables.get(&canonical) {
+            Option.Some(table) => table.len(),
+            Option.None => 0,
+        }
+    }
+
+    /// Merges all locale metadata and string entries from `overlay` onto `self`.
+    fn merge_overlay(&mut self, overlay: &LocaleCatalog) {
+        for (tag, info) in overlay.locales.iter() {
+            if !self.locales.contains_key(tag) {
+                self.locales.insert((*tag).clone(), (*info).clone())
+            }
+            if !self.tables.contains_key(tag) {
+                self.tables.insert((*tag).clone(), Map<String, StringEntry>.new())
+            }
+        }
+        for (tag, table) in overlay.tables.iter() {
+            if !self.tables.contains_key(tag) {
+                self.tables.insert((*tag).clone(), Map<String, StringEntry>.new())
+            }
+            if let Option.Some(dst) = self.tables.get_mut(tag) {
+                for (key, entry) in table.iter() {
+                    dst.insert((*key).clone(), (*entry).clone())
+                }
+            }
+        }
+    }
+
+    priv fn build_fallback_chain(&self, requested_tag: str): List<String> {
+        let mut chain = List<String>.new()
+        let canonical = parse_canonical_tag_or_fallback(requested_tag)
+        if let Option.Some(info) = self.locales.get(&canonical) {
+            for cand in info.fallback_tags().iter() {
+                push_unique_str(&mut chain, cand.as_str())
+            }
+        } else if let Result.Ok(info) = LocaleInfo.from_tag(requested_tag) {
+            for cand in info.fallback_tags().iter() {
+                push_unique_str(&mut chain, cand.as_str())
+            }
+        } else {
+            push_unique_str(&mut chain, requested_tag)
+        }
+        if let Option.Some(def_info) = self.locales.get(&self.default_locale) {
+            for cand in def_info.fallback_tags().iter() {
+                push_unique_str(&mut chain, cand.as_str())
+            }
+        } else {
+            push_unique_str(&mut chain, self.default_locale.as_str())
+        }
+        chain
+    }
+
+    /// Resolves and formats `key` for `locale` with CLDR plural selection and
+    /// deterministic fallback: requested locale -> parent/base language ->
+    /// default locale -> explicit `[[missing:<key>]]` marker.
+    fn translate(
+        &self,
+        locale: str,
+        key: str,
+        count: Option<i64>,
+        args: &Map<String, String>,
+    ): ResolveResult {
+        let requested_canonical = parse_canonical_tag_or_fallback(locale)
+        let chain = self.build_fallback_chain(locale)
+        let k = key.to_string()
+
+        for cand in chain.iter() {
+            if let Option.Some(table) = self.tables.get(&cand) {
+                if let Option.Some(entry) = table.get(&k) {
+                    let (template, chosen_cat, plural_fallback) = match count {
+                        Option.Some(n) => {
+                            let target_cat = match PluralCategory.select(cand.as_str(), n) {
+                                Result.Ok(c) => c,
+                                Result.Err(_) => PluralCategory.Other,
+                            }
+                            match entry.get_form(target_cat) {
+                                Option.Some(t) => (t.as_str(), Option.Some(target_cat), false),
+                                Option.None => {
+                                    let fallback_t = match entry.default_form() {
+                                        Option.Some(t) => t.as_str(),
+                                        Option.None => "",
+                                    }
+                                    (fallback_t, Option.Some(PluralCategory.Other), true)
+                                }
+                            }
+                        }
+                        Option.None => {
+                            let t = match entry.default_form() {
+                                Option.Some(v) => v.as_str(),
+                                Option.None => "",
+                            }
+                            (t, Option.None, false)
+                        }
+                    }
+                    let text = interpolate_template(template, count, args)
+                    let used_fallback = cand.as_str() != requested_canonical.as_str() || plural_fallback
+                    return ResolveResult {
+                        text,
+                        matched_locale: cand.clone(),
+                        used_fallback,
+                        missing: false,
+                        plural_category: chosen_cat,
+                    }
+                }
+            }
+        }
+
+        ResolveResult {
+            text: format("[[missing:{key}]]"),
+            matched_locale: String.new(),
+            used_fallback: true,
+            missing: true,
+            plural_category: Option.None,
+        }
+    }
+
+    /// Exports `locale_tag`'s entries as a deterministic, pretty-printed
+    /// translator JSON document.
+    fn export_translator_json(&self, locale_tag: str): Result<String, L10nError> {
+        let canonical = parse_canonical_locale(locale_tag)?.to_tag()
+        let info = match self.locales.get(&canonical) {
+            Option.Some(i) => (*i).clone(),
+            Option.None => LocaleInfo.from_tag(canonical.as_str())?,
+        }
+        let mut keys = List<String>.new()
+        if let Option.Some(table) = self.tables.get(&canonical) {
+            for (k, _e) in table.iter() {
+                keys.push((*k).clone())
+            }
+        }
+        sort_strings(&mut keys)
+        let mut entries = List<StringEntry>.new()
+        if let Option.Some(table) = self.tables.get(&canonical) {
+            for k in keys.iter() {
+                if let Option.Some(entry) = table.get(&k) {
+                    entries.push((*entry).clone())
+                }
+            }
+        }
+        let doc = TranslatorDocument {
+            schema_version: TRANSLATOR_SCHEMA_VERSION,
+            locale: info.tag,
+            direction: info.direction,
+            script: info.script,
+            entries,
+        }
+        json.to_string_pretty(&doc).map_err(|_e|: L10nError { L10nError.InvalidJson })
+    }
+
+    /// Validates and imports a translator JSON document into this catalog.
+    /// If parsing or validation fails, the catalog is left untouched.
+    /// Returns the canonical locale tag and number of entries imported.
+    fn import_translator_json(&mut self, json_text: str): Result<usize, L10nError> {
+        let doc = match json.from_str<TranslatorDocument>(json_text) {
+            Result.Ok(d) => d,
+            Result.Err(_e) => return Result.Err(L10nError.InvalidJson),
+        }
+        if doc.schema_version != TRANSLATOR_SCHEMA_VERSION {
+            return Result.Err(L10nError.InvalidSchema)
+        }
+        let mut info = LocaleInfo.from_tag(doc.locale.as_str())?
+        info.direction = doc.direction
+        info.script = doc.script
+
+        for entry in doc.entries.iter() {
+            entry.validate()?
+        }
+
+        let canonical = info.tag.clone()
+        self.register_locale(info)?
+        let count = doc.entries.len()
+        if let Option.Some(table) = self.tables.get_mut(&canonical) {
+            for entry in doc.entries.iter() {
+                table.insert(entry.key.clone(), entry.clone())
+            }
+        }
+        Result.Ok(count)
+    }
+
+    /// Audits `target_locale` against `base_locale` before shipping, catching:
+    /// - missing keys present in base but absent in target
+    /// - extra/unused keys present in target but absent in base
+    /// - `{placeholder}` mismatches per plural form
+    /// - UI string-length overflows (`char_len > max_chars`) using Unicode scalar count
+    fn audit_ship_readiness(&self, base_locale: str, target_locale: str): AuditReport {
+        let base_tag = parse_canonical_tag_or_fallback(base_locale)
+        let target_tag = parse_canonical_tag_or_fallback(target_locale)
+
+        let mut base_keys = List<String>.new()
+        if let Option.Some(base_table) = self.tables.get(&base_tag) {
+            for (k, _e) in base_table.iter() {
+                base_keys.push((*k).clone())
+            }
+        }
+        sort_strings(&mut base_keys)
+
+        let mut target_keys = List<String>.new()
+        if let Option.Some(target_table) = self.tables.get(&target_tag) {
+            for (k, _e) in target_table.iter() {
+                target_keys.push((*k).clone())
+            }
+        }
+        sort_strings(&mut target_keys)
+
+        let mut missing_keys = List<String>.new()
+        let mut extra_keys = List<String>.new()
+        let mut placeholder_mismatches = List<PlaceholderMismatch>.new()
+        let mut length_overflows = List<LengthOverflow>.new()
+
+        for k in target_keys.iter() {
+            if !contains_str(&base_keys, k.as_str()) {
+                extra_keys.push(k.clone())
+            }
+        }
+
+        for k in base_keys.iter() {
+            let base_entry = match self.tables.get(&base_tag) {
+                Option.Some(t) => t.get(&k),
+                Option.None => Option.None,
+            }
+            let target_entry = match self.tables.get(&target_tag) {
+                Option.Some(t) => t.get(&k),
+                Option.None => Option.None,
+            }
+            let base_e = match base_entry {
+                Option.Some(e) => e,
+                Option.None => continue,
+            }
+            let target_e = match target_entry {
+                Option.Some(e) => e,
+                Option.None => {
+                    missing_keys.push(k.clone())
+                    continue
+                }
+            }
+
+            let budget = match base_e.max_chars {
+                Option.Some(m) => Option.Some(m),
+                Option.None => target_e.max_chars,
+            }
+
+            let base_default_text = match base_e.default_form() {
+                Option.Some(t) => t.as_str(),
+                Option.None => "",
+            }
+
+            for cat in target_e.form_categories().iter() {
+                let target_text = match target_e.get_form(cat) {
+                    Option.Some(t) => t.as_str(),
+                    Option.None => continue,
+                }
+
+                // Compare placeholders against the matching base form if present,
+                // otherwise against the base default form (`other`).
+                let reference_text = match base_e.get_form(cat) {
+                    Option.Some(t) => t.as_str(),
+                    Option.None => base_default_text,
+                }
+                let expected = extract_placeholders(reference_text)
+                let actual = extract_placeholders(target_text)
+                let mut missing_ph = List<String>.new()
+                let mut extra_ph = List<String>.new()
+                for p in expected.iter() {
+                    if !contains_str(&actual, p.as_str()) {
+                        missing_ph.push(p.clone())
+                    }
+                }
+                for p in actual.iter() {
+                    if !contains_str(&expected, p.as_str()) {
+                        extra_ph.push(p.clone())
+                    }
+                }
+                if !missing_ph.is_empty() || !extra_ph.is_empty() {
+                    placeholder_mismatches.push(
+                        PlaceholderMismatch {
+                            key: k.clone(),
+                            form: cat.as_str().to_string(),
+                            missing_placeholders: missing_ph,
+                            extra_placeholders: extra_ph,
+                        },
+                    )
+                }
+
+                if let Option.Some(max_c) = budget {
+                    let char_len = target_text.chars().count()
+                    if char_len > max_c {
+                        length_overflows.push(
+                            LengthOverflow {
+                                key: k.clone(),
+                                form: cat.as_str().to_string(),
+                                char_len,
+                                max_chars: max_c,
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        AuditReport {
+            base_locale: base_tag,
+            target_locale: target_tag,
+            missing_keys,
+            extra_keys,
+            placeholder_mismatches,
+            length_overflows,
+        }
+    }
+
+    /// Renders `locale_tag`'s string table into Fluent (FTL) format compatible
+    /// with Carrot's official `i18n.Bundle`.
+    fn export_ftl(&self, locale_tag: str): Result<String, L10nError> {
+        let canonical = parse_canonical_locale(locale_tag)?.to_tag()
+        let mut keys = List<String>.new()
+        if let Option.Some(table) = self.tables.get(&canonical) {
+            for (k, _e) in table.iter() {
+                keys.push((*k).clone())
+            }
+        }
+        sort_strings(&mut keys)
+        let mut out = String.new()
+        if let Option.Some(table) = self.tables.get(&canonical) {
+            for k in keys.iter() {
+                if let Option.Some(entry) = table.get(&k) {
+                    out.push_str(entry_to_ftl_line(entry))
+                    out.push('\n')
+                }
+            }
+        }
+        Result.Ok(out)
+    }
+
+    /// Converts `locale_tag`'s entries into an official Carrot `i18n.Bundle`.
+    fn to_i18n_bundle(&self, locale_tag: str): Result<Bundle, L10nError> {
+        let loc = parse_canonical_locale(locale_tag)?
+        let ftl = self.export_ftl(loc.to_tag().as_str())?
+        Bundle.from_ftl(loc, ftl.as_str()).map_err(|_e|: L10nError { L10nError.InvalidEntry })
+    }
+
+    /// Converts the entire catalog into an official Carrot `i18n.Catalog`.
+    fn to_i18n_catalog(&self): Result<Catalog, L10nError> {
+        let default_loc = parse_canonical_locale(self.default_locale.as_str())?
+        let mut cat = Catalog.new(default_loc)
+        for tag in self.locale_tags().iter() {
+            let loc = parse_canonical_locale(tag.as_str())?
+            let ftl = self.export_ftl(tag.as_str())?
+            cat.add_ftl(loc, ftl.as_str()).map_err(|_e|: L10nError { L10nError.InvalidEntry })?
+        }
+        Result.Ok(cat)
+    }
+}

@@ -1,0 +1,549 @@
+//! Comprehensive tests for `sprout_l10n` covering locale metadata, RTL/CJK
+//! font fallback, CLDR plurals via official `i18n`, translator JSON round-trip,
+//! pre-ship readiness auditing, voice banks, and signed versioned DLC packs.
+
+priv use crypto.{ed25519_generate, ed25519_sign}
+priv use i18n
+
+use catalog.{LocaleCatalog, PluralCategory, StringEntry, extract_placeholders, interpolate_template}
+use dlc.{
+    DlcManager,
+    DlcPackManifest,
+    VoiceBank,
+    VoiceEntry,
+    compare_semver,
+    lookup_voice_with_fallback,
+    sign_dlc_pack,
+    verify_dlc_pack,
+}
+use locale.{L10nError, LocaleInfo, ScriptKind, TextDirection}
+
+priv fn make_arg(k: str, v: str): Map<String, String> {
+    let mut args = Map<String, String>.new()
+    args.insert(k.to_string(), v.to_string())
+    args
+}
+
+priv fn build_ja_strings_json(): Result<String, L10nError> {
+    let mut cat = LocaleCatalog.new("ja-JP")?
+    cat.insert_simple("ja-JP", "ui.play", "プレイ", context: "Main menu play button", max_chars: Option.Some(12))?
+    cat.insert_simple(
+        "ja-JP",
+        "ui.welcome",
+        r#"ようこそ、{player}さん！"#,
+        context: "Greeting banner",
+        max_chars: Option.Some(24),
+    )?
+    cat.insert_entry(
+        "ja-JP",
+        StringEntry.new("ui.coins", context: "Coin counter").with_form(PluralCategory.Other, r#"コイン {count} 枚"#),
+    )?
+    cat.insert_simple("ja-JP", "vo.intro.sub", "芽吹きの谷へようこそ。", context: "Intro subtitle")?
+    cat.export_translator_json("ja-JP")
+}
+
+priv fn build_signed_ja_dlc(seed: [u8], version: str, min_engine: str): Result<DlcPackManifest, L10nError> {
+    let strings_json = build_ja_strings_json()?
+    let mut voices = List<VoiceEntry>.new()
+    voices.push(
+        VoiceEntry {
+            cue_id: "vo.intro".to_string(),
+            audio_asset_id: "audio/ja-JP/vo_intro.ogg".to_string(),
+            subtitle_key: "vo.intro.sub".to_string(),
+            duration_ms: 3400,
+        },
+    )
+    let mut pack = DlcPackManifest {
+        pack_id: "sprout-lang-ja".to_string(),
+        version: version.to_string(),
+        min_engine_version: min_engine.to_string(),
+        locale_tag: "ja-JP".to_string(),
+        strings_json,
+        voice_entries: voices,
+        sha256_hex: String.new(),
+        signature_hex: String.new(),
+    }
+    sign_dlc_pack(&mut pack, seed)?
+    Result.Ok(pack)
+}
+
+test "locale metadata resolves direction, script, fallbacks, and deterministic font chains" {
+    let en = LocaleInfo.from_tag("en-US")?
+    assert_eq(en.tag.as_str(), "en-US")?
+    assert_eq(en.direction, TextDirection.Ltr)?
+    assert(!en.is_rtl())?
+    assert_eq(en.script, ScriptKind.Latin)?
+    assert(en.font_chain.len() >= 2)?
+
+    let es = LocaleInfo.from_tag("es-ES")?
+    assert_eq(es.tag.as_str(), "es-ES")?
+    assert_eq(es.direction, TextDirection.Ltr)?
+    assert_eq(es.script, ScriptKind.Latin)?
+    assert_eq(es.fallback_locale.as_str(), "es")?
+
+    let ar = LocaleInfo.from_tag("ar-SA")?
+    assert_eq(ar.tag.as_str(), "ar-SA")?
+    assert_eq(ar.direction, TextDirection.Rtl)?
+    assert(ar.is_rtl())?
+    assert_eq(ar.script, ScriptKind.Arabic)?
+    assert(ar.font_chain[0].contains("Arabic"))?
+    assert_eq(ar.font_chain[ar.font_chain.len() - 1].as_str(), "Noto Sans")?
+
+    // Legacy alias `iw-IL` canonicalizes to `he-IL` via i18n.Locale.
+    let he = LocaleInfo.from_tag("iw-IL")?
+    assert_eq(he.tag.as_str(), "he-IL")?
+    assert(he.is_rtl())?
+    assert_eq(he.script, ScriptKind.Hebrew)?
+    assert(he.font_chain[0].contains("Hebrew"))?
+
+    let ja = LocaleInfo.from_tag("ja-JP")?
+    assert_eq(ja.direction, TextDirection.Ltr)?
+    assert_eq(ja.script, ScriptKind.Cjk)?
+    assert(ja.font_chain[0].contains("JP"))?
+    assert_eq(ja.font_chain[ja.font_chain.len() - 1].as_str(), "Noto Sans")?
+
+    let zh_cn = LocaleInfo.from_tag("zh-cn")?
+    assert_eq(zh_cn.tag.as_str(), "zh-Hans-CN")?
+    assert_eq(zh_cn.script, ScriptKind.Cjk)?
+    assert(zh_cn.font_chain[0].contains("SC"))?
+
+    let ru = LocaleInfo.from_tag("ru-RU")?
+    assert_eq(ru.script, ScriptKind.Cyrillic)?
+    assert_eq(ru.direction, TextDirection.Ltr)?
+
+    let extras = List<String>.from(["Noto Sans".to_string(), "Sprout Icons".to_string()])
+    let merged = ja.resolve_font_chain(extras.as_slice())
+    assert_eq(merged[merged.len() - 1].as_str(), "Sprout Icons")?
+    let mut noto_count: usize = 0
+    for f in merged.iter() {
+        if f.as_str() == "Noto Sans" {
+            noto_count = noto_count + 1
+        }
+    }
+    assert_eq(noto_count, 1)?
+
+    let mx = LocaleInfo.from_tag("es-MX")?
+    let chain = mx.fallback_tags()
+    assert_eq(chain[0].as_str(), "es-MX")?
+    assert_eq(chain[1].as_str(), "es-419")?
+    assert_eq(chain[2].as_str(), "es")?
+
+    assert_eq(LocaleInfo.from_tag("not_a_valid_tag"), Result.Err(L10nError.InvalidLocale))?
+}
+
+test "CLDR plural rules delegate to official i18n across en, es, ar, and ja" {
+    assert_eq(PluralCategory.select("en-US", 0)?, PluralCategory.Other)?
+    assert_eq(PluralCategory.select("en-US", 1)?, PluralCategory.One)?
+    assert_eq(PluralCategory.select("en-US", 2)?, PluralCategory.Other)?
+
+    assert_eq(PluralCategory.select("es-ES", 0)?, PluralCategory.Other)?
+    assert_eq(PluralCategory.select("es-ES", 1)?, PluralCategory.One)?
+    assert_eq(PluralCategory.select("es-ES", 5)?, PluralCategory.Other)?
+    assert_eq(PluralCategory.select("es-ES", 1000000)?, PluralCategory.Many)?
+
+    // All 6 Arabic CLDR plural forms.
+    assert_eq(PluralCategory.select("ar-SA", 0)?, PluralCategory.Zero)?
+    assert_eq(PluralCategory.select("ar-SA", 1)?, PluralCategory.One)?
+    assert_eq(PluralCategory.select("ar-SA", 2)?, PluralCategory.Two)?
+    assert_eq(PluralCategory.select("ar-SA", 3)?, PluralCategory.Few)?
+    assert_eq(PluralCategory.select("ar-SA", 10)?, PluralCategory.Few)?
+    assert_eq(PluralCategory.select("ar-SA", 11)?, PluralCategory.Many)?
+    assert_eq(PluralCategory.select("ar-SA", 99)?, PluralCategory.Many)?
+    assert_eq(PluralCategory.select("ar-SA", 100)?, PluralCategory.Other)?
+
+    // Japanese uses only Other.
+    assert_eq(PluralCategory.select("ja-JP", 0)?, PluralCategory.Other)?
+    assert_eq(PluralCategory.select("ja-JP", 1)?, PluralCategory.Other)?
+    assert_eq(PluralCategory.select("ja-JP", 42)?, PluralCategory.Other)?
+}
+
+test "round-trip translation across en-US, es-ES, ar-SA, and ja-JP with fallback" {
+    let mut cat = LocaleCatalog.new("en-US")?
+    let empty = Map<String, String>.new()
+
+    // en-US base
+    cat.insert_simple("en-US", "ui.play", "Play")?
+    cat.insert_simple("en-US", "ui.welcome", r#"Welcome, {player}!"#)?
+    cat.insert_simple("en-US", "ui.braces", r#"Use {{{key}}} to confirm"#)?
+    cat.insert_entry(
+        "en-US",
+        StringEntry
+            .new("ui.apples")
+            .with_form(PluralCategory.One, r#"{count} apple"#)
+            .with_form(PluralCategory.Other, r#"{count} apples"#),
+    )?
+    cat.insert_simple("en-US", "ui.only_en", "English fallback text")?
+
+    // es (base language so es-MX and es-ES both inherit)
+    cat.insert_simple("es", "ui.play", "Jugar")?
+    cat.insert_entry(
+        "es-ES",
+        StringEntry
+            .new("ui.apples")
+            .with_form(PluralCategory.One, r#"{count} manzana"#)
+            .with_form(PluralCategory.Other, r#"{count} manzanas"#),
+    )?
+
+    // ar-SA with all 6 CLDR plural forms (RTL)
+    cat.insert_simple("ar-SA", "ui.play", "العب")?
+    cat.insert_entry(
+        "ar-SA",
+        StringEntry
+            .new("ui.apples")
+            .with_form(PluralCategory.Zero, "لا توجد تفاحات")
+            .with_form(PluralCategory.One, "تفاحة واحدة")
+            .with_form(PluralCategory.Two, "تفاحتان")
+            .with_form(PluralCategory.Few, r#"{count} تفاحات"#)
+            .with_form(PluralCategory.Many, r#"{count} تفاحةً"#)
+            .with_form(PluralCategory.Other, r#"{count} تفاحة"#),
+    )?
+
+    // ja-JP (CJK)
+    cat.insert_simple("ja-JP", "ui.play", "プレイ")?
+    cat.insert_entry(
+        "ja-JP",
+        StringEntry.new("ui.apples").with_form(PluralCategory.Other, r#"りんご {count} 個"#),
+    )?
+
+    let player = make_arg("player", "Ada")
+    let r_en = cat.translate("en-US", "ui.welcome", Option.None, &player)
+    assert_eq(r_en.text.as_str(), "Welcome, Ada!")?
+    assert_eq(r_en.matched_locale.as_str(), "en-US")?
+    assert(!r_en.used_fallback)?
+    assert(!r_en.missing)?
+
+    let r_brace = cat.translate("en-US", "ui.braces", Option.None, &make_arg("key", "Enter"))
+    assert_eq(r_brace.text.as_str(), r#"Use {Enter} to confirm"#)?
+
+    // Base language fallback: es-ES -> es
+    let r_es_play = cat.translate("es-ES", "ui.play", Option.None, &empty)
+    assert_eq(r_es_play.text.as_str(), "Jugar")?
+    assert_eq(r_es_play.matched_locale.as_str(), "es")?
+    assert(r_es_play.used_fallback)?
+    assert(!r_es_play.missing)?
+
+    let r_es_one = cat.translate("es-ES", "ui.apples", Option.Some(1), &empty)
+    assert_eq(r_es_one.text.as_str(), "1 manzana")?
+    assert_eq(r_es_one.plural_category, Option.Some(PluralCategory.One))?
+    assert(!r_es_one.used_fallback)?
+
+    // Default locale fallback: ja-JP -> en-US
+    let r_ja_fb = cat.translate("ja-JP", "ui.only_en", Option.None, &empty)
+    assert_eq(r_ja_fb.text.as_str(), "English fallback text")?
+    assert_eq(r_ja_fb.matched_locale.as_str(), "en-US")?
+    assert(r_ja_fb.used_fallback)?
+    assert(!r_ja_fb.missing)?
+
+    // Explicit missing key marker
+    let r_miss = cat.translate("ja-JP", "ui.does_not_exist", Option.None, &empty)
+    assert_eq(r_miss.text.as_str(), "[[missing:ui.does_not_exist]]")?
+    assert(r_miss.missing)?
+    assert(r_miss.used_fallback)?
+
+    // Arabic 6-form plural resolution
+    assert_eq(cat.translate("ar-SA", "ui.apples", Option.Some(0), &empty).text.as_str(), "لا توجد تفاحات")?
+    assert_eq(cat.translate("ar-SA", "ui.apples", Option.Some(1), &empty).text.as_str(), "تفاحة واحدة")?
+    assert_eq(cat.translate("ar-SA", "ui.apples", Option.Some(2), &empty).text.as_str(), "تفاحتان")?
+    assert_eq(cat.translate("ar-SA", "ui.apples", Option.Some(5), &empty).text.as_str(), "5 تفاحات")?
+    assert_eq(cat.translate("ar-SA", "ui.apples", Option.Some(15), &empty).text.as_str(), "15 تفاحةً")?
+    assert_eq(cat.translate("ar-SA", "ui.apples", Option.Some(100), &empty).text.as_str(), "100 تفاحة")?
+
+    // Japanese single-form plural resolution
+    assert_eq(cat.translate("ja-JP", "ui.apples", Option.Some(1), &empty).text.as_str(), "りんご 1 個")?
+    assert_eq(cat.translate("ja-JP", "ui.apples", Option.Some(7), &empty).text.as_str(), "りんご 7 個")?
+
+    // Official i18n.Bundle & i18n.Catalog Fluent bridge round-trip
+    let i18n_cat = cat.to_i18n_catalog()?
+    let es_loc = i18n.Locale.parse("es-ES").unwrap()
+    assert_eq(i18n_cat.format_plain(&es_loc, "ui-play").unwrap().as_str(), "Jugar")?
+    let ar_bundle = cat.to_i18n_bundle("ar-SA")?
+    let ar_out = ar_bundle.format("ui-apples", &i18n.Args.new().set_i64("count", 2)).unwrap()
+    assert_eq(ar_out.as_str(), "تفاحتان")?
+
+    // Helper checks
+    assert_eq(
+        extract_placeholders(r#"Hello {{literal}} {b} and {a} and {b}"#),
+        List<String>.from(["a".to_string(), "b".to_string()]),
+    )?
+    assert_eq(
+        interpolate_template(r#"Hi {name}, {missing}"#, Option.None, &make_arg("name", "Bob")).as_str(),
+        r#"Hi Bob, {missing}"#,
+    )?
+}
+
+test "translator JSON export/import round-trip and validation" {
+    let mut ja_src = LocaleCatalog.new("ja-JP")?
+    ja_src.insert_simple("ja-JP", "ui.start", "開始", context: "Start screen button", max_chars: Option.Some(6))?
+    ja_src.insert_simple("ja-JP", "ui.greet", r#"こんにちは、{name}！"#, context: "Greeting")?
+    ja_src.insert_entry(
+        "ja-JP",
+        StringEntry.new("ui.items", context: "Inventory count").with_form(PluralCategory.Other, r#"{count} 個のアイテム"#),
+    )?
+
+    let exported_a = ja_src.export_translator_json("ja-JP")?
+    let exported_b = ja_src.export_translator_json("ja-JP")?
+    assert_eq(exported_a, exported_b)?
+
+    let mut dst = LocaleCatalog.new("en-US")?
+    let imported = dst.import_translator_json(exported_a.as_str())?
+    assert_eq(imported, 3)?
+    assert_eq(dst.entry_count("ja-JP"), 3)?
+    assert_eq(dst.locale_info("ja-JP").unwrap().script, ScriptKind.Cjk)?
+    assert_eq(
+        dst.translate("ja-JP", "ui.greet", Option.None, &make_arg("name", "芽")).text.as_str(),
+        "こんにちは、芽！",
+    )?
+    assert_eq(dst.export_translator_json("ja-JP")?, exported_a)?
+
+    // Invalid JSON, bad schema, and bad plural category must not mutate `dst`.
+    assert_eq(dst.import_translator_json("not json"), Result.Err(L10nError.InvalidJson))?
+    assert_eq(
+        dst.import_translator_json(
+            r#"{"schema_version":99,"locale":"fr-FR","direction":"Ltr","script":"Latin","entries":[]}"#,
+        ),
+        Result.Err(L10nError.InvalidSchema),
+    )?
+    assert_eq(
+        dst.import_translator_json(
+            r#"{"schema_version":1,"locale":"fr-FR","direction":"Ltr","script":"Latin","entries":[{"key":"k","forms":{"bogus":"x"},"max_chars":null,"context":""}]}"#,
+        ),
+        Result.Err(L10nError.InvalidEntry),
+    )?
+    assert_eq(dst.entry_count("fr-FR"), 0)?
+    assert_eq(dst.entry_count("ja-JP"), 3)?
+}
+
+test "audit_ship_readiness catches missing keys, extra keys, placeholder mismatches, and overflow" {
+    let mut cat = LocaleCatalog.new("en-US")?
+    cat.insert_simple("en-US", "ui.play", "Play", max_chars: Option.Some(6))?
+    cat.insert_simple("en-US", "ui.greet", r#"Hello, {player}!"#, max_chars: Option.Some(20))?
+    cat.insert_simple("en-US", "ui.score", r#"Score: {points}"#)?
+    cat.insert_simple("en-US", "ui.exit", "Exit", max_chars: Option.Some(6))?
+
+    // Clean es-ES locale
+    cat.insert_simple("es-ES", "ui.play", "Jugar")?
+    cat.insert_simple("es-ES", "ui.greet", r#"¡Hola, {player}!"#)?
+    cat.insert_simple("es-ES", "ui.score", r#"Puntos: {points}"#)?
+    cat.insert_simple("es-ES", "ui.exit", "Salir")?
+
+    let clean = cat.audit_ship_readiness("en-US", "es-ES")
+    assert(clean.is_ship_ready())?
+    assert_eq(clean.issue_count(), 0)?
+
+    // Broken ja-JP locale:
+    // - missing: ui.exit
+    // - extra: ui.obsolete
+    // - placeholder mismatch: ui.greet missing {player} and adds {user}
+    // - length overflow: ui.play is 7 Unicode chars (> 6)
+    cat.insert_simple("ja-JP", "ui.play", "ゲームスタート")?
+    cat.insert_simple("ja-JP", "ui.greet", r#"こんにちは、{user}！"#)?
+    cat.insert_simple("ja-JP", "ui.score", r#"スコア: {points}"#)?
+    cat.insert_simple("ja-JP", "ui.obsolete", "古いキー")?
+
+    let broken = cat.audit_ship_readiness("en-US", "ja-JP")
+    assert(!broken.is_ship_ready())?
+    assert_eq(broken.missing_keys, List<String>.from(["ui.exit".to_string()]))?
+    assert_eq(broken.extra_keys, List<String>.from(["ui.obsolete".to_string()]))?
+    assert_eq(broken.placeholder_mismatches.len(), 1)?
+    assert_eq(broken.placeholder_mismatches[0].key.as_str(), "ui.greet")?
+    assert_eq(broken.placeholder_mismatches[0].missing_placeholders, List<String>.from(["player".to_string()]))?
+    assert_eq(broken.placeholder_mismatches[0].extra_placeholders, List<String>.from(["user".to_string()]))?
+    assert_eq(broken.length_overflows.len(), 1)?
+    assert_eq(broken.length_overflows[0].key.as_str(), "ui.play")?
+    assert_eq(broken.length_overflows[0].char_len, 7)?
+    assert_eq(broken.length_overflows[0].max_chars, 6)?
+
+    // Verify Unicode scalar count (not byte len): 4 CJK chars = 12 bytes, fits max_chars = 6!
+    cat.insert_simple("ja-JP", "ui.play", "あいうえ")?
+    let fixed_len = cat.audit_ship_readiness("en-US", "ja-JP")
+    assert_eq(fixed_len.length_overflows.len(), 0)?
+}
+
+test "voice banks support direct lookup and locale fallback" {
+    let mut en_bank = VoiceBank.new("en-US")?
+    en_bank.insert(
+        VoiceEntry {
+            cue_id: "vo.intro".to_string(),
+            audio_asset_id: "audio/en-US/vo_intro.ogg".to_string(),
+            subtitle_key: "vo.intro.sub".to_string(),
+            duration_ms: 3000,
+        },
+    )?
+    en_bank.insert(
+        VoiceEntry {
+            cue_id: "vo.boss".to_string(),
+            audio_asset_id: "audio/en-US/vo_boss.ogg".to_string(),
+            subtitle_key: "vo.boss.sub".to_string(),
+            duration_ms: 5200,
+        },
+    )?
+
+    let mut es_bank = VoiceBank.new("es")?
+    es_bank.insert(
+        VoiceEntry {
+            cue_id: "vo.intro".to_string(),
+            audio_asset_id: "audio/es/vo_intro.ogg".to_string(),
+            subtitle_key: "vo.intro.sub".to_string(),
+            duration_ms: 3250,
+        },
+    )?
+
+    let mut banks = Map<String, VoiceBank>.new()
+    banks.insert("en-US".to_string(), en_bank)
+    banks.insert("es".to_string(), es_bank)
+
+    let hit = lookup_voice_with_fallback(&banks, "es-MX", "en-US", "vo.intro").unwrap()
+    assert_eq(hit.entry.audio_asset_id.as_str(), "audio/es/vo_intro.ogg")?
+    assert_eq(hit.matched_locale.as_str(), "es")?
+    assert(hit.used_fallback)?
+
+    let fb = lookup_voice_with_fallback(&banks, "es-MX", "en-US", "vo.boss").unwrap()
+    assert_eq(fb.entry.audio_asset_id.as_str(), "audio/en-US/vo_boss.ogg")?
+    assert_eq(fb.matched_locale.as_str(), "en-US")?
+    assert(fb.used_fallback)?
+
+    assert(lookup_voice_with_fallback(&banks, "es-MX", "en-US", "vo.missing").is_none())?
+}
+
+test "signed second-language DLC pack verifies, mounts, reloads, unmounts, and rejects tampering" {
+    let (seed, pub_key) = ed25519_generate()
+    let (wrong_seed, _wrong_pub) = ed25519_generate()
+
+    let mut base = LocaleCatalog.new("en-US")?
+    base.insert_simple("en-US", "ui.play", "Play")?
+    base.insert_simple("en-US", "ui.welcome", r#"Welcome, {player}!"#)?
+    base.insert_simple("en-US", "ui.only_en", "Base English")?
+    base.insert_simple("en-US", "vo.intro.sub", "Welcome to Sprout Valley.")?
+
+    let mut en_bank = VoiceBank.new("en-US")?
+    en_bank.insert(
+        VoiceEntry {
+            cue_id: "vo.intro".to_string(),
+            audio_asset_id: "audio/en-US/vo_intro.ogg".to_string(),
+            subtitle_key: "vo.intro.sub".to_string(),
+            duration_ms: 3000,
+        },
+    )?
+    en_bank.insert(
+        VoiceEntry {
+            cue_id: "vo.outro".to_string(),
+            audio_asset_id: "audio/en-US/vo_outro.ogg".to_string(),
+            subtitle_key: "vo.outro.sub".to_string(),
+            duration_ms: 2100,
+        },
+    )?
+
+    let mut mgr = DlcManager.new("1.2.0", pub_key.clone(), base)?
+    mgr.set_base_voice_bank(en_bank)?
+
+    assert_eq(compare_semver("1.2.0", "1.1.9")?, Ordering.Greater)?
+    assert_eq(compare_semver("1.2.0", "1.2.0")?, Ordering.Equal)?
+    assert_eq(compare_semver("1.2.0", "2.0.0")?, Ordering.Less)?
+
+    // Round-trip signed manifest through JSON before mounting.
+    let signed_pack = build_signed_ja_dlc(seed.as_slice(), "1.0.0", "1.0.0")?
+    let wire_json = signed_pack.to_json()?
+    let decoded_pack = DlcPackManifest.from_json(wire_json.as_str())?
+
+    // Negative security checks BEFORE mounting — all must reject cleanly!
+    let mut unsigned = decoded_pack.clone()
+    unsigned.signature_hex = String.new()
+    assert_eq(mgr.mount_pack(unsigned), Result.Err(L10nError.InvalidSignature))?
+
+    let mut tampered_strings = decoded_pack.clone()
+    tampered_strings.strings_json = tampered_strings.strings_json.replace("プレイ", "ハック")
+    assert_eq(mgr.mount_pack(tampered_strings), Result.Err(L10nError.HashMismatch))?
+
+    let mut tampered_hash = decoded_pack.clone()
+    tampered_hash.sha256_hex = "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+    assert_eq(mgr.mount_pack(tampered_hash), Result.Err(L10nError.HashMismatch))?
+
+    // Attacker re-hashes tampered content but cannot forge trusted signature.
+    let mut forged_rehash = decoded_pack.clone()
+    forged_rehash.strings_json = forged_rehash.strings_json.replace("プレイ", "偽造")
+    forged_rehash.sha256_hex = forged_rehash.compute_content_sha256_hex()
+    assert_eq(mgr.mount_pack(forged_rehash), Result.Err(L10nError.InvalidSignature))?
+
+    // Signed with untrusted key.
+    let wrong_key_pack = build_signed_ja_dlc(wrong_seed.as_slice(), "1.0.0", "1.0.0")?
+    assert_eq(mgr.mount_pack(wrong_key_pack), Result.Err(L10nError.InvalidSignature))?
+
+    // Incompatible engine version.
+    let future_pack = build_signed_ja_dlc(seed.as_slice(), "2.0.0", "2.0.0")?
+    assert_eq(mgr.mount_pack(future_pack), Result.Err(L10nError.IncompatibleVersion))?
+
+    // Mismatched strings_json locale vs manifest locale_tag.
+    let mut mismatched = decoded_pack.clone()
+    mismatched.locale_tag = "fr-FR".to_string()
+    sign_dlc_pack(&mut mismatched, seed.as_slice())?
+    assert_eq(mgr.mount_pack(mismatched), Result.Err(L10nError.LocaleMismatch))?
+
+    // Confirm none of the rejected packs mutated base state!
+    let empty = Map<String, String>.new()
+    assert_eq(mgr.mount_count(), 0)?
+    let before = mgr.translate("ja-JP", "ui.play", Option.None, &empty)
+    assert_eq(before.text.as_str(), "Play")?
+    assert(before.used_fallback)?
+    assert_eq(mgr.resolve_voice("ja-JP", "vo.intro").unwrap().matched_locale.as_str(), "en-US")?
+
+    // Now mount the valid signed pack.
+    verify_dlc_pack(&decoded_pack, pub_key.as_slice(), "1.2.0")?
+    let info = mgr.mount_pack(decoded_pack.clone())?
+    assert_eq(info.pack_id.as_str(), "sprout-lang-ja")?
+    assert_eq(info.version.as_str(), "1.0.0")?
+    assert_eq(info.locale_tag.as_str(), "ja-JP")?
+    assert_eq(info.string_count, 4)?
+    assert_eq(info.voice_count, 1)?
+    assert(mgr.is_mounted("sprout-lang-ja"))?
+    assert_eq(mgr.mount_count(), 1)?
+
+    // Duplicate mount fails without disturbing active pack.
+    assert_eq(mgr.mount_pack(decoded_pack), Result.Err(L10nError.PackAlreadyMounted))?
+
+    // Second-language strings and voice cues resolve immediately from DLC!
+    let ja_play = mgr.translate("ja-JP", "ui.play", Option.None, &empty)
+    assert_eq(ja_play.text.as_str(), "プレイ")?
+    assert_eq(ja_play.matched_locale.as_str(), "ja-JP")?
+    assert(!ja_play.used_fallback)?
+
+    let ja_coins = mgr.translate("ja-JP", "ui.coins", Option.Some(50), &empty)
+    assert_eq(ja_coins.text.as_str(), "コイン 50 枚")?
+
+    let ja_vo = mgr.resolve_voice("ja-JP", "vo.intro").unwrap()
+    assert_eq(ja_vo.entry.audio_asset_id.as_str(), "audio/ja-JP/vo_intro.ogg")?
+    assert(!ja_vo.used_fallback)?
+
+    // Missing cues & strings still fall back cleanly to en-US base content.
+    let ja_outro = mgr.resolve_voice("ja-JP", "vo.outro").unwrap()
+    assert_eq(ja_outro.entry.audio_asset_id.as_str(), "audio/en-US/vo_outro.ogg")?
+    assert(ja_outro.used_fallback)?
+
+    let ja_en_only = mgr.translate("ja-JP", "ui.only_en", Option.None, &empty)
+    assert_eq(ja_en_only.text.as_str(), "Base English")?
+    assert(ja_en_only.used_fallback)?
+
+    // Base catalog itself was never mutated.
+    assert_eq(mgr.base_catalog().entry_count("ja-JP"), 0)?
+
+    // Failed reload preserves mounted v1.0.0.
+    let mut bad_reload = build_signed_ja_dlc(seed.as_slice(), "1.1.0", "1.0.0")?
+    bad_reload.signature_hex = ed25519_sign(wrong_seed.as_slice(), "bad".as_bytes()).unwrap().to_hex()
+    assert(mgr.reload_pack(bad_reload).is_err())?
+    assert_eq(mgr.mounted_packs()[0].version.as_str(), "1.0.0")?
+
+    // Valid reload upgrades cleanly to v1.1.0.
+    let v11 = build_signed_ja_dlc(seed.as_slice(), "1.1.0", "1.0.0")?
+    let reloaded = mgr.reload_pack(v11)?
+    assert_eq(reloaded.version.as_str(), "1.1.0")?
+    assert_eq(mgr.mounted_packs()[0].version.as_str(), "1.1.0")?
+
+    // Clean unmount restores base-only state.
+    mgr.unmount_pack("sprout-lang-ja")?
+    assert(!mgr.is_mounted("sprout-lang-ja"))?
+    assert_eq(mgr.mount_count(), 0)?
+    assert_eq(mgr.unmount_pack("sprout-lang-ja"), Result.Err(L10nError.PackNotFound))?
+    let after = mgr.translate("ja-JP", "ui.play", Option.None, &empty)
+    assert_eq(after.text.as_str(), "Play")?
+    assert(after.used_fallback)?
+    assert_eq(mgr.resolve_voice("ja-JP", "vo.intro").unwrap().matched_locale.as_str(), "en-US")?
+}
