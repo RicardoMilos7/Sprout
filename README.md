@@ -36,6 +36,14 @@ carrot run editor/desktop --locked -- --project editor/demo --capture studio.png
 Real GPU rendering, native Jolt simulation, and CPU hot-path timing are
 tracked separately from physical device and hosted CI validation.
 
+## Play Fern Terrace
+
+An original low-poly native Jolt 3D platform adventure. Collect three gold
+seeds, jump the middle terrace and reach the gate. The [game guide](games/fern-terrace/README.md)
+explains native setup and the replay/offscreen acceptance checks.
+
+[![Actual software GPU victory frame](games/fern-terrace/docs/won.png)](games/fern-terrace/README.md)
+
 ## Available packages
 
 - **Foundation & Runtime:** `sprout_core`, `sprout_math`, `sprout_jobs`, `sprout_ecs`, `sprout_schedule`, `sprout_app`, `sprout_reflect`, `sprout_commands`, `sprout_scene`, `sprout_input`, `sprout_window`

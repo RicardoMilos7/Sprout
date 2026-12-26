@@ -62,7 +62,13 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
   Select a row for its stable UUID, source, and license. No game code or import
   scripts run when browsing. **Refresh** and file writes run off the UI thread.
   The list mounts at most 12 asset rows per page and keeps the selected UUID
-  when a refresh reorders the catalog.
+  when a refresh reorders the catalog. Select **garden-plan.png** in the sample
+  project and choose **Preview** to see its real pixels. Text and shader
+  previews show a bounded UTF-8 excerpt; binary assets show a hex prefix.
+  PNG and other supported textures use the runtime importer, PCM audio is
+  shown as a peak waveform without playback, and static GLB reports its
+  actual triangle count. Preview reads one selected local asset, never runs
+  project code or follows a dependency graph, and refuses stale identities.
 - **Profiler** separates the last authoring command's wall time from live
   measurements received from the isolated preview child: fixed steps, counted
   commands and dropped events, and last/mean/max nanoseconds per advance. Its
