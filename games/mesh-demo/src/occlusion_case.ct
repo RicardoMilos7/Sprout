@@ -1,0 +1,335 @@
+//! An analytical scene for the screen-space depth-only occlusion input. An
+//! elevated quad covers part of a receiver. CPU rays intersect the two real
+//! planes; no copying the GPU depth/color to construct the expected result.
+priv use std.time.Instant
+
+priv use gpu.Device
+priv use sprout_math.{Mat4f, Transform3, Vec3f}
+priv use sprout_render3d.{
+    AlphaMode,
+    Camera3d,
+    DirectionalLight,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    MapOptions,
+    MeshData,
+    MeshVertex,
+    PbrMaterial,
+    Render3dConfig,
+    RenderQueue,
+    SkyEnvironment,
+    SsaoConfig,
+}
+priv use sprout_render_advanced.{ProbeGrid, ShCoeffs}
+
+priv const KERNEL: [[f32; 3]; 16] = [
+    [0.61, 0.0, 0.27],
+    [-0.61, 0.0, 0.27],
+    [0.0, 0.61, 0.27],
+    [0.0, -0.61, 0.27],
+    [0.55, 0.55, 0.36],
+    [-0.55, 0.55, 0.36],
+    [0.55, -0.55, 0.36],
+    [-0.55, -0.55, 0.36],
+    [0.86, 0.30, 0.16],
+    [-0.86, -0.30, 0.16],
+    [-0.30, 0.86, 0.16],
+    [0.30, -0.86, 0.16],
+    [0.22, 0.08, 0.18],
+    [-0.22, -0.08, 0.18],
+    [-0.08, 0.22, 0.18],
+    [0.08, -0.22, 0.18],
+]
+priv fn quad(x: f32, y: f32, z: f32): Result<MeshData> {
+    let a = MeshVertex { position: [-x, -y, z], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0], color: [1.0; 4] }
+    let mut v = [a; 4]
+    v[1].position = [x, -y, z]
+    v[1].uv = [1.0, 1.0]
+    v[2].position = [-x, y, z]
+    v[2].uv = [0.0, 0.0]
+    v[3].position = [x, y, z]
+    v[3].uv = [1.0, 0.0]
+    let ix: [u32; 6] = [0, 1, 2, 3, 2, 1]
+    Result.Ok(MeshData.from_indexed(v[0..4], ix[0..6])?)
+}
+priv fn cam(perspective: bool): Result<Camera3d> {
+    let p = if perspective {
+        Mat4f.perspective_rh(0.48995733, 4.0 / 3.0, 0.1, 10.0)?
+    } else {
+        Mat4f.orthographic_rh(-1.0, 1.0, -0.75, 0.75, 0.1, 10.0)?
+    }
+    Result.Ok(Camera3d.look_at(Vec3f.new(0.0, 0.0, 3.0), Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(0.0, 1.0, 0.0), p)?)
+}
+priv struct Fixture {
+    r: ForwardRenderer,
+    floor: DrawInstance,
+    block: DrawInstance,
+    far: DrawInstance,
+    cutout: DrawInstance,
+    blend: DrawInstance,
+    lit_floor: DrawInstance,
+    lit_block: DrawInstance,
+    exp: f32,
+}
+priv fn init(d: &Device, w: u32, h: u32): Result<Fixture> {
+    let mut cfg = Render3dConfig.portable(w, h)
+    cfg.motion_vectors_enabled = false
+    cfg.tonemap = .Reinhard
+    let exp = cfg.exposure.exposure_scale()
+    let mut r = ForwardRenderer.new(d, cfg, 8, 4)?
+    let mut lights = LightRig.new()
+    let mut sky = SkyEnvironment.default()
+    sky.ambient_intensity = 1.0
+    sky.sun_intensity = 0.0
+    sky.zenith_color = [0.6; 3]
+    sky.horizon_color = [0.6; 3]
+    sky.ground_color = [0.6; 3]
+    lights.set_sky(sky)?
+    r.set_lights(&lights)?
+    let white = r.add_material(PbrMaterial.new([1.0; 4], 0.0, 0.8, [0.0; 3], 0.5, .Opaque, false)?)?
+    let mask = r.add_material(PbrMaterial.new([1.0; 4], 0.0, 0.8, [0.0; 3], 0.5, .Mask, false)?)?
+    let blend_id = r.add_material(PbrMaterial.new([1.0; 4], 0.0, 0.8, [0.0; 3], 0.5, .Blend, false)?)?
+    let lit = r.add_material(
+        PbrMaterial.new([0.6, 0.8, 0.3, 1.0], 0.05, 0.55, [0.16, 0.025, 0.07], 0.5, .Opaque, false)?,
+    )?
+    let alpha: [u8; 8] = [255, 255, 255, 0, 255, 255, 255, 255]
+    let tex = d.rgba_texture(2, 1, alpha[0..8])?
+    r.set_base_color_map(d, mask, &tex, MapOptions.nearest())?
+    let floor = quad(1.3, 1.1, 0.0)?
+    let block = quad(0.1875, 0.1875, 0.25)?
+    let far = quad(0.1875, 0.1875, 0.95)?
+    let f = floor.bounds()
+    let b = block.bounds()
+    let h = far.bounds()
+    let fi = r.add_mesh(floor.upload(d)?)?
+    let bi = r.add_mesh(block.upload(d)?)?
+    let hi = r.add_mesh(far.upload(d)?)?
+    let tr = Transform3.identity()
+    Result.Ok(
+        Fixture {
+            r,
+            floor: DrawInstance.new(fi, white, tr, f, .Opaque),
+            block: DrawInstance.new(bi, white, tr, b, .Opaque),
+            far: DrawInstance.new(hi, white, tr, h, .Opaque),
+            cutout: DrawInstance.new(bi, mask, tr, b, .Mask),
+            blend: DrawInstance.new(bi, blend_id, tr, b, .Blend),
+            lit_floor: DrawInstance.new(fi, lit, tr, f, .Opaque),
+            lit_block: DrawInstance.new(bi, lit, tr, b, .Opaque),
+            exp,
+        },
+    )
+}
+priv fn conf(n: u32): SsaoConfig {
+    SsaoConfig { radius: 0.51, bias: 0.006, strength: 0.9, samples: n }
+}
+priv fn scale(z: f32, p: bool): f32 {
+    if p {
+        (3.0 - z) / 3.0
+    } else {
+        1.0
+    }
+}
+priv fn depth(px: usize, py: usize, w: usize, h: usize, mode: usize, p: bool): f32 {
+    // 0=plain, 1=near, 2=detached far, 3=mask left-half transparent,
+    // 4=blended: no depth writes. Border and outside cover no blocker.
+    if mode == 0 || mode == 4 {
+        return 0.0
+    }
+    let z: f32 = if mode == 2 { 0.95 } else { 0.25 }
+    let s = scale(z, p)
+    let x = ((px as f32 + 0.5) / w as f32 * 2.0 - 1.0) * s
+    let y = (0.75 - (py as f32 + 0.5) / h as f32 * 1.5) * s
+    if x.abs() < 0.1875 && y.abs() < 0.1875 && (mode != 3 || x >= 0.0) {
+        z
+    } else {
+        0.0
+    }
+}
+priv fn encoded(x: f32, exp: f32): i32 {
+    let l = x * exp / (1.0 + x * exp)
+    let e = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+    (255.0 * e).round() as i32
+}
+priv fn compare(im: [u8], w: usize, h: usize, mode: usize, p: bool, c: SsaoConfig, exp: f32): usize {
+    let mut dark: usize = 0
+    for py in 0..h {
+        for px in 0..w {
+            let z = depth(px, py, w, h, mode, p)
+            let s = scale(z, p)
+            let x = ((px as f32 + 0.5) / w as f32 * 2.0 - 1.0) * s
+            let y = (0.75 - (py as f32 + 0.5) / h as f32 * 1.5) * s
+            let mut occ: f32 = 0.0
+            for i in 0..c.samples as usize {
+                let k = KERNEL[i]
+                let qz = z + c.radius * k[2]
+                let qs = scale(qz, p)
+                let sx = ((x + c.radius * k[0]) / qs * 0.5 + 0.5) * w as f32
+                let sy = (0.5 - (y + c.radius * k[1]) / qs / 1.5) * h as f32
+                if sx < 0.0 || sy < 0.0 || sx >= w as f32 || sy >= h as f32 {
+                    continue
+                }
+                let front = depth(sx.floor() as usize, sy.floor() as usize, w, h, mode, p)
+                let gap = front - qz
+                if gap > c.bias && gap < c.radius {
+                    let u = ((gap - 0.55 * c.radius) / (0.45 * c.radius)).clamp(0.0, 1.0)
+                    occ += 1.0 - u * u * (3.0 - 2.0 * u)
+                }
+            }
+            let v = 1.0 - c.strength * occ / c.samples as f32
+            if v < 0.999 {
+                dark += 1
+            }
+            let want = encoded(0.6 * v, exp)
+            let base = (py * w + px) * 4
+            for ch in 0..3 as usize {
+                let got = im[base + ch] as i32
+                if (got - want).abs() > 1 {
+                    panic("SSAO mode {mode} persp={p} pixel {px},{py} got {got} expected {want}")
+                }
+            }
+            if im[base + 3] != 255 {
+                panic("SSAO coverage")
+            }
+        }
+    }
+    if (mode == 1 || mode == 3) && dark < 16 {
+        panic("contact occlusion fixture was not exercised")
+    }
+    if (mode == 0 || mode == 2 || mode == 4) && dark != 0 {
+        panic("flat/detached/blended depth caused false horizon")
+    }
+    dark
+}
+priv fn queue(s: &Fixture, c: &Camera3d, mode: usize): RenderQueue {
+    let b = if mode == 2 { s.far } else if mode == 3 { s.cutout } else if mode == 4 { s.blend } else { s.block }
+    let pair = [s.floor, b]
+    RenderQueue.build(c, pair[0..if mode == 0 { 1 } else { 2 }])
+}
+fn verify(d: &Device): Result<()> {
+    let mut s = init(d, 64, 48)?
+    let mut compared: usize = 0
+    let mut contacts: usize = 0
+    for k in 0..2 as usize {
+        let p = k == 1
+        let camera = cam(p)?
+        for taps in [4 as u32, 8, 16] {
+            let c = conf(taps)
+            s.r.set_ssao(d, c)?
+            for mode in 0..5 as usize {
+                let q = queue(&s, &camera, mode)
+                let stats = s.r.draw(d, &camera, &q, 0)?
+                if stats.occlusion_depth_draws != q.batches().len() {
+                    panic("SSAO missing opaque/cutout prepass or included blend")
+                }
+                let image = d.read_rgba(s.r.output())?
+                contacts += compare(image.as_slice(), 64, 48, mode, p, c, s.exp)
+                compared += 64 * 48
+            }
+        }
+    }
+    let camera = cam(false)?
+    let cfg = conf(16)
+    let bad = SsaoConfig { radius: 0.5, bias: 0.6, strength: 0.8, samples: 8 }
+    if s.r.set_ssao(d, bad).is_ok() {
+        panic("invalid SSAO replaced active mode")
+    }
+    // The effect applies to authored diffuse as well, even with clusters.
+    let mut g = ProbeGrid.new(Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(1.0, 1.0, 1.0), 1, 1, 1).unwrap()
+    let mut sh = ShCoeffs.zero()
+    sh.add_ambient([0.6; 3])
+    let _ = g.set_probe(0, 0, 0, sh)
+    let _ = s.r.set_irradiance_probes(d, &g)?
+    let _ = s.r.update_light_clusters(d, &camera, sprout_render3d.ClusterConfig.default())?
+    let q = queue(&s, &camera, 1)
+    let _ = s.r.draw(d, &camera, &q, 0)?
+    let im = d.read_rgba(s.r.output())?
+    let _ = compare(im.as_slice(), 64, 48, 1, false, cfg, s.exp)
+    compared += 64 * 48
+    s.r.clear_irradiance_probes()?
+    // No ambient: direct light and emissive must be unchanged even where
+    // we just demonstrated actual contact occlusion. This rejects multiplying
+    // the whole output image by a dark screen-space mask.
+    let mut rig = LightRig.new()
+    let mut sky = SkyEnvironment.default()
+    sky.ambient_intensity = 0.0
+    sky.sun_intensity = 0.0
+    rig.set_sky(sky)?
+    let _ = rig.add_directional(DirectionalLight.new(Vec3f.new(0.25, 0.1, -1.0), [0.15, 0.45, 0.65], 2.0, false)?)?
+    s.r.set_lights(&rig)?
+    let obj = [s.lit_floor, s.lit_block]
+    let q = RenderQueue.build(&camera, obj[0..2])
+    s.r.clear_ssao()?
+    let stats = s.r.draw(d, &camera, &q, 0)?
+    if stats.occlusion_depth_draws != 0 {
+        panic("SSAO default still rendered prepass")
+    }
+    let before = d.read_rgba(s.r.output())?
+    s.r.set_ssao(d, conf(16))?
+    let _ = s.r.draw(d, &camera, &q, 0)?
+    let after = d.read_rgba(s.r.output())?
+    for i in 0..before.len() {
+        if before[i] != after[i] {
+            panic("SSAO darkened nonambient light at byte {i}")
+        }
+    }
+    if before[0] < 30 || before[1] < 30 {
+        panic("direct/emission reference was black")
+    }
+    s.r.resize(d, 80, 60)?
+    let _ = s.r.draw(d, &camera, &q, 0)?
+    let bigger = d.read_rgba(s.r.output())?
+    if bigger.len() != 80 * 60 * 4 {
+        panic("SSAO did not resize in step with scene")
+    }
+    println(
+        "PASS {compared} SSAO GPU-vs-analytic pixels, {contacts} contact probes; ortho/perspective 4/8/16 samples, flat/detached/alpha/SH/cluster, 3072 exact direct+emissive preservation pixels and resize",
+    )
+    Result.Ok(())
+}
+
+/// 256x192 retained scene; final full image must match the independent
+/// geometrical contact test after completion-fencing every timed frame.
+fn bench(d: &Device, taps: u32, frames: usize): Result<()> {
+    if frames < 5 || frames > 600 || (taps != 0 && taps != 4 && taps != 8 && taps != 16) {
+        panic("use SPROUT_SSAO_TAPS=0|4|8|16 with 5..600 measured frames")
+    }
+    let mut s = init(d, 256, 192)?
+    let c = cam(false)?
+    let q = queue(&s, &c, 1)
+    let _ = s.r.prepare(d, q)?
+    let cfg = conf(if taps == 0 { 4 } else { taps })
+    if taps != 0 {
+        s.r.set_ssao(d, cfg)?
+    }
+    let mut submitted = List<u64>.with_capacity(frames)
+    let mut completed = List<u64>.with_capacity(frames)
+    let queue = d.queue()?
+    let mut draws: usize = 0
+    for i in 0..frames + 10 {
+        let timer = Instant.now()
+        let stats = s.r.draw_prepared(d, &c, 0)?
+        let small = timer.elapsed().as_micros()
+        queue.on_submitted_work_done()?
+        let full = timer.elapsed().as_micros()
+        draws = stats.occlusion_depth_draws
+        if i >= 10 {
+            submitted.push(small)
+            completed.push(full)
+        }
+    }
+    let im = d.read_rgba(s.r.output())?
+    let contacts = compare(im.as_slice(), 256, 192, if taps == 0 { 0 } else { 1 }, false, cfg, s.exp)
+    let p50 = (frames - 1) * 50 / 100
+    let p99 = (frames - 1) * 99 / 100
+    submitted.sort()
+    completed.sort()
+    println(
+        "SSAO taps={taps} frames={frames} lit=49152 contacts={contacts} extra_depth_draws={draws} submit_p50_us={} submit_p99_us={} completed_p50_us={} completed_p99_us={}",
+        submitted[p50],
+        submitted[p99],
+        completed[p50],
+        completed[p99],
+    )
+    Result.Ok(())
+}

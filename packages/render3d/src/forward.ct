@@ -34,6 +34,7 @@ priv use lighting.{LightRig, MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SPOT_
 priv use lighting.CascadeConfig
 priv use material.{AlphaMode, PbrMaterial}
 priv use mesh.GpuMesh
+priv use occlusion.SsaoConfig
 priv use pipeline.{Render3dConfig, STAGE_A_WGSL}
 priv use scene.{INSTANCE_STRIDE_BYTES, OpaqueBatch, RenderQueue, RetainedCommands, TransparentDraw}
 priv use scene.DrawInstance
@@ -98,6 +99,7 @@ struct ForwardStats : Copy, Clone, Debug {
     color_draws: usize,
     motion_draws: usize,
     uploaded_frame_bytes: usize,
+    occlusion_depth_draws: usize,
 }
 priv struct ResidentScene {
     data: Buffer,
@@ -118,7 +120,8 @@ struct ForwardRenderer {
     priv solid: RenderPipeline,
     priv blend: RenderPipeline,
     priv flow: RenderPipeline,
-    priv feature_pipes: [Option<ColorPipelines>; 3],
+    priv feature_pipes: [Option<ColorPipelines>; 4],
+    priv ao_prepass: Option<RenderPipeline>,
     priv group: BindGroup,
     priv queue: Queue,
     priv view: Buffer,
@@ -214,7 +217,8 @@ ForwardRenderer {
             solid,
             blend,
             flow,
-            feature_pipes: [Option.None, Option.None, Option.None],
+            feature_pipes: [Option.None, Option.None, Option.None, Option.None],
+            ao_prepass: Option.None,
             group,
             queue: device.queue()?,
             view,
@@ -291,6 +295,10 @@ ForwardRenderer {
         let color = device.render_target(w, h)?
         let z = attachment(device, w, h)?
         let motion = if cfg.motion_vectors_enabled { Option.Some(flow_images(device, w, h)?) } else { Option.None }
+        if let Option.Some(occ) = self.clusters.ambient_depth() {
+            let settings = occ.config
+            self.clusters.enable_ao(device, &self.solid.bind_group_layout(3)?, w, h, settings)?
+        }
         self.color = color
         self.z = z
         self.motion = motion
@@ -401,7 +409,7 @@ ForwardRenderer {
     // Bit 0 = clustered direct lights; bit 1 = diffuse probes. Compile only
     // requested fragment variants so plain shading has neither lookup loop.
     priv fn ensure_features(&mut self, d: &Device, mask: usize): Result<(), GpuError> {
-        if mask == 0 || mask > 3 {
+        if mask == 0 || mask > 4 {
             return Result.Err(reject("unsupported lighting pipeline variant"))
         }
         if self.feature_pipes[mask - 1].is_none() {
@@ -417,8 +425,10 @@ ForwardRenderer {
                 "fs_clustered_rgba8"
             } else if mask == 2 {
                 "fs_probes_rgba8"
-            } else {
+            } else if mask == 3 {
                 "fs_clustered_probes_rgba8"
+            } else {
+                "fs_ssao_rgba8"
             }
             self.feature_pipes[mask - 1] = Option.Some(
                 ColorPipelines {
@@ -428,6 +438,31 @@ ForwardRenderer {
             )
         }
         Result.Ok(())
+    }
+    /// Sample only the current frame's opaque+cutout depth to attenuate
+    /// ambient lighting. Transparent occluders and offscreen geometry do not contribute.
+    fn set_ssao(&mut self, d: &Device, cfg: SsaoConfig): Result<(), GpuError> {
+        if !cfg.valid() {
+            return Result.Err(reject("invalid SSAO configuration"))
+        }
+        self.ensure_features(d, 4)?
+        if self.ao_prepass.is_none() {
+            // The official vertex-only depth path has no fragment alpha test.
+            // Reuse the main color attachment as scratch (cleared for real
+            // shading); only the separate Depth24Plus image is sampled.
+            let g = [
+                self.solid.bind_group_layout(0)?,
+                self.solid.bind_group_layout(1)?,
+                self.solid.bind_group_layout(2)?,
+            ]
+            let l = d.pipeline_layout(g[0..3])?
+            self.ao_prepass = Option.Some(build_pipe(d, &d.shader(STAGE_A_WGSL)?, &l, "fs_ao_depth", false)?)
+        }
+        self.clusters.enable_ao(d, &self.solid.bind_group_layout(3)?, self.settings.width, self.settings.height, cfg)
+    }
+    /// Release the depth target and remove the extra prepass and all samples.
+    fn clear_ssao(&mut self): Result<(), GpuError> {
+        self.clusters.disable_ao(&self.solid.bind_group_layout(3)?)
     }
     /// Install precomputed/artist-authored RGB SH radiance. Its diffuse
     /// irradiance replaces the hemisphere ambient; direct lights and emissive
@@ -540,6 +575,35 @@ ForwardRenderer {
         (mesh as usize) < self.meshes.len()
             && (mat as usize) < self.modes.len()
             && self.modes[mat as usize].is_transparent() == blend
+    }
+    priv fn ambient_prepass(
+        &self,
+        d: &Device,
+        c: &Camera3d,
+        batches: [OpaqueBatch],
+        g: &BindGroup,
+        sun: &BindGroup,
+    ): Result<usize, GpuError> {
+        let occ = self.clusters.ambient_depth() orelse return Result.Ok(0)
+        occ.write_view(&self.queue, c)?
+        let pipe = match self.ao_prepass {
+            Option.Some(value) => &value,
+            Option.None => return Result.Err(reject("SSAO prepass missing")),
+        }
+        let mut p = d.command_encoder()?.begin_render_depth(&self.color, &occ.image, 0)?
+        if !batches.is_empty() {
+            p.set_pipeline(pipe)?
+            p.set_bind_group(0, g)?
+            p.set_bind_group(1, sun)?
+            for b in batches {
+                p.set_bind_group(2, self.albedos.get(b.material_id))?
+                let m = &self.meshes[b.mesh_id as usize]
+                p.set_vertex_buffer(m.buffer())?
+                p.draw(m.vertices(), b.instance_count, 0, b.first_instance)?
+            }
+        }
+        self.queue.submit(p.end()?.finish()?)?
+        Result.Ok(batches.len())
     }
     priv fn submit(
         &self,
@@ -738,6 +802,8 @@ ForwardRenderer {
         cam[41] = jitter[1]
         self.queue.write_f32(&self.view, 0, cam[0..44])?
         let shadow_group = self.sun.sampled(camera)
+        let occlusion_depth_draws = self.ambient_prepass(device, camera, batches, group, shadow_group)?
+        let ao = self.clusters.ambient_depth().is_some()
         let cluster_group = self.clusters.sampled(camera)
         self.submit(
             device.command_encoder()?.begin_render_depth(&self.color, &self.z, clear)?,
@@ -746,8 +812,12 @@ ForwardRenderer {
             group,
             shadow_group,
             cluster_group,
-            (if self.clusters.applies(camera) { 1 as usize } else { 0 as usize }) +
-                (if self.clusters.has_probes() { 2 as usize } else { 0 as usize }),
+            if ao {
+                4
+            } else {
+                (if self.clusters.applies(camera) { 1 as usize } else { 0 as usize }) +
+                    (if self.clusters.has_probes() { 2 as usize } else { 0 as usize })
+            },
             false,
         )?
         let calls = batches.len() + transparent.len()
@@ -770,7 +840,8 @@ ForwardRenderer {
                 instances: count,
                 color_draws: calls + if self.sky.active() { 1 } else { 0 },
                 motion_draws,
-                uploaded_frame_bytes: 176 + uploaded,
+                uploaded_frame_bytes: 176 + uploaded + if ao { 32 } else { 0 },
+                occlusion_depth_draws,
             },
         )
     }

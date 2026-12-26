@@ -166,3 +166,16 @@ renderer.clear_irradiance_probes()?
 The forward shader trilinearly interpolates L2 RGB irradiance using each fragment's **world position and shaded normal**, then adds Lambertian diffuse (`irradiance × albedo × (1 − metallic) / π`). The volume replaces only the legacy sky ambient. Direct lights, emissive materials, shadows, background, exposure and motion keep their existing behavior. It works with and without clustered lights; changing one probe does not re-bin those lights. Out-of-volume positions clamp to the nearest boundary, so fully enclosed rooms should use an appropriately placed volume. This regular grid has no per-cell geometry/visibility; it can leak light across thin walls. It does **not** bake the scene, trace rays, produce dynamic bounced lighting or add specular reflections.
 
 Upload validates finite coefficients and finite positive dimensions/spacing; at most 131,072 probes (14 MiB of coefficient rows, subject to adapter limits). Strength is finite in [0,64]. The checked GPU representation is 112 bytes per cell plus a 48-byte volume header; `set_irradiance_probes` returns the **coefficient bytes**, excluding that header. The renderer owns the upload independently of the source grid; after a CPU-side edit, explicitly patch or replace the GPU volume. Failed replacement or out-of-range updates leave the previous volume active. Native tests run on software Vulkan; physical GPU/device acceptance is separate.
+
+### Optional screen-space ambient occlusion
+
+```carrot
+renderer.set_ssao(&device, SsaoConfig { radius: 0.5, bias: 0.012, strength: 0.8, samples: 8 })?
+let stats = renderer.draw(&device, &camera, &queue, 0x182338ff)?
+// stats.occlusion_depth_draws: extra opaque/cutout batches; zero when disabled.
+renderer.clear_ssao()?
+```
+
+Off by default. When enabled the renderer captures **this frame's** opaque and alpha-tested geometry into a separate sampleable Depth24Plus image before the forward pass. The shading pass projects 4, 8, or 16 deterministic surface-hemisphere samples and checks their separation from the visible depth in world/view units, not normalized device-depth units. More samples trade cost for less directional banding. Bias must be nonnegative and smaller than the radius; strength must be in [0,1]. Out-of-view, clear, behind-camera and too-distant contacts do not darken the surface. Both ordinary sky ambient and authored SH diffuse are affected. **Direct sun/point/spot light and emission are not multiplied by an AO map.** Blend-mode surfaces neither occlude nor receive, preserving transparent compositing. No readback, depth history or floating-point color attachment is used.
+
+The extra depth image matches the view after resize (limited to 8,388,608 pixels) and is released on clear. Testing mip-aware alpha cutouts requires a fragment stage; the portable pass reuses the main color attachment as scratch, then clears it before normal shading. This effect only sees front-most screen depth. It cannot provide offscreen occlusion, hidden-side geometry, true GI, long-range shadows, or temporally denoised contact shadows. Compare against the default off mode on the target device.
