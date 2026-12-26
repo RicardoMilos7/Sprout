@@ -2,6 +2,52 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## December 26 — Studio interface and interaction performance (#98)
+
+- Native Studio defaults to neutral near-black chrome, embedded proportional
+  Carrot Sans, readable selection, separated project and edit controls and
+  docked 2D/3D/tile views. A compact workspace preserves the desktop split
+  layout and exposes the same real panes. The active saved document tab is
+  restored; browsing a non-document compact panel is navigation state.
+  Final integrated native Studio **49/49** tests (no cached verdicts), strict
+  lint and locked build passed. Five actual rendered captures: [2D](../editor/studio.png),
+  [3D](../editor/studio-3d.png), [tiles](../editor/studio-tiles.png),
+  [compact](../editor/studio-compact.png), [asset details](../editor/studio-assets.png).
+  Real software Vulkan: eight ordinary chrome-only frames per scene changed
+  zero scene pixels and caused no scene resubmit; 2D navigation changed
+  19,298 pixels, 3D navigation 17,689, grid toggle 8,685. Actual overlapping
+  asset dropdown pixels matched independent Radish chrome; dismiss restored
+  the unchanged cached scene. Isolated play child exited 0 with authored
+  snapshot unchanged. Physical desktop validation and hosted CI remain open.
+- Searchable folder/kind/type-indexed asset catalog preserves UUID selection;
+  scanning validates canonical paths and bounds. Actual Project/catalog/media
+  tests passed **10/10 Debug and Release** with clean lint. The same runtime
+  importer supplies alpha-checkered images, signed PCM waveforms and a bounded
+  static mesh wireframe. No project code or shell commands run for previews.
+- [Singleton edit benchmark](../packages/commands/bench/README.md): actual
+  public 10,000-entity single-command batch median apply **150.036 → 0.220 µs**
+  and undo **152.269 → 0.210 µs** in the first of two controlled A/B pairs.
+  Second pair apply **143.476 → 0.230 µs**, undo **146.060 → 0.210 µs**.
+  All 804 sampled pairs had exact checked edit/undo/redo state; native commands
+  suites **20/20 Debug and Release**. This eliminates the unnecessary full
+  scene clone for a singleton batch; multi-command atomic behavior is unchanged.
+  It is a command-layer measurement, not an equivalent screen-latency claim.
+- [Actual 10k-entity Studio profile](../editor/desktop/bench/README.md):
+  the earlier integrated redesigned baseline (before the final tab adjustments
+  and command optimization) committed 100 samples each of select/page/nudge/undo.
+  CPU p50 **2.911 / 3.038 / 3.742 / 3.895 ms**; p99 **7.220 / 8.984 / 8.179 /
+  8.497 ms**. Actual software Vulkan fenced p99 **30.501 / 20.222 / 34.283 /
+  40.216 ms**, so the 16 ms physical gate is not met or claimed. An earlier
+  noisier CPU pass also missed that budget. Idle diagnostic: 12 wakes, zero
+  redraws in three seconds; CPU ticks unobserved (CPU mode) or one tick at 100 Hz
+  (software GPU mode), with 0.333 percentage-point resolution. Not the OS/window
+  hardware idle gate.
+- Pinned Carrot issues [#2132](https://github.com/RicardoMilos7/carrot/issues/2132)
+  and [#2133](https://github.com/RicardoMilos7/carrot/issues/2133) document shared
+  hover-color tokens and missing public free-tooltip overlay bounds. Studio
+  uses contrasting primary action overrides and actual clipped portal regions;
+  tooltip geometry remains an upstream API gap.
+
 ## December 26 — current development checkpoints
 
 Linux x64 with exact Carrot dev `857d02a0e024`, LLVM 23.1.8. The owner's

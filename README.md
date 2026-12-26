@@ -21,9 +21,10 @@ carrot run packages/core --example fixed_clock
 
 ## Try Sprout Studio
 
-The native Radish editor supports scene hierarchy, reflected inspection,
-multi-object edits, undo/redo, a dockable layout, asset metadata, and isolated
-fixed-step preview. See the [editor guide](editor/README.md).
+The native Radish editor defaults to a professional black workspace with
+responsive 2D/3D/tile tabs, a dockable hierarchy and reflected Inspector,
+searchable asset tools, multi-object edits, undo/redo and isolated fixed-step
+preview. See the [editor guide](editor/README.md).
 
 ```sh
 carrot run editor/desktop --locked -- --project editor/demo

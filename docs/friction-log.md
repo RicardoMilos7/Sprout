@@ -44,3 +44,18 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   control and exact negative compile probe in [gpu-hdr](../spikes/gpu-hdr/README.md).
   [Sprout #97](https://github.com/RicardoMilos7/Sprout/issues/97) tracks true HDR;
   inline tone-mapped RGBA8 remains an explicit display fallback.
+
+- [carrot#2132](https://github.com/RicardoMilos7/carrot/issues/2132): the
+  Radish Dock inactive tab uses the primary button hover token behind normal
+  text, whereas the primary button uses its on-accent text. In a neutral black
+  Studio this makes either the tab or the primary label illegible. Keep quiet
+  dock interaction tokens and explicit contrasting primary control fills until
+  the upstream hover recipe separates the two roles. Regression tests check the
+  palette's actual contrast. No Carrot code is changed in this repository.
+
+- [carrot#2133](https://github.com/RicardoMilos7/carrot/issues/2133):
+  host-composited external GPU viewports can inspect actual Radish portal and
+  modal bounds, but the currently painted free-tooltip rectangle is private.
+  Exact portal scissor subtraction preserves the visible and interactive panel
+  without readback; full tooltip geometry remains an API gap identified in
+  source, not a separately executed tooltip pixel reproduction.

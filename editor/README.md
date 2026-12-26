@@ -2,12 +2,22 @@
 
 ![Actual Radish studio showing a selected Sapling, reflected properties and the project asset catalog](studio.png)
 
-These are actual 1180×760 frames from the Linux executable using Vulkan's
-llvmpipe software adapter. The editor composites Sprout’s attachments and
+Studio starts with a neutral near-black palette, restrained mint selection
+and proportional embedded Carrot Sans typography. No OS theme or downloaded
+font is required. These are actual 1180×760 frames from the Linux executable
+using Vulkan's llvmpipe software adapter. The editor composites Sprout’s attachments and
 Radish’s widgets on one GPU device. They are offscreen captures, not a physical
 GPU benchmark or a window-system test.
 
 ![The 3D tab renders three lit authoring meshes through Sprout's depth-tested PBR renderer](studio-3d.png)
+
+![Compact 720×600 workspace with all nine panels reachable through tabs](studio-compact.png)
+
+![Compact Assets workspace with the real garden-plan texture and filtered catalog](studio-assets.png)
+
+The 720×600 and 860×740 views above use the actual native-compiled Radish
+software capture path, not a responsive mock. The two 1180×760 scene captures
+above use the native GPU composition path.
 
 Launch the native Radish editor from the repository root:
 
@@ -45,9 +55,14 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
 - Click a reflected property such as **health**, enter a JSON value, and choose
   **Apply to selection**. A rejected edit leaves all selected objects as they
   were. **Undo** and **Redo** travel through the shared command journal.
-- Drag Radish tabs to dock them, drag dividers to resize, and reopen closed
-  panes from **View**. **File → Save layout** persists `.sprout-dock` separately
-  from the scene. The **Commands** palette searches actions by name.
+- The project header separates File/View/Commands from Play, Pause, Step,
+  history and document Save controls. Drag Radish tabs to dock them, resize
+  dividers, and reopen closed panes from **View**. The wider workspace keeps
+  Hierarchy, scene tabs, Inspector and bottom tools visible; smaller windows
+  switch to compact panel tabs without resetting the desktop dock layout.
+  **File → Save layout** persists `.sprout-dock` separately from the scene and
+  restores the active document view; selecting another compact tool pane is
+  navigation state. **Commands** searches actions by name.
 - **2D Scene** uses Sprout’s instanced 2D renderer; **3D Scene** uses its
   depth-tested mesh renderer. Click or drag a marquee to select; Shift extends,
   Ctrl/Command toggles. Scroll to zoom, middle-drag to pan, and right-drag to
@@ -59,16 +74,19 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
   Viewport attachments remain on the device; normal presentation never reads
   pixels back through the CPU.
 - **Assets** reads actual metadata in the project's `assets/` directory.
-  Select a row for its stable UUID, source, and license. No game code or import
-  scripts run when browsing. **Refresh** and file writes run off the UI thread.
+  Search by name, path or metadata, narrow by folder or kind, and sort by path,
+  name or type. Select a row for its stable UUID, source and license. No game
+  code or import scripts run when browsing. **Refresh** and file writes run off
+  the UI thread.
   The list mounts at most 12 asset rows per page and keeps the selected UUID
   when a refresh reorders the catalog. Select **garden-plan.png** in the sample
   project and choose **Preview** to see its real pixels. Text and shader
   previews show a bounded UTF-8 excerpt; binary assets show a hex prefix.
-  PNG and other supported textures use the runtime importer, PCM audio is
-  shown as a peak waveform without playback, and static GLB reports its
-  actual triangle count. Preview reads one selected local asset, never runs
-  project code or follows a dependency graph, and refuses stale identities.
+  PNG and supported textures use the runtime importer with a charcoal alpha
+  checker, PCM audio shows its signed waveform without playback, and static
+  GLB shows a bounded wireframe projection of real mesh triangles and count.
+  Preview reads one selected local asset, never runs project code or follows a
+  dependency graph, and refuses stale identities. See [asset browsing](desktop/ASSETS.md).
 - **Profiler** separates the last authoring command's wall time from live
   measurements received from the isolated preview child: fixed steps, counted
   commands and dropped events, and last/mean/max nanoseconds per advance. Its
@@ -89,7 +107,10 @@ original garden in `editor/demo/level.sprout.json`. In an empty project,
 **New level** creates a 24×16 document with four tile IDs; nothing is written
 until **Save level**. It never replaces a project file that already exists.
 
-Choose a palette ID and brush radius. A primary drag paints a continuous
+Choose an actual tile swatch, layer, tool and brush radius from the grouped
+tool rows. **Fit** recenters the whole finite level; zoom changes progressively
+around the relevant view anchor. The canvas previews the pending brush footprint
+without publishing it to the saved level. A primary drag paints a continuous
 stroke as **one undo step**, Escape cancels it, the wheel zooms around the
 pointer, and middle-drag pans. **Fill**, **Erase** and **Pick** operate on the
 active layer. The cell arrows and **Apply** provide the same edits without a
@@ -116,6 +137,9 @@ carrot run editor/desktop --locked -- --project editor/demo --gpu-smoke
 carrot run editor/desktop --locked -- --project editor/demo --capture studio-cpu.png
 # Project-local tile document loaded into the actual Radish pane; fails if absent or malformed.
 carrot run editor/desktop --locked -- --project editor/demo --tile-capture studio-tiles.png
+# Compact workspace and real filtered asset preview.
+carrot run editor/desktop --locked -- --project editor/demo --compact-capture studio-compact.png
+carrot run editor/desktop --locked -- --project editor/demo --asset-capture studio-assets.png
 
 # Spawn and control the actual isolated preview, then verify the edit scene stayed unchanged.
 carrot run editor/desktop --locked -- --project editor/demo --play-smoke
@@ -130,11 +154,19 @@ at independently projected screen coordinates (including the selected 2D
 rim). Eight chrome-only repaints per tab must produce **zero** changed scene
 pixels and no scene resubmissions. Moving the 2D or 3D camera must change
 both the submission count and the actual pixels in the clipped pane. On the
-Linux llvmpipe reference run, 512 pixels changed for a 2D pan and 14,190 for
-a 3D orbit with the grid enabled. Hiding the grid changed 6,588 pixels.
+Linux llvmpipe reference run on the black workspace, 19,298 pixels changed
+for a 2D pan and 17,689 for a 3D orbit with the grid enabled. Hiding the grid
+changed 8,685 pixels. An actual asset dropdown overlapping the viewport
+matches separately rendered Radish chrome exactly; dismissing restores the
+cached scene without resubmitting its GPU pass. See [viewport composition](VIEWPORT-COMPOSITION.md).
 The threshold tolerates different GPU rasterizers. These are not
 FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
+
+The redesigned Studio passed **49/49 native tests**, strict lint and the isolated
+Play process smoke. The [profiling guide](desktop/bench/README.md) records real
+10,000-entity interaction and idle receipts (including observed budget misses),
+not hardware presentation claims.
 
 The `editor` library remains window-independent, with `EditorModel`, the shared
 command palette, prefab overrides, task queue and recovery model. Shipped game
