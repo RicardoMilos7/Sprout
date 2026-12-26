@@ -1,0 +1,192 @@
+//! Commands are POD values sent via a preallocated lock-free queue. The audio
+//! callback consumes at most 32 per block; a producer gets explicit backpressure.
+priv use std.atomic.{AtomicBool, AtomicU64, AtomicUsize}
+priv use std.sync.{MpmcQueue, Shared}
+
+priv use mix_types.{Bus, BusSettings, MixError, VoiceSettings}
+
+// Chosen off the callback. Never recycle an identity if the 64-bit counter
+// saturates, so a handle from a closed mixer cannot address its successor.
+priv static NEXT_BANK: AtomicU64 = AtomicU64.new(1)
+fn new_bank(): Result<u64, MixError> {
+    loop {
+        let n = NEXT_BANK.load()
+        if n == u64.MAX {
+            return Result.Err(MixError.Capacity("mixer instance IDs".to_string()))
+        }
+        if NEXT_BANK.compare_exchange(n, n + 1).is_ok() {
+            return Result.Ok(n)
+        }
+    }
+}
+
+struct ClipId : Copy, Clone, Eq, Debug {
+    priv bank: u64,
+    priv slot: usize,
+}
+ClipId {
+    fn index(&self): usize {
+        self.slot
+    }
+}
+fn clip_id(bank: u64, index: usize): ClipId {
+    ClipId { bank, slot: index }
+}
+
+struct StreamId : Copy, Clone, Eq, Debug {
+    priv bank: u64,
+    priv slot: usize,
+}
+StreamId {
+    fn index(&self): usize {
+        self.slot
+    }
+}
+fn stream_id(bank: u64, index: usize): StreamId {
+    StreamId { bank, slot: index }
+}
+
+struct VoiceId : Copy, Clone, Eq, Debug {
+    priv serial: u64,
+    priv bank: u64,
+}
+VoiceId {
+    fn value(&self): u64 {
+        self.serial
+    }
+}
+enum Source : Copy, Clone {
+    Clip(usize),
+    Stream(usize),
+}
+enum MixCommand : Copy, Clone {
+    Play(VoiceId, Source, Bus, VoiceSettings),
+    Stop(VoiceId),
+    Update(VoiceId, VoiceSettings),
+    BusFx(Bus, BusSettings),
+    Master(f32),
+    StopAll,
+}
+
+struct RuntimeCounters {
+    closed: AtomicBool,
+    frames: AtomicUsize,
+    underruns: AtomicUsize,
+    rejected: AtomicUsize,
+    finished: AtomicUsize,
+    invalid_blocks: AtomicUsize,
+}
+RuntimeCounters {
+    fn new(): RuntimeCounters {
+        RuntimeCounters {
+            closed: AtomicBool.new(false),
+            frames: AtomicUsize.new(0),
+            underruns: AtomicUsize.new(0),
+            rejected: AtomicUsize.new(0),
+            finished: AtomicUsize.new(0),
+            invalid_blocks: AtomicUsize.new(0),
+        }
+    }
+}
+
+struct MixStats : Copy, Clone, Debug {
+    frames: usize,
+    stream_underrun_frames: usize,
+    rejected_plays: usize,
+    finished_voices: usize,
+    invalid_blocks: usize,
+    closed: bool,
+}
+
+struct MixerControl {
+    priv bank: u64,
+    priv queue: Shared<MpmcQueue<MixCommand>>,
+    priv counters: Shared<RuntimeCounters>,
+    priv next: u64,
+}
+
+fn controls(bank: u64, queue: Shared<MpmcQueue<MixCommand>>, counters: Shared<RuntimeCounters>): MixerControl {
+    MixerControl { bank, queue, counters, next: 1 }
+}
+
+MixerControl {
+    priv fn submit(&self, command: MixCommand): Result<(), MixError> {
+        if self.counters.get().closed.load() {
+            return Result.Err(MixError.ControlClosed)
+        }
+        self.queue.get().push(command).map_err(|_| MixError.ControlFull)
+    }
+    priv fn play(&mut self, source: Source, bus: Bus, settings: VoiceSettings): Result<VoiceId, MixError> {
+        if !settings.valid() {
+            return Result.Err(MixError.Invalid("gain or pan out of range".to_string()))
+        }
+        if self.next == u64.MAX {
+            return Result.Err(MixError.Capacity("voice IDs".to_string()))
+        }
+        let id = VoiceId { bank: self.bank, serial: self.next }
+        self.submit(MixCommand.Play(id, source, bus, settings))?
+        self.next += 1
+        Result.Ok(id)
+    }
+    fn play_clip(&mut self, clip: ClipId, bus: Bus, settings: VoiceSettings): Result<VoiceId, MixError> {
+        if clip.bank != self.bank {
+            return Result.Err(MixError.Invalid("clip belongs to another mixer".to_string()))
+        }
+        self.play(Source.Clip(clip.index()), bus, settings)
+    }
+    fn play_stream(&mut self, stream: StreamId, bus: Bus, settings: VoiceSettings): Result<VoiceId, MixError> {
+        if stream.bank != self.bank {
+            return Result.Err(MixError.Invalid("stream belongs to another mixer".to_string()))
+        }
+        if settings.looping {
+            return Result.Err(MixError.Invalid("a non-seekable stream cannot loop".to_string()))
+        }
+        self.play(Source.Stream(stream.index()), bus, settings)
+    }
+    fn update(&self, id: VoiceId, settings: VoiceSettings): Result<(), MixError> {
+        if !settings.valid() {
+            return Result.Err(MixError.Invalid("gain or pan out of range".to_string()))
+        }
+        if id.bank != self.bank {
+            return Result.Err(MixError.Invalid("voice belongs to another mixer".to_string()))
+        }
+        self.submit(MixCommand.Update(id, settings))
+    }
+    fn stop(&self, id: VoiceId): Result<(), MixError> {
+        if id.bank != self.bank {
+            return Result.Err(MixError.Invalid("voice belongs to another mixer".to_string()))
+        }
+        self.submit(MixCommand.Stop(id))
+    }
+    fn stop_all(&self): Result<(), MixError> {
+        self.submit(MixCommand.StopAll)
+    }
+    fn set_bus(&self, bus: Bus, settings: BusSettings): Result<(), MixError> {
+        if !settings.valid() {
+            return Result.Err(MixError.Invalid("invalid bus gain or filter coefficient".to_string()))
+        }
+        self.submit(MixCommand.BusFx(bus, settings))
+    }
+    fn set_master(&self, gain: f32): Result<(), MixError> {
+        if !gain.is_finite() || gain < 0.0 || gain > 4.0 {
+            return Result.Err(MixError.Invalid("invalid master gain".to_string()))
+        }
+        self.submit(MixCommand.Master(gain))
+    }
+    fn stats(&self): MixStats {
+        let c = self.counters.get()
+        MixStats {
+            frames: c.frames.load(),
+            stream_underrun_frames: c.underruns.load(),
+            rejected_plays: c.rejected.load(),
+            finished_voices: c.finished.load(),
+            invalid_blocks: c.invalid_blocks.load(),
+            closed: c.closed.load(),
+        }
+    }
+    /// Stop accepting work. The next callback writes silence rather than
+    /// blocking; the owner then stops/joins its official OutputStream.
+    fn shutdown(&self) {
+        self.counters.get().closed.store(true)
+    }
+}

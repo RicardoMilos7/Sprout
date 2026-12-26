@@ -6,6 +6,10 @@ one is orange. **W/S** moves the left paddle, **↑/↓** moves the right paddle
 paddle and the contact point change the ball's outgoing angle. Ticks pause
 while the window is unfocused; the camera fits the court as you resize.
 
+![Pong, mint leading orange 3 to 1, with the ball moving through the right half of the court](docs/rally-487.png)
+
+*Actual offscreen GPU readback of tick 487, not a mockup or a window screenshot.*
+
 ## Run from a clean checkout
 
 1. Install the [pinned Carrot compiler and Sprout CLI](../../docs/development.md).
@@ -51,7 +55,7 @@ carrot test games/pong --locked
 carrot test games/pong-desktop --locked
 carrot run games/pong --locked
 # Needs a real GPU provider (software adapter is fine); no display required.
-carrot run games/pong-desktop --locked --release --example offscreen
+carrot run games/pong-desktop --locked --release -- --offscreen
 # Needs an actual desktop surface. Must present a frame within the deadline.
 carrot run games/pong-desktop --locked --release -- --smoke
 ```
@@ -59,7 +63,10 @@ carrot run games/pong-desktop --locked --release -- --smoke
 A successful replay ends at tick **487**, score **3:1**. The offscreen check
 reads the court, both paddles, both scores and ball in two frames. Neither
 one alone verifies a visible window, native keyboard delivery or human play.
+To save the same 360×180, tightly packed RGBA8 bytes, append a file path
+after `--offscreen`; do not use a file you want to keep.
+
 For the human check, move both paddles, score on both sides, resize, focus
 a different window and return, restart and close. See the [100,000-sprite
-renderer benchmark](https://github.com/RicardoMilos7/Sprout/issues/26) for
+renderer benchmark and measured timings](../sprites-demo/README.md) for
 batch throughput; headless simulation speed isn't a GPU FPS claim.

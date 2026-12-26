@@ -1,0 +1,225 @@
+//! A second, specialized submission path for static/partially dirty SOLID
+//! sprites. The general SpriteBatch still handles textured atlas runs.
+priv use gpu.{BindGroup, BlendMode, Buffer, BufferUsage, Device, GpuError, Queue, RenderConfig, RenderPipeline, Texture}
+priv use sprout_core.{FrameArena, FrameKey}
+
+priv use camera.{Box2, Camera2d}
+
+priv struct Span : Copy {
+    lo: usize,
+    hi: usize,
+}
+Span {
+    priv fn empty(): Span {
+        Span { lo: usize.MAX, hi: 0 }
+    }
+    priv fn touch(&mut self, at: usize) {
+        self.lo = self.lo.min(at)
+        self.hi = self.hi.max(at + 1)
+    }
+}
+struct Upload {
+    geometry_bytes: usize,
+    color_bytes: usize,
+    instances: usize,
+}
+
+/// Geometry is clipped and projected once. One layer targets one size/camera;
+/// for a changed camera or extent call reframe: world rectangles are retained.
+struct SolidLayer {
+    priv camera: Camera2d,
+    priv width: u32,
+    priv height: u32,
+    priv max: usize,
+    priv slots: FrameArena<usize>,
+    priv rects: List<Box2>,
+    priv points: List<f32>,
+    priv tint: List<u32>,
+    priv positions: Buffer,
+    priv colors: Buffer,
+    priv group: BindGroup,
+    priv pipeline: RenderPipeline,
+    priv queue: Queue,
+    priv dirty_bounds: Span,
+    priv dirty_tint: Span,
+}
+SolidLayer {
+    fn new(device: &Device, camera: Camera2d, width: u32, height: u32, capacity: usize): Result<SolidLayer, GpuError> {
+        if capacity == 0 || capacity > 1000000 || width == 0 || height == 0 {
+            return Result.Err(
+                GpuError {
+                    operation: "SolidLayer.new".to_string(),
+                    message: "need positive extent and capacity 1..1000000".to_string(),
+                },
+            )
+        }
+        let slots = match FrameArena<usize>.new(capacity) {
+            Option.Some(x) => x,
+            Option.None => {
+                return Result.Err(
+                    GpuError {
+                        operation: "SolidLayer.new".to_string(),
+                        message: "cannot reserve sprite IDs".to_string(),
+                    },
+                )
+            }
+        }
+        let shader = device.shader(embed("solids.wgsl"))?
+        let mut cfg = RenderConfig.new()
+        cfg.blend = BlendMode.Premultiplied
+        let pipeline = device.render_pipeline(&shader, &cfg)?
+        let positions = device.buffer(capacity as u64 * 16, BufferUsage.storage())?
+        let colors = device.buffer(capacity as u64 * 4, BufferUsage.storage())?
+        let mut bindings = pipeline.bind_group_layout(0)?.bindings()?
+        bindings.buffer(0, &positions)?
+        bindings.buffer(1, &colors)?
+        let group = bindings.finish()?
+        Result.Ok(
+            SolidLayer {
+                camera,
+                width,
+                height,
+                max: capacity,
+                slots,
+                rects: List<Box2>.with_capacity(capacity),
+                points: List<f32>.with_capacity(capacity * 4),
+                tint: List<u32>.with_capacity(capacity),
+                positions,
+                colors,
+                group,
+                pipeline,
+                queue: device.queue()?,
+                dirty_bounds: Span.empty(),
+                dirty_tint: Span.empty(),
+            },
+        )
+    }
+    fn len(&self): usize {
+        self.rects.len()
+    }
+    fn add(&mut self, rect: Box2, rgba: u32): Option<FrameKey> {
+        let i = self.len()
+        if i == self.max || !rect.valid() {
+            return Option.None
+        }
+        let key = self.slots.push(i).ok()?
+        self.rects.push(rect)
+        self.tint.push(rgba)
+        for _ in 0..4 {
+            self.points.push(0.0)
+        }
+        self.project(i)
+        self.dirty_tint.touch(i)
+        Option.Some(key)
+    }
+    fn set_rect(&mut self, key: FrameKey, rect: Box2): bool {
+        let i = match self.slots.get(key) {
+            Option.Some(x) => *x,
+            Option.None => { return false }
+        }
+        if i >= self.len() || !rect.valid() {
+            return false
+        }
+        let old = self.rects[i]
+        if old.x != rect.x || old.y != rect.y || old.width != rect.width || old.height != rect.height {
+            self.rects[i] = rect
+            self.project(i)
+        }
+        true
+    }
+    fn set_color(&mut self, key: FrameKey, rgba: u32): bool {
+        let i = match self.slots.get(key) {
+            Option.Some(x) => *x,
+            Option.None => { return false }
+        }
+        if i >= self.len() {
+            return false
+        }
+        if self.tint[i] != rgba {
+            self.tint[i] = rgba
+            self.dirty_tint.touch(i)
+        }
+        true
+    }
+    fn reframe(&mut self, camera: Camera2d, width: u32, height: u32): bool {
+        if width == 0 || height == 0 {
+            return false
+        }
+        self.camera = camera
+        self.width = width
+        self.height = height
+        for i in 0..self.len() {
+            self.project(i)
+        }
+        true
+    }
+    /// Keep the storage and stable slot IDs; clearing discards all IDs and
+    /// prevents an old primitive from surviving into the next draw call.
+    fn clear(&mut self) {
+        self.slots.reset()
+        self.rects.clear()
+        self.points.clear()
+        self.tint.clear()
+        self.dirty_bounds = Span.empty()
+        self.dirty_tint = Span.empty()
+    }
+    priv fn project(&mut self, i: usize) {
+        let mut dx: f32 = 0.0
+        let mut dy: f32 = 0.0
+        let mut dw: f32 = 0.0
+        let mut dh: f32 = 0.0
+        if let Option.Some(r) = self.camera.project(self.rects[i]) {
+            let c = self.camera.bounds()
+            let x = r.x.max(c.x)
+            let y = r.y.max(c.y)
+            let right = (r.x + r.width).min(c.x + c.width)
+            let bottom = (r.y + r.height).min(c.y + c.height)
+            dx = x / self.width as f32 * 2.0 - 1.0
+            dy = 1.0 - y / self.height as f32 * 2.0
+            dw = (right - x) / self.width as f32 * 2.0
+            dh = -(bottom - y) / self.height as f32 * 2.0
+        }
+        let j = i * 4
+        self.points[j] = dx
+        self.points[j + 1] = dy
+        self.points[j + 2] = dw
+        self.points[j + 3] = dh
+        self.dirty_bounds.touch(i)
+    }
+    /// Upload only the changed span in each stream, then draw all retained
+    /// slots in insertion order. No uploads at all for an unmodified layer.
+    fn draw(&mut self, device: &Device, target: &Texture, background: u32): Result<Upload, GpuError> {
+        if target.width() != self.width || target.height() != self.height {
+            return Result.Err(
+                GpuError {
+                    operation: "SolidLayer.draw".to_string(),
+                    message: "changed target extent: call reframe first".to_string(),
+                },
+            )
+        }
+        let g = self.dirty_bounds
+        let c = self.dirty_tint
+        let mut geom: usize = 0
+        let mut color: usize = 0
+        if g.hi > 0 {
+            let a = g.lo * 4
+            let b = g.hi * 4
+            self.queue.write_f32(&self.positions, a as u64 * 4, self.points[a..b])?
+            geom = (b - a) * 4
+        }
+        if c.hi > 0 {
+            self.queue.write_u32(&self.colors, c.lo as u64 * 4, self.tint[c.lo..c.hi])?
+            color = (c.hi - c.lo) * 4
+        }
+        let mut pass = device.command_encoder()?.begin_render(target, background)?
+        if self.len() > 0 {
+            pass.set_pipeline(&self.pipeline)?
+            pass.set_bind_group(0, &self.group)?
+            pass.draw(6, self.len() as u32)?
+        }
+        self.queue.submit(pass.end()?.finish()?)?
+        self.dirty_bounds = Span.empty()
+        self.dirty_tint = Span.empty()
+        Result.Ok(Upload { geometry_bytes: geom, color_bytes: color, instances: self.len() })
+    }
+}

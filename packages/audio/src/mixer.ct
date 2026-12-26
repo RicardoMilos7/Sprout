@@ -1,0 +1,275 @@
+//! Single audio-thread owner. Each callback consumes a bounded command batch,
+//! never decodes, resamples, copies a clip, grows a list, logs or locks.
+priv use std.sync.{MpmcQueue, Shared}
+
+priv use audio.{AudioBuffer, ResampleQuality, RtBuffer, remix_channels, resample}
+
+priv use control.{ClipId, MixCommand, MixerControl, RuntimeCounters, Source, VoiceId, clip_id, controls, new_bank}
+priv use mix_types.{Bus, BusFilter, MixError, Stereo, VoiceSettings}
+priv use stream.{StreamFeed, StreamLane, stream_pair}
+
+priv struct Voice : Copy, Clone {
+    token: u64,
+    playing: bool,
+    source: Source,
+    bus: usize,
+    levels: Stereo,
+    looping: bool,
+    cursor: usize,
+}
+priv fn idle(): Voice {
+    Voice {
+        token: 0,
+        playing: false,
+        source: Source.Clip(0),
+        bus: 0,
+        levels: Stereo.silence(),
+        looping: false,
+        cursor: 0,
+    }
+}
+
+struct GameMixer {
+    priv bank: u64,
+    priv rate: u32,
+    priv clips: List<AudioBuffer>,
+    priv streams: List<StreamLane>,
+    priv voices: List<Voice>,
+    priv buses: [BusFilter; 4],
+    priv master: f32,
+    priv queue: Shared<MpmcQueue<MixCommand>>,
+    priv counters: Shared<RuntimeCounters>,
+}
+
+GameMixer {
+    /// Set all callback capacities up front. The default control budget is 32
+    /// commands per block regardless of producer backlog or number of voices.
+    fn new(rate: u32, voice_capacity: usize, command_capacity: usize): Result<(GameMixer, MixerControl), MixError> {
+        if rate < 8000
+            || rate > 192000
+            || voice_capacity == 0
+            || voice_capacity > 128
+            || command_capacity < 2
+            || command_capacity > 4096 {
+            return Result.Err(MixError.Invalid("expected 8–192 kHz, 1–128 voices and 2–4096 commands".to_string()))
+        }
+        let bank = new_bank()?
+        let queue = Shared.new(MpmcQueue<MixCommand>.new(command_capacity))
+        let counters = Shared.new(RuntimeCounters.new())
+        let control = controls(bank, queue.clone(), counters.clone())
+        let mut voices = List<Voice>.with_capacity(voice_capacity)
+        for _ in 0..voice_capacity {
+            voices.push(idle())
+        }
+        Result.Ok(
+            (
+                GameMixer {
+                    bank,
+                    rate,
+                    clips: .new(),
+                    streams: .new(),
+                    voices,
+                    buses: [BusFilter.new(); 4],
+                    master: 1.0,
+                    queue,
+                    counters,
+                },
+                control,
+            ),
+        )
+    }
+
+    fn sample_rate(&self): u32 {
+        self.rate
+    }
+
+    /// Convert to a common stereo/rate on the loading thread, not in mix().
+    fn add_clip(&mut self, pcm: &AudioBuffer): Result<ClipId, MixError> {
+        if self.clips.len() >= 1024
+            || pcm.frame_count() == 0
+            || pcm.channels == 0
+            || pcm.sample_rate < 1000
+            || pcm.sample_rate > 384000
+            || pcm.samples.len() > 16777216
+            || pcm.samples.len() % (pcm.channels as usize) != 0 {
+            return Result.Err(MixError.Invalid("empty, malformed, oversized clip or full bank".to_string()))
+        }
+        for sample in pcm.samples.iter() {
+            if !sample.is_finite() || sample < -1.0 || sample > 1.0 {
+                return Result.Err(MixError.Invalid("clip PCM must be finite and normalized".to_string()))
+            }
+        }
+        let output_frames = (pcm.frame_count() as u64) * (self.rate as u64) / (pcm.sample_rate as u64)
+        if output_frames == 0 || output_frames > 8388608 {
+            return Result.Err(MixError.Capacity("resampled clip length".to_string()))
+        }
+        let stereo = remix_channels(pcm, 2).map_err(|e| MixError.Invalid(format("{}", e)))?
+        let sound = if stereo.sample_rate == self.rate {
+            stereo
+        } else {
+            resample(&stereo, self.rate, ResampleQuality.WindowedSinc).map_err(|e| MixError.Invalid(format("{}", e)))?
+        }
+        let result = clip_id(self.bank, self.clips.len())
+        self.clips.push(sound)
+        Result.Ok(result)
+    }
+
+    /// Register the ring before starting the audio thread, then hand the
+    /// noncloneable writer to one background decoder/refill producer.
+    fn add_stream(&mut self, capacity_frames: usize): Result<StreamFeed, MixError> {
+        if self.streams.len() >= 32 {
+            return Result.Err(MixError.Capacity("stream lanes".to_string()))
+        }
+        let (lane, feed) = stream_pair(self.bank, self.streams.len(), capacity_frames)?
+        self.streams.push(lane)
+        Result.Ok(feed)
+    }
+
+    priv fn apply(&mut self, cmd: MixCommand) {
+        match cmd {
+            MixCommand.Play(token, source, bus, settings) => {
+                let mut free = self.voices.len()
+                let mut blocked = false
+                match source {
+                    Source.Clip(s) => blocked = s >= self.clips.len(),
+                    Source.Stream(s) => {
+                        if s >= self.streams.len() {
+                            blocked = true
+                        }
+                        for v in self.voices.iter() {
+                            if v.playing {
+                                if let Source.Stream(k) = v.source {
+                                    if s == k {
+                                        blocked = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for i in 0..self.voices.len() {
+                    if !self.voices[i].playing {
+                        free = i
+                        break
+                    }
+                }
+                if blocked || free == self.voices.len() {
+                    let _ = self.counters.get().rejected.fetch_add(1)
+                } else {
+                    self.voices[free] = Voice {
+                        token: token.value(),
+                        playing: true,
+                        source,
+                        bus: bus.index(),
+                        levels: settings.balance(),
+                        looping: settings.looping,
+                        cursor: 0,
+                    }
+                }
+            }
+            MixCommand.Stop(token) => {
+                for i in 0..self.voices.len() {
+                    if self.voices[i].playing && self.voices[i].token == token.value() {
+                        self.voices[i].playing = false
+                        break
+                    }
+                }
+            }
+            MixCommand.Update(token, settings) => {
+                for i in 0..self.voices.len() {
+                    if self.voices[i].playing && self.voices[i].token == token.value() {
+                        self.voices[i].levels = settings.balance()
+                        if let Source.Clip(_) = self.voices[i].source {
+                            self.voices[i].looping = settings.looping
+                        }
+                        break
+                    }
+                }
+            }
+            MixCommand.BusFx(bus, settings) => self.buses[bus.index()].settings = settings,
+            MixCommand.Master(gain) => self.master = gain,
+            MixCommand.StopAll => {
+                for i in 0..self.voices.len() {
+                    self.voices[i].playing = false
+                }
+            }
+        }
+    }
+
+    /// Overwrites the complete official RtBuffer. Wrong-rate/channel blocks
+    /// become silence and a counter, never a partial write or panic on audio.
+    fn mix(&mut self, out: &mut RtBuffer) {
+        out.clear()
+        if self.counters.get().closed.load() {
+            return
+        }
+        if out.channels() != 2 || out.sample_rate() != self.rate || out.frames() > 65536 {
+            let _ = self.counters.get().invalid_blocks.fetch_add(1)
+            return
+        }
+        for _ in 0..32 {
+            let cmd = self.queue.get().pop() orelse break
+            self.apply(cmd)
+        }
+        let mut underruns: usize = 0
+        let mut finishes: usize = 0
+        for frame in 0..out.frames() {
+            let mut groups = [Stereo.silence(); 4]
+            for i in 0..self.voices.len() {
+                let mut v = self.voices[i]
+                if !v.playing {
+                    continue
+                }
+                let mut sample = Stereo.silence()
+                match v.source {
+                    Source.Clip(k) => {
+                        let clip = &self.clips[k]
+                        let at = v.cursor * 2
+                        sample = Stereo { left: clip.samples[at], right: clip.samples[at + 1] }
+                        v.cursor += 1
+                        if v.cursor >= clip.frame_count() {
+                            if v.looping {
+                                v.cursor = 0
+                            } else {
+                                v.playing = false
+                                finishes += 1
+                            }
+                        }
+                    }
+                    Source.Stream(k) => {
+                        let lane = &self.streams[k]
+                        if let Option.Some(chunk) = lane.pop() {
+                            sample = chunk
+                        } else if lane.ended() {
+                            v.playing = false
+                            finishes += 1
+                        } else {
+                            underruns += 1
+                        }
+                    }
+                }
+                groups[v.bus].left += sample.left * v.levels.left
+                groups[v.bus].right += sample.right * v.levels.right
+                self.voices[i] = v
+            }
+            let mut sum = Stereo.silence()
+            for b in 0..4 {
+                let s = self.buses[b as usize].apply(groups[b as usize])
+                sum.left += s.left
+                sum.right += s.right
+            }
+            let l = sum.left * self.master
+            let r = sum.right * self.master
+            out.set_frame(frame, 0, if l < -1.0 { -1.0 } else if l > 1.0 { 1.0 } else { l })
+            out.set_frame(frame, 1, if r < -1.0 { -1.0 } else if r > 1.0 { 1.0 } else { r })
+        }
+        let counts = self.counters.get()
+        let _ = counts.frames.fetch_add(out.frames())
+        if underruns != 0 {
+            let _ = counts.underruns.fetch_add(underruns)
+        }
+        if finishes != 0 {
+            let _ = counts.finished.fetch_add(finishes)
+        }
+    }
+}
