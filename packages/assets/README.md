@@ -136,3 +136,5 @@ carrot test packages/assets --lib --locked
 carrot test packages/assets --lib --locked --release
 carrot test packages/asset_io --lib --locked
 ```
+
+See the [native write-to-handle latency benchmark](../../games/asset-reload-bench/README.md) for measured texture+shader hot-reload timings and scope.

@@ -42,3 +42,5 @@ On the same software/host configuration above, six fresh release processes ran s
 | Process peak RSS | 184,296 KiB | 121,216 KiB |
 
 The static comparison uploaded **zero** instance bytes after warmup, with a completed-frame p50/p99 of 46.754/184.355 ms in one run. That is a different workload, not evidence that no updates are faster than updates. On this shared virtual machine **none of these runs meets 60 FPS**; do not infer monitor refresh, dedicated-GPU performance or VRAM from software-adapter timing/RSS. [Individual trials, hardware and protocol](benchmarks/lavapipe-linux.json).
+
+For the equivalent cooperative Wasm/canvas pathway, including a real WebGPU validation error and independent browser canvas snapshot, see the [browser sprite oracle](../sprites-web/README.md).

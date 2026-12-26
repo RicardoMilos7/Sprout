@@ -23,8 +23,9 @@ def build(dest, compiler, release):
         shutil.copyfile(HERE / artifact, dest / artifact)
 
 
-def browser_check(dest, browser, container, tmp):
-    shutil.copyfile(HERE / "verify.mjs", dest / "verify.mjs")
+def browser_check(dest, browser, container, tmp, *, verifier=None, need_gpu=True):
+    """Run a local ES-module verifier in an isolated real browser profile."""
+    shutil.copyfile(verifier or HERE / "verify.mjs", dest / "verify.mjs")
     token = "/result-" + secrets.token_hex(16)
     page = f"""<meta charset=utf-8><title>Sprout browser gate</title><script type=module>
       let answer; try {{const t = await import('./verify.mjs'); answer = {{ok:true,text:await t.verify()}};}}
@@ -53,9 +54,10 @@ def browser_check(dest, browser, container, tmp):
 
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=dest)) as server:
         Thread(target=server.serve_forever, daemon=True).start()
+        gpu = ["--use-angle=swiftshader", "--use-vulkan=swiftshader", "--enable-features=Vulkan",
+               "--enable-unsafe-webgpu", "--enable-unsafe-swiftshader"] if need_gpu else []
         cmd = [browser, "--headless", "--no-first-run", "--disable-background-networking", "--no-proxy-server",
-               "--user-data-dir=" + str(tmp / "profile"), "--use-angle=swiftshader", "--use-vulkan=swiftshader",
-               "--enable-features=Vulkan", "--enable-unsafe-webgpu", "--enable-unsafe-swiftshader",
+               "--user-data-dir=" + str(tmp / "profile"), *gpu,
                *(["--no-sandbox"] if container else []), f"http://127.0.0.1:{server.server_port}/check.html"]
         # The temporary page and the Carrot scene are local trusted test inputs.
         with (tmp / "browser.log").open("w+") as log:
@@ -63,7 +65,7 @@ def browser_check(dest, browser, container, tmp):
             try:
                 if not done.wait(timeout=45):
                     log.seek(0)
-                    raise RuntimeError("no WebGPU test result: " + log.read()[-2000:])
+                    raise RuntimeError("no browser test result: " + log.read()[-2000:])
                 if result[0].get("ok") is not True:
                     raise RuntimeError(result[0].get("text", "invalid browser result"))
                 print(result[0]["text"])

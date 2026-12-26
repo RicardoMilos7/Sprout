@@ -28,3 +28,5 @@ carrot run games/sprites-demo --release --locked
 ```
 
 The GPU run needs the official [pinned provider](../../spikes/viewport/README.md). See the [100k-sprite protocol and measured costs](../../games/sprites-demo/README.md) for what has and has not met the performance target.
+
+**Browser material edits:** do not call the blocking native validation path from a Wasm main-thread callback. Start `Material.begin_browser(&mut device, source, &config)`, yield to the host's `app.waitTask(pending.ticket_id())`, then `pending.poll()`. Pending means keep the old material; a validation error also leaves it usable. On a successful new material call `current.install(candidate)` at an asset boundary. Discard out-of-order edits if a newer request superseded them. The [browser oracle](../../games/sprites-web/README.md) checks that an invalid edit does not displace a valid pipeline by rendering and sampling the previous material.

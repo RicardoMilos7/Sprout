@@ -1,0 +1,176 @@
+//! The OS host handles wakeups and presentation only. The same 60 Hz simulation,
+//! input mapping, retained UI and SFX are sampled by the noninteractive probes.
+priv use std.time.Instant
+
+priv use gpu.{Device, GpuError, Texture}
+priv use sprout_core.FixedClock
+priv use sprout_input.InputError
+priv use sprout_platformer.{Signals, Stage, StepInput, reference_run}
+priv use sprout_render2d.{SpriteBatch, SpriteRenderer}
+priv use sprout_ui.{UiError, UiRenderer}
+priv use sprout_window.{DesktopWindows, FrameOutcome}
+priv use window.{WindowConfig, WindowEvent}
+
+priv use cues.{Cue, Output}
+priv use menu.{GameMenu, MenuChoice}
+priv use pad.{axis, jumping, keyboard}
+priv use scenery.{CAPACITY, paint_menu, world}
+
+error enum HostError {
+    Widget(String) "game UI: {0}",
+    Action(String) "game input: {0}",
+    Interrupted "window closed before first presentation",
+    NoPresent "no successful platformer presentation within the deadline",
+    NoAudio "the active audio device was removed; restart or choose --mute",
+}
+fn ui<T>(v: Result<T, UiError>): Result<T, HostError> {
+    match v {
+        Result.Ok(x) => Result.Ok(x),
+        Result.Err(e) => Result.Err(HostError.Widget(format("{:?}", e))),
+    }
+}
+fn action<T>(v: Result<T, InputError>): Result<T, HostError> {
+    match v {
+        Result.Ok(x) => Result.Ok(x),
+        Result.Err(e) => Result.Err(HostError.Action(format("{:?}", e))),
+    }
+}
+priv fn cue(output: &mut List<Output>, cue: Cue): Result<()> {
+    if !output.is_empty() {
+        output[0].play(cue)?
+    }
+    Result.Ok(())
+}
+priv fn cues(output: &mut List<Output>, s: Signals): Result<()> {
+    if s.jumped {
+        cue(output, .Jump)?
+    }
+    if s.landed {
+        cue(output, .Land)?
+    }
+    if s.seed {
+        cue(output, .Seed)?
+    }
+    if s.goal {
+        cue(output, .Goal)?
+    }
+    if s.respawn {
+        cue(output, .Drop)?
+    }
+    Result.Ok(())
+}
+fn launch(muted: bool, smoke: bool): Result<()> {
+    let mut pads = action(keyboard())?
+    let mut stage = if smoke { reference_run()? } else { Stage.original()? }
+    let mut menu = ui(GameMenu.new())?
+    let mut windows = DesktopWindows.open()?
+    let id = windows.create(WindowConfig.new("Pea Steps | A/D: move | Space: jump | Esc: menu", 960.0, 480.0))?
+    // Zero entries in explicit mute mode, otherwise exactly one owning endpoint.
+    let mut output = List<Output>.new()
+    if !muted {
+        output.push(Output.open()?)
+    }
+    let renderer = SpriteRenderer.new(windows.device())?
+    let mut hud = UiRenderer.new(windows.device(), &menu.tree, 256, 512)?
+    let mut batch = SpriteBatch.new(CAPACITY)
+    // Feed scaled nanoseconds for an exact 60:1,000,000,000 tick ratio, not a
+    // rounded 16,666,667 ns tick. Never catch up more than eight at a wake.
+    let mut clock = FixedClock.new(1_000_000_000, 8).unwrap()
+    let mut queued_jump = false
+    let mut last = Instant.now()
+    let start = last
+    loop {
+        pads.begin_frame()
+        for e in windows.poll()?.iter() {
+            if e.window_id != id {
+                continue
+            }
+            if e.event == WindowEvent.CloseRequested || e.event == WindowEvent.Destroyed {
+                if smoke {
+                    return Result.Err(HostError.Interrupted)
+                }
+                if windows.exists(id) {
+                    windows.close(id)?
+                }
+                return Result.Ok(())
+            }
+            action(pads.ingest(&e.event))?
+        }
+        if !output.is_empty() {
+            if output[0].lost() {
+                return Result.Err(HostError.NoAudio)
+            }
+        }
+        let met = windows.metrics(id)?
+        let now = Instant.now()
+        let dt = now.duration_since(last).as_nanos()
+        last = now
+        if smoke && start.elapsed().as_millis() > 12_000 {
+            return Result.Err(HostError.NoPresent)
+        }
+        if !met.visible || met.size.width == 0 || met.size.height == 0 {
+            ui(menu.set_open(true))?
+            queued_jump = false
+            let _ = windows.wait(50)
+            continue
+        }
+        if !pads.is_focused() {
+            ui(menu.set_open(true))?
+            queued_jump = false
+        }
+        let v = stage.snapshot()
+        ui(menu.sync(v.seeds, v.deaths, v.won))?
+        ui(menu.layout(met.size.width, met.size.height, met.scale as f32))?
+        let choice = if smoke { MenuChoice.Nothing } else { ui(menu.choose(&pads))? }
+        match choice {
+            .Quit => break,
+            .Restart => {
+                stage.restart()?
+                queued_jump = false
+                cue(&mut output, .Menu)?
+            }
+            .Resume | .Pause => {
+                queued_jump = false
+                cue(&mut output, .Menu)?
+            }
+            .Nothing => {}
+        }
+        if !menu.shown() && pads.is_focused() && choice == MenuChoice.Nothing && !smoke {
+            queued_jump = queued_jump || jumping(&pads)
+            let ticks = clock.advance(dt.saturating_mul(60))
+            for _ in 0..ticks.steps {
+                let events = stage.tick(StepInput { horizontal: axis(&pads), jump_pressed: queued_jump })?
+                queued_jump = false
+                cues(&mut output, events)?
+            }
+        }
+        let current = stage.snapshot()
+        ui(menu.sync(current.seeds, current.deaths, current.won))?
+        ui(menu.layout(met.size.width, met.size.height, met.scale as f32))?
+        hud.prepare(windows.device(), &menu.tree)?
+        let tree = &menu.tree
+        let map = &stage.course
+        let brush = &renderer
+        let b = &mut batch
+        let paint = &mut hud
+        let status = windows.draw(id, |d: &mut Device, t: &Texture|: Result<(), GpuError> {
+            world(&mut *b, brush, &mut *d, t, map, current)?
+            paint_menu(&mut *paint, &mut *d, t, tree)
+        })?
+        if smoke && status == FrameOutcome.Presented {
+            println(
+                "PASS: native Pea Steps frame presented, {} seeds, {} jumps, goal={}",
+                current.seeds,
+                current.jumps,
+                current.won,
+            )
+            break
+        }
+        let _ = windows.wait(if status == FrameOutcome.Presented { 8 } else { 25 })
+    }
+    if !output.is_empty() {
+        output[0].close()
+    }
+    windows.close(id)?
+    Result.Ok(())
+}

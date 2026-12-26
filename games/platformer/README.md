@@ -32,3 +32,5 @@ landing, both seeds, zero falls, goal reached near `(22.0092 m, 4.4 m)`.
 The regression replays the inputs in two independent Jolt worlds, compares
 their positions *every tick*, then checks this independent final result.
 This headless result is not evidence that a human played a presented window.
+
+For the playable game, controls, sounds and HUD, see the [desktop host](../platformer-desktop/README.md).

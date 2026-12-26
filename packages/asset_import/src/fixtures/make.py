@@ -10,9 +10,11 @@ def png_chunk(tag, body):
     return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
 
 ihdr = struct.pack(">IIBBBBB", 2, 1, 8, 6, 0, 0, 0)
-row = bytes([0, 255, 0, 0, 255, 0, 255, 32, 128])
-(root / "paddle.png").write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr)
-                                  + png_chunk(b"IDAT", zlib.compress(row, 9)) + png_chunk(b"IEND", b""))
+# Second original version exercises hot reload of real source pixels.
+for name, red in [("paddle.png", 255), ("paddle-edited.png", 23)]:
+    row = bytes([0, red, 0, 0, 255, 0, 255, 32, 128])
+    (root / name).write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr)
+                             + png_chunk(b"IDAT", zlib.compress(row, 9)) + png_chunk(b"IEND", b""))
 with wave.open(str(root / "tick.wav"), "wb") as file:
     file.setnchannels(1)
     file.setsampwidth(2)
