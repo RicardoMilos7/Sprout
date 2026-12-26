@@ -63,8 +63,12 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
   scripts run when browsing. **Refresh** and file writes run off the UI thread.
   The list mounts at most 12 asset rows per page and keeps the selected UUID
   when a refresh reorders the catalog.
-- **Profiler** shows the last user edit's elapsed wall time, not an estimated
-  framerate. Errors from imports and editing appear in **Console**.
+- **Profiler** separates the last authoring command's wall time from live
+  measurements received from the isolated preview child: fixed steps, counted
+  commands and dropped events, and last/mean/max nanoseconds per advance. Its
+  last report and the OS exit code/signal remain visible after Stop. These
+  are not GPU frame times. Typed preview failures and editing errors also
+  appear in **Console**.
 
 From the repo root, these diagnostics exercise distinct paths:
 
