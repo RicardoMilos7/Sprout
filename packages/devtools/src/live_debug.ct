@@ -1,0 +1,592 @@
+//! Authenticated live debugging session with watchpoints, auto-pause breaks,
+//! live entity inspection/editing over `sprout_commands.Session`, bounded frame
+//! rewind ring buffer, and deterministic GPU frame capture receipts.
+priv use std.hash.Hasher
+
+priv use crypto
+priv use json
+priv use sprout_commands.{
+    ACTOR_COMPONENT,
+    Command,
+    ComponentAddress,
+    Entity,
+    Position,
+    Rename,
+    Reparent,
+    Session,
+    SetPosition,
+    SetProperty,
+    builtin_schema,
+}
+
+/// Errors returned by live debugging operations.
+enum DebugError : Copy, Clone, Eq, Debug, Serialize {
+    DisabledInRelease,
+    Unauthorized,
+    NotAttached,
+    InvalidWatch,
+    OutOfRewindRange,
+}
+
+/// Trigger condition for a property watchpoint.
+enum WatchCondition : Clone, Eq, Debug, Serialize {
+    OnAnyChange,
+    Equals(String),
+    NotEquals(String),
+}
+
+/// Active watchpoint bound to an entity ID and RFC 6901 property pointer.
+struct Watchpoint : Clone, Eq, Debug, Serialize {
+    id: u32,
+    entity_id: String,
+    property_path: String,
+    condition: WatchCondition,
+    hit_count: u32,
+}
+
+/// Deterministic event emitted when a watchpoint triggers and pauses execution.
+struct DebugBreakEvent : Clone, Eq, Debug, Serialize {
+    watchpoint_id: u32,
+    frame: u64,
+    entity_id: String,
+    property_path: String,
+    old_value: String,
+    new_value: String,
+}
+
+/// Captured scene snapshot for frame rewind.
+struct FrameSnapshot : Clone, Eq, Debug, Serialize {
+    frame: u64,
+    scene_json: String,
+    input_summary: String,
+}
+
+/// Deterministic receipt representing a captured GPU frame.
+struct GpuFrameReceipt : Clone, Eq, Debug, Serialize {
+    label: String,
+    frame: u64,
+    entity_count: usize,
+    paused: bool,
+    scene_hash: String,
+}
+
+/// Bounded ring buffer storing recent `FrameSnapshot` entries for rewind.
+struct FrameRewindBuffer : Clone, Debug {
+    priv capacity: usize,
+    priv slots: List<Option<FrameSnapshot>>,
+    priv head: usize,
+    priv len: usize,
+}
+
+FrameRewindBuffer {
+    fn new(capacity: usize): FrameRewindBuffer {
+        let mut slots: List<Option<FrameSnapshot>> = .new()
+        let mut i: usize = 0
+        while i < capacity {
+            slots.push(Option.None)
+            i += 1
+        }
+        FrameRewindBuffer { capacity, slots, head: 0, len: 0 }
+    }
+
+    fn capacity(&self): usize {
+        self.capacity
+    }
+
+    fn len(&self): usize {
+        self.len
+    }
+
+    fn is_empty(&self): bool {
+        self.len == 0
+    }
+
+    fn clear(&mut self) {
+        let mut i: usize = 0
+        while i < self.slots.len() {
+            self.slots[i] = Option.None
+            i += 1
+        }
+        self.head = 0
+        self.len = 0
+    }
+
+    /// Record a frame snapshot, overwriting the oldest entry when full.
+    fn record_frame(&mut self, snapshot: FrameSnapshot) {
+        if self.capacity == 0 {
+            return
+        }
+        if self.len < self.capacity {
+            let idx = (self.head + self.len) % self.capacity
+            self.slots[idx] = Option.Some(snapshot)
+            self.len += 1
+        } else {
+            self.slots[self.head] = Option.Some(snapshot)
+            self.head = (self.head + 1) % self.capacity
+        }
+    }
+
+    fn oldest_frame(&self): Option<u64> {
+        if self.len == 0 {
+            return Option.None
+        }
+        match self.slots[self.head] {
+            Option.Some(s) => Option.Some(s.frame),
+            Option.None => Option.None,
+        }
+    }
+
+    fn newest_frame(&self): Option<u64> {
+        if self.len == 0 {
+            return Option.None
+        }
+        let idx = (self.head + self.len - 1) % self.capacity
+        match self.slots[idx] {
+            Option.Some(s) => Option.Some(s.frame),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Retrieve the most recent snapshot matching `frame`, or `OutOfRewindRange`.
+    fn rewind_to(&self, frame: u64): Result<FrameSnapshot, DebugError> {
+        let mut offset = self.len
+        while offset > 0 {
+            offset -= 1
+            let idx = (self.head + offset) % self.capacity
+            if let Option.Some(snap) = self.slots[idx] {
+                if snap.frame == frame {
+                    return Result.Ok(snap.clone())
+                }
+            }
+        }
+        Result.Err(DebugError.OutOfRewindRange)
+    }
+}
+
+priv fn hash_text(text: str): String {
+    let mut hasher = Hasher.new()
+    hasher.write_bytes(text.as_bytes())
+    format("{:016x}", hasher.finish())
+}
+
+priv fn valid_label(value: str, max_bytes: usize): bool {
+    if value.is_empty() || value.len() > max_bytes {
+        return false
+    }
+    for b in value.as_bytes().iter() {
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_property_path(path: str): bool {
+    if path.is_empty() || !path.starts_with("/") || path.len() > 256 {
+        return false
+    }
+    for b in path.as_bytes().iter() {
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    json.pointer_tokens(path).is_ok()
+}
+
+priv fn actor_address(entity_id: str): Result<ComponentAddress, DebugError> {
+    let schema = builtin_schema(ACTOR_COMPONENT).map_err(|_| DebugError.InvalidWatch)?
+    Result.Ok(
+        ComponentAddress {
+            id: entity_id.to_string(),
+            component: ACTOR_COMPONENT.to_string(),
+            type_id: schema.id,
+        },
+    )
+}
+
+priv fn quote_json_string(value: str): String {
+    json.to_string(&value.to_string()).unwrap_or(String.from("\"\""))
+}
+
+priv fn read_entity_field(entity: &Entity, path: str): Option<String> {
+    match path {
+        "/name" => Option.Some(quote_json_string(entity.name.as_str())),
+        "/parent" => match entity.parent {
+            Option.Some(p) => Option.Some(quote_json_string(p.as_str())),
+            Option.None => Option.Some("null".to_string()),
+        }
+        "/position" => json.to_string(&entity.position).ok(),
+        "/position/x" => Option.Some(format("{}", entity.position.x)),
+        "/position/y" => Option.Some(format("{}", entity.position.y)),
+        "/position/z" => Option.Some(format("{}", entity.position.z)),
+        _ => Option.None,
+    }
+}
+
+priv fn read_property_value(scene: &Session, entity_id: str, property_path: str): Option<String> {
+    if property_path.starts_with("/component/") {
+        let sub = property_path[10..property_path.len()].to_string()
+        let addr = actor_address(entity_id).ok()?
+        return scene.read_component(&addr, sub.as_str()).ok()
+    }
+    if let Result.Ok(entity) = scene.entity(entity_id) {
+        if let Option.Some(val) = read_entity_field(&entity, property_path) {
+            return Option.Some(val)
+        }
+    }
+    let addr = actor_address(entity_id).ok()?
+    scene.read_component(&addr, property_path).ok()
+}
+
+priv fn watch_value_or_null(scene: &Session, entity_id: str, property_path: str): String {
+    read_property_value(scene, entity_id, property_path).unwrap_or("null".to_string())
+}
+
+priv fn parse_f32_json(raw: str): Result<f32, DebugError> {
+    json.from_str<f32>(raw).map_err(|_| DebugError.InvalidWatch)
+}
+
+priv fn parse_string_json(raw: str): Result<String, DebugError> {
+    json.from_str<String>(raw).map_err(|_| DebugError.InvalidWatch)
+}
+
+priv fn parse_opt_string_json(raw: str): Result<Option<String>, DebugError> {
+    json.from_str<Option<String>>(raw).map_err(|_| DebugError.InvalidWatch)
+}
+
+priv fn parse_position_json(raw: str): Result<Position, DebugError> {
+    json.from_str<Position>(raw).map_err(|_| DebugError.InvalidWatch)
+}
+
+priv fn condition_matches(condition: &WatchCondition, old_value: str, new_value: str): bool {
+    if old_value == new_value {
+        return false
+    }
+    match *condition {
+        WatchCondition.OnAnyChange => true,
+        WatchCondition.Equals(target) => new_value == target.as_str(),
+        WatchCondition.NotEquals(target) => new_value != target.as_str(),
+    }
+}
+
+/// Authenticated live debugger session wrapping a `sprout_commands.Session`.
+/// Refuses to attach in release/shipping builds (`allow_debug_attach == false`)
+/// and verifies tokens in constant time using `crypto.constant_time_eq`.
+struct LiveDebugSession {
+    priv allow_debug_attach: bool,
+    priv expected_token: String,
+    priv attached: bool,
+    priv paused: bool,
+    priv frame: u64,
+    priv scene: Session,
+    priv next_watch_id: u32,
+    priv watchpoints: List<Watchpoint>,
+    priv watch_baselines: List<String>,
+    priv break_events: List<DebugBreakEvent>,
+    priv rewind_buffer: FrameRewindBuffer,
+}
+
+LiveDebugSession {
+    /// Construct a live debug session. When `allow_debug_attach` is false, all
+    /// attach attempts fail with `DebugError.DisabledInRelease`.
+    fn new(allow_debug_attach: bool, expected_token: str, scene: Session, rewind_capacity: usize): LiveDebugSession {
+        let mut rewind_buffer = FrameRewindBuffer.new(rewind_capacity)
+        if rewind_capacity > 0 {
+            if let Result.Ok(snap_json) = scene.snapshot() {
+                rewind_buffer.record_frame(
+                    FrameSnapshot { frame: 0, scene_json: snap_json, input_summary: String.new() },
+                )
+            }
+        }
+        LiveDebugSession {
+            allow_debug_attach: allow_debug_attach,
+            expected_token: expected_token.to_string(),
+            attached: false,
+            paused: false,
+            frame: 0,
+            scene,
+            next_watch_id: 1,
+            watchpoints: .new(),
+            watch_baselines: .new(),
+            break_events: .new(),
+            rewind_buffer,
+        }
+    }
+
+    /// Construct a session matching a release/shipping build where live debug
+    /// attachment is permanently disabled.
+    fn release_disabled(scene: Session): LiveDebugSession {
+        LiveDebugSession.new(false, "", scene, 0)
+    }
+
+    /// Authenticate and attach to the live debug session.
+    /// Checks `allow_debug_attach` first, then compares tokens in constant time.
+    fn attach(&mut self, token: str): Result<(), DebugError> {
+        if !self.allow_debug_attach {
+            return Result.Err(DebugError.DisabledInRelease)
+        }
+        if self.expected_token.is_empty()
+            || !crypto.constant_time_eq(self.expected_token.as_bytes(), token.as_bytes()) {
+            return Result.Err(DebugError.Unauthorized)
+        }
+        self.attached = true
+        Result.Ok(())
+    }
+
+    fn detach(&mut self) {
+        self.attached = false
+    }
+
+    fn is_attached(&self): bool {
+        self.attached
+    }
+
+    fn is_paused(&self): bool {
+        self.paused
+    }
+
+    fn frame(&self): u64 {
+        self.frame
+    }
+
+    fn scene(&self): &Session {
+        &self.scene
+    }
+
+    fn rewind_buffer(&self): &FrameRewindBuffer {
+        &self.rewind_buffer
+    }
+
+    fn watchpoints(&self): [Watchpoint] {
+        self.watchpoints.as_slice()
+    }
+
+    fn break_events(&self): [DebugBreakEvent] {
+        self.break_events.as_slice()
+    }
+
+    priv fn require_attached(&self): Result<(), DebugError> {
+        if !self.attached {
+            return Result.Err(DebugError.NotAttached)
+        }
+        Result.Ok(())
+    }
+
+    fn pause(&mut self): Result<(), DebugError> {
+        self.require_attached()?
+        self.paused = true
+        Result.Ok(())
+    }
+
+    fn resume(&mut self): Result<(), DebugError> {
+        self.require_attached()?
+        self.paused = false
+        Result.Ok(())
+    }
+
+    /// Record the current frame state into the rewind ring buffer.
+    fn record_frame(&mut self, input_summary: str): Result<(), DebugError> {
+        self.require_attached()?
+        let scene_json = self.scene.snapshot().map_err(|_| DebugError.InvalidWatch)?
+        self.rewind_buffer.record_frame(
+            FrameSnapshot { frame: self.frame, scene_json, input_summary: input_summary.to_string() },
+        )
+        Result.Ok(())
+    }
+
+    /// Advance the frame counter by 1, record a rewind snapshot, and evaluate watchpoints.
+    fn step_frame(&mut self, input_summary: str): Result<List<DebugBreakEvent>, DebugError> {
+        self.require_attached()?
+        self.frame += 1
+        self.record_frame(input_summary)?
+        self.evaluate_watchpoints()
+    }
+
+    /// Inspect a single entity by durable ID.
+    fn inspect_entity(&self, entity_id: str): Result<Entity, DebugError> {
+        self.require_attached()?
+        self.scene.entity(entity_id).map_err(|_| DebugError.InvalidWatch)
+    }
+
+    /// Inspect an entity or Actor component property using an RFC 6901 pointer.
+    fn inspect_property(&self, entity_id: str, property_path: str): Result<Option<String>, DebugError> {
+        self.require_attached()?
+        if !valid_property_path(property_path) {
+            return Result.Err(DebugError.InvalidWatch)
+        }
+        Result.Ok(read_property_value(&self.scene, entity_id, property_path))
+    }
+
+    /// Execute a typed `sprout_commands.Command` on the live scene and evaluate
+    /// watchpoints so component changes immediately trigger break + auto-pause.
+    fn execute_command(&mut self, cmd: Command): Result<List<DebugBreakEvent>, DebugError> {
+        self.require_attached()?
+        self.scene.execute(cmd).map_err(|_| DebugError.InvalidWatch)?
+        self.evaluate_watchpoints()
+    }
+
+    /// Edit an entity or Actor component property live via `sprout_commands.Session`
+    /// and immediately evaluate watchpoints.
+    fn edit_property(
+        &mut self,
+        entity_id: str,
+        property_path: str,
+        value_json: str,
+    ): Result<List<DebugBreakEvent>, DebugError> {
+        self.require_attached()?
+        if !valid_property_path(property_path) {
+            return Result.Err(DebugError.InvalidWatch)
+        }
+        let cmd = match property_path {
+            "/name" => Command.Rename(Rename { id: entity_id.to_string(), name: parse_string_json(value_json)? }),
+            "/parent" => Command.Reparent(
+                Reparent { id: entity_id.to_string(), parent: parse_opt_string_json(value_json)? },
+            ),
+            "/position" => Command.SetPosition(
+                SetPosition { id: entity_id.to_string(), position: parse_position_json(value_json)? },
+            ),
+            "/position/x" => {
+                let mut pos = self.scene.entity(entity_id).map_err(|_| DebugError.InvalidWatch)?.position
+                pos.x = parse_f32_json(value_json)?
+                Command.SetPosition(SetPosition { id: entity_id.to_string(), position: pos })
+            }
+            "/position/y" => {
+                let mut pos = self.scene.entity(entity_id).map_err(|_| DebugError.InvalidWatch)?.position
+                pos.y = parse_f32_json(value_json)?
+                Command.SetPosition(SetPosition { id: entity_id.to_string(), position: pos })
+            }
+            "/position/z" => {
+                let mut pos = self.scene.entity(entity_id).map_err(|_| DebugError.InvalidWatch)?.position
+                pos.z = parse_f32_json(value_json)?
+                Command.SetPosition(SetPosition { id: entity_id.to_string(), position: pos })
+            }
+            _ => {
+                let sub_path = if property_path.starts_with("/component/") {
+                    property_path[10..property_path.len()].to_string()
+                } else {
+                    property_path.to_string()
+                }
+                let addr = actor_address(entity_id)?
+                Command.SetProperty(
+                    SetProperty { address: addr, path: sub_path, value_json: value_json.to_string() },
+                )
+            }
+        }
+        self.execute_command(cmd)
+    }
+
+    /// Register a watchpoint and capture the current property value as baseline.
+    fn add_watchpoint(
+        &mut self,
+        entity_id: str,
+        property_path: str,
+        condition: WatchCondition,
+    ): Result<u32, DebugError> {
+        self.require_attached()?
+        if !valid_label(entity_id, 64) || !valid_property_path(property_path) {
+            return Result.Err(DebugError.InvalidWatch)
+        }
+        let id = self.next_watch_id
+        self.next_watch_id += 1
+        let baseline = watch_value_or_null(&self.scene, entity_id, property_path)
+        self.watchpoints.push(
+            Watchpoint {
+                id,
+                entity_id: entity_id.to_string(),
+                property_path: property_path.to_string(),
+                condition,
+                hit_count: 0,
+            },
+        )
+        self.watch_baselines.push(baseline)
+        Result.Ok(id)
+    }
+
+    fn remove_watchpoint(&mut self, watchpoint_id: u32): Result<(), DebugError> {
+        self.require_attached()?
+        let mut i: usize = 0
+        while i < self.watchpoints.len() {
+            if self.watchpoints[i].id == watchpoint_id {
+                let _ = self.watchpoints.remove(i)
+                let _ = self.watch_baselines.remove(i)
+                return Result.Ok(())
+            }
+            i += 1
+        }
+        Result.Err(DebugError.InvalidWatch)
+    }
+
+    /// Evaluate all active watchpoints against the live scene.
+    /// Any triggered watchpoint increments its `hit_count`, emits a
+    /// `DebugBreakEvent`, and automatically pauses execution.
+    fn evaluate_watchpoints(&mut self): Result<List<DebugBreakEvent>, DebugError> {
+        self.require_attached()?
+        let mut fired: List<DebugBreakEvent> = .new()
+        let mut i: usize = 0
+        while i < self.watchpoints.len() {
+            let entity_id = self.watchpoints[i].entity_id.clone()
+            let property_path = self.watchpoints[i].property_path.clone()
+            let condition = self.watchpoints[i].condition.clone()
+            let old_val = self.watch_baselines[i].clone()
+            let new_val = watch_value_or_null(&self.scene, entity_id.as_str(), property_path.as_str())
+            self.watch_baselines[i] = new_val.clone()
+            if condition_matches(&condition, old_val.as_str(), new_val.as_str()) {
+                self.watchpoints[i].hit_count += 1
+                let event = DebugBreakEvent {
+                    watchpoint_id: self.watchpoints[i].id,
+                    frame: self.frame,
+                    entity_id,
+                    property_path,
+                    old_value: old_val,
+                    new_value: new_val,
+                }
+                self.break_events.push(event.clone())
+                fired.push(event)
+                self.paused = true
+            }
+            i += 1
+        }
+        Result.Ok(fired)
+    }
+
+    priv fn refresh_watch_baselines(&mut self) {
+        let mut i: usize = 0
+        while i < self.watchpoints.len() {
+            let entity_id = self.watchpoints[i].entity_id.as_str()
+            let property_path = self.watchpoints[i].property_path.as_str()
+            self.watch_baselines[i] = watch_value_or_null(&self.scene, entity_id, property_path)
+            i += 1
+        }
+    }
+
+    /// Rewind the live session to a previously recorded frame snapshot,
+    /// restoring entity/component state, pausing, and refreshing watch baselines.
+    fn rewind_to(&mut self, frame: u64): Result<FrameSnapshot, DebugError> {
+        self.require_attached()?
+        let snap = self.rewind_buffer.rewind_to(frame)?
+        let restored = Session.from_snapshot(snap.scene_json.as_str()).map_err(|_| DebugError.OutOfRewindRange)?
+        self.scene = restored
+        self.frame = snap.frame
+        self.paused = true
+        self.refresh_watch_baselines()
+        Result.Ok(snap)
+    }
+
+    /// Produce a deterministic GPU frame capture receipt for the current state.
+    fn capture_gpu_frame_receipt(&self, label: str): Result<GpuFrameReceipt, DebugError> {
+        self.require_attached()?
+        if !valid_label(label, 96) {
+            return Result.Err(DebugError.InvalidWatch)
+        }
+        let snap = self.scene.snapshot().map_err(|_| DebugError.InvalidWatch)?
+        Result.Ok(
+            GpuFrameReceipt {
+                label: label.to_string(),
+                frame: self.frame,
+                entity_count: self.scene.count(),
+                paused: self.paused,
+                scene_hash: hash_text(snap.as_str()),
+            },
+        )
+    }
+}

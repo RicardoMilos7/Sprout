@@ -1,0 +1,143 @@
+priv use sprout_commands.{
+    ACTOR_COMPONENT,
+    Actor,
+    AddComponent,
+    Command,
+    ComponentAddress,
+    Entity,
+    Position,
+    Session,
+    builtin_schema,
+}
+
+priv use live_debug.{DebugError, FrameRewindBuffer, FrameSnapshot, LiveDebugSession, WatchCondition}
+
+priv fn sample_scene(): Session {
+    let mut scene = Session.new("0000000000000001").unwrap()
+    let id = "0000000000000001"
+    scene
+        .execute(
+            Command.Create(
+                Entity {
+                    id: id.to_string(),
+                    name: "Hero".to_string(),
+                    parent: Option.None,
+                    position: Position { x: 1.0, y: 2.0, z: 3.0 },
+                },
+            ),
+        )
+        .unwrap()
+    let addr = ComponentAddress {
+        id: id.to_string(),
+        component: ACTOR_COMPONENT.to_string(),
+        type_id: builtin_schema(ACTOR_COMPONENT).unwrap().id,
+    }
+    scene.execute(Command.AddComponent(AddComponent { address: addr, value: Actor.new("Hero") })).unwrap()
+    scene
+}
+
+test "release build refuses debug attach even with matching token" {
+    let mut dbg = LiveDebugSession.release_disabled(sample_scene())
+    assert_eq(dbg.attach("secret-debug-token-01"), Result.Err(DebugError.DisabledInRelease))?
+    assert(!dbg.is_attached())?
+    assert_eq(dbg.pause(), Result.Err(DebugError.NotAttached))?
+}
+
+test "unauthorized token is rejected and unattached commands fail" {
+    let mut dbg = LiveDebugSession.new(true, "secret-debug-token-01", sample_scene(), 8)
+    assert_eq(dbg.attach("wrong-debug-token-01"), Result.Err(DebugError.Unauthorized))?
+    assert_eq(dbg.attach(""), Result.Err(DebugError.Unauthorized))?
+    assert_eq(dbg.attach("secret-debug-token-0"), Result.Err(DebugError.Unauthorized))?
+    assert(!dbg.is_attached())?
+    assert_eq(dbg.step_frame(""), Result.Err(DebugError.NotAttached))?
+    match dbg.inspect_entity("0000000000000001") {
+        Result.Err(e) => assert_eq(e, DebugError.NotAttached)?,
+        Result.Ok(_) => assert(false)?,
+    }
+}
+
+test "authenticated attach, watchpoint break, auto-pause, rewind, and GPU frame receipt" {
+    let token = "secret-debug-token-01"
+    let id = "0000000000000001"
+    let mut dbg = LiveDebugSession.new(true, token, sample_scene(), 4)
+    dbg.attach(token).unwrap()
+    assert(dbg.is_attached())?
+    assert(!dbg.is_paused())?
+
+    // Frame 0 baseline inspection.
+    assert_eq(dbg.inspect_property(id, "/health").unwrap(), Option.Some("100".to_string()))?
+    assert_eq(dbg.inspect_property(id, "/name").unwrap(), Option.Some("\"Hero\"".to_string()))?
+    assert_eq(dbg.inspect_property(id, "/position/x").unwrap(), Option.Some("1".to_string()))?
+
+    // Add watchpoints: any change on /health, equals on /label.
+    let hp_watch = dbg.add_watchpoint(id, "/health", WatchCondition.OnAnyChange).unwrap()
+    let label_watch = dbg.add_watchpoint(id, "/label", WatchCondition.Equals("\"Injured\"".to_string())).unwrap()
+
+    // Frame 1: no changes -> no breaks.
+    let events_f1 = dbg.step_frame("move:right").unwrap()
+    assert(events_f1.is_empty())?
+    assert(!dbg.is_paused())?
+    assert_eq(dbg.frame(), 1)?
+
+    // Frame 2: live edit component property -> watchpoint breaks and auto-pauses.
+    let _ = dbg.step_frame("hit:slime").unwrap()
+    let breaks = dbg.edit_property(id, "/health", "65").unwrap()
+    assert_eq(breaks.len(), 1)?
+    assert_eq(breaks[0].watchpoint_id, hp_watch)?
+    assert_eq(breaks[0].frame, 2)?
+    assert_eq(breaks[0].old_value.as_str(), "100")?
+    assert_eq(breaks[0].new_value.as_str(), "65")?
+    assert(dbg.is_paused())?
+    assert_eq(dbg.watchpoints()[0].hit_count, 1)?
+    assert_eq(dbg.watchpoints()[1].hit_count, 0)?
+
+    // Capture deterministic GPU frame receipt at broken state.
+    let receipt = dbg.capture_gpu_frame_receipt("hp-break").unwrap()
+    assert_eq(receipt.frame, 2)?
+    assert_eq(receipt.entity_count, 1)?
+    assert(receipt.paused)?
+    assert_eq(receipt.scene_hash.len(), 16)?
+
+    // Resume and trigger Equals watchpoint on /label.
+    dbg.resume().unwrap()
+    assert(!dbg.is_paused())?
+    let _ = dbg.step_frame("status").unwrap()
+    let _ = dbg.edit_property(id, "/label", "\"Healthy\"").unwrap()
+    assert(!dbg.is_paused())?
+    let label_breaks = dbg.edit_property(id, "/label", "\"Injured\"").unwrap()
+    assert_eq(label_breaks.len(), 1)?
+    assert_eq(label_breaks[0].watchpoint_id, label_watch)?
+    assert(dbg.is_paused())?
+
+    // Record frame 3 post-edit state so it's stored too, then rewind to frame 1.
+    dbg.record_frame("after-injured").unwrap()
+    let rewound = dbg.rewind_to(1).unwrap()
+    assert_eq(rewound.frame, 1)?
+    assert_eq(dbg.frame(), 1)?
+    assert(dbg.is_paused())?
+    assert_eq(dbg.inspect_property(id, "/health").unwrap(), Option.Some("100".to_string()))?
+    assert_eq(dbg.inspect_property(id, "/label").unwrap(), Option.Some("\"Hero\"".to_string()))?
+
+    // Rewind to an unrecorded frame fails with OutOfRewindRange.
+    assert_eq(dbg.rewind_to(99), Result.Err(DebugError.OutOfRewindRange))?
+
+    // Re-verifying watchpoints after rewind triggers cleanly only when mutated again.
+    let no_break = dbg.evaluate_watchpoints().unwrap()
+    assert(no_break.is_empty())?
+    dbg.remove_watchpoint(hp_watch).unwrap()
+    assert_eq(dbg.watchpoints().len(), 1)?
+}
+
+test "frame rewind ring buffer evicts oldest frames once capacity is exceeded" {
+    let mut buf = FrameRewindBuffer.new(3)
+    buf.record_frame(FrameSnapshot { frame: 1, scene_json: r#"{}"#.to_string(), input_summary: "a".to_string() })
+    buf.record_frame(FrameSnapshot { frame: 2, scene_json: r#"{}"#.to_string(), input_summary: "b".to_string() })
+    buf.record_frame(FrameSnapshot { frame: 3, scene_json: r#"{}"#.to_string(), input_summary: "c".to_string() })
+    buf.record_frame(FrameSnapshot { frame: 4, scene_json: r#"{}"#.to_string(), input_summary: "d".to_string() })
+    assert_eq(buf.len(), 3)?
+    assert_eq(buf.oldest_frame(), Option.Some(2))?
+    assert_eq(buf.newest_frame(), Option.Some(4))?
+    assert_eq(buf.rewind_to(1), Result.Err(DebugError.OutOfRewindRange))?
+    assert_eq(buf.rewind_to(2).unwrap().input_summary.as_str(), "b")?
+    assert_eq(buf.rewind_to(4).unwrap().input_summary.as_str(), "d")?
+}

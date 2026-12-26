@@ -1,0 +1,563 @@
+//! Semantic 3-way JSON merge for scenes, prefabs, and materials, plus asset
+//! locking and uncommitted-work discard guards.
+priv use json
+priv use json.Value
+
+const MAX_MERGE_BYTES: usize = 8388608
+const MAX_MERGE_DEPTH: usize = 48
+const MAX_MERGE_NODES: usize = 65536
+
+/// Errors returned by semantic 3-way merge, asset lock, and discard guards.
+enum MergeError : Copy, Clone, Eq, Debug, Serialize {
+    InvalidJson,
+    NotObject,
+    UnresolvedConflicts,
+    DiscardUnconfirmed,
+    AssetLocked,
+}
+
+/// A single divergent property or value produced during a 3-way merge.
+struct MergeConflict : Clone, Eq, Debug, Serialize {
+    path: String,
+    base_json: Option<String>,
+    ours_json: Option<String>,
+    theirs_json: Option<String>,
+}
+
+/// Explicit resolution choice for a single `MergeConflict`.
+enum ConflictChoice : Clone, Eq, Debug, Serialize {
+    TakeOurs,
+    TakeTheirs,
+    TakeBase,
+    CustomJson(String),
+}
+
+/// Outcome of a semantic 3-way JSON merge.
+/// `merged_json` is `Some` only when `conflicts` is empty.
+struct MergeResult : Clone, Eq, Debug, Serialize {
+    merged_json: Option<String>,
+    conflicts: List<MergeConflict>,
+    auto_merged_paths: List<String>,
+}
+
+/// Cooperative asset lock table preventing conflicting binary or scene edits.
+struct AssetLockTable : Clone, Debug {
+    priv locks: Map<String, String>,
+}
+
+priv fn normalize_asset_path(path: str): String {
+    let mut out = String.with_capacity(path.len())
+    for b in path.as_bytes().iter() {
+        if b == 92 {
+            out.push('/')
+        } else {
+            out.push(b as char)
+        }
+    }
+    out
+}
+
+AssetLockTable {
+    fn new(): AssetLockTable {
+        AssetLockTable { locks: .new() }
+    }
+
+    /// Lock `path` for `owner`. Re-locking by the same owner is idempotent;
+    /// locking an asset held by another owner returns `MergeError.AssetLocked`.
+    fn lock(&mut self, path: str, owner: str): Result<(), MergeError> {
+        let key = normalize_asset_path(path)
+        if let Option.Some(holder) = self.locks.get(&key) {
+            if holder.as_str() != owner {
+                return Result.Err(MergeError.AssetLocked)
+            }
+            return Result.Ok(())
+        }
+        self.locks.insert(key, owner.to_string())
+        Result.Ok(())
+    }
+
+    /// Unlock `path` if owned by `owner` (or already unlocked).
+    /// Attempting to unlock another owner's asset returns `MergeError.AssetLocked`.
+    fn unlock(&mut self, path: str, owner: str): Result<(), MergeError> {
+        let key = normalize_asset_path(path)
+        if let Option.Some(holder) = self.locks.get(&key) {
+            if holder.as_str() != owner {
+                return Result.Err(MergeError.AssetLocked)
+            }
+            let _ = self.locks.remove(&key)
+        }
+        Result.Ok(())
+    }
+
+    /// Returns true if `path` is currently locked by someone other than `owner`.
+    fn is_locked_by_other(&self, path: str, owner: str): bool {
+        let key = normalize_asset_path(path)
+        match self.locks.get(&key) {
+            Option.Some(holder) => holder.as_str() != owner,
+            Option.None => false,
+        }
+    }
+
+    /// Returns the current lock owner of `path`, if any.
+    fn owner_of(&self, path: str): Option<String> {
+        let key = normalize_asset_path(path)
+        match self.locks.get(&key) {
+            Option.Some(s) => Option.Some((*s).clone()),
+            Option.None => Option.None,
+        }
+    }
+
+    fn locked_count(&self): usize {
+        self.locks.len()
+    }
+}
+
+/// Enforce the policy: never discard uncommitted work without explicit confirmation.
+fn guard_discard_work(has_uncommitted: bool, confirmed: bool): Result<(), MergeError> {
+    if has_uncommitted && !confirmed {
+        return Result.Err(MergeError.DiscardUnconfirmed)
+    }
+    Result.Ok(())
+}
+
+priv fn parse_json_value(text: str): Result<Value, MergeError> {
+    let limits = json.Limits.new(MAX_MERGE_BYTES, MAX_MERGE_DEPTH, MAX_MERGE_NODES)
+    let doc = json.Document.parse_with_limits(text, limits).map_err(|_| MergeError.InvalidJson)?
+    Result.Ok((*doc.root()).clone())
+}
+
+priv fn parse_root_object(text: str): Result<Value, MergeError> {
+    let val = parse_json_value(text)?
+    match val {
+        Value.Object(_) => Result.Ok(val),
+        _ => Result.Err(MergeError.NotObject),
+    }
+}
+
+priv fn escape_pointer_segment(segment: str): String {
+    let mut out = String.with_capacity(segment.len())
+    for c in segment.chars() {
+        if c == '~' {
+            out.push_str("~0")
+        } else if c == '/' {
+            out.push_str("~1")
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn join_pointer(parent: str, segment: str): String {
+    let escaped = escape_pointer_segment(segment)
+    format("{}/{}", parent, escaped)
+}
+
+priv fn sorted_entries(entries: &List<(String, Value)>): List<(String, Value)> {
+    let mut copy = (*entries).clone()
+    copy.sort_by(|a: &(String, Value), b: &(String, Value)|: Ordering { a.0.cmp(&b.0) })
+    copy
+}
+
+priv fn quote_string(text: str): String {
+    json.to_string(&text.to_string()).unwrap_or(String.from("\"\""))
+}
+
+priv fn render_canonical_into(node: &Value, out: &mut String) {
+    match *node {
+        Value.Null => out.push_str("null"),
+        Value.Bool(v) => out.push_str(if v { "true" } else { "false" }),
+        Value.Number(n) => out.push_str(n.text()),
+        Value.String(s) => out.push_str(quote_string(s.as_str()).as_str()),
+        Value.Array(items) => {
+            out.push('[')
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',')
+                }
+                render_canonical_into(item, &mut *out)
+            }
+            out.push(']')
+        }
+        Value.Object(entries) => {
+            let sorted = sorted_entries(&entries)
+            out.push('{')
+            for (i, pair) in sorted.iter().enumerate() {
+                if i > 0 {
+                    out.push(',')
+                }
+                out.push_str(quote_string(pair.0.as_str()).as_str())
+                out.push(':')
+                render_canonical_into(&pair.1, &mut *out)
+            }
+            out.push('}')
+        }
+    }
+}
+
+priv fn render_canonical_json(node: &Value): String {
+    let mut out = String.new()
+    render_canonical_into(node, &mut out)
+    out
+}
+
+priv fn render_opt_json(node: &Option<Value>): Option<String> {
+    match *node {
+        Option.Some(v) => Option.Some(render_canonical_json(&v)),
+        Option.None => Option.None,
+    }
+}
+
+priv fn values_equal(a: &Value, b: &Value): bool {
+    match *a {
+        Value.Null => match *b {
+            Value.Null => true,
+            _ => false,
+        }
+        Value.Bool(x) => match *b {
+            Value.Bool(y) => x == y,
+            _ => false,
+        }
+        Value.Number(x) => match *b {
+            Value.Number(y) => x.text() == y.text(),
+            _ => false,
+        }
+        Value.String(x) => match *b {
+            Value.String(y) => x == y,
+            _ => false,
+        }
+        Value.Array(xs) => match *b {
+            Value.Array(ys) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                let mut i: usize = 0
+                while i < xs.len() {
+                    if !values_equal(&xs[i], &ys[i]) {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            }
+            _ => false,
+        }
+        Value.Object(xs) => match *b {
+            Value.Object(ys) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                let sx = sorted_entries(&xs)
+                let sy = sorted_entries(&ys)
+                let mut i: usize = 0
+                while i < sx.len() {
+                    if sx[i].0 != sy[i].0 || !values_equal(&sx[i].1, &sy[i].1) {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+priv fn opt_values_equal(a: &Option<Value>, b: &Option<Value>): bool {
+    match *a {
+        Option.None => match *b {
+            Option.None => true,
+            Option.Some(_) => false,
+        }
+        Option.Some(x) => match *b {
+            Option.Some(y) => values_equal(&x, &y),
+            Option.None => false,
+        }
+    }
+}
+
+priv fn object_to_map(value: &Value): Map<String, Value> {
+    let mut map: Map<String, Value> = .new()
+    if let Value.Object(entries) = *value {
+        for pair in entries.iter() {
+            map.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    map
+}
+
+priv fn collect_sorted_keys(a: &Map<String, Value>, b: &Map<String, Value>, c: &Map<String, Value>): List<String> {
+    let mut seen: Set<String> = .new()
+    let mut keys: List<String> = .new()
+    for (k, _) in a.iter() {
+        if !seen.contains(k) {
+            seen.insert((*k).clone())
+            keys.push((*k).clone())
+        }
+    }
+    for (k, _) in b.iter() {
+        if !seen.contains(k) {
+            seen.insert((*k).clone())
+            keys.push((*k).clone())
+        }
+    }
+    for (k, _) in c.iter() {
+        if !seen.contains(k) {
+            seen.insert((*k).clone())
+            keys.push((*k).clone())
+        }
+    }
+    keys.sort_by(|x: &String, y: &String|: Ordering { x.cmp(y) })
+    keys
+}
+
+priv fn array_to_keyed_map(items: &List<Value>, key_field: str): Option<Map<String, Value>> {
+    let mut map: Map<String, Value> = .new()
+    for item in items.iter() {
+        match item {
+            Value.Object(_) => {
+                match item.get(key_field) {
+                    Option.Some(Value.String(k)) => {
+                        if k.is_empty() || map.contains_key(&k) {
+                            return Option.None
+                        }
+                        map.insert(k, item.clone())
+                    }
+                    _ => return Option.None,
+                }
+            }
+            _ => return Option.None,
+        }
+    }
+    Option.Some(map)
+}
+
+// Detect arrays of uniquely keyed scene records (e.g., Sprout snapshots with
+// `id` on entities or `entity` on components) so concurrent edits to separate
+// entities inside canonical scene arrays merge cleanly.
+priv fn detect_keyed_array_field(b: &List<Value>, o: &List<Value>, t: &List<Value>): Option<str> {
+    if b.is_empty() && o.is_empty() && t.is_empty() {
+        return Option.None
+    }
+    for candidate in ["id", "entity"] {
+        if array_to_keyed_map(b, candidate).is_some()
+            && array_to_keyed_map(o, candidate).is_some()
+            && array_to_keyed_map(t, candidate).is_some() {
+            return Option.Some(candidate)
+        }
+    }
+    Option.None
+}
+
+priv fn resolve_conflict_choice(
+    choice: &ConflictChoice,
+    base: &Option<Value>,
+    ours: &Option<Value>,
+    theirs: &Option<Value>,
+): Result<Option<Value>, MergeError> {
+    match *choice {
+        ConflictChoice.TakeOurs => Result.Ok((*ours).clone()),
+        ConflictChoice.TakeTheirs => Result.Ok((*theirs).clone()),
+        ConflictChoice.TakeBase => Result.Ok((*base).clone()),
+        ConflictChoice.CustomJson(raw) => {
+            let parsed = parse_json_value(raw.as_str())?
+            Result.Ok(Option.Some(parsed))
+        }
+    }
+}
+
+priv struct MergeContext {
+    conflicts: List<MergeConflict>,
+    auto_merged_paths: List<String>,
+}
+
+priv fn opt_is_object(opt: &Option<Value>): bool {
+    match *opt {
+        Option.Some(Value.Object(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn opt_is_none(opt: &Option<Value>): bool {
+    match *opt {
+        Option.None => true,
+        Option.Some(_) => false,
+    }
+}
+
+priv fn opt_clone_array(opt: &Option<Value>): Option<List<Value>> {
+    match *opt {
+        Option.Some(Value.Array(items)) => Option.Some(items.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn opt_clone_object_or_empty(opt: &Option<Value>): Value {
+    match *opt {
+        Option.Some(v) => v.clone(),
+        Option.None => Value.Object(.new()),
+    }
+}
+
+priv fn merge_node(
+    path: str,
+    base: &Option<Value>,
+    ours: Option<Value>,
+    theirs: Option<Value>,
+    resolutions: &Option<&Map<String, ConflictChoice>>,
+    ctx: &mut MergeContext,
+): Result<Option<Value>, MergeError> {
+    // Recurse into objects present on all sides so auto_merged_paths and
+    // conflicts always pinpoint exact leaf properties rather than whole subtrees.
+    if (opt_is_object(base) || opt_is_none(base)) && opt_is_object(&ours) && opt_is_object(&theirs) {
+        if !(opt_is_none(base) && opt_values_equal(&ours, &theirs)) {
+            let b_val = opt_clone_object_or_empty(base)
+            let o_val = opt_clone_object_or_empty(&ours)
+            let t_val = opt_clone_object_or_empty(&theirs)
+            let merged = merge_objects(path, &b_val, &o_val, &t_val, resolutions, ctx)?
+            return Result.Ok(Option.Some(merged))
+        }
+    }
+
+    // Recurse on uniquely keyed arrays of objects (e.g. Sprout scene entities/components).
+    if let Option.Some(o_arr) = opt_clone_array(&ours) {
+        if let Option.Some(t_arr) = opt_clone_array(&theirs) {
+            let b_arr_opt = if opt_is_none(base) { Option.Some(List<Value>.new()) } else { opt_clone_array(base) }
+            if let Option.Some(b_arr) = b_arr_opt {
+                if let Option.Some(key_field) = detect_keyed_array_field(&b_arr, &o_arr, &t_arr) {
+                    let merged = merge_keyed_arrays(path, &b_arr, &o_arr, &t_arr, key_field, resolutions, ctx)?
+                    return Result.Ok(Option.Some(merged))
+                }
+            }
+        }
+    }
+
+    // Identical outcome on both sides (unchanged or identical edit/add/delete).
+    if opt_values_equal(&ours, &theirs) {
+        if !opt_values_equal(&ours, base) {
+            ctx.auto_merged_paths.push(path.to_string())
+        }
+        return Result.Ok(ours)
+    }
+    // Only theirs changed relative to base.
+    if opt_values_equal(&ours, base) {
+        ctx.auto_merged_paths.push(path.to_string())
+        return Result.Ok(theirs)
+    }
+    // Only ours changed relative to base.
+    if opt_values_equal(&theirs, base) {
+        ctx.auto_merged_paths.push(path.to_string())
+        return Result.Ok(ours)
+    }
+
+    // Explicit resolution provided?
+    if let Option.Some(map) = *resolutions {
+        let key = path.to_string()
+        if let Option.Some(choice) = map.get(&key) {
+            return resolve_conflict_choice(choice, base, &ours, &theirs)
+        }
+    }
+
+    ctx.conflicts.push(
+        MergeConflict {
+            path: path.to_string(),
+            base_json: render_opt_json(base),
+            ours_json: render_opt_json(&ours),
+            theirs_json: render_opt_json(&theirs),
+        },
+    )
+    Result.Ok(Option.None)
+}
+
+priv fn merge_objects(
+    prefix: str,
+    base: &Value,
+    ours: &Value,
+    theirs: &Value,
+    resolutions: &Option<&Map<String, ConflictChoice>>,
+    ctx: &mut MergeContext,
+): Result<Value, MergeError> {
+    let bm = object_to_map(base)
+    let om = object_to_map(ours)
+    let tm = object_to_map(theirs)
+    let keys = collect_sorted_keys(&bm, &om, &tm)
+    let mut out: List<(String, Value)> = .new()
+    for key in keys.iter() {
+        let child_path = join_pointer(prefix, key.as_str())
+        let b_val = bm.get(&key).map(|v| (*v).clone())
+        let o_val = om.get(&key).map(|v| (*v).clone())
+        let t_val = tm.get(&key).map(|v| (*v).clone())
+        if let Option.Some(merged_val) = merge_node(child_path.as_str(), &b_val, o_val, t_val, resolutions, ctx)? {
+            out.push((key.clone(), merged_val))
+        }
+    }
+    Result.Ok(Value.Object(out))
+}
+
+priv fn merge_keyed_arrays(
+    prefix: str,
+    base: &List<Value>,
+    ours: &List<Value>,
+    theirs: &List<Value>,
+    key_field: str,
+    resolutions: &Option<&Map<String, ConflictChoice>>,
+    ctx: &mut MergeContext,
+): Result<Value, MergeError> {
+    let bm = array_to_keyed_map(base, key_field).unwrap()
+    let om = array_to_keyed_map(ours, key_field).unwrap()
+    let tm = array_to_keyed_map(theirs, key_field).unwrap()
+    let keys = collect_sorted_keys(&bm, &om, &tm)
+    let mut out: List<Value> = .new()
+    for key in keys.iter() {
+        let child_path = join_pointer(prefix, key.as_str())
+        let b_val = bm.get(&key).map(|v| (*v).clone())
+        let o_val = om.get(&key).map(|v| (*v).clone())
+        let t_val = tm.get(&key).map(|v| (*v).clone())
+        if let Option.Some(merged_val) = merge_node(child_path.as_str(), &b_val, o_val, t_val, resolutions, ctx)? {
+            out.push(merged_val)
+        }
+    }
+    Result.Ok(Value.Array(out))
+}
+
+priv fn run_three_way_merge(
+    base: str,
+    ours: str,
+    theirs: str,
+    resolutions: &Option<&Map<String, ConflictChoice>>,
+): Result<MergeResult, MergeError> {
+    let b_root = parse_root_object(base)?
+    let o_root = parse_root_object(ours)?
+    let t_root = parse_root_object(theirs)?
+    let mut ctx = MergeContext { conflicts: .new(), auto_merged_paths: .new() }
+    let merged_root = merge_objects("", &b_root, &o_root, &t_root, resolutions, &mut ctx)?
+    let merged_json = if ctx.conflicts.is_empty() {
+        Option.Some(render_canonical_json(&merged_root))
+    } else {
+        Option.None
+    }
+    Result.Ok(MergeResult { merged_json, conflicts: ctx.conflicts, auto_merged_paths: ctx.auto_merged_paths })
+}
+
+/// Perform a recursive object/property-level semantic 3-way JSON merge.
+/// Non-overlapping edits and identical edits on both sides auto-merge cleanly;
+/// divergent edits on the same property emit structured `MergeConflict` entries.
+fn three_way_merge_json(base: str, ours: str, theirs: str): Result<MergeResult, MergeError> {
+    let none: Option<&Map<String, ConflictChoice>> = Option.None
+    run_three_way_merge(base, ours, theirs, &none)
+}
+
+/// Apply explicit `ConflictChoice` resolutions to a 3-way JSON merge and
+/// return the canonical merged JSON string. Fails with `UnresolvedConflicts`
+/// if any conflict lacks a resolution.
+fn resolve_merge(base: str, ours: str, theirs: str, resolutions: &Map<String, ConflictChoice>): Result<
+    String,
+    MergeError,
+> {
+    let res_opt: Option<&Map<String, ConflictChoice>> = Option.Some(resolutions)
+    let result = run_three_way_merge(base, ours, theirs, &res_opt)?
+    if !result.conflicts.is_empty() {
+        return Result.Err(MergeError.UnresolvedConflicts)
+    }
+    Result.Ok(result.merged_json.unwrap())
+}
