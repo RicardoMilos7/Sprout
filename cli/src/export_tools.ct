@@ -1,0 +1,477 @@
+//! Explicit trusted local release build/package operation.
+//! The existing Carrot compiler, SPK1 validator and official archive writer
+//! supply the real code and asset formats. No arbitrary exec/shell flags.
+priv use archive.{ArchiveError, ZipArchive, ZipMethod, ZipOptions, ZipWriter}
+priv use json
+priv use sprout_assets.{AssetStore, Digest, MAX_BATCH, Pack}
+priv use sprout_commands.CommandError
+
+priv use project_io.{ProjectRoot, bounded_file, file_error}
+
+priv const MAX_EXPORT_FILES: usize = 64
+priv const MAX_EXPORT_FILE: usize = 32 * 1024 * 1024
+priv const MAX_EXPORT_PAYLOAD: usize = 64 * 1024 * 1024
+priv const MANIFEST_NAME: str = "sprout-export.json"
+
+priv struct Entry {
+    name: String,
+    bytes: List<u8>,
+    mode: u32,
+}
+priv struct ExportFile : Serialize {
+    path: String,
+    bytes: usize,
+    sha256: String,
+    mode: u32,
+}
+priv struct ExportManifest : Serialize {
+    version: u32,
+    target: String,
+    entry: String,
+    profile: String,
+    files: List<ExportFile>,
+}
+priv struct ExportReceipt : Serialize {
+    output: String,
+    target: String,
+    entry: String,
+    format: String,
+    bytes: usize,
+    sha256: String,
+    files: usize,
+    cleanup_pending: List<String>,
+}
+
+priv fn archive_error(e: ArchiveError): CommandError {
+    file_error(
+        "export_archive",
+        "/archive",
+        format("{}", e).as_str(),
+        "check the selected package files and export capacity",
+    )
+}
+
+fn supported_target(name: str): bool {
+    if name == "web" || name == "wasm32-browser" {
+        return true
+    }
+    if name != "desktop" {
+        return false
+    }
+    target.os == Os.Linux || target.os == Os.Windows || (target.os == Os.MacOs && target.arch == Arch.Aarch64)
+}
+
+priv fn desktop_name(): str {
+    if target.os == Os.Windows {
+        "sprout-app.exe"
+    } else {
+        "sprout-app"
+    }
+}
+priv fn target_label(web: bool): String {
+    if web {
+        return "wasm32-browser".to_string()
+    }
+    let arch = if target.arch == Arch.Aarch64 { "aarch64" } else { "x86_64" }
+    let os_name = if target.os == Os.Windows {
+        "pc-windows-msvc"
+    } else if target.os == Os.MacOs {
+        "apple-darwin"
+    } else {
+        "unknown-linux-gnu"
+    }
+    format("{}-{}", arch, os_name)
+}
+
+priv fn safe_binary_name(name: str): bool {
+    if name.is_empty() || name.len() > 80 {
+        return false
+    }
+    let b = name.as_bytes()
+    if b[0] == 45 {
+        return false
+    }
+    for c in b.iter() {
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95 || c == 45) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn verify_binary(bytes: [u8], web: bool): bool {
+    if bytes.len() < 8 {
+        return false
+    }
+    if web {
+        return bytes[0] == 0
+            && bytes[1] == 97
+            && bytes[2] == 115
+            && bytes[3] == 109
+            && bytes[4] == 1
+            && bytes[5] == 0
+            && bytes[6] == 0
+            && bytes[7] == 0
+    }
+    if target.os == Os.Windows {
+        return bytes[0] == 77 && bytes[1] == 90
+    }
+    if target.os == Os.MacOs {
+        return bytes[0] == 207 && bytes[1] == 250 && bytes[2] == 237 && bytes[3] == 254
+    }
+    bytes[0] == 127 && bytes[1] == 69 && bytes[2] == 76 && bytes[3] == 70
+}
+
+priv fn add(entries: &mut List<Entry>, total: &mut usize, name: str, bytes: List<u8>, mode: u32): Result<
+    (),
+    CommandError,
+> {
+    if bytes.len() > MAX_EXPORT_FILE || bytes.len() > MAX_EXPORT_PAYLOAD - *total || entries.len() >= MAX_EXPORT_FILES {
+        return Result.Err(
+            file_error(
+                "export_limit",
+                name,
+                "file or aggregate release package exceeds the bound",
+                "use at most 64 small explicitly selected files and a 64 MiB payload",
+            ),
+        )
+    }
+    // Case-insensitive collisions can overwrite files on supported desktop
+    // systems during extraction. Reject exact and folded aliases in advance.
+    let key = name.to_lowercase()
+    for prev in entries.iter() {
+        let old = prev.name.as_str().to_lowercase()
+        if old == key || key.starts_with(format("{}/", old).as_str()) || old.starts_with(format("{}/", key).as_str()) {
+            return Result.Err(
+                file_error(
+                    "export_duplicate",
+                    name,
+                    "archive entry collides with another file or directory",
+                    "select each portable filename once",
+                ),
+            )
+        }
+    }
+    *total += bytes.len()
+    entries.push(Entry { name: name.to_string(), bytes, mode })
+    Result.Ok(())
+}
+
+priv fn add_local(
+    root: &ProjectRoot,
+    entries: &mut List<Entry>,
+    total: &mut usize,
+    path: str,
+    asset_pack: bool,
+): Result<(), CommandError> {
+    let name = root.entry_name(path)?
+    let available = (MAX_EXPORT_PAYLOAD - *total).min(if asset_pack { MAX_BATCH } else { MAX_EXPORT_FILE })
+    let bytes = bounded_file(root, path, available)?
+    if asset_pack {
+        if !name.ends_with(".spk") {
+            return Result.Err(
+                file_error("export_pack", path, "asset pack must be an SPK1 .spk file", "create it with sprout import"),
+            )
+        }
+        let pack = Pack
+            .open(bytes.as_slice())
+            .map_err(
+                |_| file_error(
+                    "export_pack",
+                    path,
+                    "asset pack integrity or framing failed",
+                    "rebuild the pack with sprout import",
+                ),
+            )?
+        let mut store = AssetStore
+            .new(MAX_BATCH)
+            .map_err(|_| file_error("export_pack", path, "cannot allocate validation store", "choose a smaller pack"))?
+        let _ = pack
+            .mount(&mut store)
+            .map_err(
+                |_| file_error(
+                    "export_pack",
+                    path,
+                    "asset pack dependency or payload validation failed",
+                    "rebuild the complete asset closure",
+                ),
+            )?
+    }
+    add(entries, total, name.as_str(), bytes, 0o644)
+}
+
+/// Preflight and build in a unique project-local staging directory. The
+/// compiler is the same trusted executable used by sprout build/run/test;
+/// lock/frozen mode and explicit target/output prevent surprise resolution.
+priv fn build(root: &ProjectRoot, stage: str, web: bool, bin: Option<String>): Result<(), CommandError> {
+    let dir = root.stage_path(stage)
+    let artifact = path.Path.new(dir.as_str()).join(if web { "sprout.wasm" } else { desktop_name() })
+    let build_cache = path.Path.new(dir.as_str()).join("build-cache")
+    let mut command = process.Command.new("carrot")
+    command.cwd(root.path())
+    command.env("CARROT_TARGET_DIR", build_cache.as_str())
+    command.env("CARROT_JOBS", "1")
+    command.env("CARROT_CODEGEN_UNITS", "16")
+    command.arg("build")
+    command.arg(".")
+    command.arg("--locked")
+    command.arg("--offline")
+    command.arg("--release")
+    command.arg("-j1")
+    if web {
+        command.arg("--target")
+        command.arg("wasm32-browser")
+    }
+    if let Option.Some(name) = bin {
+        command.arg("--bin")
+        command.arg(name.as_str())
+    }
+    command.arg("-o")
+    command.arg(artifact.as_str())
+    command.stdout(process.Stdio.Null)
+    let status = command
+        .status()
+        .map_err(
+            |_| file_error(
+                "compiler_start",
+                "/project-root",
+                "could not start trusted local Carrot compiler",
+                "install the pinned compiler and place it on PATH",
+            ),
+        )?
+    if !status.success() {
+        return Result.Err(
+            file_error(
+                "export_build",
+                "/project-root",
+                "release build failed; no package published",
+                "inspect the compiler diagnostics and choose --bin for a project with several binary targets",
+            ),
+        )
+    }
+    Result.Ok(())
+}
+
+priv fn assemble(
+    root: &ProjectRoot,
+    stage: str,
+    web: bool,
+    bin: Option<String>,
+    extras: &List<String>,
+    packs: &List<String>,
+): Result<(List<u8>, ExportManifest), CommandError> {
+    let mut entries = List<Entry>.new()
+    let mut total: usize = 0
+    if web {
+        // Browser boot logic belongs to the game. Do not invent a generic
+        // host that silently omits WebGPU/async initialization.
+        add_local(root, &mut entries, &mut total, "index.html", false)?
+    }
+    for p in extras.iter() {
+        add_local(root, &mut entries, &mut total, p.as_str(), false)?
+    }
+    for p in packs.iter() {
+        add_local(root, &mut entries, &mut total, p.as_str(), true)?
+    }
+    // Reserve all generated entry names before invoking the compiler.
+    for e in entries.iter() {
+        let n = e.name.as_str().to_lowercase()
+        if n == MANIFEST_NAME
+            || n.starts_with(format("{}/", MANIFEST_NAME).as_str())
+            || n == desktop_name()
+            || n.starts_with(format("{}/", desktop_name()).as_str())
+            || n == "sprout.wasm"
+            || n.starts_with("sprout.wasm/")
+            || n == "sprout.mjs"
+            || n.starts_with("sprout.mjs/") {
+            return Result.Err(
+                file_error(
+                    "export_duplicate",
+                    e.name.as_str(),
+                    "file conflicts with a generated release entry",
+                    "choose a separate project-relative resource filename",
+                ),
+            )
+        }
+    }
+    build(root, stage, web, bin)?
+    let name = if web { "sprout.wasm" } else { desktop_name() }
+    let relative = format("{}/{}", stage, name)
+    let executable = bounded_file(root, relative.as_str(), (MAX_EXPORT_PAYLOAD - total).min(MAX_EXPORT_FILE))?
+    if !verify_binary(executable.as_slice(), web) {
+        return Result.Err(
+            file_error(
+                "export_binary",
+                name,
+                "compiler output has unexpected executable format",
+                "check the pinned compiler and target",
+            ),
+        )
+    }
+    add(&mut entries, &mut total, name, executable, if web { 0o644 } else { 0o755 })?
+    if web {
+        let relative = format("{}/sprout.mjs", stage)
+        let glue = bounded_file(root, relative.as_str(), (MAX_EXPORT_PAYLOAD - total).min(MAX_EXPORT_FILE))?
+        if glue.is_empty() || str.from_utf8(glue.as_slice()).is_err() || glue.contains(&0) {
+            return Result.Err(
+                file_error(
+                    "export_browser_glue",
+                    "sprout.mjs",
+                    "compiler browser glue is not UTF-8 module text",
+                    "check the pinned browser compiler",
+                ),
+            )
+        }
+        add(&mut entries, &mut total, "sprout.mjs", glue, 0o644)?
+    }
+    entries.sort_by(|a: &Entry, b: &Entry|: Ordering { a.name.cmp(&b.name) })
+    let mut receipts = List<ExportFile>.with_capacity(entries.len())
+    for item in entries.iter() {
+        receipts.push(
+            ExportFile {
+                path: item.name.clone(),
+                bytes: item.bytes.len(),
+                sha256: Digest.of(item.bytes.as_slice()).hex(),
+                mode: item.mode,
+            },
+        )
+    }
+    let manifest = ExportManifest {
+        version: 1,
+        target: target_label(web),
+        entry: (if web { "index.html" } else { desktop_name() }).to_string(),
+        profile: "release".to_string(),
+        files: receipts,
+    }
+    let text = json
+        .to_string_pretty(&manifest)
+        .map_err(
+            |_| file_error("export_manifest", MANIFEST_NAME, "release manifest encoding failed", "retry the export"),
+        )?
+    let mut manifest_bytes = List<u8>.new()
+    manifest_bytes.extend_from_slice(text.as_bytes())
+    add(&mut entries, &mut total, MANIFEST_NAME, manifest_bytes, 0o644)?
+    entries.sort_by(|a: &Entry, b: &Entry|: Ordering { a.name.cmp(&b.name) })
+    // Standard ZIP with portable names and reproducible archive timestamps.
+    // Store avoids expensive compression in the local export tool; hashes
+    // and lengths describe the exact compiler/resource bytes delivered.
+    let mut writer = ZipWriter.new(rw.Cursor.empty())
+    for e in entries.iter() {
+        let mut options = ZipOptions.new(ZipMethod.Stored)
+        options.mode = e.mode
+        writer.add_file_with(e.name.as_str(), e.bytes.as_slice(), options).map_err(|err| archive_error(err))?
+    }
+    let bytes = writer.finish().map_err(|e| archive_error(e))?.into_inner()
+    // Re-open with the official reader, verify every entry and permission
+    // before exposing a file at the requested destination.
+    let mut reopened = ZipArchive.new(rw.Cursor.new(bytes)).map_err(|e| archive_error(e))?
+    if reopened.entries().len() != entries.len() {
+        return Result.Err(file_error("export_archive", "/archive", "ZIP entry count mismatch", "retry"))
+    }
+    for i in 0..entries.len() {
+        let expected = &entries[i]
+        let actual = reopened.entries()[i].clone()
+        let permissions = 0o100000 | expected.mode
+        if actual.name != expected.name
+            || actual.size != expected.bytes.len() as u64
+            || actual.unix_mode != Option.Some(permissions) {
+            return Result.Err(
+                file_error("export_archive", expected.name.as_str(), "ZIP metadata did not round-trip", "retry"),
+            )
+        }
+        let decoded = reopened.read(i).map_err(|e| archive_error(e))?
+        if Digest.of(decoded.as_slice()) != Digest.of(expected.bytes.as_slice()) {
+            return Result.Err(
+                file_error("export_archive", expected.name.as_str(), "ZIP payload did not round-trip", "retry"),
+            )
+        }
+    }
+    Result.Ok((reopened.into_inner().into_inner(), manifest))
+}
+
+fn export_package(
+    root_dir: str,
+    output: str,
+    kind: str,
+    bin: Option<String>,
+    extras: &List<String>,
+    packs: &List<String>,
+): Result<String, CommandError> {
+    if !supported_target(kind) {
+        return Result.Err(
+            file_error(
+                "unsupported",
+                "/target",
+                "unsupported release target; native desktop and wasm32-browser only",
+                "mobile GPU/link/presentation gates remain open; use desktop or web on supported hosts",
+            ),
+        )
+    }
+    if let Option.Some(name) = bin.clone() {
+        if !safe_binary_name(name.as_str()) {
+            return Result.Err(
+                file_error(
+                    "usage",
+                    "/bin",
+                    "invalid binary target name",
+                    "use a package binary name, not flags or paths",
+                ),
+            )
+        }
+    }
+    let web = kind != "desktop"
+    if extras.len() + packs.len() > MAX_EXPORT_FILES - 4 {
+        return Result.Err(
+            file_error(
+                "export_limit",
+                "/files",
+                "too many explicitly selected files",
+                "use fewer than 60 additional files",
+            ),
+        )
+    }
+    let root = ProjectRoot.open(root_dir)?
+    let _ = root.output_path(output, ".zip")?
+    let stage = root.create_stage()?
+    let result = assemble(&root, stage.as_str(), web, bin, extras, packs)
+    let cleanup = fs.remove_dir_all(root.stage_path(stage.as_str()).as_str()).is_err()
+    let (bytes, manifest) = match result {
+        Result.Ok(v) => v,
+        Result.Err(mut e) => {
+            if cleanup {
+                e.suggestion = format("{}; export staging remains at {}", e.suggestion, stage)
+            }
+            return Result.Err(e)
+        }
+    }
+    let n = bytes.len()
+    let sha = Digest.of(bytes.as_slice()).hex()
+    let mut cleanup_pending = List<String>.new()
+    if cleanup {
+        cleanup_pending.push(stage)
+    }
+    if let Option.Some(temp) = root.publish_bytes(output, ".zip", bytes.as_slice())? {
+        cleanup_pending.push(temp)
+    }
+    json
+        .to_string(
+            &ExportReceipt {
+                output: output.to_string(),
+                target: manifest.target,
+                entry: manifest.entry,
+                format: "zip".to_string(),
+                bytes: n,
+                sha256: sha,
+                files: manifest.files.len() + 1,
+                cleanup_pending,
+            },
+        )
+        .map_err(
+            |_| file_error(
+                "encode_result",
+                "/archive",
+                "release published but receipt encoding failed",
+                "inspect requested ZIP",
+            ),
+        )
+}

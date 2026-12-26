@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Real new CLI exports of original Pong and browser GPU sprite sample.
+
+Checks ZIP entry SHA/permissions, runs extracted native package and optionally
+the actual extracted browser Wasm/glue/host under the existing pixel oracle.
+No application source is changed; generated test assets/output are removed.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import stat
+import subprocess
+import tempfile
+import uuid
+import zipfile
+
+ap=argparse.ArgumentParser()
+ap.add_argument("sprout")
+ap.add_argument("--chromium")
+ap.add_argument("--isolated-container",action="store_true")
+a=ap.parse_args()
+EXE=str(Path(a.sprout).resolve())
+REPO=Path(__file__).resolve().parents[2]
+
+def command(root,args,success=True,timeout=300):
+    proc=subprocess.run([EXE,*args,"--json","--project-root",str(root)],capture_output=True,timeout=timeout)
+    try: data=json.loads(proc.stdout)
+    except Exception: raise AssertionError((proc.returncode,proc.stdout,proc.stderr.decode(errors="replace")[-2000:])) from None
+    assert (proc.returncode==0)==success,(data,proc.stderr.decode(errors="replace")[-2000:])
+    if not success: assert data["code"] and data["location"] and data["suggestion"]
+    return data
+
+def verify_zip(root, filename, receipt, extract_dir):
+    path=root/filename
+    raw=path.read_bytes()
+    assert hashlib.sha256(raw).hexdigest()==receipt["sha256"]
+    assert len(raw)==receipt["bytes"] and receipt["format"]=="zip"
+    with zipfile.ZipFile(path) as z:
+        names=z.namelist()
+        assert len(names)==receipt["files"] and names==sorted(names)
+        assert all(not Path(n).is_absolute() and ".." not in Path(n).parts for n in names)
+        assert z.testzip() is None
+        m=json.loads(z.read("sprout-export.json"))
+        assert m["entry"]==receipt["entry"] and m["target"]==receipt["target"] and m["profile"]=="release"
+        assert set(names)=={d["path"] for d in m["files"]}|{"sprout-export.json"}
+        for row in m["files"]:
+            content=z.read(row["path"])
+            assert len(content)==row["bytes"] and hashlib.sha256(content).hexdigest()==row["sha256"]
+            info=z.getinfo(row["path"])
+            assert stat.S_IMODE(info.external_attr>>16)==row["mode"]
+        z.extractall(extract_dir)
+        for row in m["files"]:
+            if os.name!="nt": (extract_dir/row["path"]).chmod(row["mode"])
+    return m,raw
+
+def no_staging(root):
+    assert not list(root.glob(".sprout-export-*")) and not list(root.glob(".sprout-staging-*"))
+
+tag=uuid.uuid4().hex[:12]
+native=REPO/"games/pong"
+browser=REPO/"games/sprites-web"
+# Paths are unique and owned by this test, so cleanup cannot remove a real
+# user's source or existing package.
+asset_dir=native/f".probe-assets-{tag}"
+asset_dir.mkdir()
+pack_name=f"probe-assets-{tag}.spk"
+native_zip=f"probe-desktop-{tag}.zip"
+web_zip=f"probe-web-{tag}.zip"
+try:
+    palette=REPO/"games/pong-desktop/src/art/court.srg"
+    shutil.copyfile(palette,asset_dir/"court.srg")
+    shutil.copyfile(str(palette)+".sproutmeta",asset_dir/"court.srg.sproutmeta")
+    imp=command(native,["import","--output",pack_name,f"{asset_dir.name}/court.srg"])
+    assert imp["assets"]==1
+    pack_bytes=(native/pack_name).read_bytes()
+    # Real project compile, not a fixture binary copied into the archive.
+    native_receipt=command(native,["export","desktop","--output",native_zip,"--asset-pack",pack_name,"--file","README.md"])
+    with tempfile.TemporaryDirectory() as temp:
+        dest=Path(temp)
+        m,original=verify_zip(native,native_zip,native_receipt,dest)
+        entry=dest/m["entry"]
+        p=subprocess.run([str(entry)],cwd=dest,capture_output=True,timeout=20)
+        assert p.returncode==0 and b"tick=487 score=3:1" in p.stdout, (p.returncode,p.stdout,p.stderr)
+        assert (dest/pack_name).read_bytes()==pack_bytes
+        check=command(native,["export","desktop","--output",native_zip],success=False)
+        assert check["code"]=="output_exists" and (native/native_zip).read_bytes()==original
+        print("Native exported Pong ran exact 487-tick score 3:1")
+    denied=command(native,["export","android","--output",f"blocked-{tag}.zip"],success=False)
+    assert denied["code"]=="unsupported" and not (native/f"blocked-{tag}.zip").exists()
+    denied=command(native,["export","desktop","--output",f"unsafe-{tag}.zip","--file","../outside"],success=False)
+    assert denied["code"]=="path_containment" and not (native/f"unsafe-{tag}.zip").exists()
+    no_staging(native)
+
+    web_receipt=command(browser,["export","web","--output",web_zip,"--file","verify.mjs"])
+    with tempfile.TemporaryDirectory() as temp:
+        tmp=Path(temp); dest=tmp/"site"; dest.mkdir()
+        m,raw=verify_zip(browser,web_zip,web_receipt,dest)
+        assert m["entry"]=="index.html" and m["target"]=="wasm32-browser"
+        assert (dest/"sprout.wasm").read_bytes()[:8]==b"\x00asm\x01\x00\x00\x00"
+        assert (dest/"index.html").read_bytes()==(browser/"index.html").read_bytes()
+        assert (dest/"verify.mjs").read_bytes()==(browser/"verify.mjs").read_bytes()
+        assert "instantiate" in (dest/"sprout.mjs").read_text()
+        print("Browser archive contains original host/GLUE/Wasm with exact integrity")
+        if a.chromium:
+            # Exercise exported verifier bytes, not a replacement original.
+            verifier=tmp/"exported-verifier.mjs"
+            verifier.write_bytes((dest/"verify.mjs").read_bytes())
+            browser_check=runpy.run_path(str(REPO/"spikes/platforms/web/check.py"))["browser_check"]
+            browser_check(dest,a.chromium,a.isolated_container,tmp,verifier=verifier,need_gpu=True)
+        else:
+            print("Real browser execution not requested; archive structure only")
+    no_staging(browser)
+finally:
+    for root,name in [(native,pack_name),(native,native_zip),(browser,web_zip)]:
+        path=root/name
+        if path.exists(): path.unlink()
+    shutil.rmtree(asset_dir)
+print("Actual native + web export, SHA/permissions, freshness and scope guards passed")

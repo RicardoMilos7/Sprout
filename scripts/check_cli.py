@@ -105,7 +105,8 @@ def main():
         assert json.loads(invoke("query", "scene", data=b" " * (8388608 + 1), expected=1))["code"] == "scene_limit"
         assert json.loads(invoke("edit", "undo", data=orig, expected=2))["code"] == "usage"
         assert json.loads(invoke("import", "test.asset", expected=2))["code"] == "usage"
-        assert json.loads(invoke("export", "web", expected=3))["code"] == "unsupported"
+        assert json.loads(invoke("export", "web", expected=2))["code"] == "usage"
+        assert json.loads(invoke("export", "android", expected=3))["code"] == "unsupported"
 
         # Trusted local scaffolding accepts a name, not a path, and never
         # overwrites an existing project. Generated files run against Sprout.

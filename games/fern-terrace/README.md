@@ -108,3 +108,12 @@ HUD) differ between the native replay states. Pixel-class thresholds are
 purposefully semantic rather than a claim of identical whole-screen bytes
 on different GPU drivers; the committed images are the observed software
 adapter output.
+
+Verification at the pinned compiler: **4/4 locked Debug and 4/4 locked
+Release tests passed**, formatting/check/lint and unsafe-inventory clean.
+The optimized executable's `--replay` passed with both GPU provider and
+display variables unset; two independent `--offscreen` executions produced
+the identical semantic pixel counts above. Native `--smoke` was attempted
+on the headless host and correctly exited 1 with `No desktop display found`;
+this is a desktop-environment requirement, not an offscreen success or a
+physical-display result.

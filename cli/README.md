@@ -71,7 +71,58 @@ Run the real subprocess fixture:
 python3 cli/tests/check_import.py target/carrot/debug/bin/sprout
 ```
 
-Export remains unsupported until the next verified packaging checkpoint.
+## Export a runnable desktop release or browser site
+
+```sh
+sprout export desktop --project-root games/pong --output pong-release.zip
+sprout export web --project-root games/sprites-web --file verify.mjs --output web-release.zip
+```
+
+The supported native desktop target is the **current supported host** (Linux,
+Windows, Apple Silicon macOS). For a package with several binary targets,
+select `--bin NAME`. The browser target is `web` or `wasm32-browser`; it requires
+the game's own root `index.html`. Build the host to load the generated
+`sprout.mjs` and `sprout.wasm` in the same directory, as the real sprite sample
+does. This tool deliberately does not invent a generic asynchronous WebGPU
+host or rewrite the game's HTML. Include each required host script, stylesheet,
+image or other resource with repeatable `--file PROJECT_RELATIVE_PATH`.
+Use repeatable `--asset-pack PROJECT_RELATIVE_SPK` for explicitly selected,
+integrity/graph-validated shipping packs created by `sprout import`. Their
+project-relative names are preserved. No project tree, hidden files or
+credentials are automatically copied. The desktop entry is `sprout-app`
+(`sprout-app.exe` on Windows); extract the ZIP and run it using the platform
+runtime/provider dependencies required by your actual game. Dynamic GPU or
+other native providers are **not** silently bundled; explicitly include
+the permitted local resources your application needs.
+
+The explicit trusted local compiler runs the pinned release build in a
+fresh project-local staging directory, using `--locked --offline` and bounded
+compiler parallelism. Packaging verifies the actual native executable or
+browser Wasm signature and generated module, sorts portable ZIP entries,
+preserves native executable permission bits and includes
+`sprout-export.json` with target, entry point and per-file SHA-256. The
+archive is reopened and every file digest and permission is checked before
+atomic no-replace publication to the requested fresh root-level ZIP. ZIP
+timestamps are normalized; independent compiler builds are not claimed
+byte-identical. Input resources are bounded (32 MiB/file and 64 MiB total,
+64 files), canonical ordinary project files only, and the same trusted-local
+path/atomic publication contract as import applies. No arbitrary shell
+commands, remote execution, project signing, notarization, app-store
+distribution, mobile or cross-desktop SDK setup are implied. Android/iOS
+export remains explicitly unsupported while engine platform gates are open.
+
+Extract the browser release and serve its directory over a local HTTP server;
+WebGPU requires a suitable browser/secure context and adapter. Verify actual
+native execution and the original browser export with:
+
+```sh
+python3 cli/tests/check_export.py target/carrot/debug/bin/sprout --chromium /path/to/chrome-headless-shell
+```
+
+Omit `--chromium` only for an explicitly compile/package-only browser check.
+The browser option runs the exported Wasm, generated JS glue and packaged host
+module through the real project's pixel/presentation oracle; it is not a
+mock-render test.
 
 The registered component example `sprout.Actor` has a real versioned type
 descriptor. Use `sprout query component-schema sprout.Actor --json` to get its
