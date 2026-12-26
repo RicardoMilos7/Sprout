@@ -1,8 +1,12 @@
 # `sprout_physics3d`
 
-Portable, deterministic, zero-`unsafe` 3D rigid-body physics, spatial casts,
-joints, triggers, swept CCD, and slope-aware 3D character control for Sprout
-(advancing M6 issue #43 across desktop, web, and mobile).
+Portable, deterministic, zero-`unsafe` 3D **editor/preview** collision and
+simulation model, spatial casts, constraints, triggers, swept CCD, and
+slope-aware 3D character preview. This is intentionally a platform-neutral
+approximation; the production native rigid-body backend required by ENGINE
+§5 is Jolt via [`sprout_physics.World3D`](../physics/README.md#unrestricted-native-3d-rigid-bodies).
+The preview is not a claim of native Jolt or browser Jolt support (the latter
+remains blocked by [Carrot #2117](https://github.com/RicardoMilos7/carrot/issues/2117)).
 
 ## Coordinate Convention
 

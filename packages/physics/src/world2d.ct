@@ -423,16 +423,23 @@ priv fn status(code: i32): Result<(), PhysicsError> {
     }
 }
 
-// A token is private and can exist only inside the synchronous World2D
+// A token is private and can exist only inside the synchronous native world
 // dispatch below. It contains an address, not an independently usable owner.
 priv struct WorkerToken {
     address: usize,
     role: u32,
+    is_3d: bool,
 }
 
 priv fn run_token(token: WorkerToken): i32 {
     // SAFETY: only step_parallel creates tokens while holding the exclusive world loan and joins all before returning; native protocol synchronizes the coordinator and ready-job pumps.
-    unsafe { sp2_parallel_worker(token.address as CPtr<CVoid>, token.role) }
+    unsafe {
+        if token.is_3d {
+            sp3_parallel_worker(token.address as CPtr<CVoid>, token.role)
+        } else {
+            sp2_parallel_worker(token.address as CPtr<CVoid>, token.role)
+        }
+    }
 }
 
 /// Reusable Sprout engine-worker executor for native Jolt dependency jobs.
@@ -484,6 +491,27 @@ PhysicsExecutor {
         } else {
             Option.None
         }
+    }
+
+    // Private to this native binding module: caller must have begun a valid
+    // exclusive native step and must end it only after this synchronous join.
+    priv fn dispatch(&mut self, address: usize, is_3d: bool): bool {
+        self.batch.reset()
+        for role in 0..self.workers {
+            let item = WorkerToken { address: address, role: role as u32, is_3d: is_3d }
+            if self.batch.submit(item).is_err() {
+                panic("fixed physics worker token admission invariant")
+            }
+        }
+        let batch = mem.replace(&mut self.batch, Batch<WorkerToken, i32>.new(0))
+        self.batch = self.pool.run(batch)
+        let mut failed = false
+        for role in 0..self.workers {
+            if self.batch.take_result(role).unwrap() != 0 {
+                failed = true
+            }
+        }
+        failed
     }
 }
 
@@ -592,21 +620,7 @@ World2D {
         status(rc)?
         // SAFETY: the live owner cannot move or drop while this exclusive call is active; only private synchronized worker tokens receive this address.
         let address = unsafe { self.native as usize }
-        executor.batch.reset()
-        for role in 0..executor.workers {
-            let item = WorkerToken { address: address, role: role as u32 }
-            if executor.batch.submit(item).is_err() {
-                panic("fixed physics worker token admission invariant")
-            }
-        }
-        let batch = mem.replace(&mut executor.batch, Batch<WorkerToken, i32>.new(0))
-        executor.batch = executor.pool.run(batch)
-        let mut failed = false
-        for role in 0..executor.workers {
-            if executor.batch.take_result(role).unwrap() != 0 {
-                failed = true
-            }
-        }
+        let failed = executor.dispatch(address, false)
         let mut report = StepReport { ticks: 0, contacts: 0, overflow: 0, update_errors: 0, tick: 0 }
         let mut observed: u32 = 0
         // SAFETY: all engine tokens have joined; world is still exclusively live and outputs are disjoint initialized C records.
@@ -1127,4 +1141,852 @@ test "parallel engine jobs preserve serial physics trajectories and canonical co
             assert_eq(ea[i].tick, eb[i].tick)?
         }
     }
+}
+
+// Native unrestricted 3D binding. Kept in this same module deliberately so
+// the shared private engine-worker protocol never exposes raw pointers.
+
+/// Independent, stable world/slot/generation identity for a native 3D body.
+struct BodyHandle3D : C, Copy, Clone, Eq, Debug {
+    priv world: u64,
+    priv slot: u32,
+    priv generation: u32,
+}
+
+/// Independent native 3D joint identity; removing either body retires it.
+struct JointHandle3D : C, Copy, Clone, Eq, Debug {
+    priv world: u64,
+    priv slot: u32,
+    priv generation: u32,
+}
+
+priv fn invalid_body3d(): BodyHandle3D {
+    BodyHandle3D { world: 0, slot: 0, generation: 0 }
+}
+
+/// Exact wire vector, right-handed metres with +Y up, -Z forward.
+struct PhysicsVec3 : C, Copy, Clone, Debug {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+PhysicsVec3 {
+    fn new(x: f32, y: f32, z: f32): PhysicsVec3 {
+        PhysicsVec3 { x: x, y: y, z: z }
+    }
+    fn zero(): PhysicsVec3 {
+        PhysicsVec3.new(0.0, 0.0, 0.0)
+    }
+}
+
+/// Native quaternion in XYZW order. Spawn/teleport accept unit quaternions.
+struct PhysicsQuat : C, Copy, Clone, Debug {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+PhysicsQuat {
+    fn identity(): PhysicsQuat {
+        PhysicsQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    }
+}
+
+/// Bounded native 3D configuration, with world-space gravity (m/s²).
+struct WorldConfig3D : C, Copy, Clone, Debug {
+    bodies: u32,
+    joints: u32,
+    events: u32,
+    gravity: PhysicsVec3,
+}
+
+WorldConfig3D {
+    fn standard(): WorldConfig3D {
+        WorldConfig3D { bodies: 1024, joints: 128, events: 4096, gravity: PhysicsVec3.new(0.0, -9.81, 0.0) }
+    }
+}
+
+/// Supported real Jolt convex primitives. Capsule is aligned with local Y;
+/// half_cylinder excludes the two hemisphere caps.
+enum BodyShape3D : Copy, Clone, Debug {
+    Box(PhysicsVec3),
+    Sphere(f32),
+    Capsule { radius: f32, half_cylinder: f32 },
+}
+
+/// Native rigid body construction parameters. Dynamic mass is in kg.
+struct BodyDesc3D : Copy, Clone, Debug {
+    position: PhysicsVec3,
+    rotation: PhysicsQuat,
+    linear_velocity: PhysicsVec3,
+    angular_velocity: PhysicsVec3,
+    shape: BodyShape3D,
+    motion: BodyMotion,
+    mass: f32,
+    friction: f32,
+    restitution: f32,
+    gravity_scale: f32,
+    sensor: bool,
+    ccd: bool,
+    allow_sleep: bool,
+    lock_rotation: bool,
+}
+
+BodyDesc3D {
+    fn dynamic(position: PhysicsVec3, shape: BodyShape3D): BodyDesc3D {
+        BodyDesc3D {
+            position: position,
+            rotation: PhysicsQuat.identity(),
+            linear_velocity: PhysicsVec3.zero(),
+            angular_velocity: PhysicsVec3.zero(),
+            shape: shape,
+            motion: BodyMotion.Dynamic,
+            mass: 1.0,
+            friction: 0.5,
+            restitution: 0.0,
+            gravity_scale: 1.0,
+            sensor: false,
+            ccd: false,
+            allow_sleep: true,
+            lock_rotation: false,
+        }
+    }
+    fn static_body(position: PhysicsVec3, shape: BodyShape3D): BodyDesc3D {
+        let mut d = BodyDesc3D.dynamic(position, shape)
+        d.motion = BodyMotion.Static
+        d.mass = 0.0
+        d
+    }
+}
+
+priv struct RawDesc3D : C, Copy {
+    position: PhysicsVec3,
+    half_extents: PhysicsVec3,
+    linear_velocity: PhysicsVec3,
+    angular_velocity: PhysicsVec3,
+    rotation: PhysicsQuat,
+    mass: f32,
+    friction: f32,
+    restitution: f32,
+    gravity_scale: f32,
+    shape: u32,
+    motion: u32,
+    sensor: u32,
+    ccd: u32,
+    allow_sleep: u32,
+    lock_rotation: u32,
+}
+
+priv fn raw_desc3d(d: BodyDesc3D): RawDesc3D {
+    let (shape, extents) = match d.shape {
+        BodyShape3D.Box(half_extents) => (0 as u32, half_extents),
+        BodyShape3D.Sphere(radius) => (1 as u32, PhysicsVec3.new(radius, radius, radius)),
+        BodyShape3D.Capsule { radius, half_cylinder } => (2 as u32, PhysicsVec3.new(radius, half_cylinder, radius)),
+    }
+    RawDesc3D {
+        position: d.position,
+        half_extents: extents,
+        linear_velocity: d.linear_velocity,
+        angular_velocity: d.angular_velocity,
+        rotation: d.rotation,
+        mass: d.mass,
+        friction: d.friction,
+        restitution: d.restitution,
+        gravity_scale: d.gravity_scale,
+        shape: shape,
+        motion: match d.motion {
+            BodyMotion.Static => 0,
+            BodyMotion.Dynamic => 1,
+            BodyMotion.Kinematic => 2,
+        },
+        sensor: flag(d.sensor),
+        ccd: flag(d.ccd),
+        allow_sleep: flag(d.allow_sleep),
+        lock_rotation: flag(d.lock_rotation),
+    }
+}
+
+/// Copied native 3D state. Positions and velocities retain all three axes.
+struct BodyState3D : C, Copy, Clone, Debug {
+    position: PhysicsVec3,
+    linear_velocity: PhysicsVec3,
+    angular_velocity: PhysicsVec3,
+    rotation: PhysicsQuat,
+    priv active_raw: u32,
+    priv sensor_raw: u32,
+}
+
+BodyState3D {
+    fn empty(): BodyState3D {
+        BodyState3D {
+            position: PhysicsVec3.zero(),
+            linear_velocity: PhysicsVec3.zero(),
+            angular_velocity: PhysicsVec3.zero(),
+            rotation: PhysicsQuat.identity(),
+            active_raw: 0,
+            sensor_raw: 0,
+        }
+    }
+    fn is_active(&self): bool {
+        self.active_raw != 0
+    }
+    fn is_sensor(&self): bool {
+        self.sensor_raw != 0
+    }
+}
+
+/// Canonical copied contact: normal points from A towards B; End points and
+/// normals are zero, and its body identities may already be stale.
+struct ContactEvent3D : C, Copy, Clone, Debug {
+    a: BodyHandle3D,
+    b: BodyHandle3D,
+    tick: u64,
+    point: PhysicsVec3,
+    normal: PhysicsVec3,
+    priv phase_raw: u32,
+    priv sensor_raw: u32,
+}
+
+ContactEvent3D {
+    fn empty(): ContactEvent3D {
+        ContactEvent3D {
+            a: invalid_body3d(),
+            b: invalid_body3d(),
+            tick: 0,
+            point: PhysicsVec3.zero(),
+            normal: PhysicsVec3.zero(),
+            phase_raw: 0,
+            sensor_raw: 0,
+        }
+    }
+    fn phase(&self): ContactPhase {
+        match self.phase_raw {
+            0 => ContactPhase.Begin,
+            1 => ContactPhase.Stay,
+            _ => ContactPhase.End,
+        }
+    }
+    fn is_sensor(&self): bool {
+        self.sensor_raw != 0
+    }
+}
+
+/// Real Jolt constraints; anchors/axis are in world space.
+enum JointKind3D : Copy, Clone, Debug {
+    Distance { min: f32, max: f32 },
+    Fixed,
+    Hinge { axis: PhysicsVec3, min_radians: f32, max_radians: f32 },
+}
+
+struct JointDesc3D : Copy, Clone, Debug {
+    a: BodyHandle3D,
+    b: BodyHandle3D,
+    anchor_a: PhysicsVec3,
+    anchor_b: PhysicsVec3,
+    kind: JointKind3D,
+}
+
+priv struct RawJoint3D : C, Copy {
+    a: BodyHandle3D,
+    b: BodyHandle3D,
+    anchor_a: PhysicsVec3,
+    anchor_b: PhysicsVec3,
+    axis: PhysicsVec3,
+    min_limit: f32,
+    max_limit: f32,
+    kind: u32,
+}
+
+/// Closest ray/sphere-cast result, with full 3D point and outward normal.
+struct RayHit3D : C, Copy, Clone, Debug {
+    body: BodyHandle3D,
+    fraction: f32,
+    point: PhysicsVec3,
+    normal: PhysicsVec3,
+    priv sensor_raw: u32,
+}
+
+RayHit3D {
+    fn is_sensor(&self): bool {
+        self.sensor_raw != 0
+    }
+}
+
+// BLOCKED(carrot#2117): native C libraries cannot be linked into wasm32-browser.
+c {
+    priv fn sp3_create(config: CPtr<WorldConfig3D>, out: CPtr<CPtr<CVoid>>): i32
+    priv fn sp3_destroy(world: CPtr<CVoid>)
+    priv fn sp3_spawn(world: CPtr<CVoid>, desc: CPtr<RawDesc3D>, out: CPtr<BodyHandle3D>): i32
+    priv fn sp3_remove(world: CPtr<CVoid>, body: CPtr<BodyHandle3D>): i32
+    priv fn sp3_states(world: CPtr<CVoid>, bodies: CPtr<BodyHandle3D>, out: CPtr<BodyState3D>, count: u32): i32
+    priv fn sp3_velocity(
+        world: CPtr<CVoid>,
+        body: CPtr<BodyHandle3D>,
+        linear: CPtr<PhysicsVec3>,
+        angular: CPtr<PhysicsVec3>,
+    ): i32
+    priv fn sp3_impulse(
+        world: CPtr<CVoid>,
+        body: CPtr<BodyHandle3D>,
+        impulse: CPtr<PhysicsVec3>,
+        point: CPtr<PhysicsVec3>,
+    ): i32
+    priv fn sp3_teleport(
+        world: CPtr<CVoid>,
+        body: CPtr<BodyHandle3D>,
+        position: CPtr<PhysicsVec3>,
+        rotation: CPtr<PhysicsQuat>,
+        reset_velocity: u32,
+    ): i32
+    priv fn sp3_awake(world: CPtr<CVoid>, body: CPtr<BodyHandle3D>, awake: u32): i32
+    priv fn sp3_step(world: CPtr<CVoid>, ticks: u32, out: CPtr<StepReport>): i32
+    priv fn sp3_parallel_begin(world: CPtr<CVoid>, ticks: u32, workers: u32, trace: u32): i32
+    priv fn sp3_parallel_worker(world: CPtr<CVoid>, role: u32): i32
+    priv fn sp3_parallel_end(world: CPtr<CVoid>, out: CPtr<StepReport>, jobs: CPtr<u32>): i32
+    priv fn sp3_allocation_stats(world: CPtr<CVoid>, out: CPtr<NativeAllocations>): i32
+    priv fn sp3_contacts(
+        world: CPtr<CVoid>,
+        offset: u32,
+        out: CPtr<ContactEvent3D>,
+        capacity: u32,
+        written: CPtr<u32>,
+    ): i32
+    priv fn sp3_joint_create(world: CPtr<CVoid>, desc: CPtr<RawJoint3D>, out: CPtr<JointHandle3D>): i32
+    priv fn sp3_joint_remove(world: CPtr<CVoid>, joint: CPtr<JointHandle3D>): i32
+    priv fn sp3_cast(
+        world: CPtr<CVoid>,
+        origin: CPtr<PhysicsVec3>,
+        delta: CPtr<PhysicsVec3>,
+        radius: f32,
+        include_sensors: u32,
+        exclude: CPtr<BodyHandle3D>,
+        out: CPtr<RayHit3D>,
+        found: CPtr<u32>,
+    ): i32
+}
+
+/// Unique production 3D Jolt owner. Unlike the portable editor preview's
+/// World3d, this delegates actual unrestricted rigid-body solving to Jolt.
+struct World3D {
+    priv native: CPtr<CVoid>,
+}
+
+World3D {
+    fn new(config: WorldConfig3D): Result<World3D, PhysicsError> {
+        // SAFETY: initialized exact C config and disjoint output; success transfers a single owner and retains no loan.
+        unsafe {
+            let mut native = CPtr<CVoid>.null()
+            status(sp3_create(&config as CPtr<WorldConfig3D>, &mut native as CPtr<CPtr<CVoid>>))?
+            if native.is_null() {
+                return Result.Err(PhysicsError.NativeFailure)
+            }
+            Result.Ok(World3D { native: native })
+        }
+    }
+    fn spawn(&mut self, desc: BodyDesc3D): Result<BodyHandle3D, PhysicsError> {
+        let raw = raw_desc3d(desc)
+        let mut out = invalid_body3d()
+        // SAFETY: aligned, initialized stack descriptor and exclusive output; bridge validates and copies them during call.
+        status(unsafe { sp3_spawn(self.native, &raw as CPtr<RawDesc3D>, &mut out as CPtr<BodyHandle3D>) })?
+        Result.Ok(out)
+    }
+    fn remove(&mut self, body: BodyHandle3D): Result<(), PhysicsError> {
+        // SAFETY: unique live world and stack identity; no native body pointer is exposed.
+        status(unsafe { sp3_remove(self.native, &body as CPtr<BodyHandle3D>) })
+    }
+    fn body_state(&self, body: BodyHandle3D): Result<BodyState3D, PhysicsError> {
+        let mut out = BodyState3D.empty()
+        // SAFETY: one initialized C output and one input identity, valid only during synchronous read.
+        status(unsafe { sp3_states(self.native, &body as CPtr<BodyHandle3D>, &mut out as CPtr<BodyState3D>, 1) })?
+        Result.Ok(out)
+    }
+    fn read_bodies(&self, bodies: [BodyHandle3D], out: &mut List<BodyState3D>): Result<(), PhysicsError> {
+        if bodies.len() != out.len() || bodies.len() > u32.MAX as usize {
+            return Result.Err(PhysicsError.BufferMismatch)
+        }
+        if bodies.len() == 0 {
+            return Result.Ok(())
+        }
+        status(
+            unsafe {
+                // SAFETY: matching nonempty C-layout input and output buffers are disjoint live loans; native validates every handle before writes.
+                sp3_states(
+                    self.native,
+                    &bodies[0] as CPtr<BodyHandle3D>,
+                    &mut out[0] as CPtr<BodyState3D>,
+                    bodies.len() as u32,
+                )
+            },
+        )
+    }
+    fn set_velocity(&mut self, body: BodyHandle3D, linear: PhysicsVec3, angular: PhysicsVec3): Result<
+        (),
+        PhysicsError,
+    > {
+        status(
+            unsafe {
+                // SAFETY: exclusive live world and three immutable stack C-records; native checks identities and finite ranges.
+                sp3_velocity(
+                    self.native,
+                    &body as CPtr<BodyHandle3D>,
+                    &linear as CPtr<PhysicsVec3>,
+                    &angular as CPtr<PhysicsVec3>,
+                )
+            },
+        )
+    }
+    fn apply_impulse(&mut self, body: BodyHandle3D, impulse: PhysicsVec3): Result<(), PhysicsError> {
+        status(
+            unsafe {
+                // SAFETY: optional null point means centre-of-mass impulse by native contract; other records are live until return.
+                sp3_impulse(
+                    self.native,
+                    &body as CPtr<BodyHandle3D>,
+                    &impulse as CPtr<PhysicsVec3>,
+                    CPtr<PhysicsVec3>.null(),
+                )
+            },
+        )
+    }
+    fn apply_impulse_at(&mut self, body: BodyHandle3D, impulse: PhysicsVec3, world_point: PhysicsVec3): Result<
+        (),
+        PhysicsError,
+    > {
+        status(
+            unsafe {
+                // SAFETY: exclusive live world, finite checked stack records, point interpreted in world space and not retained.
+                sp3_impulse(
+                    self.native,
+                    &body as CPtr<BodyHandle3D>,
+                    &impulse as CPtr<PhysicsVec3>,
+                    &world_point as CPtr<PhysicsVec3>,
+                )
+            },
+        )
+    }
+    fn teleport(
+        &mut self,
+        body: BodyHandle3D,
+        position: PhysicsVec3,
+        rotation: PhysicsQuat,
+        reset_velocity: bool,
+    ): Result<(), PhysicsError> {
+        status(
+            unsafe {
+                // SAFETY: exclusive world and stack position/orientation/handle; native validates quaternion and finite coordinates before mutation.
+                sp3_teleport(
+                    self.native,
+                    &body as CPtr<BodyHandle3D>,
+                    &position as CPtr<PhysicsVec3>,
+                    &rotation as CPtr<PhysicsQuat>,
+                    flag(reset_velocity),
+                )
+            },
+        )
+    }
+    fn set_awake(&mut self, body: BodyHandle3D, awake: bool): Result<(), PhysicsError> {
+        // SAFETY: unique live world and checked immutable handle record, never retained.
+        status(unsafe { sp3_awake(self.native, &body as CPtr<BodyHandle3D>, flag(awake)) })
+    }
+    fn step(&mut self, ticks: u32): Result<StepReport, PhysicsError> {
+        let mut report = StepReport { ticks: 0, contacts: 0, overflow: 0, update_errors: 0, tick: 0 }
+        // SAFETY: exclusive world and initialized report; native Update joins all contact callbacks before return.
+        status(unsafe { sp3_step(self.native, ticks, &mut report as CPtr<StepReport>) })?
+        Result.Ok(report)
+    }
+    /// Execute Jolt dependencies on the very same persistent PhysicsExecutor
+    /// as World2D. No FFI callback enters arbitrary game code.
+    fn step_parallel(&mut self, executor: &mut PhysicsExecutor, ticks: u32): Result<StepReport, PhysicsError> {
+        // SAFETY: exclusive live world enters valid, bounded job protocol; no concurrent world access until end.
+        status(unsafe { sp3_parallel_begin(self.native, ticks, executor.workers as u32, flag(executor.trace)) })?
+        // SAFETY: exclusive owner remains live through private dispatch and synchronous join; the address never escapes.
+        let address = unsafe { self.native as usize }
+        let failed = executor.dispatch(address, true)
+        let mut report = StepReport { ticks: 0, contacts: 0, overflow: 0, update_errors: 0, tick: 0 }
+        let mut observed: u32 = 0
+        // SAFETY: all private worker tokens joined, and outputs are disjoint initialized C records.
+        status(unsafe { sp3_parallel_end(self.native, &mut report as CPtr<StepReport>, &mut observed as CPtr<u32>) })?
+        executor.observed = observed
+        if failed {
+            return Result.Err(PhysicsError.NativeFailure)
+        }
+        Result.Ok(report)
+    }
+    fn native_allocations(&self): Result<NativeAllocations, PhysicsError> {
+        let mut out = NativeAllocations { requests: 0, bytes: 0 }
+        // SAFETY: live world and an exclusive initialized C output, no retained pointer.
+        status(unsafe { sp3_allocation_stats(self.native, &mut out as CPtr<NativeAllocations>) })?
+        Result.Ok(out)
+    }
+    fn read_contacts(&self, offset: usize, out: &mut List<ContactEvent3D>): Result<usize, PhysicsError> {
+        if offset > u32.MAX as usize || out.len() > u32.MAX as usize {
+            return Result.Err(PhysicsError.BufferMismatch)
+        }
+        let mut written: u32 = 0
+        if out.len() == 0 {
+            status(
+                unsafe {
+                    // SAFETY: native explicitly permits null only with zero capacity; validates offset without writing records.
+                    sp3_contacts(self.native, offset as u32, CPtr<ContactEvent3D>.null(), 0, &mut written as CPtr<u32>)
+                },
+            )?
+        } else {
+            status(
+                unsafe {
+                    // SAFETY: exact nonempty initialized C output capacity and separate count output are exclusive live loans.
+                    sp3_contacts(
+                        self.native,
+                        offset as u32,
+                        &mut out[0] as CPtr<ContactEvent3D>,
+                        out.len() as u32,
+                        &mut written as CPtr<u32>,
+                    )
+                },
+            )?
+        }
+        Result.Ok(written as usize)
+    }
+    fn create_joint(&mut self, d: JointDesc3D): Result<JointHandle3D, PhysicsError> {
+        let (kind, axis, low, high) = match d.kind {
+            JointKind3D.Distance { min, max } => (0 as u32, PhysicsVec3.zero(), min, max),
+            JointKind3D.Fixed => (1 as u32, PhysicsVec3.zero(), 0.0 as f32, 0.0 as f32),
+            JointKind3D.Hinge { axis, min_radians, max_radians } => (2 as u32, axis, min_radians, max_radians),
+        }
+        let raw = RawJoint3D {
+            a: d.a,
+            b: d.b,
+            anchor_a: d.anchor_a,
+            anchor_b: d.anchor_b,
+            axis: axis,
+            min_limit: low,
+            max_limit: high,
+            kind: kind,
+        }
+        let mut out = JointHandle3D { world: 0, slot: 0, generation: 0 }
+        // SAFETY: exclusive live world and aligned stack C records; native validates both world-scoped handles and joint limits.
+        status(unsafe { sp3_joint_create(self.native, &raw as CPtr<RawJoint3D>, &mut out as CPtr<JointHandle3D>) })?
+        Result.Ok(out)
+    }
+    fn remove_joint(&mut self, joint: JointHandle3D): Result<(), PhysicsError> {
+        // SAFETY: unique live world, immutable joint identity validated before native mutation.
+        status(unsafe { sp3_joint_remove(self.native, &joint as CPtr<JointHandle3D>) })
+    }
+    fn ray_cast(&self, origin: PhysicsVec3, delta: PhysicsVec3, include_sensors: bool): Result<
+        Option<RayHit3D>,
+        PhysicsError,
+    > {
+        self.cast_sphere(origin, delta, 0.0, include_sensors, Option.None)
+    }
+    fn cast_sphere(
+        &self,
+        origin: PhysicsVec3,
+        delta: PhysicsVec3,
+        radius: f32,
+        include_sensors: bool,
+        exclude: Option<BodyHandle3D>,
+    ): Result<Option<RayHit3D>, PhysicsError> {
+        let mut hit = RayHit3D {
+            body: invalid_body3d(),
+            fraction: 0.0,
+            point: PhysicsVec3.zero(),
+            normal: PhysicsVec3.zero(),
+            sensor_raw: 0,
+        }
+        let mut found: u32 = 0
+        let rc = match exclude {
+            .Some(body) => {
+                // SAFETY: optional excluded body has immutable live stack identity; the world and disjoint initialized outputs survive the synchronous query.
+                unsafe {
+                    sp3_cast(
+                        self.native,
+                        &origin as CPtr<PhysicsVec3>,
+                        &delta as CPtr<PhysicsVec3>,
+                        radius,
+                        flag(include_sensors),
+                        &body as CPtr<BodyHandle3D>,
+                        &mut hit as CPtr<RayHit3D>,
+                        &mut found as CPtr<u32>,
+                    )
+                }
+            }
+            .None => {
+                // SAFETY: null excluded-body pointer explicitly means no exclusion; no other pointer is null or retained.
+                unsafe {
+                    sp3_cast(
+                        self.native,
+                        &origin as CPtr<PhysicsVec3>,
+                        &delta as CPtr<PhysicsVec3>,
+                        radius,
+                        flag(include_sensors),
+                        CPtr<BodyHandle3D>.null(),
+                        &mut hit as CPtr<RayHit3D>,
+                        &mut found as CPtr<u32>,
+                    )
+                }
+            }
+        }
+        status(rc)?
+        if found == 0 {
+            Result.Ok(Option.None)
+        } else {
+            Result.Ok(Option.Some(hit))
+        }
+    }
+}
+
+World3D : Drop {
+    fn drop(&mut self) {
+        // SAFETY: unique native world owner; all job dispatch synchronously joins before Drop and no native pointer escapes.
+        unsafe { sp3_destroy(self.native) }
+    }
+}
+
+priv fn test_world3d(): World3D {
+    World3D
+        .new(WorldConfig3D { bodies: 64, joints: 16, events: 1024, gravity: PhysicsVec3.new(0.0, -9.81, 0.0) })
+        .unwrap()
+}
+
+priv fn add_ground3d(world: &mut World3D): BodyHandle3D {
+    world
+        .spawn(
+            BodyDesc3D.static_body(PhysicsVec3.new(0.0, -0.5, 0.0), BodyShape3D.Box(PhysicsVec3.new(12.0, 0.5, 12.0))),
+        )
+        .unwrap()
+}
+
+test "native Jolt 3D gravity, actual Z and angular motion, capsule sleeping" {
+    let mut world = test_world3d()
+    let floor = add_ground3d(&mut world)
+    let ball = world.spawn(BodyDesc3D.dynamic(PhysicsVec3.new(-2.0, 3.0, -3.0), BodyShape3D.Sphere(0.4))).unwrap()
+    let mut capsule = BodyDesc3D.dynamic(
+        PhysicsVec3.new(2.0, 4.0, 2.0),
+        BodyShape3D.Capsule { radius: 0.3, half_cylinder: 0.5 },
+    )
+    capsule.lock_rotation = true
+    let actor = world.spawn(capsule).unwrap()
+    let mut contacts = List<ContactEvent3D>.with_capacity(1024)
+    contacts.resize(1024, ContactEvent3D.empty())
+    let mut began = false
+    for _ in 0..20 {
+        let report = world.step(16).unwrap()
+        assert(report.complete())?
+        let count = world.read_contacts(0, &mut contacts).unwrap()
+        assert_eq(count, report.contacts as usize)?
+        for i in 0..count {
+            let event = contacts[i]
+            if event.phase() == ContactPhase.Begin
+                && ((event.a == ball && event.b == floor) || (event.b == ball && event.a == floor)) {
+                began = true
+                assert(event.normal.y.abs() > 0.9)?
+            }
+        }
+    }
+    assert(began)?
+    let a = world.body_state(ball).unwrap()
+    let b = world.body_state(actor).unwrap()
+    assert((a.position.y - 0.4).abs() < 0.06 && (a.position.z + 3.0).abs() < 0.03)?
+    assert((b.position.y - 0.8).abs() < 0.06 && (b.position.z - 2.0).abs() < 0.03)?
+    assert(!a.is_active() && !b.is_active())?
+    let mut desc = BodyDesc3D.dynamic(PhysicsVec3.new(0.0, 10.0, 0.0), BodyShape3D.Box(PhysicsVec3.new(0.5, 0.5, 0.5)))
+    desc.mass = 2.0
+    desc.gravity_scale = 0.0
+    let spun = world.spawn(desc).unwrap()
+    world.apply_impulse_at(spun, PhysicsVec3.new(0.0, 0.0, 4.0), PhysicsVec3.new(0.0, 10.5, 0.0)).unwrap()
+    let before = world.body_state(spun).unwrap()
+    assert((before.linear_velocity.z - 2.0).abs() < 0.01 && before.angular_velocity.x.abs() > 1.0)?
+    assert(world.step(12).unwrap().complete())?
+    let after = world.body_state(spun).unwrap()
+    assert(after.position.z > 0.2 && after.rotation.x.abs() > 0.05)?
+}
+
+test "native 3D casts with excluded handles, sensors and Z-axis CCD" {
+    let mut world = World3D
+        .new(WorldConfig3D { bodies: 64, joints: 0, events: 1024, gravity: PhysicsVec3.zero() })
+        .unwrap()
+    let wall = world
+        .spawn(
+            BodyDesc3D.static_body(PhysicsVec3.new(0.0, 0.0, -2.0), BodyShape3D.Box(PhysicsVec3.new(3.0, 3.0, 0.05))),
+        )
+        .unwrap()
+    let mut sensor = BodyDesc3D.static_body(
+        PhysicsVec3.new(0.0, 0.0, 1.0),
+        BodyShape3D.Box(PhysicsVec3.new(3.0, 3.0, 0.1)),
+    )
+    sensor.sensor = true
+    let trigger = world.spawn(sensor).unwrap()
+    let origin = PhysicsVec3.new(0.0, 0.0, 5.0)
+    let delta = PhysicsVec3.new(0.0, 0.0, -10.0)
+    let hit = world.ray_cast(origin, delta, true).unwrap().unwrap()
+    assert_eq(hit.body, trigger)?
+    assert(hit.is_sensor() && hit.normal.z > 0.9)?
+    assert_eq(world.ray_cast(origin, delta, false).unwrap().unwrap().body, wall)?
+    let hit = world.cast_sphere(origin, delta, 0.25, true, Option.Some(trigger)).unwrap().unwrap()
+    assert_eq(hit.body, wall)?
+    assert(hit.normal.z > 0.9 && hit.fraction > 0.6 && hit.fraction < 0.7)?
+    let mut d = BodyDesc3D.dynamic(PhysicsVec3.new(0.0, 0.0, 3.0), BodyShape3D.Sphere(0.25))
+    d.ccd = true
+    d.allow_sleep = false
+    let fast = world.spawn(d).unwrap()
+    world.set_velocity(fast, PhysicsVec3.new(0.0, 0.0, -18.0), PhysicsVec3.zero()).unwrap()
+    let mut events = List<ContactEvent3D>.with_capacity(1024)
+    events.resize(1024, ContactEvent3D.empty())
+    let mut began = false
+    let mut ended = false
+    for _ in 0..14 {
+        let report = world.step(1).unwrap()
+        assert(report.complete())?
+        let n = world.read_contacts(0, &mut events).unwrap()
+        for i in 0..n {
+            let e = events[i]
+            if e.is_sensor() && ((e.a == fast && e.b == trigger) || (e.b == fast && e.a == trigger)) {
+                if e.phase() == ContactPhase.Begin {
+                    began = true
+                }
+                if e.phase() == ContactPhase.End {
+                    ended = true
+                }
+            }
+        }
+    }
+    assert(began && ended)?
+    world.set_velocity(fast, PhysicsVec3.new(0.0, 0.0, -250.0), PhysicsVec3.zero()).unwrap()
+    assert(world.step(1).unwrap().complete())?
+    assert(world.body_state(fast).unwrap().position.z > -1.9)?
+}
+
+test "3D joint lifetime, checked batch transaction and mixed planar registry" {
+    let mut plane = test_world()
+    let mut a = test_world3d()
+    let mut b = test_world3d()
+    let desc = BodyDesc3D.dynamic(PhysicsVec3.new(0.0, 2.0, 0.0), BodyShape3D.Sphere(0.25))
+    let moving = a.spawn(desc).unwrap()
+    let foreign = b.spawn(desc).unwrap()
+    let anchor = a.spawn(BodyDesc3D.static_body(PhysicsVec3.zero(), BodyShape3D.Sphere(0.2))).unwrap()
+    let joint = a.create_joint(JointDesc3D {
+            a: anchor,
+            b: moving,
+            anchor_a: PhysicsVec3.zero(),
+            anchor_b: PhysicsVec3.new(0.0, 2.0, 0.0),
+            kind: JointKind3D.Distance { min: 2.0, max: 2.0 },
+        }).unwrap()
+    a.apply_impulse(moving, PhysicsVec3.new(0.0, 0.0, 2.0)).unwrap()
+    for _ in 0..12 {
+        assert(a.step(16).unwrap().complete())?
+    }
+    let p = a.body_state(moving).unwrap().position
+    assert((p.x * p.x + p.y * p.y + p.z * p.z - 4.0).abs() < 0.12)?
+    let handles = List.from([moving, foreign])
+    let mut output = List.from([BodyState3D.empty(), BodyState3D.empty()])
+    output[0].position.x = 42.0
+    assert_eq(a.read_bodies(handles.as_slice(), &mut output).unwrap_err(), PhysicsError.StaleHandle)?
+    assert_eq(output[0].position.x, 42.0)?
+    assert_eq(a.remove(foreign).unwrap_err(), PhysicsError.StaleHandle)?
+    a.remove(moving).unwrap()
+    assert_eq(a.remove_joint(joint).unwrap_err(), PhysicsError.StaleHandle)?
+    assert_eq(a.body_state(moving).unwrap_err(), PhysicsError.StaleHandle)?
+    assert(a.step(1).unwrap().complete())?
+    let replacement = a.spawn(desc).unwrap()
+    assert(replacement != moving)?
+    let fixed = a
+        .create_joint(
+            JointDesc3D {
+                a: anchor,
+                b: replacement,
+                anchor_a: PhysicsVec3.zero(),
+                anchor_b: PhysicsVec3.zero(),
+                kind: JointKind3D.Fixed,
+            },
+        )
+        .unwrap()
+    a.apply_impulse(replacement, PhysicsVec3.new(3.0, 0.0, 2.0)).unwrap()
+    for _ in 0..4 {
+        assert(a.step(16).unwrap().complete())?
+    }
+    let p = a.body_state(replacement).unwrap().position
+    assert(p.x.abs() < 0.05 && (p.y - 2.0).abs() < 0.05 && p.z.abs() < 0.05)?
+    a.remove_joint(fixed).unwrap()
+    drop(a)
+    assert(plane.step(1).unwrap().complete())?
+    assert(b.step(1).unwrap().complete())?
+}
+
+#[timeout(30000)]
+test "one persistent executor runs real Jolt 3D and 2D dependencies; serial and parallel trajectories agree" {
+    let config = WorldConfig3D { bodies: 512, joints: 0, events: 8192, gravity: PhysicsVec3.new(0.0, -9.81, 0.0) }
+    let mut a = World3D.new(config).unwrap()
+    let mut b = World3D.new(config).unwrap()
+    add_ground3d(&mut a)
+    add_ground3d(&mut b)
+    let mut handles_a = List<BodyHandle3D>.with_capacity(128)
+    let mut handles_b = List<BodyHandle3D>.with_capacity(128)
+    for i in 0..128 as usize {
+        let mut d = BodyDesc3D.dynamic(
+            PhysicsVec3.new((i % 8) as f32 - 4.0, (i / 32) as f32 + 1.0, ((i / 8) % 4) as f32 - 2.0),
+            BodyShape3D.Sphere(0.4),
+        )
+        d.allow_sleep = false
+        handles_a.push(a.spawn(d).unwrap())
+        handles_b.push(b.spawn(d).unwrap())
+    }
+    let mut executor = PhysicsExecutor.new(4).unwrap()
+    executor.trace_workers(true)
+    let mut states_a = List<BodyState3D>.with_capacity(128)
+    let mut states_b = List<BodyState3D>.with_capacity(128)
+    states_a.resize(128, BodyState3D.empty())
+    states_b.resize(128, BodyState3D.empty())
+    let mut work: u32 = 0
+    for _ in 0..60 {
+        let ra = a.step(1).unwrap()
+        let rb = b.step_parallel(&mut executor, 1).unwrap()
+        assert(ra.complete() && rb.complete())?
+        assert_eq(ra.contacts, rb.contacts)?
+        work += executor.last_worker_jobs().unwrap()
+        a.read_bodies(handles_a.as_slice(), &mut states_a).unwrap()
+        b.read_bodies(handles_b.as_slice(), &mut states_b).unwrap()
+        for i in 0..128 as usize {
+            assert_eq(states_a[i].position.x, states_b[i].position.x)?
+            assert_eq(states_a[i].position.y, states_b[i].position.y)?
+            assert_eq(states_a[i].position.z, states_b[i].position.z)?
+        }
+    }
+    assert(work > 0)?
+    let mut plane = test_world()
+    plane.spawn(BodyDesc.circle_at(0.0, 2.0, 0.5)).unwrap()
+    assert(plane.step_parallel(&mut executor, 1).unwrap().complete())?
+    assert(b.step_parallel(&mut executor, 1).unwrap().complete())?
+}
+
+test "native 3D invalid orientation, stale excluded query and full contact queue fail closed" {
+    let mut world = World3D
+        .new(WorldConfig3D { bodies: 16, joints: 0, events: 1, gravity: PhysicsVec3.new(0.0, -9.81, 0.0) })
+        .unwrap()
+    add_ground3d(&mut world)
+    let mut bad = BodyDesc3D.dynamic(PhysicsVec3.zero(), BodyShape3D.Sphere(0.5))
+    bad.rotation.w = 0.0
+    assert_eq(world.spawn(bad).unwrap_err(), PhysicsError.InvalidArgument)?
+    for i in 0..6 {
+        world.spawn(BodyDesc3D.dynamic(PhysicsVec3.new(i as f32 - 3.0, 0.4, 0.0), BodyShape3D.Sphere(0.5))).unwrap()
+    }
+    let report = world.step(1).unwrap()
+    assert_eq(report.contacts, 1)?
+    assert(report.overflow != 0 && !report.complete())?
+    let stale = world.spawn(BodyDesc3D.dynamic(PhysicsVec3.new(5.0, 4.0, 0.0), BodyShape3D.Sphere(0.2))).unwrap()
+    world.remove(stale).unwrap()
+    assert_eq(
+        world
+            .cast_sphere(
+                PhysicsVec3.new(0.0, 5.0, 0.0),
+                PhysicsVec3.new(0.0, -10.0, 0.0),
+                0.2,
+                false,
+                Option.Some(stale),
+            )
+            .unwrap_err(),
+        PhysicsError.StaleHandle,
+    )?
+    let mut empty = List<ContactEvent3D>.new()
+    assert(world.read_contacts(2, &mut empty).is_err())?
 }

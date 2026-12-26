@@ -107,3 +107,65 @@ The `games/physics-bench` workspace consumer measures 5,000 active bodies,
 16.67 ms frames including batched readback. The first serial version failed
 the budget; see its recorded numbers. Do not equate a synthetic scene or
 shared-host sample with universal 60 FPS.
+
+## Unrestricted native 3D rigid bodies
+
+`World3D` uses the **same pinned Jolt implementation** as `World2D`, with
+all six degrees of freedom rather than the XY plane. There is one shared
+Jolt registry and one allocator telemetry source, and the same reusable
+`PhysicsExecutor` can run either world. The separate `sprout_physics3d`
+package is an explicitly portable editor/preview model, not an alternative
+native dynamics backend or evidence that browser Jolt works.
+
+```carrot
+use sprout_physics.{BodyDesc3D, BodyShape3D, PhysicsExecutor, PhysicsVec3, World3D, WorldConfig3D}
+
+fn main() {
+    let mut scene = World3D.new(WorldConfig3D.standard()).unwrap()
+    scene.spawn(BodyDesc3D.static_body(
+        PhysicsVec3.new(0.0, -0.5, 0.0),
+        BodyShape3D.Box(PhysicsVec3.new(10.0, 0.5, 10.0)),
+    )).unwrap()
+    let ball = scene.spawn(BodyDesc3D.dynamic(
+        PhysicsVec3.new(0.0, 4.0, -3.0),
+        BodyShape3D.Sphere(0.4),
+    )).unwrap()
+    let mut jobs = PhysicsExecutor.new(4).unwrap()
+    for _ in 0..180 {
+        if !scene.step_parallel(&mut jobs, 1).unwrap().complete() {
+            panic("incomplete 3D physics step")
+        }
+    }
+    let state = scene.body_state(ball).unwrap()
+    println("position = {state.position.x}, {state.position.y}, {state.position.z}")
+}
+```
+
+- Right-handed coordinates (`+Y` up, `-Z` forward), world positions and
+  velocities, normalized XYZW quaternions, angular velocity and impulses at
+  world points; supported dynamic mass is 0.001–100,000 kg. Body orientation
+  can be constrained (translations remain unrestricted) for simple actors.
+- Real convex boxes, spheres and Y-local-axis capsules, static/kinematic/
+  dynamic motion, sensors, material friction/restitution, gravity scale,
+  sleeping, linear-cast CCD, transform updates and explicit wake.
+- Generational world-scoped typed body and joint identities, all-or-none
+  batched body reads, and bounded canonical copied 3D contact records.
+  The joint/identity handling is shared with the 2D world, including
+  deferred native BodyID recycling to protect old contact exits.
+- Native Jolt distance-range, fixed and hinge constraints. Fixed constraints
+  preserve the relative transform when created; distance anchors and hinge
+  anchor/axis/limits are explicit world-space inputs. Removing either body
+  retires the joint.
+- Closest 3D ray and sphere cast, optional sensor inclusion and exact live
+  body exclusion, with copied hit fraction/point/outward normal. The
+  borrowed executor joins before any world mutation/readback/destruction.
+
+This is a native rigid-body foundation, not full completion of ENGINE §5:
+Jolt character controllers, mesh/compound terrain, vehicles, ragdolls, soft
+bodies and full native debug drawing remain separate gaps. Browser linking
+is still blocked by Carrot #2117. The C ABI suite verifies the native 3D
+archive, mixed 2D/3D registration lifetime, true gravity at nonzero Z,
+rotational response to off-center impulses, stale identity/batch safety,
+native constraints and ray/sphere casts. Carrot tests add serial/parallel
+trajectory parity, actual worker-function execution and event capacity
+regressions. Desktop runtime and mobile SDK claims require their own tests.

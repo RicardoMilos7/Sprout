@@ -1,0 +1,264 @@
+// Native unrestricted Jolt 3D world. Included once by world2d.cpp to share
+// the process-wide Jolt registration, allocator telemetry and job adapter.
+namespace {
+struct Geometry3D {
+    static void set(sp3_contact &e, JPH::RVec3 p, JPH::Vec3 n) {
+        e.point = {float(p.GetX()), float(p.GetY()), float(p.GetZ())};
+        e.normal = {n.GetX(), n.GetY(), n.GetZ()};
+    }
+};
+using Contacts3D = ContactQueue<sp3_contact, Geometry3D>;
+
+bool valid_vec(sp3_vec v, float limit) {
+    return bounded(v.x, limit) && bounded(v.y, limit) && bounded(v.z, limit);
+}
+bool valid_quat(sp3_quat q) {
+    if (!bounded(q.x, 1.001f) || !bounded(q.y, 1.001f) || !bounded(q.z, 1.001f) || !bounded(q.w, 1.001f)) return false;
+    return std::abs(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w - 1) <= 0.001f;
+}
+JPH::Vec3 vector3(sp3_vec p) { return JPH::Vec3(p.x, p.y, p.z); }
+JPH::RVec3 position3(sp3_vec p) { return JPH::RVec3(p.x, p.y, p.z); }
+JPH::Quat rotation3(sp3_quat q) { return JPH::Quat(q.x, q.y, q.z, q.w).Normalized(); }
+template<class Vec> sp3_vec plain3(const Vec &v) { return {float(v.GetX()), float(v.GetY()), float(v.GetZ())}; }
+sp3_quat plain_quat(JPH::Quat q) { return {q.GetX(),q.GetY(),q.GetZ(),q.GetW()}; }
+sp2_config common_config(const sp3_config &c) { return {c.bodies,c.joints,c.events,c.gravity.x,c.gravity.y}; }
+
+bool valid_body3(const sp3_body_desc &d) {
+    if (!valid_vec(d.position,100000) || !valid_quat(d.rotation)
+        || !valid_vec(d.linear_velocity,10000) || !valid_vec(d.angular_velocity,10000)
+        || !valid_vec(d.half_extents,1000) || d.shape > SP3_CAPSULE || d.motion > SP2_KINEMATIC
+        || !between(d.half_extents.x,0.001f,1000) || !between(d.friction,0,1)
+        || !between(d.restitution,0,1) || !between(d.gravity_scale,-100,100)
+        || !bit(d.sensor) || !bit(d.ccd) || !bit(d.allow_sleep) || !bit(d.lock_rotation)
+        || !between(d.mass,0,100000) || (d.motion == SP2_DYNAMIC && d.mass < 0.001f)
+        || (d.ccd && d.motion != SP2_DYNAMIC)) return false;
+    if (d.shape == SP3_BOX) return between(d.half_extents.y,0.001f,1000) && between(d.half_extents.z,0.001f,1000);
+    if (d.shape == SP3_CAPSULE) return between(d.half_extents.y,0,1000);
+    return true;
+}
+} // namespace
+
+// These are POD C records shared with the Carrot binding. Enforce the layout
+// before linking so the stable buffer stride is not guessed from a Rust ABI.
+static_assert(sizeof(sp3_vec) == 12 && sizeof(sp3_quat) == 16);
+static_assert(sizeof(sp3_config) == 24 && sizeof(sp3_body_desc) == 104);
+static_assert(sizeof(sp3_body_state) == 60 && sizeof(sp3_contact) == 72);
+static_assert(sizeof(sp3_joint_desc) == 80 && sizeof(sp3_hit) == 48);
+struct sp3_world final : NativeWorld<Contacts3D> {
+    explicit sp3_world(const sp3_config &c) : NativeWorld<Contacts3D>(common_config(c), c.gravity.z) {}
+};
+
+int32_t sp3_create(const sp3_config *config, sp3_world **out) {
+    if (!config || !out || !valid_config(common_config(*config)) || !valid_vec(config->gravity,1000)) return SP2_ARGUMENT;
+    try { *out = new sp3_world(*config); return SP2_OK; }
+    catch (...) { return SP2_NATIVE; }
+}
+void sp3_destroy(sp3_world *world) { delete world; }
+
+int32_t sp3_spawn(sp3_world *world, const sp3_body_desc *desc, sp2_handle *out) {
+    if (!world || !desc || !out || !valid_body3(*desc)) return SP2_ARGUMENT;
+    const auto &d = *desc;
+    try {
+        JPH::Ref<JPH::ConvexShape> shape;
+        if (d.shape == SP3_BOX) {
+            const float convex = std::min({0.025f,d.half_extents.x*0.1f,d.half_extents.y*0.1f,d.half_extents.z*0.1f});
+            shape = new JPH::BoxShape(vector3(d.half_extents), convex);
+        } else if (d.shape == SP3_CAPSULE && d.half_extents.y > 0) {
+            shape = new JPH::CapsuleShape(d.half_extents.y,d.half_extents.x);
+        } else {
+            shape = new JPH::SphereShape(d.half_extents.x);
+        }
+        const auto motion = d.motion == SP2_STATIC ? JPH::EMotionType::Static
+                          : d.motion == SP2_KINEMATIC ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic;
+        JPH::BodyCreationSettings settings(shape,position3(d.position),rotation3(d.rotation),motion,
+            motion == JPH::EMotionType::Static ? fixed_layer : moving_layer);
+        settings.mAllowedDOFs = d.lock_rotation
+            ? (JPH::EAllowedDOFs::TranslationX | JPH::EAllowedDOFs::TranslationY | JPH::EAllowedDOFs::TranslationZ)
+            : JPH::EAllowedDOFs::All;
+        settings.mLinearVelocity = vector3(d.linear_velocity);
+        settings.mAngularVelocity = d.lock_rotation ? JPH::Vec3::sZero() : vector3(d.angular_velocity);
+        settings.mIsSensor = d.sensor != 0;
+        settings.mCollideKinematicVsNonDynamic = motion == JPH::EMotionType::Kinematic;
+        settings.mMotionQuality = d.ccd ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
+        settings.mAllowSleeping = d.allow_sleep != 0;
+        settings.mFriction = d.friction; settings.mRestitution = d.restitution;
+        settings.mGravityFactor = d.gravity_scale;
+        if (motion == JPH::EMotionType::Dynamic) {
+            settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+            settings.mMassPropertiesOverride.mMass = d.mass;
+        }
+        auto &api = world->system.GetBodyInterface();
+        auto *body = api.CreateBody(settings);
+        if (!body) return SP2_LIMIT;
+        const auto id = body->GetID();
+        const auto i = id.GetIndex();
+        if (i >= world->bodies.size()) { api.DestroyBody(id); return SP2_NATIVE; }
+        auto &slot = world->bodies[i];
+        if (slot.alive || slot.retired || slot.generation == UINT32_MAX) { api.DestroyBody(id); return SP2_LIMIT; }
+        ++slot.generation;
+        slot.id = id; slot.alive = true; slot.shape = d.shape; slot.motion = d.motion; slot.sensor = d.sensor;
+        body->SetUserData((uint64_t(slot.generation) << 32) | i);
+        api.AddBody(id, motion == JPH::EMotionType::Static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+        *out = {world->registration.id,i,slot.generation};
+        return SP2_OK;
+    } catch (...) { return SP2_NATIVE; }
+}
+int32_t sp3_remove(sp3_world *world, const sp2_handle *body) { return native_remove(world,body); }
+int32_t sp3_states(sp3_world *world, const sp2_handle *bodies, sp3_body_state *out, uint32_t count) {
+    if (!world || (!bodies && count) || (!out && count) || count > world->bodies.size()) return SP2_ARGUMENT;
+    for (uint32_t i=0;i<count;++i) if (!world->get(bodies[i])) return SP2_STALE;
+    const auto &api = world->system.GetBodyInterface();
+    for (uint32_t i=0;i<count;++i) {
+        const auto &slot = *world->get(bodies[i]);
+        JPH::RVec3 p; JPH::Quat q; JPH::Vec3 v,w;
+        api.GetPositionAndRotation(slot.id,p,q);
+        api.GetLinearAndAngularVelocity(slot.id,v,w);
+        out[i] = {plain3(p),plain3(v),plain3(w),plain_quat(q),uint32_t(api.IsActive(slot.id)),slot.sensor};
+    }
+    return SP2_OK;
+}
+int32_t sp3_velocity(sp3_world *world,const sp2_handle *body,const sp3_vec *linear,const sp3_vec *angular) {
+    if (!world || !body || !linear || !angular || !valid_vec(*linear,10000) || !valid_vec(*angular,10000)) return SP2_ARGUMENT;
+    auto *slot = world->get(*body);
+    if (!slot) return SP2_STALE;
+    if (slot->motion == SP2_STATIC) return SP2_ARGUMENT;
+    world->system.GetBodyInterface().SetLinearAndAngularVelocity(slot->id,vector3(*linear),vector3(*angular));
+    return SP2_OK;
+}
+int32_t sp3_impulse(sp3_world *world,const sp2_handle *body,const sp3_vec *impulse,const sp3_vec *world_point) {
+    if (!world || !body || !impulse || !valid_vec(*impulse,1000000) || (world_point && !valid_vec(*world_point,100000))) return SP2_ARGUMENT;
+    auto *slot = world->get(*body);
+    if (!slot) return SP2_STALE;
+    if (slot->motion != SP2_DYNAMIC) return SP2_ARGUMENT;
+    auto &api = world->system.GetBodyInterface();
+    if (world_point) api.AddImpulse(slot->id,vector3(*impulse),position3(*world_point));
+    else api.AddImpulse(slot->id,vector3(*impulse));
+    return SP2_OK;
+}
+int32_t sp3_teleport(sp3_world *world,const sp2_handle *body,const sp3_vec *p,const sp3_quat *q,uint32_t reset_velocity) {
+    if (!world || !body || !p || !q || !valid_vec(*p,100000) || !valid_quat(*q) || !bit(reset_velocity)) return SP2_ARGUMENT;
+    auto *slot = world->get(*body);
+    if (!slot) return SP2_STALE;
+    auto &api = world->system.GetBodyInterface();
+    api.SetPositionAndRotation(slot->id,position3(*p),rotation3(*q),slot->motion == SP2_STATIC ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+    if (reset_velocity && slot->motion != SP2_STATIC) api.SetLinearAndAngularVelocity(slot->id,JPH::Vec3::sZero(),JPH::Vec3::sZero());
+    return SP2_OK;
+}
+int32_t sp3_awake(sp3_world *world,const sp2_handle *body,uint32_t awake) { return native_awake(world,body,awake); }
+int32_t sp3_step(sp3_world *world,uint32_t ticks,sp2_step_report *out) {
+    if (!out || !valid_ticks(world,ticks) || world->parallel_workers) return SP2_ARGUMENT;
+    *out = update_world(world,ticks,world->jobs);
+    return SP2_OK;
+}
+int32_t sp3_parallel_begin(sp3_world *world,uint32_t ticks,uint32_t workers,uint32_t trace) { return parallel_begin(world,ticks,workers,trace); }
+int32_t sp3_parallel_worker(sp3_world *world,uint32_t role) { return parallel_worker(world,role); }
+int32_t sp3_parallel_end(sp3_world *world,sp2_step_report *out,uint32_t *jobs) { return parallel_end(world,out,jobs); }
+int32_t sp3_allocation_stats(sp3_world *world,sp2_alloc_stats *out) {
+    if (!world || !out) return SP2_ARGUMENT;
+    *out = {alloc_requests.load(std::memory_order_relaxed),alloc_bytes.load(std::memory_order_relaxed)};
+    return SP2_OK;
+}
+int32_t sp3_contacts(sp3_world *world,uint32_t offset,sp3_contact *out,uint32_t capacity,uint32_t *written) {
+    if (!world || !written || (!out && capacity) || offset > world->contacts.size()) return SP2_ARGUMENT;
+    const auto n = std::min(capacity,world->contacts.size()-offset);
+    if (n) std::copy_n(world->contacts.data()+offset,n,out);
+    *written=n;
+    return SP2_OK;
+}
+int32_t sp3_joint_create(sp3_world *world,const sp3_joint_desc *desc,sp2_handle *out) {
+    if (!world || !desc || !out) return SP2_ARGUMENT;
+    const auto &d = *desc;
+    if (same(d.a,d.b) || d.kind > SP3_HINGE || !valid_vec(d.anchor_a,100000) || !valid_vec(d.anchor_b,100000)
+        || !valid_vec(d.axis,1.001f) || !std::isfinite(d.min_limit) || !std::isfinite(d.max_limit) || d.min_limit > d.max_limit) return SP2_ARGUMENT;
+    if (d.kind == SP3_DISTANCE && (!between(d.min_limit,0,100000) || !between(d.max_limit,0,100000))) return SP2_ARGUMENT;
+    if (d.kind == SP3_HINGE && (!between(d.min_limit,-pi,0) || !between(d.max_limit,0,pi)
+        || !vector3(d.axis).IsNormalized(0.001f) || (vector3(d.anchor_a)-vector3(d.anchor_b)).LengthSq() > 1e-8f)) return SP2_ARGUMENT;
+    auto *a = world->get(d.a), *b = world->get(d.b);
+    if (!a || !b) return SP2_STALE;
+    if (a->motion != SP2_DYNAMIC && b->motion != SP2_DYNAMIC) return SP2_ARGUMENT;
+    size_t index = 0;
+    while (index < world->joints.size() && (world->joints[index].constraint || world->joints[index].generation == UINT32_MAX)) ++index;
+    if (index == world->joints.size()) return SP2_LIMIT;
+    try {
+        auto &api = world->system.GetBodyInterface();
+        JPH::Ref<JPH::Constraint> constraint;
+        if (d.kind == SP3_DISTANCE) {
+            JPH::DistanceConstraintSettings settings;
+            settings.mPoint1=position3(d.anchor_a); settings.mPoint2=position3(d.anchor_b);
+            settings.mMinDistance=d.min_limit; settings.mMaxDistance=d.max_limit;
+            constraint=api.CreateConstraint(&settings,a->id,b->id);
+        } else if (d.kind == SP3_FIXED) {
+            JPH::FixedConstraintSettings settings;
+            settings.mAutoDetectPoint=true;
+            constraint=api.CreateConstraint(&settings,a->id,b->id);
+        } else {
+            JPH::HingeConstraintSettings settings;
+            settings.mPoint1=settings.mPoint2=position3(d.anchor_a);
+            const auto axis=vector3(d.axis).Normalized();
+            settings.mHingeAxis1=settings.mHingeAxis2=axis;
+            settings.mNormalAxis1=settings.mNormalAxis2=axis.GetNormalizedPerpendicular();
+            settings.mLimitsMin=d.min_limit; settings.mLimitsMax=d.max_limit;
+            constraint=api.CreateConstraint(&settings,a->id,b->id);
+        }
+        if (!constraint) return SP2_NATIVE;
+        world->system.AddConstraint(constraint);
+        auto &slot=world->joints[index]; slot.constraint=constraint; slot.a=d.a; slot.b=d.b; ++slot.generation;
+        if (a->motion != SP2_STATIC) api.ActivateBody(a->id);
+        if (b->motion != SP2_STATIC) api.ActivateBody(b->id);
+        *out={world->registration.id,uint32_t(index),slot.generation};
+        return SP2_OK;
+    } catch (...) { return SP2_NATIVE; }
+}
+int32_t sp3_joint_remove(sp3_world *world,const sp2_handle *joint) { return native_joint_remove(world,joint); }
+
+namespace {
+class Query3DFilter final : public JPH::BodyFilter {
+    bool include;
+    JPH::BodyID excluded;
+public:
+    Query3DFilter(bool sensors,JPH::BodyID omit) : include(sensors),excluded(omit) {}
+    bool ShouldCollide(const JPH::BodyID &id) const override { return id != excluded; }
+    bool ShouldCollideLocked(const JPH::Body &body) const override { return body.GetID() != excluded && (include || !body.IsSensor()); }
+};
+}
+int32_t sp3_cast(sp3_world *world,const sp3_vec *origin,const sp3_vec *delta,float radius,uint32_t include_sensors,
+                const sp2_handle *exclude,sp3_hit *out,uint32_t *found) {
+    if (!world || !origin || !delta || !out || !found || !valid_vec(*origin,100000) || !valid_vec(*delta,100000)
+        || vector3(*delta).LengthSq() < 1e-12f || !between(radius,0,1000) || (radius > 0 && radius < .001f) || !bit(include_sensors)) return SP2_ARGUMENT;
+    JPH::BodyID omitted;
+    if (exclude) {
+        const auto *slot=world->get(*exclude);
+        if (!slot) return SP2_STALE;
+        omitted=slot->id;
+    }
+    const Query3DFilter filter(include_sensors != 0,omitted);
+    const auto &query=world->system.GetNarrowPhaseQuery();
+    const auto start=position3(*origin); const auto direction=vector3(*delta);
+    sp3_hit hit{};
+    if (radius == 0) {
+        const JPH::RRayCast ray(start,direction);
+        JPH::RayCastResult result;
+        if (!query.CastRay(ray,result,{},{},filter)) { *found=0; return SP2_OK; }
+        hit.body=world->handle(result.mBodyID); if (!hit.body.world) return SP2_NATIVE;
+        const auto point=ray.GetPointOnRay(result.mFraction);
+        JPH::BodyLockRead lock(world->system.GetBodyLockInterface(),result.mBodyID);
+        if (!lock.Succeeded()) return SP2_NATIVE;
+        const auto &body=lock.GetBody();
+        hit.fraction=result.mFraction; hit.point=plain3(point);
+        hit.normal=plain3(body.GetWorldSpaceSurfaceNormal(result.mSubShapeID2,point)); hit.sensor=uint32_t(body.IsSensor());
+    } else {
+        const JPH::SphereShape shape(radius);
+        const JPH::RShapeCast cast(&shape,JPH::Vec3::sReplicate(1),JPH::RMat44::sTranslation(start),direction);
+        JPH::ShapeCastSettings settings;
+        JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> collector;
+        query.CastShape(cast,settings,JPH::RVec3::sZero(),collector,{},{},filter);
+        if (!collector.HadHit()) { *found=0; return SP2_OK; }
+        const auto &result=collector.mHit;
+        hit.body=world->handle(result.mBodyID2); if (!hit.body.world) return SP2_NATIVE;
+        hit.fraction=result.mFraction; hit.point=plain3(result.mContactPointOn2);
+        hit.normal=plain3(-result.mPenetrationAxis.NormalizedOr(JPH::Vec3::sZero())); hit.sensor=world->bodies[hit.body.slot].sensor;
+    }
+    if (!between(hit.fraction,0,1) || !valid_vec(hit.point,1000000) || !valid_vec(hit.normal,1.001f)) return SP2_NATIVE;
+    *out=hit; *found=1;
+    return SP2_OK;
+}

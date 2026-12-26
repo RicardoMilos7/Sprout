@@ -1,4 +1,5 @@
 #include "world2d.h"
+#include "world3d.h"
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
@@ -17,10 +18,12 @@
 #include <Jolt/Physics/Collision/ObjectLayerPairFilterTable.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Constraints/DistanceConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/FixedConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <algorithm>
 #include <atomic>
@@ -304,13 +307,14 @@ struct JointSlot {
 };
 } // namespace
 
-struct sp2_world {
+template<class Queue>
+struct NativeWorld {
     // Registration precedes all Jolt allocations and outlives every object.
     Registration registration;
     JPH::ObjectLayerPairFilterTable pairs{2};
     JPH::BroadPhaseLayerInterfaceTable layers{2, 2};
     std::unique_ptr<JPH::ObjectVsBroadPhaseLayerFilterTable> broad;
-    Contacts contacts;
+    Queue contacts;
     ScratchArena scratch;
     JPH::JobSystemSingleThreaded jobs{JPH::cMaxPhysicsJobs};
     EngineJobs engine_jobs;
@@ -325,7 +329,7 @@ struct sp2_world {
     uint64_t tick = 0;
 
     static uint32_t contact_limit(uint32_t count) { return std::max(1024U, count * 24U); }
-    explicit sp2_world(const sp2_config &c)
+    explicit NativeWorld(const sp2_config &c, float gravity_z = 0)
         : contacts(registration.id, c.events, contact_limit(c.bodies)),
           scratch(1024U * 1024U + c.bodies * 8192U),
           bodies(c.bodies), joints(c.joints) {
@@ -335,11 +339,11 @@ struct sp2_world {
         layers.MapObjectToBroadPhaseLayer(moving_layer, JPH::BroadPhaseLayer(1));
         broad = std::make_unique<JPH::ObjectVsBroadPhaseLayerFilterTable>(layers, 2, pairs, 2);
         system.Init(c.bodies, 0, std::max(1024U, c.bodies * 32U), contact_limit(c.bodies), layers, *broad, pairs);
-        system.SetGravity(JPH::Vec3(c.gravity_x, c.gravity_y, 0));
+        system.SetGravity(JPH::Vec3(c.gravity_x, c.gravity_y, gravity_z));
         retired_slots.reserve(c.bodies);
         system.SetContactListener(&contacts);
     }
-    ~sp2_world() {
+    ~NativeWorld() {
         system.SetContactListener(nullptr);
         for (auto &joint : joints) {
             if (joint.constraint) {
@@ -370,6 +374,10 @@ struct sp2_world {
         if (!b.alive || b.id != id) return {};
         return {registration.id, i, b.generation};
     }
+};
+
+struct sp2_world final : NativeWorld<Contacts> {
+    using NativeWorld<Contacts>::NativeWorld;
 };
 
 namespace {
@@ -458,7 +466,9 @@ int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out) 
     } catch (...) { return SP2_NATIVE; }
 }
 
-int32_t sp2_remove(sp2_world *world, const sp2_handle *body) {
+namespace {
+template<class World>
+int32_t native_remove(World *world, const sp2_handle *body) {
     if (!world || !body) return SP2_ARGUMENT;
     auto *slot = world->get(*body);
     if (!slot) return SP2_STALE;
@@ -478,6 +488,10 @@ int32_t sp2_remove(sp2_world *world, const sp2_handle *body) {
     world->retired_slots.push_back(body->slot);
     return SP2_OK;
 }
+
+} // namespace
+
+int32_t sp2_remove(sp2_world *world, const sp2_handle *body) { return native_remove(world, body); }
 
 int32_t sp2_states(sp2_world *world, const sp2_handle *bodies, sp2_body_state *out, uint32_t count) {
     if (!world || (!bodies && count) || (!out && count) || count > world->bodies.size()) return SP2_ARGUMENT;
@@ -518,7 +532,9 @@ int32_t sp2_impulse(sp2_world *world, const sp2_handle *body, float x, float y) 
     return SP2_OK;
 }
 
-int32_t sp2_awake(sp2_world *world, const sp2_handle *body, uint32_t awake) {
+namespace {
+template<class World>
+int32_t native_awake(World *world, const sp2_handle *body, uint32_t awake) {
     if (!world || !body || !bit(awake)) return SP2_ARGUMENT;
     auto *slot = world->get(*body);
     if (!slot) return SP2_STALE;
@@ -529,8 +545,13 @@ int32_t sp2_awake(sp2_world *world, const sp2_handle *body, uint32_t awake) {
     return SP2_OK;
 }
 
+} // namespace
+
+int32_t sp2_awake(sp2_world *world, const sp2_handle *body, uint32_t awake) { return native_awake(world, body, awake); }
+
 namespace {
-sp2_step_report update_world(sp2_world *world, uint32_t ticks, JPH::JobSystem &scheduler) {
+template<class World>
+sp2_step_report update_world(World *world, uint32_t ticks, JPH::JobSystem &scheduler) {
     world->contacts.begin_batch();
     sp2_step_report report{};
     for (uint32_t n = 0; n < ticks; ++n) {
@@ -554,7 +575,8 @@ sp2_step_report update_world(sp2_world *world, uint32_t ticks, JPH::JobSystem &s
     report.contacts = world->contacts.size();
     return report;
 }
-bool valid_ticks(sp2_world *world, uint32_t ticks) {
+template<class World>
+bool valid_ticks(World *world, uint32_t ticks) {
     return world && ticks > 0 && ticks <= 16 && world->tick <= UINT64_MAX - ticks;
 }
 } // namespace
@@ -565,7 +587,9 @@ int32_t sp2_step(sp2_world *world, uint32_t ticks, sp2_step_report *out) {
     return SP2_OK;
 }
 
-int32_t sp2_parallel_begin(sp2_world *world, uint32_t ticks, uint32_t workers, uint32_t trace_workers) {
+namespace {
+template<class World>
+int32_t parallel_begin(World *world, uint32_t ticks, uint32_t workers, uint32_t trace_workers) {
     if (!valid_ticks(world, ticks) || workers < 2 || workers > 16 || !bit(trace_workers) || world->parallel_workers)
         return SP2_ARGUMENT;
     if (!world->engine_jobs.prepare(int(workers), trace_workers != 0)) return SP2_NATIVE;
@@ -576,7 +600,8 @@ int32_t sp2_parallel_begin(sp2_world *world, uint32_t ticks, uint32_t workers, u
     return SP2_OK;
 }
 
-int32_t sp2_parallel_worker(sp2_world *world, uint32_t role) {
+template<class World>
+int32_t parallel_worker(World *world, uint32_t role) {
     if (!world || role >= world->parallel_workers ||
         world->entered[role].exchange(true, std::memory_order_acq_rel)) return SP2_ARGUMENT;
     JPH::FPExceptionsEnable enable_exceptions;
@@ -596,7 +621,8 @@ int32_t sp2_parallel_worker(sp2_world *world, uint32_t role) {
     return SP2_OK;
 }
 
-int32_t sp2_parallel_end(sp2_world *world, sp2_step_report *out, uint32_t *worker_jobs) {
+template<class World>
+int32_t parallel_end(World *world, sp2_step_report *out, uint32_t *worker_jobs) {
     if (!world || !out || !worker_jobs || !world->parallel_workers) return SP2_ARGUMENT;
     if (world->workers_done.load(std::memory_order_acquire) != world->parallel_workers
         || !world->engine_jobs.drained()) return SP2_NATIVE;
@@ -605,6 +631,16 @@ int32_t sp2_parallel_end(sp2_world *world, sp2_step_report *out, uint32_t *worke
     world->parallel_workers = 0;
     world->parallel_ticks = 0;
     return SP2_OK;
+}
+
+} // namespace
+
+int32_t sp2_parallel_begin(sp2_world *world, uint32_t ticks, uint32_t workers, uint32_t trace) {
+    return parallel_begin(world, ticks, workers, trace);
+}
+int32_t sp2_parallel_worker(sp2_world *world, uint32_t role) { return parallel_worker(world, role); }
+int32_t sp2_parallel_end(sp2_world *world, sp2_step_report *out, uint32_t *jobs) {
+    return parallel_end(world, out, jobs);
 }
 
 int32_t sp2_contacts(sp2_world *world, uint32_t offset, sp2_contact *out,
@@ -673,7 +709,9 @@ int32_t sp2_joint_create(sp2_world *world, const sp2_joint_desc *desc, sp2_handl
     } catch (...) { return SP2_NATIVE; }
 }
 
-int32_t sp2_joint_remove(sp2_world *world, const sp2_handle *joint) {
+namespace {
+template<class World>
+int32_t native_joint_remove(World *world, const sp2_handle *joint) {
     if (!world || !joint) return SP2_ARGUMENT;
     auto *slot = world->get_joint(*joint);
     if (!slot) return SP2_STALE;
@@ -681,6 +719,10 @@ int32_t sp2_joint_remove(sp2_world *world, const sp2_handle *joint) {
     slot->constraint = nullptr;
     return SP2_OK;
 }
+
+} // namespace
+
+int32_t sp2_joint_remove(sp2_world *world, const sp2_handle *joint) { return native_joint_remove(world, joint); }
 
 namespace {
 class SensorFilter final : public JPH::BodyFilter {
@@ -803,3 +845,7 @@ int32_t sp2_allocation_stats(sp2_world *world, sp2_alloc_stats *out) {
     *out = {alloc_requests.load(std::memory_order_relaxed), alloc_bytes.load(std::memory_order_relaxed)};
     return SP2_OK;
 }
+
+// One compilation unit intentionally owns the Jolt registry, allocator and
+// worker protocol for both dimensions. Never initialize two Jolt factories.
+#include "world3d_impl.inc"
