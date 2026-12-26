@@ -62,3 +62,23 @@ Workspace members are discovered under `packages/*`. Standalone capability
 spikes live under `spikes/` and have their own acceptance criteria; a green core
 test is not a GPU, device, scripting or physics verification. Keep real
 device and native execution evidence separate from cross-compilation.
+
+## CI and unsafe code
+
+`python3 scripts/check.py --profile debug` (or `release`) runs the pinned
+toolchain checks, including formatting, every member's lint and tests, and an
+executed public example. Set `CARROT_BIN` to an absolute path if multiple
+compilers are installed. Tests do not reuse cached passing results.
+
+CI runs both profiles on native Linux x64, Windows x64 MSVC and Apple Silicon
+macOS; it runs undefined-behavior checks on all three and ASan on Linux (Carrot
+does not support ASan on the other two). These are configured gates, not a
+claim that a platform passed before its job completes. See the [build-time
+method and same-machine comparison](reference-hardware.md).
+
+Put `// SAFETY: <why the operation is sound here>` immediately before each
+`unsafe` block, or as the first line inside it. Name the live owner, lifetime,
+size, thread or other invariant that applies; a label alone is insufficient.
+`python3 scripts/unsafe_inventory.py` prints counts per Carrot file, including
+runnable examples and spikes, and fails if a block lacks a marked explanation.
+Code review, not word counting, verifies that the invariant is true.

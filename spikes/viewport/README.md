@@ -1,0 +1,31 @@
+# GPU viewport in a Radish window (M0)
+
+The **Pause / Resume** button belongs to Radish. The moving green marker below it is drawn by the engine into a GPU texture. They share one window and one device; no second window, child window or CPU pixel bridge is involved.
+
+From this directory, using the repository’s pinned Carrot toolchain and its matching official packages:
+
+```sh
+carrot fmt --check .
+carrot check . --tests
+carrot lint .
+carrot test .
+carrot build . --release -o viewport
+./viewport
+```
+
+A desktop session, compatible display driver, and the Carrot GPU package’s **wgpu-native v29.0.1.1** provider are required to run the window. To obtain the checksum-pinned library using a matching Carrot checkout on Linux/macOS, run `export CARROT_WGPU_LIBRARY="$(python3 "$CARROT_SRC/packages/gpu/tools/provider.py" "$HOME/.cache/sprout-wgpu")"`. On Windows PowerShell, set `$env:CARROT_WGPU_LIBRARY` to the DLL path printed by that script. No provider is downloaded by the build. Startup prints the adapter, backend and whether it is software. Display/device errors fail visibly; this spike never switches to a CPU scene renderer.
+
+## Render graph
+
+1. Radish's retained tree computes the bounds **and parent clip** of the keyed scene pane, including scale and resize. Pointer input is dispatched back to Radish; click the button to stop or restart scene motion.
+2. On UI damage, `Renderer.draw_gpu` updates an isolated chrome texture. External drawing must not mutate Radish’s retained attachment.
+3. The engine submits its own animated pass into a separate pane-sized sampleable texture. A clipped compositor batch samples chrome, then scene, into a third texture. Its UVs crop rather than rescale a partially visible pane. The windowed code calls `Surface.try_present` directly; it never maps or reads a framebuffer. The tiny immutable white texture is uploaded once per device, not once per frame.
+4. Resizing replaces size-dependent targets; zero-area windows suspend presentation. Occlusion, suspended surfaces and timeouts do not count as successful presentations. GPU errors unwind the spike rather than spinning. The caller-owned host outlives the surface; the two documented unsafe calls bind the native window or its Metal layer.
+
+This proves a path for a **dedicated, non-overlapping editor pane** on one device. The reserved rectangle is composited above the chrome: future popovers that overlap it need explicit layer ordering. This is not GPU-handle sharing between the editor and an isolated game process. An editor-local preview can render data received from that process; exporting its actual GPU frames would be a different test.
+
+## Verification and measurement
+
+* `SPROUT_VIEWPORT_OFFSCREEN=1 ./viewport` runs the two-frame GPU pixel oracle without a display and exits. This diagnostic intentionally reads its results **after** drawing; it verifies the marker moves and the toolbar stays byte-identical. Its readbacks are not compiled into the windowed presentation path’s call graph. A software adapter is useful for correctness but not evidence of hardware performance.
+* `SPROUT_VIEWPORT_MEASURE=1 ./viewport` opens the actual window, excludes 60 startup intervals, then measures 1,000 successful consecutive-present intervals. It prints nearest-rank p50, p99, p99.9, worst interval and the count above 16,667 µs. Invalidated sequences (e.g. occlusion) are not timed. These are **CPU-observed successful presentation intervals**, not GPU timer queries, physical scanout or input-to-photon latency.
+* For a hardware run, use release mode, record the OS, compiler pin, GPU/driver, refresh rate, drawable extent and scale. Leave the window visible and playing throughout the timed run; separately try button activation, display-scale changes, minimize/restore, rapid resize and clean close. Record performance only against matching hardware/refresh settings; a successful build or an offscreen oracle does not establish full-refresh presentation.

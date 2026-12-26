@@ -1,7 +1,12 @@
-use radish
-use radish.{Align, App, Element, Program}
+use std.time.Instant
 
-use pane.visible_pane
+use gpu.{Device, FrameStatus}
+use radish
+use radish.{Align, App, Desktop, DesktopAction, Element, NativeSurface, Program}
+
+use compositor.{Compositor, Targets}
+use pacing.Pacing
+use pane.{Pane, visible_pane}
 
 enum Msg : Copy, Clone {
     Toggle,
@@ -29,12 +34,163 @@ Editor : App<Msg> {
     }
 }
 
-fn main() {
-    let mut app = Program<Editor, Msg>.new(Editor { playing: true }, 640.0, 480.0)
-    let _ = app.frame()
+fn app_pane(app: &Program<Editor, Msg>, scale: f64, w: i32, h: i32): Option<Pane> {
     let node = &app.tree.nodes[app.tree.find_key("scene").unwrap()]
-    let v = visible_pane(node.bounds, node.clip, 1.0, 640, 480).unwrap()
-    println("Scene pane: {} x {}", v.source_w, v.source_h)
+    visible_pane(node.bounds, node.clip, scale, w, h)
+}
+
+// Diagnostic only: a tiny offscreen fixture deliberately reads two completed
+// frames after rendering to establish composition and motion. The windowed
+// path neither calls this function nor maps any buffers.
+fn offscreen(device: &mut Device): Result<()> {
+    let mut app = Program<Editor, Msg>.new(Editor { playing: true }, 256.0, 192.0)
+    let _ = app.frame()
+    let p = app_pane(&app, 1.0, 256, 192).unwrap()
+    let mut renderer = Compositor.new(&*device)?
+    let layers = Targets.new(&*device, 256, 192, p.source_w, p.source_h)?
+    renderer.draw(device, &layers, &app.tree, 1.0, Option.Some(p), true, 0)?
+    let a = device.read_rgba(&layers.output)?
+    renderer.draw(device, &layers, &app.tree, 1.0, Option.Some(p), false, 1000)?
+    let b = device.read_rgba(&layers.output)?
+    let row = ((p.top + p.bottom) / 2) as usize
+    let l = 4 * (row * 256 + p.left as usize + 2)
+    let r = 4 * (row * 256 + p.right as usize - 3)
+    let marker: [u8; 4] = [121, 232, 169, 255]
+    let backdrop: [u8; 4] = [16, 41, 53, 255]
+    for i in 0..marker.len() {
+        assert(a[l + i] == marker[i] && b[l + i] == backdrop[i])?
+        assert(a[r + i] == backdrop[i] && b[r + i] == marker[i])?
+    }
+    for y in 0..p.top as usize {
+        for x in 0..(256 as usize) {
+            let at = (y * 256 + x) * 4
+            for i in 0..marker.len() {
+                assert(a[at + i] == b[at + i])?
+            }
+        }
+    }
+    println("Offscreen GPU oracle passed (two distinct scene frames; unchanged Radish toolbar).")
+    Result.Ok(())
+}
+
+fn windowed(host: &Desktop, device: &mut Device, measure: bool): Result<()> {
+    // Surface creation and presentation stay on the main thread. The caller
+    // owns the Desktop and Device for this entire function, including cleanup.
+    let first = host.metrics()?
+    let mut surface = match host.native_surface()? {
+        NativeSurface.Window(raw) => {
+            // SAFETY: the live caller-owned Desktop and its display outlive this local GPU surface.
+            unsafe { device.surface(&raw, first.width as u32, first.height as u32) }?
+        }
+        NativeSurface.Metal(layer) => {
+            // SAFETY: the caller's Desktop owns the CAMetalLayer until after this local GPU surface drops.
+            unsafe { device.metal_surface(layer, first.width as u32, first.height as u32) }?
+        }
+    }
+    let mut app = Program<Editor, Msg>.new(Editor { playing: true }, first.logical_width(), first.logical_height())
+    let mut renderer = Compositor.new(&*device)?
+    let mut targets = List<Targets>.with_capacity(1)
+    let mut surface_size = (first.width, first.height)
+    let mut metrics = first
+    let mut pacing = Pacing.new(60, 1000)
+    let mut phase: u64 = 0
+    let clock = Instant.now()
+    let mut then = clock.elapsed().as_millis()
+    let mut wait: i32 = 0
+    loop {
+        // Bound event work per frame. A covered/minimized window waits instead
+        // of burning CPU; process the event returned by the blocking call.
+        for _ in 0..128 {
+            let next = radish.next_event(wait)
+            wait = 0
+            let event = match next {
+                Option.None => break,
+                Option.Some(e) => e,
+            }
+            if matches_global_quit(&event.action) {
+                return Result.Ok(())
+            }
+            if event.window_id != host.id() {
+                continue
+            }
+            match event.action {
+                DesktopAction.Close => return Result.Ok(()),
+                DesktopAction.Input(input) => {
+                    let _ = app.dispatch(input)
+                }
+                DesktopAction.Resize | DesktopAction.Redraw | DesktopAction.Moved => { metrics = host.metrics()? }
+                _ => {}
+            }
+        }
+        let w = metrics.width
+        let h = metrics.height
+        if surface_size != (w, h) {
+            surface.resize(device, w as u32, h as u32)?
+            surface_size = (w, h)
+        }
+        let now = clock.elapsed().as_millis()
+        let delta = now.saturating_sub(then)
+        then = now
+        if w <= 0 || h <= 0 {
+            renderer.invalidate()
+            targets.clear()
+            pacing.gap()
+            wait = 120
+            continue
+        }
+        app.advance(delta)
+        app.tree.set_scale(metrics.scale)
+        app.tree.resize(metrics.logical_width(), metrics.logical_height())
+        let dirty = app.frame()
+        let pane = app_pane(&app, metrics.scale, w, h)
+        let (sw, sh) = match pane {
+            Option.Some(p) => (p.source_w, p.source_h),
+            Option.None => (1, 1),
+        }
+        let replace = targets.is_empty() || !targets[0].matches(w as u32, h as u32, sw, sh)
+        if replace {
+            renderer.invalidate()
+            targets.clear()
+            targets.push(Targets.new(&*device, w as u32, h as u32, sw, sh)?)
+        }
+        if app.model.playing {
+            phase = (phase + delta) % 2000
+        }
+        {
+            let t = &targets[0]
+            renderer.draw(device, t, &app.tree, metrics.scale, pane, dirty || replace, phase as u32)?
+            match surface.try_present(device, &t.output)? {
+                FrameStatus.Presented => {
+                    if measure && pacing.presented(clock.elapsed().as_micros()) {
+                        pacing.report(16667)
+                        return Result.Ok(())
+                    }
+                }
+                FrameStatus.TimedOut | FrameStatus.Suspended | FrameStatus.Occluded => {
+                    pacing.gap()
+                    wait = 80
+                }
+            }
+        }
+    }
+}
+
+priv fn matches_global_quit(action: &DesktopAction): bool {
+    match *action {
+        DesktopAction.Quit => true,
+        _ => false,
+    }
+}
+
+fn main(): Result<()> {
+    let mut device = Device.open()?
+    let adapter = device.info()
+    println("adapter={} backend={:?} software={}", adapter.name, adapter.backend, adapter.software)
+    if env.get("SPROUT_VIEWPORT_OFFSCREEN") == Option.Some("1".to_string()) {
+        return offscreen(&mut device)
+    }
+    let host = Desktop.open("Sprout  /  GPU viewport", 960, 600)?
+    windowed(&host, &mut device, env.get("SPROUT_VIEWPORT_MEASURE") == Option.Some("1".to_string()))
 }
 
 test "Radish lays the GPU pane below the control strip and responds to resize" {
