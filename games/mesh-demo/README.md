@@ -19,3 +19,14 @@ Colors allow one quantization unit, two after blending, with exact background.
 No window, physical display or 10k-mesh frame budget is implied by passing.
 
 The same command feeds the actual renderer's color, motion and depth into the GPU temporal pass. A second 8×4 scene compares **every output channel** against the CPU linear-light variance-clipped reference, including a one-pixel shift and row-edge/out-of-bounds and invalid motion. A depth jump and a camera cut must match current color exactly; a minimum number of changed channels prevents a pass-through shader from passing. Test-only readback happens after each resolve, not in the renderer.
+
+### Retained 10,000-mesh transfer probe
+
+```sh
+SPROUT_MESHES_BENCH=100 SPROUT_MESHES_POLICY=immediate carrot run games/mesh-demo --release --locked
+SPROUT_MESHES_BENCH=100 SPROUT_MESHES_POLICY=resident carrot run games/mesh-demo --release --locked
+```
+
+Compare the same loaded mesh, orthographic camera, two materials, depth, and motion-vector attachment. A 100×100 lattice occupies 400×400 pixels. Every frame the two emissive material colors swap. Both modes keep the same prebuilt visibility list so differences are not attributed to culling or sorting. After 12 warm-ups, every sample waits for actual queue completion, then the final image is read once outside the timer: each of the 10,000 triangles must have the right interior color and a clear exterior sample. This is an offscreen transfer/control measurement, not a 1080p shadow-map or physical 60-FPS acceptance run.
+
+Six counterbalanced release trials (A/B/B/A/A/B), Mesa Vulkan llvmpipe with four workers, Carrot `857d02a0`: all 10,000 interiors and all 10,000 exterior samples checked correctly in **every** run. The same-frame camera and instance writes dropped from **1,440,176 to 176 bytes**; both paths separately wrote 96 material bytes to make the visible scene change. Median per-process submission p50/p99 was 14.240/58.769 ms versus 13.757/53.734 ms. Median completion-fenced p50/p99 was 24.361/115.918 ms versus 23.844/72.544 ms. The shared software adapter was highly variable and neither path meets the 60 FPS gate. Do not extrapolate a physical-GPU speedup; the byte saving is exact. [Raw runs, setup and protocol](benchmarks/lavapipe-retained-linux.json).
