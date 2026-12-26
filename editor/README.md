@@ -83,3 +83,10 @@ canonical scene over private pipes. It materializes the ECS snapshot and
 advances a fixed-step sample simulation. **Pause**, **Step**, **Resume** and
 **Stop** operate on that child, not on the edit scene. This preview does not
 execute arbitrary project scripts or a shell.
+
+Native host services route text caret positioning to IME, user-initiated
+clipboard copy/paste, system cursor changes and AccessKit actions when the
+provider is active. Ctrl/Cmd undo and redo respect focused text fields; otherwise
+they edit the scene journal. Focus loss clears pending pointer capture.
+Headless regressions cover accessible names and activation of a hierarchy row;
+physical OS screen-reader and clipboard interaction still needs desktop testing.
