@@ -1,0 +1,338 @@
+//! UI-side process ownership. Only a worker thread performs blocking pipe
+//! IO; the render/event loop sends one command and polls bounded channels.
+priv use std.channel.{Channel, TryRecv, TrySend}
+
+priv use json
+priv use sprout_commands.{MAX_SCENE_BYTES, Position}
+
+priv use protocol.{MAX_PREVIEW_FRAME, MAX_REPLY_FRAME, PREVIEW_CHILD_ARG, PlayError, PlayMode, Reply, Request}
+
+const RESPONSE_TIMEOUT_MS: u64 = 10000
+
+/// Actual reported child state. "Starting" stays visible until materialized
+/// scene validation completes in the child process.
+struct PlayStatus : Copy, Clone, Debug {
+    mode: PlayMode,
+    pid: i32,
+    frame: u64,
+    entity_count: u32,
+    has_entity: bool,
+    position: Position,
+}
+
+struct PlayHost {
+    priv child: process.Child,
+    priv requests: Channel<Request>,
+    priv responses: Channel<Result<Reply, PlayError>>,
+    priv worker: thread.Thread<()>,
+    priv state: PlayStatus,
+    priv pending: bool,
+    priv seq: u32,
+    priv sent_at: time.Instant,
+    priv tick_at: time.Instant,
+    priv problem: Option<PlayError>,
+}
+
+priv fn read_reply(out: &process.ChildStdout): Result<Reply, PlayError> {
+    let mut bytes = List<u8>.with_capacity(MAX_REPLY_FRAME)
+    let mut chunk = List<u8>.with_capacity(256)
+    loop {
+        chunk.clear()
+        let n = out.read(&mut chunk, 256).map_err(|_| PlayError.Transport)?
+        if n == 0 {
+            return Result.Err(PlayError.Exited)
+        }
+        for (i, b) in chunk.iter().enumerate() {
+            if b == 10 {
+                if i + 1 != chunk.len() {
+                    return Result.Err(PlayError.Protocol)
+                }
+                let text = String.from_utf8(bytes).map_err(|_| PlayError.Protocol)?
+                let _ = json.Document
+                    .parse_with_limits(text.as_str(), json.Limits.new(MAX_REPLY_FRAME, 8, 64))
+                    .map_err(|_| PlayError.Protocol)?
+                return json.from_str_strict_integers<Reply>(text.as_str()).map_err(|_| PlayError.Protocol)
+            }
+            if bytes.len() == MAX_REPLY_FRAME {
+                return Result.Err(PlayError.Protocol)
+            }
+            bytes.push(b)
+        }
+    }
+}
+
+priv fn exchange(input: &process.ChildStdin, out: &process.ChildStdout, req: &Request): Result<Reply, PlayError> {
+    let text = json.to_string(req).map_err(|_| PlayError.Protocol)?
+    if text.len() > MAX_PREVIEW_FRAME {
+        return Result.Err(PlayError.InvalidScene)
+    }
+    input.write(text.as_str()).map_err(|_| PlayError.Transport)?
+    input.write("\n").map_err(|_| PlayError.Transport)?
+    let reply = read_reply(out)?
+    if reply.seq != req.seq || !reply.position.valid() {
+        return Result.Err(PlayError.Protocol)
+    }
+    Result.Ok(reply)
+}
+
+priv fn bridge(
+    input: process.ChildStdin,
+    output: process.ChildStdout,
+    requests: Channel<Request>,
+    replies: Channel<Result<Reply, PlayError>>,
+) {
+    while let Option.Some(req) = requests.recv() {
+        let result = exchange(&input, &output, &req)
+        let done = result.is_err() || req.op.as_str() == "stop"
+        if !replies.send(result).is_ok() {
+            break
+        }
+        if done {
+            break
+        }
+    }
+    replies.close()
+}
+
+PlayHost {
+    /// Launch ONLY the current executable in its explicit child mode. The
+    /// scene moves through private pipes, never argv or a filesystem path.
+    fn start(executable: str, canonical_scene: str): Result<PlayHost, PlayError> {
+        if canonical_scene.len() > MAX_SCENE_BYTES {
+            return Result.Err(PlayError.InvalidScene)
+        }
+        let current = env.current_exe().map_err(|_| PlayError.InvalidExecutable)?
+        if executable != current.as_str() {
+            return Result.Err(PlayError.InvalidExecutable)
+        }
+        let mut cmd = process.Command.new(current.as_str())
+        cmd.arg(PREVIEW_CHILD_ARG)
+        cmd.stdin(process.Stdio.Piped)
+        cmd.stdout(process.Stdio.Piped)
+        cmd.stderr(process.Stdio.Null)
+        let mut child = cmd.spawn().map_err(|_| PlayError.Launch)?
+        let input =
+            child.stdin()
+            orelse {
+                let _ = child.kill()
+                let _ = child.wait()
+                return Result.Err(PlayError.Launch)
+            }
+        let output =
+            child.stdout()
+            orelse {
+                let _ = child.kill()
+                let _ = child.wait()
+                return Result.Err(PlayError.Launch)
+            }
+        let requests = Channel<Request>.bounded(1)
+        let responses = Channel<Result<Reply, PlayError>>.bounded(1)
+        let rx = requests.clone()
+        let tx = responses.clone()
+        let pid = child.id()
+        let worker = thread.spawn(|| bridge(input, output, rx, tx))
+        let mut initial = Request.command(0, "load", 0, 0.0, 0.0)
+        initial.scene = .Some(canonical_scene.to_string())
+        if requests.send(initial).is_err() {
+            let _ = child.kill()
+            let _ = child.wait()
+            return Result.Err(PlayError.Transport)
+        }
+        let now = time.Instant.now()
+        Result.Ok(PlayHost {
+            child,
+            requests,
+            responses,
+            worker,
+            state: PlayStatus {
+                mode: .Starting,
+                pid,
+                frame: 0,
+                entity_count: 0,
+                has_entity: false,
+                position: Position.origin(),
+            },
+            pending: true,
+            seq: 0,
+            sent_at: now,
+            tick_at: now,
+            problem: .None,
+        })
+    }
+
+    fn status(&self): PlayStatus {
+        self.state
+    }
+    fn failure(&self): Option<PlayError> {
+        self.problem.clone()
+    }
+    fn busy(&self): bool {
+        self.pending
+    }
+
+    priv fn send(&mut self, op: str, frames: u32, x: f32, y: f32): Result<(), PlayError> {
+        if self.pending {
+            return Result.Err(PlayError.Busy)
+        }
+        if self.seq == u32.MAX {
+            return Result.Err(PlayError.State)
+        }
+        let seq = self.seq + 1
+        match self.requests.try_send(Request.command(seq, op, frames, x, y)) {
+            TrySend.Sent => {
+                self.seq = seq
+                self.pending = true
+                self.sent_at = time.Instant.now()
+                Result.Ok(())
+            }
+            TrySend.Full(_) => Result.Err(PlayError.Busy),
+            TrySend.Closed(_) => Result.Err(PlayError.Exited),
+        }
+    }
+
+    fn pause(&mut self): Result<(), PlayError> {
+        if self.state.mode != PlayMode.Playing {
+            return Result.Err(PlayError.State)
+        }
+        self.send("pause", 0, 0.0, 0.0)
+    }
+    fn resume(&mut self): Result<(), PlayError> {
+        if self.state.mode != PlayMode.Paused {
+            return Result.Err(PlayError.State)
+        }
+        self.send("resume", 0, 0.0, 0.0)
+    }
+    fn step(&mut self, count: u32): Result<(), PlayError> {
+        if self.state.mode != PlayMode.Paused || count == 0 || count > 240 {
+            return Result.Err(PlayError.State)
+        }
+        self.send("step", count, 0.0, 0.0)
+    }
+    fn input(&mut self, x: f32, y: f32): Result<(), PlayError> {
+        if (self.state.mode != PlayMode.Playing && self.state.mode != PlayMode.Paused)
+            || !x.is_finite()
+            || !y.is_finite()
+            || x.abs() > 1.0
+            || y.abs() > 1.0 {
+            return Result.Err(PlayError.State)
+        }
+        self.send("input", 0, x, y)
+    }
+
+    /// Stop is always available, even during startup or a pending step.
+    /// The normal idle case is graceful; an in-flight child is killed and
+    /// polled asynchronously, to make closing the editor responsive.
+    fn stop(&mut self): Result<(), PlayError> {
+        if self.state.mode == PlayMode.Stopped || self.state.mode == PlayMode.Stopping {
+            return Result.Ok(())
+        }
+        if self.state.mode == PlayMode.Failed || self.pending || self.state.mode == PlayMode.Starting {
+            self.requests.close()
+            self.responses.close()
+            self.child.kill().map_err(|_| PlayError.Transport)?
+            self.pending = false
+        } else {
+            self.send("stop", 0, 0.0, 0.0)?
+        }
+        self.state.mode = .Stopping
+        Result.Ok(())
+    }
+
+    priv fn fail(&mut self, problem: PlayError) {
+        self.problem = .Some(problem)
+        self.state.mode = .Failed
+        self.pending = false
+        self.requests.close()
+        self.responses.close()
+        let _ = self.child.kill()
+    }
+
+    // Poll never reads from a process pipe or waits for child/thread exit.
+    // Automatically advances bounded fixed-step time while Playing.
+    fn poll(&mut self): PlayStatus {
+        if self.state.mode == PlayMode.Stopped {
+            return self.state
+        }
+        let mut received = false
+        if self.state.mode != PlayMode.Failed {
+            match self.responses.try_recv() {
+                TryRecv.Value(Result.Ok(r)) => {
+                    received = true
+                    if r.seq != self.seq || !self.pending {
+                        self.fail(PlayError.Protocol)
+                    } else {
+                        self.pending = false
+                        self.state = PlayStatus {
+                            mode: if r.mode == PlayMode.Stopped { .Stopping } else { r.mode },
+                            pid: self.state.pid,
+                            frame: r.frame,
+                            entity_count: r.entity_count,
+                            has_entity: r.has_entity,
+                            position: r.position,
+                        }
+                    }
+                }
+                TryRecv.Value(Result.Err(e)) => self.fail(e),
+                TryRecv.Closed => {
+                    if self.state.mode != PlayMode.Stopping && self.state.mode != PlayMode.Stopped {
+                        self.fail(PlayError.Exited)
+                    }
+                }
+                TryRecv.Empty => {}
+            }
+        }
+        match self.child.try_wait() {
+            Result.Ok(.Some(_)) => {
+                if self.state.mode == PlayMode.Stopping || self.state.mode == PlayMode.Stopped {
+                    self.state.mode = .Stopped
+                    self.pending = false
+                } else if self.state.mode != PlayMode.Failed {
+                    self.fail(PlayError.Exited)
+                }
+                return self.state
+            }
+            Result.Err(_) => self.fail(PlayError.Transport),
+            _ => {}
+        }
+        if self.pending && self.sent_at.elapsed().as_millis() >= RESPONSE_TIMEOUT_MS {
+            self.fail(PlayError.Timeout)
+        }
+        if self.state.mode != PlayMode.Playing {
+            self.tick_at = time.Instant.now()
+        } else if !self.pending && !received {
+            // Leave a completed reply's poll idle so the UI gets a fair
+            // opportunity to enqueue pause/input instead of auto-ticking
+            // every single render callback. Retain substep remainder where
+            // possible; drop excess time after a long stalled host.
+            let elapsed = self.tick_at.elapsed().as_nanos()
+            let step_ns: u64 = 16666667
+            if elapsed >= step_ns {
+                let available = elapsed / step_ns
+                let frames = available.min(4) as u32
+                self.tick_at = if available > 4 {
+                    time.Instant.now()
+                } else {
+                    self.tick_at.checked_add(time.Duration.from_nanos(frames as u64 * step_ns)).unwrap()
+                }
+                if self.send("tick", frames, 0.0, 0.0).is_err() {
+                    self.fail(PlayError.Transport)
+                }
+            }
+        }
+        self.state
+    }
+}
+
+PlayHost : Drop {
+    fn drop(&mut self) {
+        // Closing the pipes releases the worker; kill/reap ensures no orphan
+        // engine process survives a closed editor. This is the final teardown,
+        // never the normal UI polling path.
+        self.requests.close()
+        self.responses.close()
+        if self.child.kill().is_ok() {
+            let _ = self.child.wait()
+        }
+        let _ = self.worker.join_timeout(time.Duration.from_millis(1000))
+    }
+}

@@ -1,0 +1,51 @@
+# Isolated editor preview child
+
+The editor links `sprout_editor_play`; shipped games do not. This package
+uses only the trusted current executable, private pipes, native threads and
+the real shared scene→ECS materializer. The native editor must dispatch
+`PREVIEW_CHILD_ARG` before initializing Radish, GPU or any desktop services:
+
+```carrot
+use sprout_editor_play.{PlayHost, PlayMode, PREVIEW_CHILD_ARG, preview_child}
+
+fn main() {
+    let argv = env.args()
+    if argv.len() == 2 && argv[1].as_str() == PREVIEW_CHILD_ARG {
+        process.exit(preview_child())
+    }
+    // Real editor startup follows.
+}
+```
+
+On an explicit local Play action, call
+`PlayHost.start(env.current_exe().unwrap().as_str(), snapshot.as_str())`.
+The original canonical edit scene is copied through stdin (not a filename
+or argv), validated and materialized independently in the child. No arbitrary
+executable, project source, asset, script, shell or path is accepted.
+
+Call `poll()` in the UI update loop. It checks a bounded reply queue and
+nonblocking OS process status; a dedicated worker handles all pipe IO.
+Once materialized, the reply reports the real child PID, entity count,
+mode, elapsed fixed-step count and current preview position. The host
+schedules bounded 60 Hz preview ticks while Playing. `pause()`, `resume()`,
+`step(count)`, and `input(x,y)` become actual child commands; they may return
+`Busy` until the prior reply arrives. `stop()` remains available even
+during startup, and uses graceful exit when idle or terminates an in-flight
+child. A ten-second deadline terminates an unresponsive child. Teardown
+reaps the child, then joins the pipe worker up to a bounded timeout.
+
+This is an isolated **sample preview**, not arbitrary project gameplay:
+its small fixed-step system moves the first enabled authored Actor (or
+the first authored entity) at two units per second in response to bounded
+move axes. No edit-scene mutation, renderer, game scripts or arbitrary
+process integration is claimed. Restarting from the same snapshot resets
+the preview.
+
+Build and run the real subprocess acceptance probe:
+
+    carrot run packages/editor_play --locked --bin sprout-preview-probe
+
+Native Linux validates real scene materialization, pause, input, 60 exact
+steps, resumed ticks, graceful shutdown, restart isolation, cancellation
+during startup and rejection of an arbitrary executable. Windows/macOS
+execution remains a hosted/native check.

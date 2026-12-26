@@ -1,6 +1,6 @@
 // Fixed-size 1:1 temporal raster pass. Input/output color is display sRGB on
 // UNORM; clip and blend in linear RGB. History ping-pongs on GPU.
-struct Params { value:vec4f } // current weight, sigma, depth threshold, reset
+struct Params { value:vec4f, jitter:vec4f } // current weight, sigma, depth threshold, reset
 @group(0) @binding(0) var current:texture_2d<f32>;
 @group(0) @binding(1) var history:texture_2d<f32>;
 @group(0) @binding(2) var motion:texture_2d<f32>;
@@ -23,7 +23,7 @@ fn rgb(v:vec3f)->vec3f{return vec3f(v.x+v.y-v.z,v.x+v.z,v.x-v.y-v.z);}
     let codes=vec2u(m.x+256u*m.y,m.z+256u*m.w);
     if any(codes==vec2u(0u)){return now;}
     let delta=(vec2f(codes)-32768.0)/32767.0;
-    let prev=vec2i(floor(p.xy-delta*vec2f(dims)));
+    let prev=vec2i(floor(p.xy-delta*vec2f(dims)+cfg.jitter.xy));
     if any(prev<vec2i(0)) || any(prev>=dims){return now;}
     let hb=vec3u(round(255.0*textureLoad(history_z,prev,0).rgb));
     let old_depth=f32(hb.x+(hb.y<<8u)+(hb.z<<16u))/16777215.0;
