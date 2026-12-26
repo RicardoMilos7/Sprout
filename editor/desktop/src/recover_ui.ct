@@ -1,0 +1,381 @@
+//! Every journal read, hash, encode and file operation runs on a worker.
+//! The view owns a small local controller; a restore is a one-shot transfer
+//! of an already validated model. The project scene is saved only on request.
+priv use radish.{ButtonVariant, Effect, Element, Style, button, row, spacer, text}
+priv use sprout_editor.{
+    ProjectRecovery,
+    RecoveryCandidate,
+    RecoveryPublishStatus,
+    RecoveryReceipt,
+    RecoveryRestore,
+    RecoverySaveMark,
+    RecoveryStatus,
+    recovery_digest,
+}
+
+priv use project.Project
+priv use studio.{Msg, Studio}
+
+const RECOVERY_IDLE_MS: u64 = 1500
+priv const TIMER: str = "studio.recovery.idle"
+
+enum RecoveryEvent : Clone {
+    Loaded(Result<(ProjectRecovery, Option<RecoveryCandidate>), String>),
+    Due(u64),
+    Captured(u64, Result<RecoveryReceipt, String>),
+    Restore,
+    Dismiss,
+    Restored(Result<RecoveryRestore, String>),
+    Dismissed(Result<(), String>),
+    Retired(Result<(), String>),
+    Recheck,
+}
+struct RecoveryDesk {
+    authority: Option<ProjectRecovery>,
+    offer: Option<Shared<RecoveryCandidate>>,
+    // Copy-sized render summary, so drawing a banner never clones scene JSON.
+    summary: Option<(RecoveryStatus, u64)>,
+    checking: bool,
+    deciding: bool,
+    writing: bool,
+    has_submission: bool,
+    write_again: bool,
+    close_after_write: bool,
+    protected_revision: Option<u64>,
+    load_error: String,
+    scene_error: String,
+}
+RecoveryDesk {
+    fn new(scene_error: String): RecoveryDesk {
+        RecoveryDesk {
+            authority: Option.None,
+            offer: Option.None,
+            summary: Option.None,
+            checking: true,
+            deciding: false,
+            writing: false,
+            has_submission: false,
+            write_again: false,
+            close_after_write: false,
+            protected_revision: Option.None,
+            load_error: String.new(),
+            scene_error,
+        }
+    }
+    fn pending_decision(&self): bool {
+        self.checking || self.deciding || self.offer.is_some() || !self.scene_error.is_empty() || self.close_after_write
+    }
+    fn blocks(&self, command: str): bool {
+        if !self.pending_decision() {
+            return false
+        }
+        match command {
+            "file.save"
+                | "close.save"
+                | "edit.undo"
+                | "edit.redo"
+                | "entity.add"
+                | "entity.rename"
+                | "property.apply" => true,
+            _ => false,
+        }
+    }
+}
+/// Opening a read-only project still permits manual inspection if its journal
+/// cannot be opened. An invalid saved scene, however, must never be replaced
+/// by silently substituting an empty or starter scene.
+priv fn inspect_root(root: str): Result<(ProjectRecovery, Option<RecoveryCandidate>), String> {
+    let service = ProjectRecovery.open(root).map_err(|e| format("{}", e))?
+    let offer = service.inspect().map_err(|e| format("{}", e))?
+    Result.Ok((service, offer))
+}
+fn load_recovery(project: &Project): Effect<Msg> {
+    let path = project.root.clone()
+    Effect<Msg>.perform(|| {
+        let result = inspect_root(path.as_str())
+        Msg.Recovery(RecoveryEvent.Loaded(result))
+    })
+}
+/// Merging the edited world into an already open recovery offer would
+/// silently lose one side. During the decision, block authoring, not navigation.
+fn schedule_edit(ui: &Studio, before: u64, effect: Effect<Msg>): Effect<Msg> {
+    let rev = ui.editor.version()
+    if rev == before || ui.closing || ui.recovery.pending_decision() || ui.recovery.authority.is_none() {
+        return effect
+    }
+    if !ui.editor.dirty() {
+        // Undo before the first idle deadline has no durable or in-flight
+        // work to retire. Cancel the timer without opening a lock or worker.
+        if !ui.recovery.has_submission {
+            return Effect<Msg>.batch([effect, Effect<Msg>.cancel_timer(TIMER)])
+        }
+        let Option.Some(service) = ui.recovery.authority.clone() else {
+            return effect
+        }
+        let mark = service.save_mark(rev)
+        let retire = Effect<Msg>.perform(
+            || Msg.Recovery(RecoveryEvent.Retired(service.retire_clean(mark).map_err(|e| format("{}", e)))),
+        )
+        return Effect<Msg>.batch([effect, Effect<Msg>.cancel_timer(TIMER), retire])
+    }
+    Effect<Msg>.batch([effect, Effect<Msg>.debounce(TIMER, RECOVERY_IDLE_MS, Msg.Recovery(RecoveryEvent.Due(rev)))])
+}
+priv fn write_latest(ui: &mut Studio): Effect<Msg> {
+    if !ui.editor.dirty() || ui.recovery.offer.is_some() || ui.closing {
+        return Effect<Msg>.none()
+    }
+    let Option.Some(service) = ui.recovery.authority.clone() else {
+        return Effect<Msg>.none()
+    }
+    if ui.recovery.writing {
+        ui.recovery.write_again = true
+        return Effect<Msg>.none()
+    }
+    let now = time.SystemTime.now().unix_nanos().max(0) as u64 / 1000000
+    let write = match service.prepare_frozen(&ui.editor, now) {
+        Result.Ok(Option.Some(w)) => w,
+        Result.Ok(Option.None) => return Effect<Msg>.none(),
+        Result.Err(e) => {
+            ui.recovery.close_after_write = false
+            ui.note(format("Couldn't prepare a recovery copy: {}", e))
+            return Effect<Msg>.none()
+        }
+    }
+    let revision = write.revision()
+    ui.recovery.writing = true
+    ui.recovery.has_submission = true
+    ui.recovery.write_again = false
+    Effect<Msg>.perform(|| {
+        Msg.Recovery(RecoveryEvent.Captured(revision, write.publish().map_err(|e| format("{}", e))))
+    })
+}
+/// A close without overwriting the scene may optionally keep the pending edit
+/// as a recovery copy. Wait for successful publication before closing.
+fn close_with_recovery(ui: &mut Studio): Effect<Msg> {
+    if ui.recovery.offer.is_some() || !ui.editor.dirty() || ui.recovery.authority.is_none() {
+        ui.closing = true
+        return Effect<Msg>.none()
+    }
+    ui.recovery.close_after_write = true
+    Effect<Msg>.batch([Effect<Msg>.cancel_timer(TIMER), write_latest(ui)])
+}
+/// Encode once on the worker, atomically publish the requested scene, and
+/// acknowledge only that exact byte digest. Journal cleanup failure never
+/// changes a successfully saved scene into a false file-write error.
+fn save_worker(
+    project: Project,
+    frozen: sprout_commands.FrozenScene,
+    authority: Option<ProjectRecovery>,
+    revision: u64,
+): Effect<Msg> {
+    let ack: Option<(ProjectRecovery, RecoverySaveMark)> = match authority {
+        Option.Some(service) => {
+            let mark = service.save_mark(revision)
+            Option.Some((service, mark))
+        }
+        Option.None => Option.None,
+    }
+    Effect<Msg>.perform(|| Msg.SavedWithRecovery(revision, save_bytes(&project, frozen, ack)))
+}
+priv fn save_bytes(
+    p: &Project,
+    frozen: sprout_commands.FrozenScene,
+    ack: Option<(ProjectRecovery, RecoverySaveMark)>,
+): Result<Option<String>, String> {
+    let scene = frozen.encode().map_err(|e| e.message)?
+    p.save_scene(scene.as_str())?
+    if let Option.Some((service, mark)) = ack {
+        if let Result.Err(e) = service.acknowledge_saved(mark, recovery_digest(scene.as_str()).as_str()) {
+            return Result.Ok(Option.Some(format("Scene saved; recovery cleanup deferred: {}", e)))
+        }
+    }
+    Result.Ok(Option.None)
+}
+fn recover_event(ui: &mut Studio, event: RecoveryEvent): Effect<Msg> {
+    match event {
+        RecoveryEvent.Loaded(r) => {
+            ui.recovery.checking = false
+            match r {
+                Result.Ok((s, offer)) => {
+                    ui.recovery.authority = Option.Some(s)
+                    match offer {
+                        Option.Some(c) => {
+                            ui.recovery.summary = Option.Some((c.status(), c.timestamp_ms()))
+                            ui.recovery.offer = Option.Some(Shared.new(c))
+                        }
+                        Option.None => {
+                            ui.recovery.summary = Option.None
+                            ui.recovery.offer = Option.None
+                        }
+                    }
+                    ui.recovery.load_error.clear()
+                }
+                Result.Err(e) => {
+                    ui.recovery.load_error = e.clone()
+                    ui.note(format("Crash recovery unavailable: {}", e))
+                }
+            }
+        }
+        RecoveryEvent.Recheck => {
+            if ui.recovery.checking || ui.recovery.deciding || ui.recovery.writing {
+                return Effect<Msg>.none()
+            }
+            ui.recovery.checking = true
+            return load_recovery(&ui.project)
+        }
+        RecoveryEvent.Due(rev) => {
+            if rev == ui.editor.version() && !ui.recovery.pending_decision() {
+                return write_latest(ui)
+            }
+        }
+        RecoveryEvent.Captured(rev, result) => {
+            ui.recovery.writing = false
+            match result {
+                Result.Err(e) => {
+                    ui.recovery.write_again = false
+                    if ui.recovery.close_after_write {
+                        ui.menu = "Close".to_string()
+                    }
+                    ui.recovery.close_after_write = false
+                    ui.note(format("Recovery not written: {}. Your open edits are unchanged.", e))
+                }
+                Result.Ok(receipt) => {
+                    if receipt.status() == RecoveryPublishStatus.Published {
+                        ui.recovery.protected_revision = Option.Some(rev)
+                    }
+                    if ui.recovery.close_after_write {
+                        if !ui.editor.dirty()
+                            || (rev == ui.editor.version() && receipt.status() != RecoveryPublishStatus.Superseded) {
+                            ui.recovery.close_after_write = false
+                            ui.closing = true
+                        } else {
+                            return write_latest(ui)
+                        }
+                    } else if ui.recovery.write_again && rev != ui.editor.version() && ui.editor.dirty() {
+                        return write_latest(ui)
+                    }
+                    ui.recovery.write_again = false
+                }
+            }
+        }
+        RecoveryEvent.Restore | RecoveryEvent.Dismiss => {
+            if ui.recovery.deciding || ui.recovery.checking || ui.saving {
+                return Effect<Msg>.none()
+            }
+            let Option.Some(candidate) = ui.recovery.offer.clone() else {
+                return Effect<Msg>.none()
+            }
+            let Option.Some(service) = ui.recovery.authority.clone() else {
+                return Effect<Msg>.none()
+            }
+            if let RecoveryEvent.Restore = event {
+                if candidate.get().status() == RecoveryStatus.AlreadySaved {
+                    return Effect<Msg>.none()
+                }
+                ui.recovery.deciding = true
+                return Effect<Msg>.perform(
+                    || Msg.Recovery(
+                        RecoveryEvent.Restored(service.prepare_restore(candidate.get()).map_err(|e| format("{}", e))),
+                    ),
+                )
+            }
+            ui.recovery.deciding = true
+            return Effect<Msg>.perform(
+                || Msg.Recovery(RecoveryEvent.Dismissed(service.dismiss(candidate.get()).map_err(|e| format("{}", e)))),
+            )
+        }
+        RecoveryEvent.Retired(result) => {
+            if let Result.Err(e) = result {
+                ui.note(format("Couldn't retire the older recovery copy: {}.", e))
+            }
+        }
+        RecoveryEvent.Restored(result) => {
+            ui.recovery.deciding = false
+            match result {
+                Result.Ok(packet) => {
+                    if let Option.Some(model) = packet.take() {
+                        ui.editor = model
+                        ui.recovery.offer = Option.None
+                        ui.recovery.summary = Option.None
+                        ui.recovery.scene_error.clear()
+                        ui.recovery.protected_revision = Option.Some(ui.editor.version())
+                        ui.sync_selection()
+                        ui.note(
+                            "Recovered edits are open. Your saved scene was not changed; choose Save to replace it.".to_string(),
+                        )
+                    } else {
+                        ui.note("The recovery changed. Recheck before retrying.".to_string())
+                    }
+                }
+                Result.Err(e) => ui.note(format("Restore refused: {}. Recheck the journal before retrying.", e)),
+            }
+        }
+        RecoveryEvent.Dismissed(result) => {
+            ui.recovery.deciding = false
+            match result {
+                Result.Ok(()) => {
+                    ui.recovery.offer = Option.None
+                    ui.recovery.summary = Option.None
+                    ui.note("Recovery copy dismissed. Your saved scene was not changed.".to_string())
+                }
+                Result.Err(e) => ui.note(format("Dismiss refused: {}. Recheck the journal before retrying.", e)),
+            }
+        }
+    }
+    Effect<Msg>.none()
+}
+priv fn control(label: str, event: RecoveryEvent, key: str, enabled: bool): Element<Msg> {
+    button(label).on_press(Msg.Recovery(event)).variant(ButtonVariant.Outline).key(key).disabled(!enabled).height(28.0)
+}
+fn recovery_banner(ui: &Studio): Option<Element<Msg>> {
+    let r = &ui.recovery
+    match r.summary {
+        Option.Some((disposition, timestamp_ms)) => {
+            let when = time.DateTime.from_unix_secs((timestamp_ms / 1000) as i64)
+            let message = match disposition {
+                RecoveryStatus.SameBase => "Unsaved edits found",
+                RecoveryStatus.SavedSceneChanged => "Saved scene has changed since this recovery copy",
+                RecoveryStatus.AlreadySaved => "These recovered edits already match your saved scene",
+            }
+            let busy = r.deciding || r.checking
+            return Option.Some(row([
+                    text<Msg>(format("{} · {}", message, when).as_str()).key("recovery-offer"),
+                    spacer<Msg>().grow(),
+                    control(
+                        "Restore copy",
+                        RecoveryEvent.Restore,
+                        "recovery-restore",
+                        !busy && disposition != RecoveryStatus.AlreadySaved,
+                    ),
+                    control(
+                        "Keep disk version",
+                        RecoveryEvent.Dismiss,
+                        "recovery-dismiss",
+                        !busy && r.scene_error.is_empty(),
+                    ),
+                    control("Recheck", RecoveryEvent.Recheck, "recovery-recheck", !busy),
+                ]).padding(5.0).spacing(6.0).height(40.0).styled(Style.new().background(0x39472cff)))
+        }
+        Option.None => {}
+    }
+    if !r.scene_error.is_empty() || !r.load_error.is_empty() {
+        let why = if !r.scene_error.is_empty() {
+            format("Saved scene cannot be opened: {}", r.scene_error)
+        } else {
+            format("Crash recovery unavailable: {}", r.load_error)
+        }
+        return Option.Some(
+            row(
+                [
+                    text<Msg>(why.as_str()).key("recovery-error"),
+                    spacer<Msg>().grow(),
+                    control("Recheck", RecoveryEvent.Recheck, "recovery-recheck", !r.checking),
+                ],
+            )
+                .padding(5.0)
+                .spacing(6.0)
+                .height(40.0),
+        )
+    }
+    Option.None
+}

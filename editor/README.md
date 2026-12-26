@@ -17,8 +17,21 @@ carrot run editor/desktop -- --project editor/demo
 
 Open your own directory by changing `--project`. Its canonical edit scene is
 `scene.sprout.json`. If that file does not exist the studio shows an editable
-Garden starter; nothing is written until you explicitly **Save**. Invalid scene
-files report their error instead of being silently replaced by the demo.
+Garden starter. Only **Save** writes `scene.sprout.json`; ordinary scene edits
+get a separate, local recovery copy after 1.5 seconds of inactivity. Reading
+or navigating a project does not create recovery files. An invalid saved scene
+opens read-only with its error instead of silently substituting the demo.
+
+**Recovering an interrupted session.** On restart, **Restore copy** opens the
+recovered scene as modified without overwriting the saved file. **Keep disk
+version** dismisses only the displayed recovery copy. If the saved file has
+changed, Studio says so before you choose. It blocks new authoring operations
+until you resolve the offer; you can still inspect the saved scene. If the
+saved file is corrupt, restoration is still explicit and **Save** is a
+separate action. **Close, keep recovery copy** flushes even a just-made edit
+without publishing it to the project. Undoing all the way back to the clean
+scene retires the superseded recovery copy. See the [journal format and
+failure behavior](RECOVERY.md), including limits on power-loss durability.
 
 - Use the **Hierarchy** to select an object. **Multi: on** adds to the
   selection; arrow buttons in **Inspector** nudge every selected object as a
