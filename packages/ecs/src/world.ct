@@ -1,0 +1,276 @@
+//! Runtime entity directory and structural operations. There is one table for
+//! each dense signature actually used. Toggling a sparse component never moves
+//! an entity between tables.
+use sprout_core.{RuntimeHandle, SlotPool, WorldId}
+
+use storage.{Registered, StorageKind, Store}
+
+priv struct Location : Copy, Clone {
+    stable: WorldId,
+    table: usize,
+    row: usize,
+}
+
+priv struct Table {
+    keys: List<usize>,
+    ids: List<RuntimeHandle>,
+}
+
+Table {
+    fn has(&self, key: usize): bool {
+        self.keys.contains(&key)
+    }
+}
+
+/// A world owns runtime handles and all payloads. Runtime handles are not save
+/// file identities: unload detaches one and a later spawn can reuse its WorldId.
+struct World {
+    priv namespace: u64,
+    priv pool: SlotPool,
+    priv cells: List<Option<Location>>,
+    priv stable_to_live: Map<u64, RuntimeHandle>,
+    priv stores: List<Registered>,
+    priv tables: List<Table>,
+    priv resources: List<Registered>,
+}
+
+World {
+    /// A zero namespace is invalid. Capacity bounds concurrent live entities,
+    /// not the number of persisted IDs the world can stream over its lifetime.
+    fn new(namespace: u64, capacity: u32): Option<World> {
+        if namespace == 0 {
+            return Option.None
+        }
+        let pool = SlotPool.new(capacity)?
+        let mut tables = List<Table>.new()
+        tables.push(Table { keys: List<usize>.new(), ids: List<RuntimeHandle>.new() })
+        Option.Some(
+            World { namespace, pool, cells: .new(), stable_to_live: .new(), stores: .new(), tables, resources: .new() },
+        )
+    }
+
+    fn len(&self): usize {
+        self.pool.len()
+    }
+
+    fn archetype_count(&self): usize {
+        self.tables.len()
+    }
+
+    /// Reject duplicate live identities, IDs from another authored world,
+    /// exhausted capacity and invalid pools. An unloaded identity can be reused.
+    fn spawn(&mut self, stable: WorldId): Option<RuntimeHandle> {
+        let object = stable.object()
+        if stable.world() != self.namespace || self.stable_to_live.contains_key(&object) {
+            return Option.None
+        }
+        let h = self.pool.allocate()?
+        let slot = self.pool.resolve(h).unwrap()
+        let at = Location { stable, table: 0, row: self.tables[0].ids.len() }
+        self.tables[0].ids.push(h)
+        if slot == self.cells.len() {
+            self.cells.push(Option.Some(at))
+        } else {
+            self.cells[slot] = Option.Some(at)
+        }
+        self.stable_to_live.insert(object, h)
+        Option.Some(h)
+    }
+
+    fn find(&self, id: WorldId): Option<RuntimeHandle> {
+        if id.world() != self.namespace {
+            return Option.None
+        }
+        let key = id.object()
+        Option.Some(*self.stable_to_live.get(&key)?)
+    }
+
+    fn persistent_id(&self, h: RuntimeHandle): Option<WorldId> {
+        let slot = self.pool.resolve(h)?
+        Option.Some(self.cells[slot]?.stable)
+    }
+
+    priv fn component_index<T>(&self): Option<usize> {
+        for i in 0..self.stores.len() {
+            if self.stores[i].erased.is<Store<T>>() {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    /// Set a storage policy before inserting the first T. Cannot silently change
+    /// an established component's representation; repeated registration is OK.
+    fn register<T>(&mut self, kind: StorageKind): bool {
+        if let Option.Some(key) = self.component_index<T>() {
+            return self.stores[key].erased.storage_kind() == kind
+        }
+        self.stores.push(Registered.new<T>(kind, self.tables.len()))
+        true
+    }
+
+    priv fn recompute_row(&mut self, table: usize, row: usize) {
+        if row >= self.tables[table].ids.len() {
+            return
+        }
+        let moved = self.tables[table].ids[row]
+        let index = self.pool.resolve(moved).unwrap()
+        let mut loc = self.cells[index].unwrap()
+        loc.row = row
+        self.cells[index] = Option.Some(loc)
+    }
+
+    /// Find a canonical signature differing by exactly one dense component.
+    /// Signatures are growable lists; there is no 32/64-component world limit.
+    priv fn adjacent(&mut self, source: usize, key: usize, adding: bool): usize {
+        let src_len = self.tables[source].keys.len()
+        let wanted = if adding { src_len + 1 } else { src_len - 1 }
+        for t in 0..self.tables.len() {
+            if self.tables[t].keys.len() != wanted || self.tables[t].has(key) != adding {
+                continue
+            }
+            let mut ok = true
+            for i in 0..src_len {
+                let k = self.tables[source].keys[i]
+                if k != key && !self.tables[t].has(k) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return t
+            }
+        }
+        let mut keys = List<usize>.with_capacity(wanted)
+        for i in 0..src_len {
+            let k = self.tables[source].keys[i]
+            if k != key {
+                keys.push(k)
+            }
+        }
+        if adding {
+            keys.push(key)
+        }
+        let t = self.tables.len()
+        self.tables.push(Table { keys, ids: List<RuntimeHandle>.new() })
+        for i in 0..self.stores.len() {
+            self.stores[i].erased.extend_tables()
+        }
+        t
+    }
+
+    /// Move an entity and each retained column once; swapped rows repair their
+    /// owning slot before the operation returns. Sparse columns are untouched.
+    priv fn migrate(&mut self, h: RuntimeHandle, slot: usize, at: Location, dest: usize) {
+        for i in 0..self.tables[at.table].keys.len() {
+            let k = self.tables[at.table].keys[i]
+            let keep = self.tables[dest].has(k)
+            self.stores[k].erased.relocate(at.table, dest, at.row, keep)
+        }
+        let _ = self.tables[at.table].ids.swap_remove(at.row)
+        self.recompute_row(at.table, at.row)
+        let row = self.tables[dest].ids.len()
+        self.tables[dest].ids.push(h)
+        self.cells[slot] = Option.Some(Location { stable: at.stable, table: dest, row })
+    }
+
+    /// Add T if missing, defaulting to dense storage. Returns false on an
+    /// invalid handle or duplicate; the owned argument is dropped on refusal.
+    fn add<T>(&mut self, h: RuntimeHandle, value: T): bool {
+        let slot = self.pool.resolve(h) orelse return false
+        let at = self.cells[slot].unwrap()
+        let key = match self.component_index<T>() {
+            Option.Some(k) => k,
+            Option.None => {
+                let _ = self.register<T>(StorageKind.Dense)
+                self.stores.len() - 1
+            }
+        }
+        if self.stores[key].erased.storage_kind() == StorageKind.Sparse {
+            // SAFETY: this exclusive world borrow owns the box and pointer<T> checks its exact type. No view escapes.
+            unsafe {
+                let ptr = self.stores[key].pointer<T>()
+                if (*ptr).sparse.find(slot, h).is_some() {
+                    return false
+                }
+                (*ptr).insert_sparse(slot, h, value)
+            }
+        } else {
+            if self.tables[at.table].has(key) {
+                return false
+            }
+            let dest = self.adjacent(at.table, key, true)
+            self.migrate(h, slot, at, dest)
+            // SAFETY: no other store view is live; index and exact type are checked before appending the new row.
+            unsafe { (*self.stores[key].pointer<T>()).columns[dest].push(value) }
+        }
+        true
+    }
+
+    fn remove<T>(&mut self, h: RuntimeHandle): bool {
+        let slot = self.pool.resolve(h) orelse return false
+        let key = self.component_index<T>() orelse return false
+        let at = self.cells[slot].unwrap()
+        if self.stores[key].erased.storage_kind() == StorageKind.Sparse {
+            // SAFETY: exclusive world owns the exact type-checked sparse store; removal returns no borrowed data.
+            return unsafe { (*self.stores[key].pointer<T>()).remove_sparse(slot, h).is_some() }
+        }
+        if !self.tables[at.table].has(key) {
+            return false
+        }
+        let dest = self.adjacent(at.table, key, false)
+        self.migrate(h, slot, at, dest)
+        true
+    }
+
+    fn has<T>(&self, h: RuntimeHandle): bool {
+        let slot = self.pool.resolve(h) orelse return false
+        let key = self.component_index<T>() orelse return false
+        if self.stores[key].erased.storage_kind() == StorageKind.Dense {
+            return self.tables[self.cells[slot].unwrap().table].has(key)
+        }
+        // SAFETY: checked exact type; shared access only within the world's borrow.
+        unsafe { (*self.stores[key].pointer<T>()).sparse.find(slot, h).is_some() }
+    }
+
+    /// Visit an existing component without cloning or returning an unbound
+    /// reference. The callback cannot restructure the world while it borrows it.
+    fn inspect<T, F: FnMut(&T)>(&self, h: RuntimeHandle, action: F): bool {
+        let slot = self.pool.resolve(h) orelse return false
+        let key = self.component_index<T>() orelse return false
+        let at = self.cells[slot].unwrap()
+        let mut visit = action
+        // SAFETY: exact checked T, shared borrow and validated generation/row; the view is only passed into this call.
+        unsafe {
+            let ptr = self.stores[key].pointer<T>()
+            if (*ptr).kind == StorageKind.Sparse {
+                let i = (*ptr).sparse.find(slot, h) orelse return false
+                visit(&(*ptr).sparse.values[i])
+            } else {
+                if !self.tables[at.table].has(key) {
+                    return false
+                }
+                visit(&(*ptr).columns[at.table][at.row])
+            }
+        }
+        true
+    }
+
+    /// Drop every owned component and unbind the durable ID. The returned ID
+    /// can be stored in a cell/scene; reloading it produces a new runtime handle.
+    fn detach(&mut self, h: RuntimeHandle): Option<WorldId> {
+        let slot = self.pool.resolve(h)?
+        let at = self.cells[slot].unwrap()
+        for i in 0..self.stores.len() {
+            let dense_member = self.tables[at.table].has(i)
+            self.stores[i].erased.discard(at.table, at.row, slot, h, dense_member)
+        }
+        let _ = self.tables[at.table].ids.swap_remove(at.row)
+        self.recompute_row(at.table, at.row)
+        self.cells[slot] = Option.None
+        let key = at.stable.object()
+        let _ = self.stable_to_live.remove(&key)
+        let _ = self.pool.release(h)
+        Option.Some(at.stable)
+    }
+}
