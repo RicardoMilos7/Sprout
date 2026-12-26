@@ -71,23 +71,16 @@ Never commit keys.
 
 ## Upstream gates and replacement plan
 
-- [Carrot #2116](https://github.com/RicardoMilos7/carrot/issues/2116):
-  the bundled GPU provider tool rejects all three mobile ARM64 triples;
-  Android lacks an `ANativeWindow` surface; the Metal descriptor path is
-  selected only under `Os.MacOs`, not `Os.Ios`. Run
-  `python3 packages/gpu/tools/provider.py --target aarch64-linux-android /tmp/wgpu`
-  (or `aarch64-apple-ios` / `aarch64-apple-ios-sim`) in the pinned Carrot
-  checkout. Each reports “No pinned wgpu-native build for target triple”.
-  Once a compatible provider and API land, update the Carrot pin, replace
-  the explicitly blocked Android branch with the public Android surface
-  constructor, and rerun the device/simulator probes. Require actual
-  green/orange triangles, working touch cancel and audible cues before
-  marking mobile presentation as working.
-- [Carrot #2118](https://github.com/RicardoMilos7/carrot/issues/2118):
-  the official audio package's DSP/PCM works, but `audio.detect_backend()`
-  selects the Null backend unconditionally on Android and iOS. The
-  application-supplied OS sinks use Carrot's actual clip as a workaround;
-  they do not prove generic `audio.Player` playback. Minimal repro:
-  `carrot build --lib spikes/platforms/mobile/repro/audio_backend.ct --target aarch64-apple-ios --release --emit llvm-ir-opt -o mobile.a`;
-  repeat with `aarch64-linux-android`. In each target's `mobile.a.opt.ll`,
-  `sprout_probe_has_live_default_audio` is exactly `ret i32 0`.
+Carrot has since gained mobile GPU providers, Android presentation surfaces and
+native mobile audio ([#2116](https://github.com/RicardoMilos7/carrot/issues/2116),
+[#2118](https://github.com/RicardoMilos7/carrot/issues/2118)). The probe now opens
+an `ANativeWindow` with Vulkan or a `CAMetalLayer` with Metal, and its Carrot code
+type-checks for `aarch64-linux-android` and `aarch64-apple-ios`. **Nothing has
+run on a device or simulator yet.** To close the gate:
+
+1. Fetch a provider with `python3 packages/gpu/tools/provider.py --target
+   aarch64-linux-android /tmp/wgpu` in the pinned Carrot checkout (or
+   `aarch64-apple-ios` / `aarch64-apple-ios-sim`).
+2. Rebuild the apps, then require the green/orange triangle, working touch
+   cancel, background and resume, and audible cues.
+3. Replace the OS audio sinks with `audio.Player` once playback is heard.

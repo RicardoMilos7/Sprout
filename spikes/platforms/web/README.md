@@ -41,10 +41,6 @@ nested user namespaces, add `--isolated-container`. Do not use those test
 browser flags to configure your normal profile.
 
 `carrot check spikes/platforms/web --target wasm32-browser` checks the
-actual JS exports. [Carrot #2119](https://github.com/RicardoMilos7/carrot/issues/2119)
-tracks target-aware linting (`BLOCKED(carrot#2119)`). At the pin, `carrot lint` has no target
-argument: it defaults to native, where `js fn` is correctly rejected
-(E0162). Lint the portable `scene` library natively; use the browser checks
-above for the host, rather than pretending a native lint covered it.
+actual JS exports. Lint it the same way: `carrot lint spikes/platforms/web --target wasm32-browser`.
 
 **GitHub's Ubuntu 24.04 runner:** The pinned Chrome test binary is downloaded outside a distro-approved path. AppArmor can otherwise refuse its user-namespace sandbox with “No usable sandbox” before any WebGPU test runs. The job uses Ubuntu runner image's installed, root-owned Chrome sandbox helper (`CHROME_DEVEL_SANDBOX`), as [recommended by Chromium](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md). It does not switch off AppArmor, change a global kernel setting or run browser CI with `--no-sandbox`. A missing helper or browser startup failure fails the job.

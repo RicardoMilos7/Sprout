@@ -11,7 +11,7 @@ feedback cue, no downloaded art/audio assets.
 - [Native host/ABI and platform status](mobile/README.md): real two-ABI
   Android APK build, iOS device/Simulator cross archives, native C tests
   and run instructions. Native device presentation is **not** claimed:
-  [Carrot #2116](https://github.com/RicardoMilos7/carrot/issues/2116).
+  the code type-checks for both, but has not run on a device.
 - [Shared scene](scene/src/lib.ct): Carrot official `gpu` pipelines and
   official `audio` oscillator/PCM. `carrot test spikes/platforms/scene`
   checks bounds, amplitude, signal length and envelope endpoints.
