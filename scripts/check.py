@@ -5,8 +5,31 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 from toolchain import ROOT, compiler
+
+
+def workspace_packages(graph, root):
+    """Require one contained manifest per declared member, never silently skip."""
+    members = graph["workspace_members"]
+    if not members or len(members) != len(set(members)):
+        raise ValueError("empty or duplicate workspace member list")
+    by_name = {}
+    root = root.resolve()
+    for package in graph["packages"]:
+        name = package["name"]
+        if name not in members:
+            continue
+        if name in by_name:
+            raise ValueError(f"duplicate metadata package {name}")
+        manifest = Path(package["manifest_path"]).resolve()
+        if not manifest.is_relative_to(root) or not manifest.is_file() or manifest.name != "carrot.toml":
+            raise ValueError(f"invalid workspace manifest for {name}: {manifest}")
+        by_name[name] = manifest.parent
+    if set(by_name) != set(members):
+        raise ValueError("workspace metadata omits a declared member")
+    return [by_name[name] for name in sorted(members)]
 
 
 def main():
@@ -14,27 +37,41 @@ def main():
     parser.add_argument("--compiler")
     parser.add_argument("--profile", choices=["debug", "release"], default="debug")
     parser.add_argument("--sanitize", choices=["undefined", "address,undefined"])
+    parser.add_argument("--tests-only", action="store_true",
+                        help="run every member's tests (the sanitizer CI phase)")
+    parser.add_argument("--jobs", type=int, default=int(os.environ.get("CARROT_JOBS", "1")),
+                        help="compiler/test workers per package, default 1")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     exe, receipt = compiler(args.compiler)
     print(receipt, flush=True)
-    env = dict(os.environ, CARROT_BIN=exe, CARROT_NO_VERDICT_CACHE="1")
+    env = dict(os.environ, CARROT_BIN=exe, CARROT_NO_VERDICT_CACHE="1",
+               CARROT_JOBS=str(args.jobs))
 
     def run(*cmd):
         print("+", *map(str, cmd), flush=True)
         subprocess.run(cmd, check=True, cwd=ROOT, env=env)
 
     release = ["--release"] if args.profile == "release" else []
-    run(sys.executable, ROOT / "scripts/unsafe_inventory.py")
-    run(exe, "fmt", "--workspace", "--check")
-    run(exe, "check", ".", "--workspace", "--all-targets", "--locked", *release)
     graph = json.loads(subprocess.check_output([exe, "metadata", ".", "--no-deps"], env=env, cwd=ROOT))
-    if not graph["workspace_members"]:
-        raise SystemExit("refusing to report green for an empty workspace")
-    for package in graph["packages"]:
-        if package["name"] in graph["workspace_members"]:
-            run(exe, "lint", Path(package["manifest_path"]).parent, "--deny-warnings")
+    packages = workspace_packages(graph, ROOT)
+    print(f"Native gates cover all {len(packages)} workspace packages.", flush=True)
+    # A single driver invocation retains analysis state across members. Give
+    # every member its own bounded process so the expanded engine/editor
+    # workspace doesn't accumulate compiler memory. The actual dependency
+    # lock remains the same root lock, and no member/target/test is omitted.
+    if not args.tests_only:
+        run(sys.executable, ROOT / "scripts/unsafe_inventory.py")
+        run(exe, "fmt", "--workspace", "--check")
+        for package in packages:
+            run(exe, "check", package, "--all-targets", "--locked", *release)
+            run(exe, "lint", package, "--deny-warnings")
     sanitizer = ["--sanitize", args.sanitize] if args.sanitize else []
-    run(exe, "test", ".", "--workspace", "--locked", *release, *sanitizer)
+    for package in packages:
+        run(exe, "test", package, "--locked", *release, *sanitizer)
+    if args.tests_only:
+        return
     if args.profile == "release" and not args.sanitize:
         # A named integration suite cannot silently turn green due to a typo in
         # a substring filter, and does not constrain future unrelated core APIs.
@@ -56,6 +93,14 @@ def main():
                                        cwd=ROOT, env=env, text=True).strip()
     if playback != "replay matched: fixed=8, updates=5, enter=2, exit=2, x=3, rng=1235366943":
         raise SystemExit(f"unexpected headless replay: {playback!r}")
+    # Exercise process isolation and real bounded pipes, not only the pure
+    # state-machine tests. This uses the same pinned binary on each host.
+    with tempfile.TemporaryDirectory(prefix="sprout-preview-") as tmp:
+        binary = Path(tmp) / ("preview.exe" if os.name == "nt" else "preview")
+        run(exe, "build", "packages/editor_play", "--bin", "sprout-preview-probe",
+            "--locked", *release, "-o", binary)
+        run(binary)
+        run(sys.executable, ROOT / "packages/editor_play/check_child.py", binary)
     if args.profile == "release" and not args.sanitize:
         run(exe, "test", "games/math-demo", "--lib", "--locked", "--release", "--max-heap-allocs", "0")
 

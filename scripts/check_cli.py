@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 from toolchain import ROOT, compiler
@@ -128,6 +129,10 @@ def main():
         (game / "src" / "main.ct").write_text("deliberate compiler error\n", encoding="utf-8")
         assert not json.loads(invoke("build", directory=game, expected=1))["success"]
         assert not (cwd / "outside").exists()
+        # Actual persistent pipes, old credential-bearing argv rejection,
+        # MCP handshake, live scene/level mutations and repeated replay.
+        subprocess.run([sys.executable, ROOT / "packages/remote/tests/check_stdio.py", binary],
+                       check=True, cwd=ROOT, env=env)
     print("Sprout CLI: schema, scene round-trip, batch replay, rejected inputs, scaffold, build/run/test and failure exit passed.")
 
 

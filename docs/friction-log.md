@@ -17,3 +17,15 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
 - [carrot#2124](https://github.com/RicardoMilos7/carrot/issues/2124): browser `f32.parse` has an unresolved `strtof`; portable reflection demo uses f64 and preserves a minimal f32 repro.
 - [carrot#2125](https://github.com/RicardoMilos7/carrot/issues/2125): std lock callbacks allocate even when captureless; native persistent JobPool uses batched packet claims but cannot claim zero heap traffic. The serial reusable-handler path is allocation-free after setup.
 - [carrot#2126](https://github.com/RicardoMilos7/carrot/issues/2126): allocation metrics return null with multiple codegen units; use controlled monolithic measurement when necessary and reject null, never read it as zero.
+
+- Reproduced [carrot#2123](https://github.com/RicardoMilos7/carrot/issues/2123)
+  on the newer pin `857d02a0e024` with the animation benchmark: the generated
+  example wrapper has no lock and `check --all-targets --locked` fails.
+  Moved the exact benchmark to `games/animation-bench` (real consumer with
+  the unified lock); package and consumer locked checks pass. No unlocked
+  production test was substituted.
+- Expanded 72-member workspace check was externally killed (exit 137) during
+  simultaneous compiler runs on a 9.7 GiB shared host. This is not a language
+  diagnostic or proof of compiler leakage. Host gates run each declared member
+  in a separate bounded process with explicit coverage validation, retaining
+  all locked targets, lints, tests, and native sanitizer invocations.

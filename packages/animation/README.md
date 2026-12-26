@@ -61,7 +61,7 @@ On Linux x64, pinned Carrot `857d02a0e024`, LLVM 23.1.8: a 192-bone rig across
 **78.609 → 72.930 µs** (7.2% lower). p99 **106.741 → 109.605 µs** was
 slightly worse under concurrent build load; do not infer a tail-latency win.
 Raw measurements: [CSV](bench/skinning-linux-2026-12-26.csv). Reproduce with
-`carrot run packages/animation --example skinning_frames --release`.
+`carrot run games/animation-bench --locked --release`.
 The allocating comparator uses the improved exact-sized output allocation,
 not the old growing-list path.
 
