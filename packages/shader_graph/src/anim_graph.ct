@@ -1,0 +1,660 @@
+//! Authorable animation curve, blend-tree, and state-machine graph editor
+//! with validation, canonical deterministic JSON round-trip, and atomic
+//! undo/redo command history.
+use json
+
+/// Current on-disk schema version for serialized animation graphs.
+const ANIM_GRAPH_SCHEMA_VERSION: u32 = 1
+
+/// Defensive upper bounds protecting deserialization and authoring.
+const MAX_ANIM_STATES: usize = 512
+const MAX_ANIM_TRANSITIONS: usize = 2048
+const MAX_ANIM_BLENDS: usize = 512
+const MAX_ANIM_CURVES: usize = 1024
+const MAX_ANIM_KEYS: usize = 4096
+const MAX_ANIM_JSON_BYTES: usize = 4194304
+
+/// Errors returned by animation graph validation, editing, and serialization.
+error enum AnimGraphError : Clone, Eq, Debug {
+    InvalidSchema(u32) "unsupported animation graph schema version: {0}",
+    EmptyName "state, clip, trigger, blend node, or curve name must not be empty",
+    DuplicateState(String) "duplicate animation state: {0}",
+    MissingState(String) "missing animation state: {0}",
+    DuplicateTransition(String) "duplicate animation transition: {0}",
+    MissingTransition(String) "missing animation transition: {0}",
+    InvalidSpeed "state playback speed must be finite and non-negative",
+    InvalidDuration "transition duration must be finite and non-negative",
+    InvalidWeight "blend weight must be finite and in [0.0, 1.0]",
+    InvalidKeyTime "curve key time must be finite and non-negative",
+    InvalidKeyValue "curve key value must be finite",
+    DuplicateKey(String) "curve key already exists at {0}",
+    MissingKey(String) "curve key not found at {0}",
+    TooManyStates "animation graph exceeds maximum state count",
+    TooManyTransitions "animation graph exceeds maximum transition count",
+    TooManyBlends "animation graph exceeds maximum blend node count",
+    TooManyCurves "animation graph exceeds maximum curve count",
+    TooManyKeys "animation curve exceeds maximum key count",
+    InputTooLarge "animation graph JSON exceeds maximum byte limit",
+    SerializationError(String) "JSON error: {0}",
+    NothingToUndo "undo stack is empty",
+    NothingToRedo "redo stack is empty",
+}
+
+priv fn norm_anim_f32(v: f32): f32 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// A named animation state referencing a clip asset name and playback speed.
+struct AnimGraphState : Clone, Debug, Serialize, Deserialize {
+    name: String,
+    clip: String,
+    speed: f32,
+}
+
+/// A directed trigger-driven transition between animation states.
+struct AnimGraphTransition : Clone, Debug, Serialize, Deserialize {
+    from: String,
+    to: String,
+    trigger: String,
+    duration: f32,
+    priority: i32,
+    any_state: bool,
+}
+
+/// A named blend-tree weight node normalized to `[0.0, 1.0]`.
+struct BlendNode : Clone, Debug, Serialize, Deserialize {
+    name: String,
+    weight: f32,
+}
+
+/// A single keyframe inside an authored scalar animation curve.
+struct AnimCurveKey : Copy, Clone, Debug, Serialize, Deserialize {
+    time: f32,
+    value: f32,
+}
+
+/// A named scalar curve with keyframes kept strictly sorted by time.
+struct AnimCurve : Clone, Debug, Serialize, Deserialize {
+    name: String,
+    keys: List<AnimCurveKey>,
+}
+
+/// Validated, canonically ordered animation blend-tree and state-machine graph.
+struct AnimGraph : Clone, Debug, Serialize, Deserialize {
+    schema_version: u32,
+    states: List<AnimGraphState>,
+    transitions: List<AnimGraphTransition>,
+    blend_nodes: List<BlendNode>,
+    curves: List<AnimCurve>,
+}
+
+AnimGraph {
+    /// Creates an empty animation graph.
+    fn new(): AnimGraph {
+        AnimGraph {
+            schema_version: ANIM_GRAPH_SCHEMA_VERSION,
+            states: .new(),
+            transitions: .new(),
+            blend_nodes: .new(),
+            curves: .new(),
+        }
+    }
+
+    /// Returns a state by name, if present.
+    fn state(&self, name: str): Option<&AnimGraphState> {
+        for i in 0..self.states.len() {
+            if self.states[i].name.as_str() == name {
+                return Option.Some(&self.states[i])
+            }
+        }
+        Option.None
+    }
+
+    /// Returns a blend node weight by name, if present.
+    fn blend_weight(&self, name: str): Option<f32> {
+        for i in 0..self.blend_nodes.len() {
+            if self.blend_nodes[i].name.as_str() == name {
+                return Option.Some(self.blend_nodes[i].weight)
+            }
+        }
+        Option.None
+    }
+
+    /// Returns a curve by name, if present.
+    fn curve(&self, name: str): Option<&AnimCurve> {
+        for i in 0..self.curves.len() {
+            if self.curves[i].name.as_str() == name {
+                return Option.Some(&self.curves[i])
+            }
+        }
+        Option.None
+    }
+
+    /// Samples a scalar curve with linear interpolation, clamping outside the key range.
+    fn sample_curve(&self, name: str, time: f32): Option<f32> {
+        if !time.is_finite() {
+            return Option.None
+        }
+        let curve = self.curve(name)?
+        if curve.keys.is_empty() {
+            return Option.None
+        }
+        if time <= curve.keys[0].time {
+            return Option.Some(curve.keys[0].value)
+        }
+        let last = curve.keys.len() - 1
+        if time >= curve.keys[last].time {
+            return Option.Some(curve.keys[last].value)
+        }
+        for i in 0..last {
+            let k0 = curve.keys[i]
+            let k1 = curve.keys[i + 1]
+            if time >= k0.time && time <= k1.time {
+                let span = k1.time - k0.time
+                if span <= 0.0 {
+                    return Option.Some(k1.value)
+                }
+                let t = (time - k0.time) / span
+                return Option.Some(k0.value + (k1.value - k0.value) * t)
+            }
+        }
+        Option.Some(curve.keys[last].value)
+    }
+
+    /// Sorts all collections into canonical order for deterministic JSON diffs.
+    priv fn sort_canonical(&mut self) {
+        self.states.sort_by(|a: &AnimGraphState, b: &AnimGraphState|: Ordering { a.name.cmp(&b.name) })
+        self.transitions.sort_by(
+            |a: &AnimGraphTransition, b: &AnimGraphTransition|: Ordering {
+                a.from
+                    .cmp(&b.from)
+                    .then(a.to.cmp(&b.to))
+                    .then(a.trigger.cmp(&b.trigger))
+                    .then(a.any_state.cmp(&b.any_state))
+                    .then(a.priority.cmp(&b.priority))
+            },
+        )
+        self.blend_nodes.sort_by(|a: &BlendNode, b: &BlendNode|: Ordering { a.name.cmp(&b.name) })
+        for i in 0..self.curves.len() {
+            self.curves[i].keys.sort_by(|a: &AnimCurveKey, b: &AnimCurveKey|: Ordering { a.time.total_cmp(b.time) })
+        }
+        self.curves.sort_by(|a: &AnimCurve, b: &AnimCurve|: Ordering { a.name.cmp(&b.name) })
+    }
+
+    /// Validates all structural invariants, references, uniqueness, and bounds.
+    fn validate(&self): Result<(), AnimGraphError> {
+        if self.schema_version != ANIM_GRAPH_SCHEMA_VERSION {
+            return Result.Err(AnimGraphError.InvalidSchema(self.schema_version))
+        }
+        if self.states.len() > MAX_ANIM_STATES {
+            return Result.Err(AnimGraphError.TooManyStates)
+        }
+        if self.transitions.len() > MAX_ANIM_TRANSITIONS {
+            return Result.Err(AnimGraphError.TooManyTransitions)
+        }
+        if self.blend_nodes.len() > MAX_ANIM_BLENDS {
+            return Result.Err(AnimGraphError.TooManyBlends)
+        }
+        if self.curves.len() > MAX_ANIM_CURVES {
+            return Result.Err(AnimGraphError.TooManyCurves)
+        }
+
+        let mut state_names: Set<String> = .new()
+        for s in self.states.iter() {
+            if s.name.is_empty() || s.clip.is_empty() {
+                return Result.Err(AnimGraphError.EmptyName)
+            }
+            if !(s.speed.is_finite() && s.speed >= 0.0) {
+                return Result.Err(AnimGraphError.InvalidSpeed)
+            }
+            if state_names.contains(&s.name) {
+                return Result.Err(AnimGraphError.DuplicateState(s.name.clone()))
+            }
+            state_names.insert(s.name.clone())
+        }
+
+        let mut seen_tr: Set<String> = .new()
+        for tr in self.transitions.iter() {
+            if tr.to.is_empty() || tr.trigger.is_empty() || (!tr.any_state && tr.from.is_empty()) {
+                return Result.Err(AnimGraphError.EmptyName)
+            }
+            if !(tr.duration.is_finite() && tr.duration >= 0.0) {
+                return Result.Err(AnimGraphError.InvalidDuration)
+            }
+            if !tr.any_state && !state_names.contains(&tr.from) {
+                return Result.Err(AnimGraphError.MissingState(tr.from.clone()))
+            }
+            if !state_names.contains(&tr.to) {
+                return Result.Err(AnimGraphError.MissingState(tr.to.clone()))
+            }
+            let key = "{tr.from}|{tr.to}|{tr.trigger}|{tr.any_state}"
+            if seen_tr.contains(&key) {
+                return Result.Err(AnimGraphError.DuplicateTransition(key))
+            }
+            seen_tr.insert(key)
+        }
+
+        let mut blend_names: Set<String> = .new()
+        for b in self.blend_nodes.iter() {
+            if b.name.is_empty() {
+                return Result.Err(AnimGraphError.EmptyName)
+            }
+            if !(b.weight.is_finite() && b.weight >= 0.0 && b.weight <= 1.0) {
+                return Result.Err(AnimGraphError.InvalidWeight)
+            }
+            if blend_names.contains(&b.name) {
+                return Result.Err(AnimGraphError.DuplicateState(b.name.clone()))
+            }
+            blend_names.insert(b.name.clone())
+        }
+
+        let mut curve_names: Set<String> = .new()
+        for c in self.curves.iter() {
+            if c.name.is_empty() {
+                return Result.Err(AnimGraphError.EmptyName)
+            }
+            if c.keys.len() > MAX_ANIM_KEYS {
+                return Result.Err(AnimGraphError.TooManyKeys)
+            }
+            if curve_names.contains(&c.name) {
+                return Result.Err(AnimGraphError.DuplicateState(c.name.clone()))
+            }
+            curve_names.insert(c.name.clone())
+            let mut seen_times: Set<u32> = .new()
+            for k in c.keys.iter() {
+                if !(k.time.is_finite() && k.time >= 0.0) {
+                    return Result.Err(AnimGraphError.InvalidKeyTime)
+                }
+                if !k.value.is_finite() {
+                    return Result.Err(AnimGraphError.InvalidKeyValue)
+                }
+                let bits = norm_anim_f32(k.time).to_bits()
+                if seen_times.contains(&bits) {
+                    return Result.Err(AnimGraphError.DuplicateKey("{c.name}@{k.time}"))
+                }
+                seen_times.insert(bits)
+            }
+        }
+
+        Result.Ok(())
+    }
+
+    priv fn add_state(&mut self, name: String, clip: String, speed: f32): Result<(), AnimGraphError> {
+        if name.is_empty() || clip.is_empty() {
+            return Result.Err(AnimGraphError.EmptyName)
+        }
+        if !(speed.is_finite() && speed >= 0.0) {
+            return Result.Err(AnimGraphError.InvalidSpeed)
+        }
+        if self.states.len() >= MAX_ANIM_STATES {
+            return Result.Err(AnimGraphError.TooManyStates)
+        }
+        if self.state(name.as_str()).is_some() {
+            return Result.Err(AnimGraphError.DuplicateState(name))
+        }
+        self.states.push(AnimGraphState { name, clip, speed: norm_anim_f32(speed) })
+        self.sort_canonical()
+        Result.Ok(())
+    }
+
+    priv fn remove_state(&mut self, name: str): Result<(), AnimGraphError> {
+        let mut found: Option<usize> = Option.None
+        for i in 0..self.states.len() {
+            if self.states[i].name.as_str() == name {
+                found = Option.Some(i)
+                break
+            }
+        }
+        let idx = match found {
+            Option.Some(i) => i,
+            Option.None => return Result.Err(AnimGraphError.MissingState(String.from(name))),
+        }
+        let _ = self.states.remove(idx)
+        let mut kept: List<AnimGraphTransition> = .new()
+        for i in 0..self.transitions.len() {
+            let tr = self.transitions[i].clone()
+            let touches_from = !tr.any_state && tr.from.as_str() == name
+            let touches_to = tr.to.as_str() == name
+            if !touches_from && !touches_to {
+                kept.push(tr)
+            }
+        }
+        self.transitions = kept
+        self.sort_canonical()
+        Result.Ok(())
+    }
+
+    priv fn add_transition(
+        &mut self,
+        from: String,
+        to: String,
+        trigger: String,
+        duration: f32,
+        priority: i32,
+        any_state: bool,
+    ): Result<(), AnimGraphError> {
+        if to.is_empty() || trigger.is_empty() || (!any_state && from.is_empty()) {
+            return Result.Err(AnimGraphError.EmptyName)
+        }
+        if !(duration.is_finite() && duration >= 0.0) {
+            return Result.Err(AnimGraphError.InvalidDuration)
+        }
+        if self.transitions.len() >= MAX_ANIM_TRANSITIONS {
+            return Result.Err(AnimGraphError.TooManyTransitions)
+        }
+        let from_norm = if any_state { String.new() } else { from }
+        let mut next = (*self).clone()
+        next.transitions.push(
+            AnimGraphTransition {
+                from: from_norm,
+                to,
+                trigger,
+                duration: norm_anim_f32(duration),
+                priority,
+                any_state,
+            },
+        )
+        next.validate()?
+        next.sort_canonical()
+        *self = next
+        Result.Ok(())
+    }
+
+    priv fn remove_transition(&mut self, from: str, to: str, trigger: str): Result<(), AnimGraphError> {
+        for i in 0..self.transitions.len() {
+            let tr = &self.transitions[i]
+            if tr.from.as_str() == from && tr.to.as_str() == to && tr.trigger.as_str() == trigger {
+                let _ = self.transitions.remove(i)
+                self.sort_canonical()
+                return Result.Ok(())
+            }
+        }
+        Result.Err(AnimGraphError.MissingTransition("{from}|{to}|{trigger}"))
+    }
+
+    priv fn set_blend_weight(&mut self, node: String, weight: f32): Result<(), AnimGraphError> {
+        if node.is_empty() {
+            return Result.Err(AnimGraphError.EmptyName)
+        }
+        if !(weight.is_finite() && weight >= 0.0 && weight <= 1.0) {
+            return Result.Err(AnimGraphError.InvalidWeight)
+        }
+        let clean = norm_anim_f32(weight)
+        for i in 0..self.blend_nodes.len() {
+            if self.blend_nodes[i].name.as_str() == node.as_str() {
+                self.blend_nodes[i].weight = clean
+                self.sort_canonical()
+                return Result.Ok(())
+            }
+        }
+        if self.blend_nodes.len() >= MAX_ANIM_BLENDS {
+            return Result.Err(AnimGraphError.TooManyBlends)
+        }
+        self.blend_nodes.push(BlendNode { name: node, weight: clean })
+        self.sort_canonical()
+        Result.Ok(())
+    }
+
+    priv fn add_curve_key(&mut self, curve: String, time: f32, value: f32): Result<(), AnimGraphError> {
+        if curve.is_empty() {
+            return Result.Err(AnimGraphError.EmptyName)
+        }
+        if !(time.is_finite() && time >= 0.0) {
+            return Result.Err(AnimGraphError.InvalidKeyTime)
+        }
+        if !value.is_finite() {
+            return Result.Err(AnimGraphError.InvalidKeyValue)
+        }
+        let clean_time = norm_anim_f32(time)
+        let clean_val = norm_anim_f32(value)
+        let time_bits = clean_time.to_bits()
+        for i in 0..self.curves.len() {
+            if self.curves[i].name.as_str() == curve.as_str() {
+                if self.curves[i].keys.len() >= MAX_ANIM_KEYS {
+                    return Result.Err(AnimGraphError.TooManyKeys)
+                }
+                for k in self.curves[i].keys.iter() {
+                    if norm_anim_f32(k.time).to_bits() == time_bits {
+                        return Result.Err(AnimGraphError.DuplicateKey("{curve}@{clean_time}"))
+                    }
+                }
+                self.curves[i].keys.push(AnimCurveKey { time: clean_time, value: clean_val })
+                self.sort_canonical()
+                return Result.Ok(())
+            }
+        }
+        if self.curves.len() >= MAX_ANIM_CURVES {
+            return Result.Err(AnimGraphError.TooManyCurves)
+        }
+        let mut keys: List<AnimCurveKey> = .new()
+        keys.push(AnimCurveKey { time: clean_time, value: clean_val })
+        self.curves.push(AnimCurve { name: curve, keys })
+        self.sort_canonical()
+        Result.Ok(())
+    }
+
+    priv fn remove_curve_key(&mut self, curve: str, time: f32): Result<(), AnimGraphError> {
+        if !(time.is_finite() && time >= 0.0) {
+            return Result.Err(AnimGraphError.InvalidKeyTime)
+        }
+        let time_bits = norm_anim_f32(time).to_bits()
+        let mut curve_idx: Option<usize> = Option.None
+        for i in 0..self.curves.len() {
+            if self.curves[i].name.as_str() == curve {
+                curve_idx = Option.Some(i)
+                break
+            }
+        }
+        let ci = match curve_idx {
+            Option.Some(i) => i,
+            Option.None => return Result.Err(AnimGraphError.MissingKey("{curve}@{time}")),
+        }
+        let mut key_idx: Option<usize> = Option.None
+        for k in 0..self.curves[ci].keys.len() {
+            if norm_anim_f32(self.curves[ci].keys[k].time).to_bits() == time_bits {
+                key_idx = Option.Some(k)
+                break
+            }
+        }
+        let ki = match key_idx {
+            Option.Some(i) => i,
+            Option.None => return Result.Err(AnimGraphError.MissingKey("{curve}@{time}")),
+        }
+        let _ = self.curves[ci].keys.remove(ki)
+        if self.curves[ci].keys.is_empty() {
+            let _ = self.curves.remove(ci)
+        }
+        self.sort_canonical()
+        Result.Ok(())
+    }
+
+    /// Serializes the animation graph to canonical pretty-printed JSON.
+    fn to_json(&self): Result<String, AnimGraphError> {
+        self.validate()?
+        let mut canonical = (*self).clone()
+        canonical.schema_version = ANIM_GRAPH_SCHEMA_VERSION
+        for i in 0..canonical.states.len() {
+            canonical.states[i].speed = norm_anim_f32(canonical.states[i].speed)
+        }
+        for i in 0..canonical.transitions.len() {
+            canonical.transitions[i].duration = norm_anim_f32(canonical.transitions[i].duration)
+        }
+        for i in 0..canonical.blend_nodes.len() {
+            canonical.blend_nodes[i].weight = norm_anim_f32(canonical.blend_nodes[i].weight)
+        }
+        for i in 0..canonical.curves.len() {
+            for k in 0..canonical.curves[i].keys.len() {
+                canonical.curves[i].keys[k].time = norm_anim_f32(canonical.curves[i].keys[k].time)
+                canonical.curves[i].keys[k].value = norm_anim_f32(canonical.curves[i].keys[k].value)
+            }
+        }
+        canonical.sort_canonical()
+        match json.to_string_pretty(&canonical) {
+            Result.Ok(text) => Result.Ok(text),
+            Result.Err(err) => Result.Err(AnimGraphError.SerializationError("{err}")),
+        }
+    }
+
+    /// Parses, validates, and canonicalizes an animation graph from JSON.
+    fn from_json(text: str): Result<AnimGraph, AnimGraphError> {
+        if text.len() > MAX_ANIM_JSON_BYTES {
+            return Result.Err(AnimGraphError.InputTooLarge)
+        }
+        let mut parsed: AnimGraph = match json.from_str<AnimGraph>(text) {
+            Result.Ok(g) => g,
+            Result.Err(err) => return Result.Err(AnimGraphError.SerializationError("{err}")),
+        }
+        parsed.validate()?
+        parsed.sort_canonical()
+        Result.Ok(parsed)
+    }
+}
+
+/// Atomic authoring command executed by `AnimGraphEditor`.
+enum AnimGraphCommand : Clone, Debug {
+    AddState {
+        name: String,
+        clip: String,
+        speed: f32,
+    },
+    RemoveState {
+        name: String,
+    },
+    AddTransition {
+        from: String,
+        to: String,
+        trigger: String,
+        duration: f32,
+        priority: i32,
+        any_state: bool,
+    },
+    RemoveTransition {
+        from: String,
+        to: String,
+        trigger: String,
+    },
+    SetBlendWeight {
+        node: String,
+        weight: f32,
+    },
+    AddCurveKey {
+        curve: String,
+        time: f32,
+        value: f32,
+    },
+    RemoveCurveKey {
+        curve: String,
+        time: f32,
+    },
+}
+
+priv struct AnimUndoEntry : Clone, Debug {
+    before: AnimGraph,
+    after: AnimGraph,
+}
+
+/// Undoable authoring editor for animation curves, blend trees, and state machines.
+struct AnimGraphEditor : Clone, Debug {
+    priv graph: AnimGraph,
+    priv undo_stack: List<AnimUndoEntry>,
+    priv redo_stack: List<AnimUndoEntry>,
+}
+
+AnimGraphEditor {
+    /// Creates an editor with an empty `AnimGraph`.
+    fn new(): AnimGraphEditor {
+        AnimGraphEditor { graph: AnimGraph.new(), undo_stack: .new(), redo_stack: .new() }
+    }
+
+    /// Creates an editor seeded with an already-validated `AnimGraph`.
+    fn from_graph(graph: AnimGraph): Result<AnimGraphEditor, AnimGraphError> {
+        let mut g = graph
+        g.validate()?
+        g.sort_canonical()
+        Result.Ok(AnimGraphEditor { graph: g, undo_stack: .new(), redo_stack: .new() })
+    }
+
+    /// Returns a read-only reference to the current animation graph.
+    fn graph(&self): &AnimGraph {
+        &self.graph
+    }
+
+    fn can_undo(&self): bool {
+        !self.undo_stack.is_empty()
+    }
+
+    fn can_redo(&self): bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn undo_len(&self): usize {
+        self.undo_stack.len()
+    }
+
+    fn redo_len(&self): usize {
+        self.redo_stack.len()
+    }
+
+    /// Applies one command atomically. On error, neither the graph nor history
+    /// is modified.
+    fn apply(&mut self, cmd: AnimGraphCommand): Result<(), AnimGraphError> {
+        let before = self.graph.clone()
+        let mut next = self.graph.clone()
+        match cmd {
+            AnimGraphCommand.AddState { name, clip, speed } => next.add_state(name, clip, speed)?,
+            AnimGraphCommand.RemoveState { name } => next.remove_state(name.as_str())?,
+            AnimGraphCommand.AddTransition { from, to, trigger, duration, priority, any_state } => {
+                next.add_transition(from, to, trigger, duration, priority, any_state)?
+            }
+            AnimGraphCommand.RemoveTransition { from, to, trigger } => {
+                next.remove_transition(from.as_str(), to.as_str(), trigger.as_str())?
+            }
+            AnimGraphCommand.SetBlendWeight { node, weight } => next.set_blend_weight(node, weight)?,
+            AnimGraphCommand.AddCurveKey { curve, time, value } => next.add_curve_key(curve, time, value)?,
+            AnimGraphCommand.RemoveCurveKey { curve, time } => next.remove_curve_key(curve.as_str(), time)?,
+        }
+        next.validate()?
+        next.sort_canonical()
+        self.undo_stack.push(AnimUndoEntry { before, after: next.clone() })
+        self.redo_stack.clear()
+        self.graph = next
+        Result.Ok(())
+    }
+
+    /// Undoes the most recent command, restoring byte-for-byte identical JSON.
+    fn undo(&mut self): Result<(), AnimGraphError> {
+        let entry = match self.undo_stack.pop() {
+            Option.Some(e) => e,
+            Option.None => return Result.Err(AnimGraphError.NothingToUndo),
+        }
+        self.graph = entry.before.clone()
+        self.redo_stack.push(entry)
+        Result.Ok(())
+    }
+
+    /// Redoes the most recently undone command.
+    fn redo(&mut self): Result<(), AnimGraphError> {
+        let entry = match self.redo_stack.pop() {
+            Option.Some(e) => e,
+            Option.None => return Result.Err(AnimGraphError.NothingToRedo),
+        }
+        self.graph = entry.after.clone()
+        self.undo_stack.push(entry)
+        Result.Ok(())
+    }
+
+    /// Serializes the current animation graph to canonical deterministic JSON.
+    fn to_json(&self): Result<String, AnimGraphError> {
+        self.graph.to_json()
+    }
+
+    /// Loads and validates an animation graph from JSON with fresh history stacks.
+    fn from_json(text: str): Result<AnimGraphEditor, AnimGraphError> {
+        let g = AnimGraph.from_json(text)?
+        AnimGraphEditor.from_graph(g)
+    }
+}

@@ -1,0 +1,1249 @@
+//! Typed shader/material node graph DAG, validation, canonical JSON
+//! serialization, deterministic WGSL fragment code generation, and atomic
+//! undo/redo authoring editor.
+use json
+priv use std.fmt.{Debug, Formatter}
+
+/// Current on-disk schema version for serialized shader graphs.
+const SHADER_GRAPH_SCHEMA_VERSION: u32 = 1
+
+/// Defensive upper bounds protecting deserialization and compilation.
+const MAX_GRAPH_NODES: usize = 4096
+const MAX_GRAPH_EDGES: usize = 16384
+const MAX_GRAPH_JSON_BYTES: usize = 4194304
+
+/// Errors returned by shader graph validation, editing, serialization, and codegen.
+error enum GraphError : Clone, Eq, Debug {
+    InvalidSchema(u32) "unsupported shader graph schema version: {0}",
+    DuplicateNode(u64) "duplicate node id: {0}",
+    MissingNode(u64) "missing node id: {0}",
+    MultipleOutputs "graph may contain at most one PbrOutput node",
+    InvalidPort(String) "invalid port: {0}",
+    DuplicateConnection(String) "input port already connected: {0}",
+    MissingConnection(String) "input port is not connected: {0}",
+    TypeMismatch(String) "port type mismatch: {0}",
+    SelfCycle(u64) "node {0} cannot connect to itself",
+    CycleDetected "shader graph contains a dependency cycle",
+    NonFiniteConstant "constant node contains a non-finite float value",
+    InvalidConstUpdate(u64) "node {0} is not a constant node or kind mismatches",
+    TooManyNodes "shader graph exceeds maximum node count",
+    TooManyEdges "shader graph exceeds maximum edge count",
+    InputTooLarge "shader graph JSON exceeds maximum byte limit",
+    SerializationError(String) "JSON error: {0}",
+    NothingToUndo "undo stack is empty",
+    NothingToRedo "redo stack is empty",
+    MissingOutput "graph must contain a PbrOutput node to compile WGSL",
+}
+
+/// Scalar and vector port types supported by the material graph.
+enum PortType : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    Float,
+    Vec2,
+    Vec3,
+    Vec4,
+}
+
+PortType {
+    /// Returns the WGSL type spelling for this port type.
+    fn wgsl_name(self): str {
+        match self {
+            PortType.Float => "f32",
+            PortType.Vec2 => "vec2<f32>",
+            PortType.Vec3 => "vec3<f32>",
+            PortType.Vec4 => "vec4<f32>",
+        }
+    }
+
+    /// Returns the WGSL zero literal for this port type.
+    fn wgsl_zero(self): str {
+        match self {
+            PortType.Float => "0.0",
+            PortType.Vec2 => "vec2<f32>(0.0, 0.0)",
+            PortType.Vec3 => "vec3<f32>(0.0, 0.0, 0.0)",
+            PortType.Vec4 => "vec4<f32>(0.0, 0.0, 0.0, 0.0)",
+        }
+    }
+
+    /// Returns true for vector types (`Vec2`, `Vec3`, `Vec4`).
+    fn is_vector(self): bool {
+        match self {
+            PortType.Float => false,
+            PortType.Vec2 => true,
+            PortType.Vec3 => true,
+            PortType.Vec4 => true,
+        }
+    }
+}
+
+/// Metadata describing an input or output port on a shader node.
+struct PortSpec : Clone, Eq, Debug {
+    name: String,
+    port_type: PortType,
+}
+
+/// Operations and sources available inside a `ShaderGraph`.
+enum ShaderNodeKind : Copy, Clone {
+    InputUv,
+    InputNormal,
+    InputViewDir,
+    InputTime,
+    ConstFloat(f32),
+    ConstVec3([f32; 3]),
+    ConstVec4([f32; 4]),
+    Add,
+    Mul,
+    Lerp,
+    Dot,
+    Normalize,
+    Clamp,
+    Sin,
+    Fresnel,
+    PbrOutput,
+}
+
+ShaderNodeKind : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        match *self {
+            ShaderNodeKind.InputUv => f.write_str("InputUv"),
+            ShaderNodeKind.InputNormal => f.write_str("InputNormal"),
+            ShaderNodeKind.InputViewDir => f.write_str("InputViewDir"),
+            ShaderNodeKind.InputTime => f.write_str("InputTime"),
+            ShaderNodeKind.ConstFloat(v) => f.write_str("ConstFloat({v})"),
+            ShaderNodeKind.ConstVec3(v) => f.write_str("ConstVec3([{v[0]}, {v[1]}, {v[2]}])"),
+            ShaderNodeKind.ConstVec4(v) => f.write_str("ConstVec4([{v[0]}, {v[1]}, {v[2]}, {v[3]}])"),
+            ShaderNodeKind.Add => f.write_str("Add"),
+            ShaderNodeKind.Mul => f.write_str("Mul"),
+            ShaderNodeKind.Lerp => f.write_str("Lerp"),
+            ShaderNodeKind.Dot => f.write_str("Dot"),
+            ShaderNodeKind.Normalize => f.write_str("Normalize"),
+            ShaderNodeKind.Clamp => f.write_str("Clamp"),
+            ShaderNodeKind.Sin => f.write_str("Sin"),
+            ShaderNodeKind.Fresnel => f.write_str("Fresnel"),
+            ShaderNodeKind.PbrOutput => f.write_str("PbrOutput"),
+        }
+    }
+}
+
+priv enum ShaderNodeKindDto : Copy, Clone, Serialize, Deserialize {
+    InputUv,
+    InputNormal,
+    InputViewDir,
+    InputTime,
+    ConstFloat(f32),
+    ConstVec3(f32, f32, f32),
+    ConstVec4(f32, f32, f32, f32),
+    Add,
+    Mul,
+    Lerp,
+    Dot,
+    Normalize,
+    Clamp,
+    Sin,
+    Fresnel,
+    PbrOutput,
+}
+
+priv fn kind_to_dto(kind: ShaderNodeKind): ShaderNodeKindDto {
+    match kind {
+        ShaderNodeKind.InputUv => ShaderNodeKindDto.InputUv,
+        ShaderNodeKind.InputNormal => ShaderNodeKindDto.InputNormal,
+        ShaderNodeKind.InputViewDir => ShaderNodeKindDto.InputViewDir,
+        ShaderNodeKind.InputTime => ShaderNodeKindDto.InputTime,
+        ShaderNodeKind.ConstFloat(v) => ShaderNodeKindDto.ConstFloat(v),
+        ShaderNodeKind.ConstVec3(v) => ShaderNodeKindDto.ConstVec3(v[0], v[1], v[2]),
+        ShaderNodeKind.ConstVec4(v) => ShaderNodeKindDto.ConstVec4(v[0], v[1], v[2], v[3]),
+        ShaderNodeKind.Add => ShaderNodeKindDto.Add,
+        ShaderNodeKind.Mul => ShaderNodeKindDto.Mul,
+        ShaderNodeKind.Lerp => ShaderNodeKindDto.Lerp,
+        ShaderNodeKind.Dot => ShaderNodeKindDto.Dot,
+        ShaderNodeKind.Normalize => ShaderNodeKindDto.Normalize,
+        ShaderNodeKind.Clamp => ShaderNodeKindDto.Clamp,
+        ShaderNodeKind.Sin => ShaderNodeKindDto.Sin,
+        ShaderNodeKind.Fresnel => ShaderNodeKindDto.Fresnel,
+        ShaderNodeKind.PbrOutput => ShaderNodeKindDto.PbrOutput,
+    }
+}
+
+priv fn dto_to_kind(dto: ShaderNodeKindDto): ShaderNodeKind {
+    match dto {
+        ShaderNodeKindDto.InputUv => ShaderNodeKind.InputUv,
+        ShaderNodeKindDto.InputNormal => ShaderNodeKind.InputNormal,
+        ShaderNodeKindDto.InputViewDir => ShaderNodeKind.InputViewDir,
+        ShaderNodeKindDto.InputTime => ShaderNodeKind.InputTime,
+        ShaderNodeKindDto.ConstFloat(v) => ShaderNodeKind.ConstFloat(v),
+        ShaderNodeKindDto.ConstVec3(x, y, z) => ShaderNodeKind.ConstVec3([x, y, z]),
+        ShaderNodeKindDto.ConstVec4(x, y, z, w) => ShaderNodeKind.ConstVec4([x, y, z, w]),
+        ShaderNodeKindDto.Add => ShaderNodeKind.Add,
+        ShaderNodeKindDto.Mul => ShaderNodeKind.Mul,
+        ShaderNodeKindDto.Lerp => ShaderNodeKind.Lerp,
+        ShaderNodeKindDto.Dot => ShaderNodeKind.Dot,
+        ShaderNodeKindDto.Normalize => ShaderNodeKind.Normalize,
+        ShaderNodeKindDto.Clamp => ShaderNodeKind.Clamp,
+        ShaderNodeKindDto.Sin => ShaderNodeKind.Sin,
+        ShaderNodeKindDto.Fresnel => ShaderNodeKind.Fresnel,
+        ShaderNodeKindDto.PbrOutput => ShaderNodeKind.PbrOutput,
+    }
+}
+
+priv struct ShaderNodeDto : Copy, Clone, Serialize, Deserialize {
+    id: u64,
+    kind: ShaderNodeKindDto,
+}
+
+priv struct ShaderGraphDto : Clone, Serialize, Deserialize {
+    schema_version: u32,
+    nodes: List<ShaderNodeDto>,
+    edges: List<ShaderEdge>,
+}
+
+ShaderNodeKind {
+    fn is_output(self): bool {
+        match self {
+            ShaderNodeKind.PbrOutput => true,
+            _ => false,
+        }
+    }
+
+    fn is_const(self): bool {
+        match self {
+            ShaderNodeKind.ConstFloat(_) => true,
+            ShaderNodeKind.ConstVec3(_) => true,
+            ShaderNodeKind.ConstVec4(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Normalizes `-0.0` to `+0.0` and rejects NaN / infinity.
+    fn canonicalize(self): Result<ShaderNodeKind, GraphError> {
+        match self {
+            ShaderNodeKind.ConstFloat(v) => Result.Ok(ShaderNodeKind.ConstFloat(norm_f32(v)?)),
+            ShaderNodeKind.ConstVec3(v) => {
+                Result.Ok(ShaderNodeKind.ConstVec3([norm_f32(v[0])?, norm_f32(v[1])?, norm_f32(v[2])?]))
+            }
+            ShaderNodeKind.ConstVec4(v) => {
+                Result.Ok(
+                    ShaderNodeKind.ConstVec4(
+                        [norm_f32(v[0])?, norm_f32(v[1])?, norm_f32(v[2])?, norm_f32(v[3])?],
+                    ),
+                )
+            }
+            other => Result.Ok(other),
+        }
+    }
+
+    /// Returns true if `port` is a valid input port name for this node kind.
+    fn has_input_port(self, port: str): bool {
+        match self {
+            ShaderNodeKind.Add => port == "a" || port == "b",
+            ShaderNodeKind.Mul => port == "a" || port == "b",
+            ShaderNodeKind.Lerp => port == "a" || port == "b" || port == "t",
+            ShaderNodeKind.Dot => port == "a" || port == "b",
+            ShaderNodeKind.Normalize => port == "v",
+            ShaderNodeKind.Clamp => port == "x" || port == "min" || port == "max",
+            ShaderNodeKind.Sin => port == "x",
+            ShaderNodeKind.Fresnel => port == "normal" || port == "view_dir" || port == "power",
+            ShaderNodeKind.PbrOutput => {
+                port == "base_color"
+                    || port == "metallic"
+                    || port == "roughness"
+                    || port == "emissive"
+                    || port == "alpha"
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns true if `port` is a valid output port name for this node kind.
+    fn has_output_port(self, port: str): bool {
+        if self.is_output() {
+            return false
+        }
+        port == "out"
+    }
+
+    /// Returns the fixed output type for non-polymorphic node kinds, if known.
+    fn fixed_output_type(self): Option<PortType> {
+        match self {
+            ShaderNodeKind.InputUv => Option.Some(PortType.Vec2),
+            ShaderNodeKind.InputNormal => Option.Some(PortType.Vec3),
+            ShaderNodeKind.InputViewDir => Option.Some(PortType.Vec3),
+            ShaderNodeKind.InputTime => Option.Some(PortType.Float),
+            ShaderNodeKind.ConstFloat(_) => Option.Some(PortType.Float),
+            ShaderNodeKind.ConstVec3(_) => Option.Some(PortType.Vec3),
+            ShaderNodeKind.ConstVec4(_) => Option.Some(PortType.Vec4),
+            ShaderNodeKind.Dot => Option.Some(PortType.Float),
+            ShaderNodeKind.Fresnel => Option.Some(PortType.Float),
+            _ => Option.None,
+        }
+    }
+}
+
+priv fn norm_f32(v: f32): Result<f32, GraphError> {
+    if !v.is_finite() {
+        return Result.Err(GraphError.NonFiniteConstant)
+    }
+    if v == 0.0 {
+        Result.Ok(0.0)
+    } else {
+        Result.Ok(v)
+    }
+}
+
+priv fn same_const_bits(a: ShaderNodeKind, b: ShaderNodeKind): bool {
+    match (a, b) {
+        (ShaderNodeKind.ConstFloat(x), ShaderNodeKind.ConstFloat(y)) => x.to_bits() == y.to_bits(),
+        (ShaderNodeKind.ConstVec3(x), ShaderNodeKind.ConstVec3(y)) => {
+            x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits() && x[2].to_bits() == y[2].to_bits()
+        }
+        (ShaderNodeKind.ConstVec4(x), ShaderNodeKind.ConstVec4(y)) => {
+            x[0].to_bits() == y[0].to_bits()
+                && x[1].to_bits() == y[1].to_bits()
+                && x[2].to_bits() == y[2].to_bits()
+                && x[3].to_bits() == y[3].to_bits()
+        }
+        _ => false,
+    }
+}
+
+/// A single node in a `ShaderGraph`.
+struct ShaderNode : Copy, Clone, Debug {
+    id: u64,
+    kind: ShaderNodeKind,
+}
+
+/// Directed typed connection from `from_node.from_port` to `to_node.to_port`.
+struct ShaderEdge : Clone, Eq, Debug, Serialize, Deserialize {
+    from_node: u64,
+    from_port: String,
+    to_node: u64,
+    to_port: String,
+}
+
+/// Validated, canonically ordered material/shader node DAG.
+struct ShaderGraph : Clone, Debug {
+    schema_version: u32,
+    nodes: List<ShaderNode>,
+    edges: List<ShaderEdge>,
+}
+
+ShaderGraph {
+    /// Creates an empty validated shader graph.
+    fn new(): ShaderGraph {
+        ShaderGraph { schema_version: SHADER_GRAPH_SCHEMA_VERSION, nodes: .new(), edges: .new() }
+    }
+
+    /// Returns a node by id, if present.
+    fn node(&self, id: u64): Option<&ShaderNode> {
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].id == id {
+                return Option.Some(&self.nodes[i])
+            }
+        }
+        Option.None
+    }
+
+    /// Returns the index of a node id, if present.
+    priv fn node_index(&self, id: u64): Option<usize> {
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].id == id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    /// Returns the edge feeding `(to_node, to_port)`, if connected.
+    fn incoming_edge(&self, to_node: u64, to_port: str): Option<&ShaderEdge> {
+        for i in 0..self.edges.len() {
+            if self.edges[i].to_node == to_node && self.edges[i].to_port.as_str() == to_port {
+                return Option.Some(&self.edges[i])
+            }
+        }
+        Option.None
+    }
+
+    /// Returns the id of the unique `PbrOutput` node, if present.
+    fn output_node_id(&self): Option<u64> {
+        for n in self.nodes.iter() {
+            if n.kind.is_output() {
+                return Option.Some(n.id)
+            }
+        }
+        Option.None
+    }
+
+    /// Canonicalizes node and edge order so diffs and JSON output are stable.
+    priv fn sort_canonical(&mut self) {
+        self.nodes.sort_by(|a: &ShaderNode, b: &ShaderNode|: Ordering { a.id.cmp(&b.id) })
+        self.edges.sort_by(
+            |a: &ShaderEdge, b: &ShaderEdge|: Ordering {
+                a.to_node
+                    .cmp(&b.to_node)
+                    .then(a.to_port.cmp(&b.to_port))
+                    .then(a.from_node.cmp(&b.from_node))
+                    .then(a.from_port.cmp(&b.from_port))
+            },
+        )
+    }
+
+    /// Validates DAG integrity, node bounds, output uniqueness, port names, and
+    /// full static port typing. Returns the deterministic topological order and
+    /// resolved output port type for each node index.
+    priv fn analyze(&self): Result<(List<usize>, List<Option<PortType>>), GraphError> {
+        if self.schema_version != SHADER_GRAPH_SCHEMA_VERSION {
+            return Result.Err(GraphError.InvalidSchema(self.schema_version))
+        }
+        if self.nodes.len() > MAX_GRAPH_NODES {
+            return Result.Err(GraphError.TooManyNodes)
+        }
+        if self.edges.len() > MAX_GRAPH_EDGES {
+            return Result.Err(GraphError.TooManyEdges)
+        }
+
+        // Validate unique node ids, finite constants, and at most one PbrOutput.
+        let mut id_to_idx: Map<u64, usize> = .new()
+        let mut output_count: usize = 0
+        for i in 0..self.nodes.len() {
+            let n = self.nodes[i]
+            let _ = n.kind.canonicalize()?
+            if id_to_idx.contains_key(&n.id) {
+                return Result.Err(GraphError.DuplicateNode(n.id))
+            }
+            if n.kind.is_output() {
+                output_count += 1
+                if output_count > 1 {
+                    return Result.Err(GraphError.MultipleOutputs)
+                }
+            }
+            id_to_idx.insert(n.id, i)
+        }
+
+        // Validate edge endpoints, port names, self-cycles, and unique input drivers.
+        let n_count = self.nodes.len()
+        let mut indegree: List<usize> = .new()
+        let mut outgoing: List<List<usize>> = .new()
+        let mut incoming_edges: List<List<usize>> = .new()
+        for _ in 0..n_count {
+            indegree.push(0)
+            outgoing.push(List<usize>.new())
+            incoming_edges.push(List<usize>.new())
+        }
+
+        let mut seen_inputs: Set<String> = .new()
+        for e_idx in 0..self.edges.len() {
+            let edge = &self.edges[e_idx]
+            let from_idx = match id_to_idx.get(&edge.from_node) {
+                Option.Some(idx) => *idx,
+                Option.None => return Result.Err(GraphError.MissingNode(edge.from_node)),
+            }
+            let to_idx = match id_to_idx.get(&edge.to_node) {
+                Option.Some(idx) => *idx,
+                Option.None => return Result.Err(GraphError.MissingNode(edge.to_node)),
+            }
+            if edge.from_node == edge.to_node {
+                return Result.Err(GraphError.SelfCycle(edge.from_node))
+            }
+            let from_kind = self.nodes[from_idx].kind
+            let to_kind = self.nodes[to_idx].kind
+            if !from_kind.has_output_port(edge.from_port.as_str()) {
+                return Result.Err(GraphError.InvalidPort("{edge.from_node}.{edge.from_port}"))
+            }
+            if !to_kind.has_input_port(edge.to_port.as_str()) {
+                return Result.Err(GraphError.InvalidPort("{edge.to_node}.{edge.to_port}"))
+            }
+            let input_key = "{edge.to_node}.{edge.to_port}"
+            if seen_inputs.contains(&input_key) {
+                return Result.Err(GraphError.DuplicateConnection(input_key))
+            }
+            seen_inputs.insert(input_key)
+            indegree[to_idx] += 1
+            outgoing[from_idx].push(to_idx)
+            incoming_edges[to_idx].push(e_idx)
+        }
+
+        // Deterministic Kahn's topological sort breaking ties by ascending node id.
+        let mut ready: List<usize> = .new()
+        for i in 0..n_count {
+            if indegree[i] == 0 {
+                ready.push(i)
+            }
+        }
+        let mut order: List<usize> = .new()
+        while !ready.is_empty() {
+            // Pick the ready node with the smallest node id for deterministic codegen.
+            let mut best_pos: usize = 0
+            for pos in 1..ready.len() {
+                if self.nodes[ready[pos]].id < self.nodes[ready[best_pos]].id {
+                    best_pos = pos
+                }
+            }
+            let current = ready.remove(best_pos)
+            order.push(current)
+            for next in outgoing[current].iter() {
+                indegree[next] -= 1
+                if indegree[next] == 0 {
+                    ready.push(next)
+                }
+            }
+        }
+        if order.len() != n_count {
+            return Result.Err(GraphError.CycleDetected)
+        }
+
+        // Resolve and type-check every node in topological order, supporting
+        // order-independent authoring via forward + backward constraint refinement.
+        let mut inferred: List<Option<InferredType>> = .new()
+        for _ in 0..n_count {
+            inferred.push(Option.None)
+        }
+        for idx in order.iter() {
+            let node = self.nodes[idx]
+            let mut input_types: List<(str, InferredType)> = .new()
+            for e_idx in incoming_edges[idx].iter() {
+                let edge = &self.edges[e_idx]
+                let from_idx = *id_to_idx.get(&edge.from_node).unwrap()
+                let src_type = match inferred[from_idx] {
+                    Option.Some(t) => t,
+                    Option.None => return Result.Err(GraphError.InvalidPort("{edge.from_node}.{edge.from_port}")),
+                }
+                input_types.push((edge.to_port.as_str(), src_type))
+            }
+            inferred[idx] = resolve_node_inferred(node.id, node.kind, input_types.as_slice())?
+        }
+
+        // Propagate consumer constraints backwards so partial graphs infer cleanly.
+        let mut rev_pos = order.len()
+        while rev_pos > 0 {
+            rev_pos -= 1
+            let to_idx = order[rev_pos]
+            let to_node = self.nodes[to_idx]
+            let to_out = inferred[to_idx] orelse InferredType.Any
+            for e_idx in incoming_edges[to_idx].iter() {
+                let edge = &self.edges[e_idx]
+                let from_idx = *id_to_idx.get(&edge.from_node).unwrap()
+                let req = expected_input_constraint(to_node.kind, edge.to_port.as_str(), to_out)
+                if let Option.Some(cur) = inferred[from_idx] {
+                    match unify_types(cur, req) {
+                        Option.Some(refined) => inferred[from_idx] = Option.Some(refined),
+                        Option.None => {
+                            return Result.Err(
+                                GraphError.TypeMismatch(
+                                    "node {edge.from_node} incompatible with {edge.to_node}.{edge.to_port}",
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out_types: List<Option<PortType>> = .new()
+        for i in 0..n_count {
+            out_types.push(inferred[i].map(|t: InferredType|: PortType { t.default_port() }))
+        }
+
+        Result.Ok((order, out_types))
+    }
+
+    /// Validates all structural, cycle, uniqueness, and port-type invariants.
+    fn validate(&self): Result<(), GraphError> {
+        let _ = self.analyze()?
+        Result.Ok(())
+    }
+
+    /// Adds a node to the graph in canonical order.
+    fn add_node(&mut self, id: u64, kind: ShaderNodeKind): Result<(), GraphError> {
+        let clean = kind.canonicalize()?
+        let mut next = (*self).clone()
+        next.nodes.push(ShaderNode { id, kind: clean })
+        next.validate()?
+        next.sort_canonical()
+        *self = next
+        Result.Ok(())
+    }
+
+    /// Connects `from_node.from_port` to `to_node.to_port` after validating
+    /// DAG acyclicity and port types.
+    fn connect(&mut self, from_node: u64, from_port: str, to_node: u64, to_port: str): Result<(), GraphError> {
+        let mut next = (*self).clone()
+        next.edges.push(
+            ShaderEdge {
+                from_node,
+                from_port: String.from(from_port),
+                to_node,
+                to_port: String.from(to_port),
+            },
+        )
+        next.validate()?
+        next.sort_canonical()
+        *self = next
+        Result.Ok(())
+    }
+
+    /// Removes the incoming edge on `(to_node, to_port)`.
+    fn disconnect(&mut self, to_node: u64, to_port: str): Result<ShaderEdge, GraphError> {
+        for i in 0..self.edges.len() {
+            if self.edges[i].to_node == to_node && self.edges[i].to_port.as_str() == to_port {
+                let removed = self.edges.remove(i)
+                self.sort_canonical()
+                return Result.Ok(removed)
+            }
+        }
+        Result.Err(GraphError.MissingConnection("{to_node}.{to_port}"))
+    }
+
+    /// Removes a node and all edges touching it.
+    fn remove_node(&mut self, id: u64): Result<(ShaderNode, List<ShaderEdge>), GraphError> {
+        let idx = match self.node_index(id) {
+            Option.Some(i) => i,
+            Option.None => return Result.Err(GraphError.MissingNode(id)),
+        }
+        let removed_node = self.nodes.remove(idx)
+        let mut removed_edges: List<ShaderEdge> = .new()
+        let mut kept_edges: List<ShaderEdge> = .new()
+        for i in 0..self.edges.len() {
+            let e = self.edges[i].clone()
+            if e.from_node == id || e.to_node == id {
+                removed_edges.push(e)
+            } else {
+                kept_edges.push(e)
+            }
+        }
+        self.edges = kept_edges
+        self.sort_canonical()
+        Result.Ok((removed_node, removed_edges))
+    }
+
+    /// Updates the constant value of an existing constant node.
+    fn set_const(&mut self, id: u64, kind: ShaderNodeKind): Result<ShaderNodeKind, GraphError> {
+        if !kind.is_const() {
+            return Result.Err(GraphError.InvalidConstUpdate(id))
+        }
+        let clean = kind.canonicalize()?
+        let idx = match self.node_index(id) {
+            Option.Some(i) => i,
+            Option.None => return Result.Err(GraphError.MissingNode(id)),
+        }
+        let prev = self.nodes[idx].kind
+        if !prev.is_const() || prev.fixed_output_type() != clean.fixed_output_type() {
+            return Result.Err(GraphError.InvalidConstUpdate(id))
+        }
+        self.nodes[idx].kind = clean
+        Result.Ok(prev)
+    }
+
+    /// Returns the resolved output type of `id`, if the node exists and has an output.
+    fn output_type(&self, id: u64): Result<Option<PortType>, GraphError> {
+        let (_, out_types) = self.analyze()?
+        match self.node_index(id) {
+            Option.Some(i) => Result.Ok(out_types[i]),
+            Option.None => Result.Err(GraphError.MissingNode(id)),
+        }
+    }
+
+    /// Serializes the graph to canonical pretty-printed JSON with stable ordering.
+    fn to_json(&self): Result<String, GraphError> {
+        self.validate()?
+        let mut canonical = (*self).clone()
+        canonical.schema_version = SHADER_GRAPH_SCHEMA_VERSION
+        for i in 0..canonical.nodes.len() {
+            canonical.nodes[i].kind = canonical.nodes[i].kind.canonicalize()?
+        }
+        canonical.sort_canonical()
+        let mut nodes_dto: List<ShaderNodeDto> = .new()
+        for n in canonical.nodes.iter() {
+            nodes_dto.push(ShaderNodeDto { id: n.id, kind: kind_to_dto(n.kind) })
+        }
+        let dto = ShaderGraphDto {
+            schema_version: canonical.schema_version,
+            nodes: nodes_dto,
+            edges: canonical.edges,
+        }
+        match json.to_string_pretty(&dto) {
+            Result.Ok(text) => Result.Ok(text),
+            Result.Err(err) => Result.Err(GraphError.SerializationError("{err}")),
+        }
+    }
+
+    /// Parses, validates, and canonicalizes a shader graph from JSON.
+    fn from_json(text: str): Result<ShaderGraph, GraphError> {
+        if text.len() > MAX_GRAPH_JSON_BYTES {
+            return Result.Err(GraphError.InputTooLarge)
+        }
+        let dto: ShaderGraphDto = match json.from_str<ShaderGraphDto>(text) {
+            Result.Ok(g) => g,
+            Result.Err(err) => return Result.Err(GraphError.SerializationError("{err}")),
+        }
+        let mut nodes: List<ShaderNode> = .new()
+        for n in dto.nodes.iter() {
+            nodes.push(ShaderNode { id: n.id, kind: dto_to_kind(n.kind).canonicalize()? })
+        }
+        let mut parsed = ShaderGraph { schema_version: dto.schema_version, nodes, edges: dto.edges }
+        parsed.validate()?
+        parsed.sort_canonical()
+        Result.Ok(parsed)
+    }
+}
+
+priv enum InferredType : Copy, Clone, Eq {
+    Concrete(PortType),
+    Any,
+    AnyVector,
+}
+
+InferredType {
+    fn concrete(self): Option<PortType> {
+        match self {
+            InferredType.Concrete(t) => Option.Some(t),
+            _ => Option.None,
+        }
+    }
+
+    fn default_port(self): PortType {
+        match self {
+            InferredType.Concrete(t) => t,
+            InferredType.Any => PortType.Float,
+            InferredType.AnyVector => PortType.Vec3,
+        }
+    }
+}
+
+priv fn unify_types(a: InferredType, b: InferredType): Option<InferredType> {
+    match (a, b) {
+        (InferredType.Concrete(x), InferredType.Concrete(y)) => {
+            if x == y {
+                Option.Some(InferredType.Concrete(x))
+            } else {
+                Option.None
+            }
+        }
+        (InferredType.Concrete(x), InferredType.Any) => Option.Some(InferredType.Concrete(x)),
+        (InferredType.Any, InferredType.Concrete(y)) => Option.Some(InferredType.Concrete(y)),
+        (InferredType.Concrete(x), InferredType.AnyVector) => {
+            if x.is_vector() {
+                Option.Some(InferredType.Concrete(x))
+            } else {
+                Option.None
+            }
+        }
+        (InferredType.AnyVector, InferredType.Concrete(y)) => {
+            if y.is_vector() {
+                Option.Some(InferredType.Concrete(y))
+            } else {
+                Option.None
+            }
+        }
+        (InferredType.AnyVector, InferredType.Any) => Option.Some(InferredType.AnyVector),
+        (InferredType.Any, InferredType.AnyVector) => Option.Some(InferredType.AnyVector),
+        (InferredType.AnyVector, InferredType.AnyVector) => Option.Some(InferredType.AnyVector),
+        (InferredType.Any, InferredType.Any) => Option.Some(InferredType.Any),
+    }
+}
+
+priv fn find_inferred_type(inputs: [(str, InferredType)], name: str): Option<InferredType> {
+    for (p, t) in inputs {
+        if p == name {
+            return Option.Some(t)
+        }
+    }
+    Option.None
+}
+
+priv fn resolve_node_inferred(id: u64, kind: ShaderNodeKind, inputs: [(str, InferredType)]): Result<
+    Option<InferredType>,
+    GraphError,
+> {
+    match kind {
+        ShaderNodeKind.InputUv => Result.Ok(Option.Some(InferredType.Concrete(PortType.Vec2))),
+        ShaderNodeKind.InputNormal => Result.Ok(Option.Some(InferredType.Concrete(PortType.Vec3))),
+        ShaderNodeKind.InputViewDir => Result.Ok(Option.Some(InferredType.Concrete(PortType.Vec3))),
+        ShaderNodeKind.InputTime => Result.Ok(Option.Some(InferredType.Concrete(PortType.Float))),
+        ShaderNodeKind.ConstFloat(_) => Result.Ok(Option.Some(InferredType.Concrete(PortType.Float))),
+        ShaderNodeKind.ConstVec3(_) => Result.Ok(Option.Some(InferredType.Concrete(PortType.Vec3))),
+        ShaderNodeKind.ConstVec4(_) => Result.Ok(Option.Some(InferredType.Concrete(PortType.Vec4))),
+        ShaderNodeKind.Add => {
+            let ta = find_inferred_type(inputs, "a") orelse InferredType.Any
+            let tb = find_inferred_type(inputs, "b") orelse InferredType.Any
+            match unify_types(ta, tb) {
+                Option.Some(t) => Result.Ok(Option.Some(t)),
+                Option.None => Result.Err(GraphError.TypeMismatch("node {id} Add expects matching input types")),
+            }
+        }
+        ShaderNodeKind.Mul => {
+            let ta = find_inferred_type(inputs, "a")
+            let tb = find_inferred_type(inputs, "b")
+            match (ta, tb) {
+                (Option.Some(a), Option.Some(b)) => {
+                    match (a.concrete(), b.concrete()) {
+                        (Option.Some(ca), Option.Some(cb)) => {
+                            if ca == cb {
+                                Result.Ok(Option.Some(InferredType.Concrete(ca)))
+                            } else if ca.is_vector() && cb == PortType.Float {
+                                Result.Ok(Option.Some(InferredType.Concrete(ca)))
+                            } else if ca == PortType.Float && cb.is_vector() {
+                                Result.Ok(Option.Some(InferredType.Concrete(cb)))
+                            } else {
+                                Result.Err(GraphError.TypeMismatch("node {id} Mul cannot multiply {ca:?} and {cb:?}"))
+                            }
+                        }
+                        (Option.Some(ca), Option.None) => {
+                            if ca == PortType.Float {
+                                Result.Ok(Option.Some(b))
+                            } else {
+                                Result.Ok(Option.Some(InferredType.Concrete(ca)))
+                            }
+                        }
+                        (Option.None, Option.Some(cb)) => {
+                            if cb == PortType.Float {
+                                Result.Ok(Option.Some(a))
+                            } else {
+                                Result.Ok(Option.Some(InferredType.Concrete(cb)))
+                            }
+                        }
+                        (Option.None, Option.None) => Result.Ok(Option.Some(InferredType.Any)),
+                    }
+                }
+                (Option.Some(a), Option.None) => Result.Ok(Option.Some(a)),
+                (Option.None, Option.Some(b)) => Result.Ok(Option.Some(b)),
+                (Option.None, Option.None) => Result.Ok(Option.Some(InferredType.Any)),
+            }
+        }
+        ShaderNodeKind.Lerp => {
+            let ta = find_inferred_type(inputs, "a") orelse InferredType.Any
+            let tb = find_inferred_type(inputs, "b") orelse InferredType.Any
+            if let Option.Some(tt) = find_inferred_type(inputs, "t") {
+                if unify_types(tt, InferredType.Concrete(PortType.Float)).is_none() {
+                    return Result.Err(GraphError.TypeMismatch("node {id} Lerp.t expects Float"))
+                }
+            }
+            match unify_types(ta, tb) {
+                Option.Some(t) => Result.Ok(Option.Some(t)),
+                Option.None => Result.Err(GraphError.TypeMismatch("node {id} Lerp expects matching a/b types")),
+            }
+        }
+        ShaderNodeKind.Dot => {
+            let ta = find_inferred_type(inputs, "a") orelse InferredType.AnyVector
+            let tb = find_inferred_type(inputs, "b") orelse InferredType.AnyVector
+            let va = match unify_types(ta, InferredType.AnyVector) {
+                Option.Some(t) => t,
+                Option.None => return Result.Err(GraphError.TypeMismatch("node {id} Dot.a expects vector")),
+            }
+            let vb = match unify_types(tb, InferredType.AnyVector) {
+                Option.Some(t) => t,
+                Option.None => return Result.Err(GraphError.TypeMismatch("node {id} Dot.b expects vector")),
+            }
+            if unify_types(va, vb).is_none() {
+                return Result.Err(GraphError.TypeMismatch("node {id} Dot expects matching vector types"))
+            }
+            Result.Ok(Option.Some(InferredType.Concrete(PortType.Float)))
+        }
+        ShaderNodeKind.Normalize => {
+            let tv = find_inferred_type(inputs, "v") orelse InferredType.AnyVector
+            match unify_types(tv, InferredType.AnyVector) {
+                Option.Some(t) => Result.Ok(Option.Some(t)),
+                Option.None => Result.Err(GraphError.TypeMismatch("node {id} Normalize.v expects vector")),
+            }
+        }
+        ShaderNodeKind.Clamp => {
+            let tx = find_inferred_type(inputs, "x") orelse InferredType.Any
+            let tmin = find_inferred_type(inputs, "min") orelse InferredType.Any
+            let tmax = find_inferred_type(inputs, "max") orelse InferredType.Any
+            let t1 = match unify_types(tx, tmin) {
+                Option.Some(t) => t,
+                Option.None => return Result.Err(GraphError.TypeMismatch("node {id} Clamp.min type mismatch")),
+            }
+            match unify_types(t1, tmax) {
+                Option.Some(t) => Result.Ok(Option.Some(t)),
+                Option.None => Result.Err(GraphError.TypeMismatch("node {id} Clamp.max type mismatch")),
+            }
+        }
+        ShaderNodeKind.Sin => {
+            let tx = find_inferred_type(inputs, "x") orelse InferredType.Any
+            Result.Ok(Option.Some(tx))
+        }
+        ShaderNodeKind.Fresnel => {
+            if let Option.Some(t) = find_inferred_type(inputs, "normal") {
+                if unify_types(t, InferredType.Concrete(PortType.Vec3)).is_none() {
+                    return Result.Err(GraphError.TypeMismatch("node {id} Fresnel.normal expects Vec3"))
+                }
+            }
+            if let Option.Some(t) = find_inferred_type(inputs, "view_dir") {
+                if unify_types(t, InferredType.Concrete(PortType.Vec3)).is_none() {
+                    return Result.Err(GraphError.TypeMismatch("node {id} Fresnel.view_dir expects Vec3"))
+                }
+            }
+            if let Option.Some(t) = find_inferred_type(inputs, "power") {
+                if unify_types(t, InferredType.Concrete(PortType.Float)).is_none() {
+                    return Result.Err(GraphError.TypeMismatch("node {id} Fresnel.power expects Float"))
+                }
+            }
+            Result.Ok(Option.Some(InferredType.Concrete(PortType.Float)))
+        }
+        ShaderNodeKind.PbrOutput => {
+            for (p, t) in inputs {
+                let expected = match p {
+                    "base_color" => PortType.Vec3,
+                    "metallic" => PortType.Float,
+                    "roughness" => PortType.Float,
+                    "emissive" => PortType.Vec3,
+                    "alpha" => PortType.Float,
+                    _ => return Result.Err(GraphError.InvalidPort("{id}.{p}")),
+                }
+                if unify_types(t, InferredType.Concrete(expected)).is_none() {
+                    return Result.Err(GraphError.TypeMismatch("node {id} PbrOutput.{p} expects {expected:?}"))
+                }
+            }
+            Result.Ok(Option.None)
+        }
+    }
+}
+
+priv fn expected_input_constraint(kind: ShaderNodeKind, port: str, node_out: InferredType): InferredType {
+    match kind {
+        ShaderNodeKind.PbrOutput => {
+            match port {
+                "base_color" => InferredType.Concrete(PortType.Vec3),
+                "emissive" => InferredType.Concrete(PortType.Vec3),
+                _ => InferredType.Concrete(PortType.Float),
+            }
+        }
+        ShaderNodeKind.Fresnel => {
+            if port == "power" {
+                InferredType.Concrete(PortType.Float)
+            } else {
+                InferredType.Concrete(PortType.Vec3)
+            }
+        }
+        ShaderNodeKind.Lerp => {
+            if port == "t" {
+                InferredType.Concrete(PortType.Float)
+            } else {
+                node_out
+            }
+        }
+        ShaderNodeKind.Dot => InferredType.AnyVector,
+        ShaderNodeKind.Normalize => node_out,
+        ShaderNodeKind.Mul => InferredType.Any,
+        _ => node_out,
+    }
+}
+
+priv fn fmt_wgsl_f32(v: f32): String {
+    let clean: f32 = if v == 0.0 { 0.0 } else { v }
+    let s = "{clean}"
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        s
+    } else {
+        "{s}.0"
+    }
+}
+
+priv fn input_expr(
+    graph: &ShaderGraph,
+    node_id: u64,
+    port: str,
+    fallback: str,
+): String {
+    match graph.incoming_edge(node_id, port) {
+        Option.Some(edge) => "v_{edge.from_node}",
+        Option.None => String.from(fallback),
+    }
+}
+
+priv fn typed_input_expr(
+    graph: &ShaderGraph,
+    node_id: u64,
+    port: str,
+    expected: PortType,
+    fallback_override: Option<str> = Option.None,
+): String {
+    match graph.incoming_edge(node_id, port) {
+        Option.Some(edge) => "v_{edge.from_node}",
+        Option.None => {
+            match fallback_override {
+                Option.Some(fb) => String.from(fb),
+                Option.None => String.from(expected.wgsl_zero()),
+            }
+        }
+    }
+}
+
+/// Compiles a validated `ShaderGraph` into deterministic, readable WGSL fragment
+/// code with explicit `let v_<id>: <type> = ...;` bindings and a `PbrOutput`
+/// return struct.
+fn compile_wgsl(graph: &ShaderGraph): Result<String, GraphError> {
+    let (order, out_types) = graph.analyze()?
+    let output_id = match graph.output_node_id() {
+        Option.Some(id) => id,
+        Option.None => return Result.Err(GraphError.MissingOutput),
+    }
+
+    let mut out = String.new()
+    out.push_str("// Generated by sprout_shader_graph\n")
+    out.push_str("struct VertexOutput {{\n")
+    out.push_str("    @location(0) uv: vec2<f32>,\n")
+    out.push_str("    @location(1) normal: vec3<f32>,\n")
+    out.push_str("    @location(2) view_dir: vec3<f32>,\n")
+    out.push_str("}}\n\n")
+    out.push_str("struct MaterialGlobals {{\n")
+    out.push_str("    time: f32,\n")
+    out.push_str("}}\n\n")
+    out.push_str("struct PbrOutput {{\n")
+    out.push_str("    base_color: vec3<f32>,\n")
+    out.push_str("    metallic: f32,\n")
+    out.push_str("    roughness: f32,\n")
+    out.push_str("    emissive: vec3<f32>,\n")
+    out.push_str("    alpha: f32,\n")
+    out.push_str("}}\n\n")
+    out.push_str("@group(0) @binding(0)\n")
+    out.push_str("var<uniform> globals: MaterialGlobals;\n\n")
+    out.push_str("fn fs_main(in: VertexOutput) -> PbrOutput {{\n")
+
+    // Emit every non-output node in deterministic topological order.
+    for idx in order.iter() {
+        let node = graph.nodes[idx]
+        if node.kind.is_output() {
+            continue
+        }
+        let ty = out_types[idx].unwrap()
+        let expr = match node.kind {
+            ShaderNodeKind.InputUv => String.from("in.uv"),
+            ShaderNodeKind.InputNormal => String.from("normalize(in.normal)"),
+            ShaderNodeKind.InputViewDir => String.from("normalize(in.view_dir)"),
+            ShaderNodeKind.InputTime => String.from("globals.time"),
+            ShaderNodeKind.ConstFloat(v) => fmt_wgsl_f32(v),
+            ShaderNodeKind.ConstVec3(v) => {
+                "vec3<f32>({fmt_wgsl_f32(v[0])}, {fmt_wgsl_f32(v[1])}, {fmt_wgsl_f32(v[2])})"
+            }
+            ShaderNodeKind.ConstVec4(v) => {
+                "vec4<f32>({fmt_wgsl_f32(v[0])}, {fmt_wgsl_f32(v[1])}, {fmt_wgsl_f32(v[2])}, {fmt_wgsl_f32(v[3])})"
+            }
+            ShaderNodeKind.Add => {
+                let a = typed_input_expr(graph, node.id, "a", ty)
+                let b = typed_input_expr(graph, node.id, "b", ty)
+                "{a} + {b}"
+            }
+            ShaderNodeKind.Mul => {
+                let a = typed_input_expr(graph, node.id, "a", ty)
+                let b = typed_input_expr(graph, node.id, "b", ty)
+                "{a} * {b}"
+            }
+            ShaderNodeKind.Lerp => {
+                let a = typed_input_expr(graph, node.id, "a", ty)
+                let b = typed_input_expr(graph, node.id, "b", ty)
+                let t = input_expr(graph, node.id, "t", "0.0")
+                "mix({a}, {b}, {t})"
+            }
+            ShaderNodeKind.Dot => {
+                let a_ty = match graph.incoming_edge(node.id, "a") {
+                    Option.Some(e) => {
+                        let i = graph.node_index(e.from_node).unwrap()
+                        out_types[i] orelse PortType.Vec3
+                    }
+                    Option.None => PortType.Vec3,
+                }
+                let b_ty = match graph.incoming_edge(node.id, "b") {
+                    Option.Some(e) => {
+                        let i = graph.node_index(e.from_node).unwrap()
+                        out_types[i] orelse a_ty
+                    }
+                    Option.None => a_ty,
+                }
+                let vec_ty = if graph.incoming_edge(node.id, "a").is_some() { a_ty } else { b_ty }
+                let a = typed_input_expr(graph, node.id, "a", vec_ty)
+                let b = typed_input_expr(graph, node.id, "b", vec_ty)
+                "dot({a}, {b})"
+            }
+            ShaderNodeKind.Normalize => {
+                let v = typed_input_expr(graph, node.id, "v", ty, Option.Some("in.normal"))
+                "normalize({v})"
+            }
+            ShaderNodeKind.Clamp => {
+                let x = typed_input_expr(graph, node.id, "x", ty)
+                let min_v = typed_input_expr(graph, node.id, "min", ty)
+                let max_fb = match ty {
+                    PortType.Float => "1.0",
+                    PortType.Vec2 => "vec2<f32>(1.0, 1.0)",
+                    PortType.Vec3 => "vec3<f32>(1.0, 1.0, 1.0)",
+                    PortType.Vec4 => "vec4<f32>(1.0, 1.0, 1.0, 1.0)",
+                }
+                let max_v = typed_input_expr(graph, node.id, "max", ty, Option.Some(max_fb))
+                "clamp({x}, {min_v}, {max_v})"
+            }
+            ShaderNodeKind.Sin => {
+                let x = typed_input_expr(graph, node.id, "x", ty)
+                "sin({x})"
+            }
+            ShaderNodeKind.Fresnel => {
+                let n = input_expr(graph, node.id, "normal", "normalize(in.normal)")
+                let v = input_expr(graph, node.id, "view_dir", "normalize(in.view_dir)")
+                let p = input_expr(graph, node.id, "power", "5.0")
+                "pow(clamp(1.0 - max(dot(normalize({n}), normalize({v})), 0.0), 0.0, 1.0), {p})"
+            }
+            ShaderNodeKind.PbrOutput => unreachable_label(),
+        }
+        out.push_str("    let v_{node.id}: {ty.wgsl_name()} = {expr};\n")
+    }
+
+    let base_color = input_expr(graph, output_id, "base_color", "vec3<f32>(1.0, 1.0, 1.0)")
+    let metallic = input_expr(graph, output_id, "metallic", "0.0")
+    let roughness = input_expr(graph, output_id, "roughness", "0.5")
+    let emissive = input_expr(graph, output_id, "emissive", "vec3<f32>(0.0, 0.0, 0.0)")
+    let alpha = input_expr(graph, output_id, "alpha", "1.0")
+
+    out.push_str("    var result: PbrOutput;\n")
+    out.push_str("    result.base_color = {base_color};\n")
+    out.push_str("    result.metallic = {metallic};\n")
+    out.push_str("    result.roughness = {roughness};\n")
+    out.push_str("    result.emissive = {emissive};\n")
+    out.push_str("    result.alpha = {alpha};\n")
+    out.push_str("    return result;\n")
+    out.push_str("}}\n")
+    Result.Ok(out)
+}
+
+priv fn unreachable_label(): String {
+    String.from("0.0")
+}
+
+/// Atomic authoring command executed by `ShaderGraphEditor`.
+enum ShaderGraphCommand : Clone, Debug {
+    AddNode {
+        id: u64,
+        kind: ShaderNodeKind,
+    },
+    RemoveNode {
+        id: u64,
+    },
+    Connect {
+        from_node: u64,
+        from_port: String,
+        to_node: u64,
+        to_port: String,
+    },
+    Disconnect {
+        to_node: u64,
+        to_port: String,
+    },
+    SetConst {
+        id: u64,
+        kind: ShaderNodeKind,
+    },
+}
+
+priv struct ShaderUndoEntry : Clone, Debug {
+    before: ShaderGraph,
+    after: ShaderGraph,
+}
+
+/// Undoable authoring editor wrapping a validated `ShaderGraph`.
+struct ShaderGraphEditor : Clone, Debug {
+    priv graph: ShaderGraph,
+    priv undo_stack: List<ShaderUndoEntry>,
+    priv redo_stack: List<ShaderUndoEntry>,
+}
+
+ShaderGraphEditor {
+    /// Creates an editor with an empty `ShaderGraph`.
+    fn new(): ShaderGraphEditor {
+        ShaderGraphEditor { graph: ShaderGraph.new(), undo_stack: .new(), redo_stack: .new() }
+    }
+
+    /// Creates an editor seeded with an already-validated `ShaderGraph`.
+    fn from_graph(graph: ShaderGraph): Result<ShaderGraphEditor, GraphError> {
+        let mut g = graph
+        g.validate()?
+        g.sort_canonical()
+        Result.Ok(ShaderGraphEditor { graph: g, undo_stack: .new(), redo_stack: .new() })
+    }
+
+    /// Returns a read-only reference to the current graph.
+    fn graph(&self): &ShaderGraph {
+        &self.graph
+    }
+
+    fn can_undo(&self): bool {
+        !self.undo_stack.is_empty()
+    }
+
+    fn can_redo(&self): bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn undo_len(&self): usize {
+        self.undo_stack.len()
+    }
+
+    fn redo_len(&self): usize {
+        self.redo_stack.len()
+    }
+
+    /// Applies one command atomically. On error, neither the graph nor history
+    /// is modified.
+    fn apply(&mut self, cmd: ShaderGraphCommand): Result<(), GraphError> {
+        let before = self.graph.clone()
+        let mut next = self.graph.clone()
+        match cmd {
+            ShaderGraphCommand.AddNode { id, kind } => { next.add_node(id, kind)? }
+            ShaderGraphCommand.RemoveNode { id } => {
+                let _ = next.remove_node(id)?
+            }
+            ShaderGraphCommand.Connect { from_node, from_port, to_node, to_port } => {
+                next.connect(from_node, from_port.as_str(), to_node, to_port.as_str())?
+            }
+            ShaderGraphCommand.Disconnect { to_node, to_port } => {
+                let _ = next.disconnect(to_node, to_port.as_str())?
+            }
+            ShaderGraphCommand.SetConst { id, kind } => {
+                let prev = next.set_const(id, kind)?
+                if same_const_bits(prev, kind.canonicalize()?) {
+                    // Record no-op edits cleanly without corrupting invariants.
+                }
+            }
+        }
+        next.validate()?
+        next.sort_canonical()
+        self.undo_stack.push(ShaderUndoEntry { before, after: next.clone() })
+        self.redo_stack.clear()
+        self.graph = next
+        Result.Ok(())
+    }
+
+    /// Undoes the most recent command, restoring byte-for-byte identical JSON.
+    fn undo(&mut self): Result<(), GraphError> {
+        let entry = match self.undo_stack.pop() {
+            Option.Some(e) => e,
+            Option.None => return Result.Err(GraphError.NothingToUndo),
+        }
+        self.graph = entry.before.clone()
+        self.redo_stack.push(entry)
+        Result.Ok(())
+    }
+
+    /// Redoes the most recently undone command.
+    fn redo(&mut self): Result<(), GraphError> {
+        let entry = match self.redo_stack.pop() {
+            Option.Some(e) => e,
+            Option.None => return Result.Err(GraphError.NothingToRedo),
+        }
+        self.graph = entry.after.clone()
+        self.undo_stack.push(entry)
+        Result.Ok(())
+    }
+
+    /// Compiles the current graph to WGSL.
+    fn compile_wgsl(&self): Result<String, GraphError> {
+        compile_wgsl(&self.graph)
+    }
+
+    /// Serializes the current graph to canonical deterministic JSON.
+    fn to_json(&self): Result<String, GraphError> {
+        self.graph.to_json()
+    }
+
+    /// Loads and validates a graph from canonical JSON with fresh history stacks.
+    fn from_json(text: str): Result<ShaderGraphEditor, GraphError> {
+        let g = ShaderGraph.from_json(text)?
+        ShaderGraphEditor.from_graph(g)
+    }
+}
