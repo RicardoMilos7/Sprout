@@ -1,0 +1,702 @@
+//! Project Hub catalog: manages projects, starter templates, and selectable
+//! Sprout engine versions. Persisted per-user alongside Studio settings.
+priv use std.fs
+priv use std.path.Path
+priv use std.serialize.default
+
+priv use appdirs
+priv use json
+priv use sprout_editor.{EditorModel, LevelProject, starter_scene}
+
+priv use prefs.APP_ID
+priv use project.read_text
+
+const CURRENT_VERSION: str = "0.1.0"
+const CURRENT_VERSION_LABEL: str = "Sprout 0.1.0"
+const CURRENT_CARROT_VERSION: str = "0.12.1"
+
+fn template_options(): [(str, str, str); 3] {
+    [
+        ("garden", "Garden Starter", "3D & 2D garden scene with house, trees and actors"),
+        ("empty", "Empty Scene", "Blank 2D/3D workspace ready for your own hierarchy"),
+        ("tiles", "2D Tile Map", "Starter 24×16 tile level with an empty entity scene"),
+    ]
+}
+
+fn channel_options(): [(str, str); 3] {
+    [("stable", "Stable"), ("beta", "Beta"), ("dev", "Dev")]
+}
+
+fn template_label(id: str): str {
+    match id {
+        "garden" => "Garden Starter",
+        "empty" => "Empty Scene",
+        "tiles" => "2D Tile Map",
+        "imported" => "Imported",
+        _ => "Project",
+    }
+}
+
+fn channel_label(id: str): str {
+    match id {
+        "stable" => "Stable",
+        "beta" => "Beta",
+        "dev" => "Dev",
+        _ => "Custom",
+    }
+}
+
+struct EngineVersion : Clone, Eq, Debug, Serialize, Deserialize {
+    #[default] id: String,
+    #[default] label: String,
+    #[default] channel: String,
+    #[default] carrot_version: String,
+    #[default] path: String,
+    #[default] builtin: bool,
+}
+
+struct ProjectEntry : Clone, Eq, Debug, Serialize, Deserialize {
+    #[default] id: String,
+    #[default] name: String,
+    #[default] path: String,
+    #[default] version: String,
+    #[default] template: String,
+    #[default] starred: bool,
+    #[default] last_opened: u64,
+}
+
+struct ProjectMeta : Clone, Eq, Debug, Serialize, Deserialize {
+    #[default] name: String,
+    #[default] version: String,
+    #[default] template: String,
+}
+
+struct ProjectDiskInfo : Clone, Eq, Debug {
+    exists: bool,
+    has_scene: bool,
+    has_level: bool,
+}
+
+struct HubCatalog : Clone, Eq, Debug, Serialize, Deserialize {
+    #[default] default_version: String,
+    #[default] projects_dir: String,
+    #[default] versions: List<EngineVersion>,
+    #[default] projects: List<ProjectEntry>,
+    #[default] next_seq: u64,
+}
+
+/// Convert a human project name into a safe portable folder slug.
+fn slugify_name(name: str): String {
+    let mut out = String.new()
+    let mut prev_dash = false
+    for ch in name.trim().chars() {
+        let lower = ch.to_ascii_lowercase()
+        if (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') {
+            out.push(lower)
+            prev_dash = false
+        } else if (lower == ' ' || lower == '-' || lower == '_') && !out.is_empty() && !prev_dash {
+            out.push('-')
+            prev_dash = true
+        }
+        if out.len() >= 48 {
+            break
+        }
+    }
+    while out.ends_with("-") {
+        let _ = out.pop()
+    }
+    if out.is_empty()
+        || out.as_str() == "con"
+        || out.as_str() == "prn"
+        || out.as_str() == "aux"
+        || out.as_str() == "nul" {
+        return "sprout-project".to_string()
+    }
+    out
+}
+
+fn inspect_project_disk(root: str): ProjectDiskInfo {
+    let exists = fs.metadata(root).map(|m| m.is_dir()).ok() orelse false
+    if !exists {
+        return ProjectDiskInfo { exists: false, has_scene: false, has_level: false }
+    }
+    let base = Path.new(root)
+    let has_scene = fs.metadata(base.join("scene.sprout.json").as_str()).map(|m| m.is_file()).ok() orelse false
+    let has_level = fs.metadata(base.join("level.sprout.json").as_str()).map(|m| m.is_file()).ok() orelse false
+    ProjectDiskInfo { exists: true, has_scene, has_level }
+}
+
+fn read_project_meta(root: str): Option<ProjectMeta> {
+    let file = Path.new(root).join("sprout.project.json")
+    let text = read_text(file.as_str(), 16384).ok()?
+    json.from_str<ProjectMeta>(text.as_str()).ok()
+}
+
+fn write_project_meta(root: str, meta: &ProjectMeta): Result<(), String> {
+    let file = Path.new(root).join("sprout.project.json")
+    let text = json.to_string_pretty(meta).map_err(|e| format("Encode project metadata: {}", e))?
+    fs.write(file.as_str(), text.as_bytes()).map_err(|e| format("Write project metadata: {}", e))
+}
+
+priv fn builtin_version(): EngineVersion {
+    EngineVersion {
+        id: CURRENT_VERSION.to_string(),
+        label: CURRENT_VERSION_LABEL.to_string(),
+        channel: "stable".to_string(),
+        carrot_version: CURRENT_CARROT_VERSION.to_string(),
+        path: String.new(),
+        builtin: true,
+    }
+}
+
+/// Safe bounded removal of a project directory (refuses symlinks and huge trees).
+priv fn remove_project_tree(root: str): Result<(), String> {
+    let canonical = fs.canonicalize(root).map_err(|e| format("Resolve project path: {}", e))?
+    let p = Path.new(canonical.as_str())
+    // Never delete filesystem roots or the current working directory.
+    if canonical.len() <= 4 || p.parent().is_none() {
+        return Result.Err("Refusing to delete a root directory.".to_string())
+    }
+    if let Result.Ok(cwd) = env.current_dir() {
+        if let Result.Ok(cwd_can) = fs.canonicalize(cwd.as_str()) {
+            if canonical == cwd_can || Path.new(cwd_can.as_str()).starts_with(canonical.as_str()) {
+                return Result.Err("Refusing to delete the current workspace directory.".to_string())
+            }
+        }
+    }
+    let meta = fs.metadata(canonical.as_str()).map_err(|e| format("Inspect project: {}", e))?
+    if meta.is_symlink() || !meta.is_dir() {
+        return Result.Err("Project path is not an ordinary directory.".to_string())
+    }
+    let mut dirs_to_visit = List<String>.from([canonical])
+    let mut dirs_to_remove = List<String>.new()
+    let mut visited: usize = 0
+    while let Option.Some(dir) = dirs_to_visit.pop() {
+        let dir_s = dir.as_str()
+        let m = fs.metadata(dir_s).map_err(|e| format("Inspect {}: {}", dir_s, e))?
+        if m.is_symlink() {
+            return Result.Err(format("Refusing to follow symlink while deleting: {}", dir_s))
+        }
+        let mut entries = fs.read_dir_entries(dir_s).map_err(|e| format("List {}: {}", dir_s, e))?
+        while let Option.Some(next) = entries.next() {
+            let item = next.map_err(|e| format("List {}: {}", dir_s, e))?
+            visited += 1
+            if visited > 4096 {
+                return Result.Err("Project directory has too many entries to delete safely.".to_string())
+            }
+            let child = Path.new(dir_s).join(item.name.as_str()).as_str().to_string()
+            let child_s = child.as_str()
+            let child_meta = fs.metadata(child_s).map_err(|e| format("Inspect {}: {}", child_s, e))?
+            if child_meta.is_symlink() {
+                return Result.Err(format("Refusing to delete symlink: {}", child_s))
+            }
+            if child_meta.is_dir() {
+                dirs_to_visit.push(child)
+            } else {
+                fs.remove_file(child_s).map_err(|e| format("Remove {}: {}", child_s, e))?
+            }
+        }
+        dirs_to_remove.push(dir)
+    }
+    while let Option.Some(dir) = dirs_to_remove.pop() {
+        let dir_s = dir.as_str()
+        fs.remove_dir(dir_s).map_err(|e| format("Remove directory {}: {}", dir_s, e))?
+    }
+    Result.Ok(())
+}
+
+HubCatalog {
+    fn new(projects_dir: String): HubCatalog {
+        let mut out = HubCatalog {
+            default_version: CURRENT_VERSION.to_string(),
+            projects_dir,
+            versions: List<EngineVersion>.from([builtin_version()]),
+            projects: List<ProjectEntry>.new(),
+            next_seq: 1,
+        }
+        out.repair()
+        out
+    }
+
+    fn repair(&mut self) {
+        let mut has_builtin = false
+        for i in 0..self.versions.len() {
+            if self.versions[i].id.as_str() == CURRENT_VERSION {
+                self.versions[i].builtin = true
+                if self.versions[i].label.is_empty() {
+                    self.versions[i].label = CURRENT_VERSION_LABEL.to_string()
+                }
+                if self.versions[i].carrot_version.is_empty() {
+                    self.versions[i].carrot_version = CURRENT_CARROT_VERSION.to_string()
+                }
+                has_builtin = true
+            }
+        }
+        if !has_builtin {
+            self.versions.insert(0, builtin_version())
+        }
+        if self.find_version(self.default_version.as_str()).is_none() {
+            self.default_version = CURRENT_VERSION.to_string()
+        }
+        if self.projects_dir.trim().is_empty() {
+            self.projects_dir = default_projects_dir()
+        }
+        if self.next_seq == 0 {
+            self.next_seq = 1
+        }
+        for i in 0..self.projects.len() {
+            if self.projects[i].id.is_empty() {
+                let seq = self.next_seq
+                self.next_seq += 1
+                self.projects[i].id = format("proj-{}", seq)
+            }
+            if self.projects[i].version.is_empty() || self.find_version(self.projects[i].version.as_str()).is_none() {
+                self.projects[i].version = self.default_version.clone()
+            }
+            if self.projects[i].template.is_empty() {
+                self.projects[i].template = "imported".to_string()
+            }
+            if self.projects[i].last_opened >= self.next_seq {
+                self.next_seq = self.projects[i].last_opened + 1
+            }
+        }
+    }
+
+    /// Discover the bundled demo project when the catalog is brand new.
+    fn seed_demo_if_empty(&mut self) {
+        if !self.projects.is_empty() {
+            return
+        }
+        if let Result.Ok(demo) = fs.canonicalize("editor/demo") {
+            if fs.metadata(demo.as_str()).map(|m| m.is_dir()).ok() orelse false {
+                let seq = self.next_seq
+                self.next_seq += 1
+                self.projects.push(
+                    ProjectEntry {
+                        id: format("proj-{}", seq),
+                        name: "Demo Garden".to_string(),
+                        path: demo,
+                        version: self.default_version.clone(),
+                        template: "garden".to_string(),
+                        starred: true,
+                        last_opened: seq,
+                    },
+                )
+            }
+        }
+    }
+
+    fn find_version(&self, id: str): Option<usize> {
+        for (i, v) in self.versions.iter().enumerate() {
+            if v.id.as_str() == id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn find_project(&self, id: str): Option<usize> {
+        for (i, p) in self.projects.iter().enumerate() {
+            if p.id.as_str() == id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn find_project_by_path(&self, path: str): Option<usize> {
+        for (i, p) in self.projects.iter().enumerate() {
+            if p.path.as_str() == path {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn version_usage(&self, version_id: str): usize {
+        let mut count: usize = 0
+        for p in self.projects.iter() {
+            if p.version.as_str() == version_id {
+                count += 1
+            }
+        }
+        count
+    }
+
+    fn next_id(&mut self): String {
+        let seq = self.next_seq
+        self.next_seq += 1
+        format("proj-{}", seq)
+    }
+
+    fn create_project(
+        &mut self,
+        name: str,
+        parent_dir: str,
+        template: str,
+        version: str,
+    ): Result<ProjectEntry, String> {
+        let clean_name = name.trim()
+        if clean_name.is_empty() {
+            return Result.Err("Enter a project name.".to_string())
+        }
+        if clean_name.len() > 80 {
+            return Result.Err("Project name must be 80 characters or fewer.".to_string())
+        }
+        let parent = parent_dir.trim()
+        if parent.is_empty() {
+            return Result.Err("Enter a parent folder for the project.".to_string())
+        }
+        let ver = if self.find_version(version).is_some() { version.to_string() } else { self.default_version.clone() }
+        fs.create_dir_all(parent).map_err(|e| format("Create location folder: {}", e))?
+        let base_slug = slugify_name(clean_name)
+        let mut target = Path.new(parent).join(base_slug.as_str()).as_str().to_string()
+        if fs.metadata(target.as_str()).is_ok() {
+            return Result.Err(format("A folder named '{}' already exists in that location.", base_slug))
+        }
+        fs.create_dir_all(target.as_str()).map_err(|e| format("Create project folder: {}", e))?
+        let canonical = fs.canonicalize(target.as_str()).map_err(|e| format("Resolve project folder: {}", e))?
+        target = canonical
+        let assets_dir = Path.new(target.as_str()).join("assets")
+        let _ = fs.create_dir_all(assets_dir.as_str())
+        // Write starter scene according to template.
+        let scene_text = match template {
+            "garden" => starter_scene().map_err(|e| e.message)?.snapshot().map_err(|e| e.message)?,
+            _ => EditorModel.new("7370726f75740001").map_err(|e| e.message)?.snapshot().map_err(|e| e.message)?,
+        }
+        let scene_path = Path.new(target.as_str()).join("scene.sprout.json")
+        fs.write(scene_path.as_str(), scene_text.as_bytes()).map_err(|e| format("Write starter scene: {}", e))?
+        if template == "tiles" {
+            if let Result.Ok(lp) = LevelProject.open(target.as_str()) {
+                if let Result.Ok(mut doc) = lp.new_default() {
+                    if let Result.Ok(job) = doc.prepare_save() {
+                        let _ = job.publish()
+                    }
+                }
+            }
+        }
+        let meta = ProjectMeta {
+            name: clean_name.to_string(),
+            version: ver.clone(),
+            template: template.to_string(),
+        }
+        write_project_meta(target.as_str(), &meta)?
+        let id = self.next_id()
+        let seq = self.next_seq
+        self.next_seq += 1
+        let entry = ProjectEntry {
+            id,
+            name: clean_name.to_string(),
+            path: target,
+            version: ver,
+            template: template.to_string(),
+            starred: false,
+            last_opened: seq,
+        }
+        self.projects.push(entry.clone())
+        Result.Ok(entry)
+    }
+
+    fn import_project(&mut self, folder: str, version: str): Result<ProjectEntry, String> {
+        let trimmed = folder.trim()
+        if trimmed.is_empty() {
+            return Result.Err("Enter an existing project folder path.".to_string())
+        }
+        let canonical = fs.canonicalize(trimmed).map_err(|e| format("Open folder '{}': {}", trimmed, e))?
+        let is_dir = fs.metadata(canonical.as_str()).map(|m| m.is_dir()).ok() orelse false
+        if !is_dir {
+            return Result.Err("The selected path is not a directory.".to_string())
+        }
+        if let Option.Some(existing) = self.find_project_by_path(canonical.as_str()) {
+            let seq = self.next_seq
+            self.next_seq += 1
+            self.projects[existing].last_opened = seq
+            return Result.Ok(self.projects[existing].clone())
+        }
+        let meta = read_project_meta(canonical.as_str())
+        let fallback_name = Path.new(canonical.as_str()).file_name().unwrap_or("Project".to_string())
+        let (name, ver, template) = match meta {
+            Option.Some(m) => {
+                let n = if m.name.trim().is_empty() { fallback_name } else { m.name }
+                let v = if !m.version.is_empty() && self.find_version(m.version.as_str()).is_some() {
+                    m.version
+                } else if self.find_version(version).is_some() {
+                    version.to_string()
+                } else {
+                    self.default_version.clone()
+                }
+                let t = if m.template.is_empty() { "imported".to_string() } else { m.template }
+                (n, v, t)
+            }
+            Option.None => {
+                let v = if self.find_version(version).is_some() {
+                    version.to_string()
+                } else {
+                    self.default_version.clone()
+                }
+                (fallback_name, v, "imported".to_string())
+            }
+        }
+        let id = self.next_id()
+        let seq = self.next_seq
+        self.next_seq += 1
+        let entry = ProjectEntry { id, name, path: canonical, version: ver, template, starred: false, last_opened: seq }
+        self.projects.push(entry.clone())
+        Result.Ok(entry)
+    }
+
+    fn rename_project(&mut self, id: str, new_name: str): Result<(), String> {
+        let clean = new_name.trim()
+        if clean.is_empty() {
+            return Result.Err("Project name cannot be empty.".to_string())
+        }
+        if clean.len() > 80 {
+            return Result.Err("Project name must be 80 characters or fewer.".to_string())
+        }
+        let idx = self.find_project(id).ok_or("Project not found.".to_string())?
+        self.projects[idx].name = clean.to_string()
+        let entry = self.projects[idx].clone()
+        if fs.metadata(entry.path.as_str()).map(|m| m.is_dir()).ok() orelse false {
+            let meta = ProjectMeta { name: entry.name, version: entry.version, template: entry.template }
+            let _ = write_project_meta(entry.path.as_str(), &meta)
+        }
+        Result.Ok(())
+    }
+
+    fn set_project_version(&mut self, id: str, version: str): Result<(), String> {
+        if self.find_version(version).is_none() {
+            return Result.Err(format("Unknown engine version '{}'.", version))
+        }
+        let idx = self.find_project(id).ok_or("Project not found.".to_string())?
+        self.projects[idx].version = version.to_string()
+        let entry = self.projects[idx].clone()
+        if fs.metadata(entry.path.as_str()).map(|m| m.is_dir()).ok() orelse false {
+            let meta = ProjectMeta { name: entry.name, version: entry.version, template: entry.template }
+            let _ = write_project_meta(entry.path.as_str(), &meta)
+        }
+        Result.Ok(())
+    }
+
+    fn duplicate_project(&mut self, id: str): Result<ProjectEntry, String> {
+        let idx = self.find_project(id).ok_or("Project not found.".to_string())?
+        let src = self.projects[idx].clone()
+        if !(fs.metadata(src.path.as_str()).map(|m| m.is_dir()).ok() orelse false) {
+            return Result.Err("Source project folder no longer exists on disk.".to_string())
+        }
+        let parent = Path
+            .new(src.path.as_str())
+            .parent()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or(self.projects_dir.clone())
+        let base_slug = slugify_name(src.name.as_str())
+        let mut suffix: usize = 1
+        let mut dest = Path.new(parent.as_str()).join(format("{}-copy", base_slug).as_str()).as_str().to_string()
+        while fs.metadata(dest.as_str()).is_ok() {
+            suffix += 1
+            if suffix > 99 {
+                return Result.Err("Too many copies exist in this folder.".to_string())
+            }
+            dest = Path.new(parent.as_str()).join(format("{}-copy-{}", base_slug, suffix).as_str()).as_str().to_string()
+        }
+        fs.create_dir_all(dest.as_str()).map_err(|e| format("Create copy folder: {}", e))?
+        let dest_can = fs.canonicalize(dest.as_str()).map_err(|e| format("Resolve copy folder: {}", e))?
+        let _ = fs.create_dir_all(Path.new(dest_can.as_str()).join("assets").as_str())
+        for file_name in ["scene.sprout.json", "level.sprout.json", ".sprout-dock"] {
+            let from = Path.new(src.path.as_str()).join(file_name)
+            if fs.metadata(from.as_str()).map(|m| m.is_file()).ok() orelse false {
+                if let Result.Ok(content) = read_text(from.as_str(), 4194304) {
+                    let to = Path.new(dest_can.as_str()).join(file_name)
+                    fs.write(to.as_str(), content.as_bytes()).map_err(|e| format("Copy {}: {}", file_name, e))?
+                }
+            }
+        }
+        let copy_name = if suffix == 1 { format("{} Copy", src.name) } else { format("{} Copy {}", src.name, suffix) }
+        let meta = ProjectMeta { name: copy_name.clone(), version: src.version.clone(), template: src.template.clone() }
+        write_project_meta(dest_can.as_str(), &meta)?
+        let new_id = self.next_id()
+        let seq = self.next_seq
+        self.next_seq += 1
+        let entry = ProjectEntry {
+            id: new_id,
+            name: copy_name,
+            path: dest_can,
+            version: src.version,
+            template: src.template,
+            starred: false,
+            last_opened: seq,
+        }
+        self.projects.push(entry.clone())
+        Result.Ok(entry)
+    }
+
+    fn delete_project(&mut self, id: str, remove_files: bool): Result<String, String> {
+        let idx = self.find_project(id).ok_or("Project not found.".to_string())?
+        let entry = self.projects[idx].clone()
+        if remove_files && (fs.metadata(entry.path.as_str()).map(|m| m.is_dir()).ok() orelse false) {
+            remove_project_tree(entry.path.as_str())?
+        }
+        let _ = self.projects.remove(idx)
+        Result.Ok(entry.name)
+    }
+
+    fn toggle_star(&mut self, id: str): bool {
+        if let Option.Some(idx) = self.find_project(id) {
+            self.projects[idx].starred = !self.projects[idx].starred
+            return self.projects[idx].starred
+        }
+        false
+    }
+
+    fn touch_opened(&mut self, id: str) {
+        if let Option.Some(idx) = self.find_project(id) {
+            let seq = self.next_seq
+            self.next_seq += 1
+            self.projects[idx].last_opened = seq
+        }
+    }
+
+    fn add_version(&mut self, id: str, label: str, channel: str, path: str): Result<(), String> {
+        let clean_id = id.trim()
+        if clean_id.is_empty() || clean_id.len() > 32 {
+            return Result.Err("Enter a version ID (e.g. 0.2.0-dev).".to_string())
+        }
+        if self.find_version(clean_id).is_some() {
+            return Result.Err(format("Version '{}' is already registered.", clean_id))
+        }
+        let clean_label = if label.trim().is_empty() { format("Sprout {}", clean_id) } else { label.trim().to_string() }
+        let clean_channel = match channel {
+            "stable" | "beta" | "dev" => channel.to_string(),
+            _ => "stable".to_string(),
+        }
+        self.versions.push(
+            EngineVersion {
+                id: clean_id.to_string(),
+                label: clean_label,
+                channel: clean_channel,
+                carrot_version: CURRENT_CARROT_VERSION.to_string(),
+                path: path.trim().to_string(),
+                builtin: false,
+            },
+        )
+        Result.Ok(())
+    }
+
+    fn remove_version(&mut self, id: str): Result<(), String> {
+        let idx = self.find_version(id).ok_or("Version not found.".to_string())?
+        if self.versions[idx].builtin {
+            return Result.Err("The built-in editor version cannot be removed.".to_string())
+        }
+        let _ = self.versions.remove(idx)
+        if self.default_version.as_str() == id {
+            self.default_version = CURRENT_VERSION.to_string()
+        }
+        for i in 0..self.projects.len() {
+            if self.projects[i].version.as_str() == id {
+                self.projects[i].version = self.default_version.clone()
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn set_default_version(&mut self, id: str): Result<(), String> {
+        if self.find_version(id).is_none() {
+            return Result.Err("Version not found.".to_string())
+        }
+        self.default_version = id.to_string()
+        Result.Ok(())
+    }
+
+    fn encode(&self): String {
+        json.to_string_pretty(self) orelse "{{}}".to_string()
+    }
+
+    fn decode(text: str): Result<HubCatalog, String> {
+        let mut out = json.from_str<HubCatalog>(text).map_err(|e| format("{}", e))?
+        out.repair()
+        Result.Ok(out)
+    }
+}
+
+fn default_projects_dir(): String {
+    if let Result.Ok(folder) = appdirs.create_storage_dir(APP_ID) {
+        return Path.new(folder.as_str()).join("projects").as_str().to_string()
+    }
+    if let Result.Ok(cwd) = env.current_dir() {
+        return Path.new(cwd.as_str()).join("projects").as_str().to_string()
+    }
+    "projects".to_string()
+}
+
+fn catalog_path(): Option<String> {
+    let folder = appdirs.create_storage_dir(APP_ID) orelse return Option.None
+    Option.Some(Path.new(folder.as_str()).join("projects.json").as_str().to_string())
+}
+
+fn load_catalog(path: str): (HubCatalog, Option<String>) {
+    match appdirs.load_settings_text(path) {
+        Result.Ok(Option.None) => {
+            let mut fresh = HubCatalog.new(default_projects_dir())
+            fresh.seed_demo_if_empty()
+            (fresh, Option.None)
+        }
+        Result.Ok(Option.Some(text)) => match HubCatalog.decode(text.as_str()) {
+            Result.Ok(found) => (found, Option.None),
+            Result.Err(why) => {
+                let mut fresh = HubCatalog.new(default_projects_dir())
+                fresh.seed_demo_if_empty()
+                (fresh, Option.Some(format("Project list ignored: {}", why)))
+            }
+        }
+        Result.Err(why) => {
+            let mut fresh = HubCatalog.new(default_projects_dir())
+            fresh.seed_demo_if_empty()
+            (fresh, Option.Some(format("Project list not read: {}", why)))
+        }
+    }
+}
+
+fn save_catalog(path: str, catalog: &HubCatalog): Result<(), String> {
+    appdirs.save_atomic(path, catalog.encode().as_bytes()).map_err(|e| format("Project list not saved: {}", e))
+}
+
+test "hub catalog creates renames duplicates switches versions and deletes projects cleanly" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let mut cat = HubCatalog.new(dir.path().to_string())
+    cat.add_version("0.2.0-dev", "Sprout 0.2.0 Dev", "dev", "").unwrap()
+    let created = cat.create_project("My Garden", dir.path(), "garden", "0.1.0").unwrap()
+    assert_eq(created.name.as_str(), "My Garden")?
+    assert(inspect_project_disk(created.path.as_str()).has_scene)?
+    cat.rename_project(created.id.as_str(), "Botanical Park").unwrap()
+    assert_eq(cat.projects[0].name.as_str(), "Botanical Park")?
+    assert_eq(read_project_meta(created.path.as_str()).unwrap().name.as_str(), "Botanical Park")?
+    cat.set_project_version(created.id.as_str(), "0.2.0-dev").unwrap()
+    assert_eq(cat.projects[0].version.as_str(), "0.2.0-dev")?
+    assert_eq(cat.version_usage("0.2.0-dev"), 1 as usize)?
+    let copy = cat.duplicate_project(created.id.as_str()).unwrap()
+    assert_eq(copy.name.as_str(), "Botanical Park Copy")?
+    assert(inspect_project_disk(copy.path.as_str()).has_scene)?
+    cat.remove_version("0.2.0-dev").unwrap()
+    assert_eq(cat.projects[0].version.as_str(), CURRENT_VERSION)?
+    let _ = cat.delete_project(copy.id.as_str(), true).unwrap()
+    assert(!inspect_project_disk(copy.path.as_str()).exists)?
+    let _ = cat.delete_project(created.id.as_str(), false).unwrap()
+    assert(inspect_project_disk(created.path.as_str()).exists)?
+    assert(cat.projects.is_empty())?
+}
+
+test "hub catalog round-trips through json and keeps builtin version protected" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let file = dir.join("projects.json")
+    let mut cat = HubCatalog.new(dir.path().to_string())
+    cat.add_version("0.2.0-beta", "Sprout 0.2.0 Beta", "beta", "/opt/sprout-0.2").unwrap()
+    cat.set_default_version("0.2.0-beta").unwrap()
+    assert(cat.remove_version(CURRENT_VERSION).is_err())?
+    let _ = cat.create_project("Tile Quest", dir.path(), "tiles", "0.2.0-beta").unwrap()
+    save_catalog(file.as_str(), &cat).unwrap()
+    let (loaded, err) = load_catalog(file.as_str())
+    assert(err.is_none())?
+    assert_eq(loaded.default_version.as_str(), "0.2.0-beta")?
+    assert_eq(loaded.versions.len(), 2 as usize)?
+    assert_eq(loaded.projects.len(), 1 as usize)?
+    assert_eq(loaded.projects[0].name.as_str(), "Tile Quest")?
+}

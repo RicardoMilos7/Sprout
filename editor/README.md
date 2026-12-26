@@ -2,6 +2,8 @@
 
 <img src="icon/sprout.png" alt="Sprout Studio icon: two leaves on a dark green tile" width="96">
 
+![The Project Hub first screen for creating, renaming, deleting and switching projects and engine versions](studio-hub.png)
+
 ![The demo garden in the 3D view with the house selected, move arrows, scene tree and inspector](studio-3d.png)
 
 ![The same garden in the 2D view](studio.png)
@@ -20,9 +22,15 @@ These are captures of the actual executable, not mock-ups. The first five are
 GPU frames: Sprout's scene and Radish's widgets on one device. The compact and
 tile captures use the software path. None of them is a performance claim.
 
-Launch the native Radish editor from the repository root:
+Launch the native Radish editor from the repository root. Without `--project`,
+Studio opens on the **Project Hub** where you can create, rename, duplicate,
+favorite or delete projects, register and switch between Sprout engine versions,
+and open any project directly into the editor (or return anytime via **File →
+Projects…**):
 
 ```sh
+carrot run editor/desktop --locked
+# Or open a specific project directory directly:
 carrot run editor/desktop --locked -- --project editor/demo
 ```
 
