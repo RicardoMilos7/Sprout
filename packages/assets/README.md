@@ -29,11 +29,12 @@ ordinary reload. No API guesses identity from filename or edits the filesystem
 on a frame.
 
 ```carrot
-use sprout_assets.{AssetStore, Source}
+use sprout_assets.AssetStore
+use sprout_asset_io.read_source
 
 fn main() {
     // Setup/build tool: this convenience path intentionally performs I/O.
-    let source = Source.read("paddle.srg").unwrap()
+    let source = read_source("paddle.srg").unwrap()
     let id = source.meta.id()
     let mut store = AssetStore.new(8 * 1024 * 1024).unwrap()
     let _ = store.import(source).unwrap()
@@ -63,7 +64,8 @@ importers keep child **IDs**, not inlined child pixels; a changed child rekeys
 all dependents even if a parent's own cooked byte buffer can be shared.
 
 ```carrot
-use sprout_assets.{AssetLoader, AssetStore, DiskCache}
+use sprout_assets.AssetStore
+use sprout_asset_io.{AssetLoader, DiskCache}
 
 // In setup, create one pool and an optional local cache.
 let mut loader = AssetLoader.new(2, 4).unwrap()
@@ -132,4 +134,5 @@ unauthorized authors.
 ```sh
 carrot test packages/assets --lib --locked
 carrot test packages/assets --lib --locked --release
+carrot test packages/asset_io --lib --locked
 ```
