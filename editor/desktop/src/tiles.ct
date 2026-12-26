@@ -1,0 +1,518 @@
+//! Real tile-level document, separate from the entity-scene file. The
+//! worker owns disk work; palette, brush, picker and fill share the same
+//! LevelDocument/LevelSession edit and receipt path as CLI automation.
+priv use std.sync.Mutex
+
+priv use graphics.{Paint, Path}
+priv use radish.{ButtonVariant, DisplayList, Effect, Element, Rect, button, canvas, column, row, text}
+priv use sprout_editor.{LevelDocument, LevelProject, LevelSaveReceipt, LevelStroke, LevelViewport, ViewportTile}
+priv use sprout_level2d.{Brush, Flood, LevelEdit, Pixel}
+
+priv use studio.{Msg, Studio}
+
+const LEVEL_W: u32 = 576
+const LEVEL_H: u32 = 352
+enum TileTool : Copy, Clone, Eq, Debug {
+    Paint,
+    Erase,
+    Pick,
+    Fill,
+}
+enum TileEvent : Clone {
+    Load(bool),
+    Loaded(Result<Option<Shared<Mutex<Option<LevelDocument>>>>, String>),
+    Save,
+    Saved(Result<LevelSaveReceipt, String>),
+    Undo,
+    Redo,
+    Tool(TileTool),
+    Palette(i32),
+    Layer(i32),
+    Radius(i32),
+    Zoom(i32),
+    ZoomAt(Pixel, i32),
+    Pan(i32, i32),
+    Begin(Pixel),
+    Sample(Pixel),
+    End(Pixel),
+    Cancel,
+    MoveCell(i32, i32),
+    ApplyCell,
+}
+struct Tiles {
+    docs: List<LevelDocument>,
+    view: Option<LevelViewport>,
+    frame: Option<Shared<List<ViewportTile>>>,
+    stroke: List<LevelStroke>,
+    layer: u32,
+    tile: u32,
+    cursor: Pixel,
+    tool: TileTool,
+    radius: u32,
+    context: bool,
+    loading: bool,
+    saving: bool,
+    status: String,
+}
+Tiles {
+    fn new(): Tiles {
+        Tiles {
+            docs: .with_capacity(1),
+            view: Option.None,
+            frame: Option.None,
+            stroke: .with_capacity(1),
+            layer: 0,
+            tile: 0,
+            cursor: Pixel.at(0, 0),
+            tool: TileTool.Paint,
+            radius: 0,
+            context: false,
+            loading: false,
+            saving: false,
+            status: "Open level.sprout.json or create a level in this project.".to_string(),
+        }
+    }
+    fn dirty(&self): bool {
+        !self.docs.is_empty() && self.docs[0].dirty()
+    }
+    fn active_stroke(&self): bool {
+        !self.stroke.is_empty()
+    }
+    fn rebuild(&mut self) {
+        self.frame = Option.None
+        let Option.Some(view) = self.view else {
+            return
+        }
+        if self.docs.is_empty() {
+            return
+        }
+        match view.visible_tiles(self.docs[0].level(), self.layer, 0) {
+            Result.Ok(cells) => {
+                if cells.len() > 8192 {
+                    self.status = "Too many visible cells to inspect; zoom in to draw.".to_string()
+                } else {
+                    self.frame = Option.Some(Shared.new(cells))
+                }
+            }
+            Result.Err(e) => self.status = format("Level viewport: {}", e),
+        }
+    }
+    fn install(&mut self, doc: LevelDocument) {
+        let level = doc.level()
+        let view = match LevelViewport.new(level, LEVEL_W, LEVEL_H) {
+            Result.Ok(v) => v,
+            Result.Err(e) => {
+                self.status = format("Level view: {}", e)
+                return
+            }
+        }
+        self.layer = level.layers[0].style.id
+        self.tile = if level.palette.is_empty() { 0 } else { level.palette[0].id }
+        self.docs.clear()
+        self.docs.push(doc)
+        self.view = Option.Some(view)
+        self.stroke.clear()
+        self.cursor = Pixel.at(0, 0)
+        self.status = "Tile ID view · paint on the grid or move the cell cursor.".to_string()
+        self.rebuild()
+    }
+    /// Make a single validated command; fill and eyedrop use the same
+    /// authoritative cell the pointer/keyboard transform resolved.
+    priv fn apply_cell(&mut self) {
+        if self.docs.is_empty() {
+            return
+        }
+        if self.tool == TileTool.Pick {
+            let d = self.docs[0].level()
+            let i = d.layer_index(self.layer) orelse return
+            self.tile = d.layers[i].cells[(self.cursor.y as usize * d.width as usize) + self.cursor.x as usize]
+            self.status = format("Picked tile {}.", self.tile)
+            return
+        }
+        let tile = if self.tool == TileTool.Erase { 0 as u32 } else { self.tile }
+        let action = if self.tool == TileTool.Fill {
+            LevelEdit.Flood(Flood { layer: self.layer, at: self.cursor, tile })
+        } else {
+            LevelEdit.Brush(
+                Brush { layer: self.layer, cells: List<Pixel>.from([self.cursor]), tile, radius: self.radius },
+            )
+        }
+        match self.docs[0].execute(action) {
+            Result.Ok(n) => self.status = format("Changed {} cells.", n),
+            Result.Err(e) => self.status = format("Edit refused: {}", e),
+        }
+        self.rebuild()
+    }
+    priv fn begin(&mut self, p: Pixel) {
+        self.stroke.clear()
+        if self.docs.is_empty() {
+            return
+        }
+        let view = self.view orelse return
+        let cell = match view.pick(self.docs[0].level(), self.layer, p) {
+            Result.Ok(Option.Some(c)) => c,
+            _ => return,
+        }
+        self.cursor = cell
+        if self.tool == TileTool.Fill || self.tool == TileTool.Pick {
+            self.apply_cell()
+            return
+        }
+        let id = if self.tool == TileTool.Erase { 0 as u32 } else { self.tile }
+        match LevelStroke.begin(&self.docs[0], view, self.layer, id, self.radius, p) {
+            Result.Ok(Option.Some(stroke)) => self.stroke.push(stroke),
+            Result.Err(e) => self.status = format("Brush: {}", e),
+            _ => {}
+        }
+    }
+    priv fn sample(&mut self, p: Pixel) {
+        if self.stroke.is_empty() || self.docs.is_empty() {
+            return
+        }
+        let view = self.view orelse return
+        let mut stroke = self.stroke.pop().unwrap()
+        match stroke.sample(&self.docs[0], view, p) {
+            Result.Ok(_) => self.stroke.push(stroke),
+            Result.Err(e) => self.status = format("Stroke canceled: {}", e),
+        }
+    }
+    priv fn end(&mut self, p: Pixel) {
+        self.sample(p)
+        let stroke = self.stroke.pop() orelse return
+        let view = self.view orelse return
+        match stroke.finish(&mut self.docs[0], view) {
+            Result.Ok(n) => self.status = format("Brush committed {} changed cells in one undo step.", n),
+            Result.Err(e) => self.status = format("Brush not committed: {}", e),
+        }
+        self.rebuild()
+    }
+    priv fn cycle_palette(&mut self, step: i32) {
+        let p = self.docs[0].palette()
+        if p.is_empty() {
+            return
+        }
+        let mut i: usize = 0
+        while i < p.len() && p[i].id != self.tile {
+            i += 1
+        }
+        if i >= p.len() {
+            i = 0
+        } else if step < 0 {
+            i = if i == 0 { p.len() - 1 } else { i - 1 }
+        } else {
+            i = (i + 1) % p.len()
+        }
+        self.tile = p[i].id
+        if self.tool == TileTool.Erase || self.tool == TileTool.Pick {
+            self.tool = TileTool.Paint
+        }
+    }
+    priv fn cycle_layer(&mut self, step: i32) {
+        let d = self.docs[0].level()
+        let previous = d.layer_index(self.layer) orelse return
+        let i = if step < 0 {
+            if previous == 0 {
+                d.layers.len() - 1
+            } else {
+                previous - 1
+            }
+        } else {
+            (previous + 1) % d.layers.len()
+        }
+        self.layer = d.layers[i].style.id
+        self.rebuild()
+    }
+    fn zoom(&mut self, at: Pixel, by: i32) {
+        self.stroke.clear()
+        let Option.Some(mut_view) = self.view else {
+            return
+        }
+        let mut v = mut_view
+        match v.zoom_at(at, if by > 0 { 2 } else { 1 }, if by > 0 { 1 } else { 2 }) {
+            Result.Ok(()) => self.view = Option.Some(v),
+            Result.Err(e) => self.status = format("Zoom: {}", e),
+        }
+        self.rebuild()
+    }
+    fn save(&mut self): Effect<Msg> {
+        if self.docs.is_empty() || self.saving {
+            return Effect<Msg>.none()
+        }
+        let job = match self.docs[0].prepare_save() {
+            Result.Ok(s) => s,
+            Result.Err(e) => {
+                self.status = format("Save level: {}", e)
+                return Effect<Msg>.none()
+            }
+        }
+        self.saving = true
+        Effect<Msg>.perform(|| Msg.Tiles(TileEvent.Saved(job.publish().map_err(|e| format("{}", e)))))
+    }
+}
+priv fn read_level(root: str, create: bool): Result<Option<Shared<Mutex<Option<LevelDocument>>>>, String> {
+    let p = LevelProject.open(root).map_err(|e| format("{}", e))?
+    let doc = if create {
+        Option.Some(p.new_default().map_err(|e| format("{}", e))?)
+    } else {
+        p.load().map_err(|e| format("{}", e))?
+    }
+    match doc {
+        Option.Some(d) => Result.Ok(Option.Some(Shared.new(Mutex.new(Option.Some(d))))),
+        Option.None => Result.Ok(Option.None),
+    }
+}
+fn update(ui: &mut Studio, event: TileEvent): Effect<Msg> {
+    let t = &mut ui.tiles
+    match event {
+        TileEvent.Loaded(_) | TileEvent.Saved(_) | TileEvent.Cancel => {}
+        _ => t.context = true,
+    }
+    match event {
+        TileEvent.Load(create) => {
+            if t.loading || t.saving || t.dirty() {
+                t.status = "Save or finish the open level first.".to_string()
+                return Effect<Msg>.none()
+            }
+            t.loading = true
+            let root = ui.project.root.clone()
+            return Effect<Msg>.perform(|| Msg.Tiles(TileEvent.Loaded(read_level(root.as_str(), create))))
+        }
+        TileEvent.Loaded(result) => {
+            t.loading = false
+            match result {
+                Result.Ok(Option.Some(shared)) => if let Option.Some(d) = shared.get().lock(|x| std.mem.take(x)) {
+                    t.install(d)
+                }
+                Result.Ok(
+                    Option.None,
+                ) => t.status = "No level.sprout.json found. Choose New level to create one.".to_string(),
+                Result.Err(e) => t.status = format("Level not opened: {}", e),
+            }
+        }
+        TileEvent.Save => return t.save(),
+        TileEvent.Saved(result) => {
+            t.saving = false
+            let ok = match result {
+                Result.Ok(r) if !t.docs.is_empty() => match t.docs[0].mark_saved(&r) {
+                    Result.Ok(()) => {
+                        t.status = format("Saved level.sprout.json (revision {}).", r.version())
+                        true
+                    }
+                    Result.Err(e) => {
+                        t.status = format("Stale save acknowledgement: {}", e)
+                        false
+                    }
+                }
+                Result.Err(e) => {
+                    t.status = format("Level was not saved: {}", e)
+                    false
+                }
+                _ => false,
+            }
+            if !ok {
+                if ui.close_after_save {
+                    ui.menu = "Close".to_string()
+                }
+                ui.close_after_save = false
+                ui.note("Level save failed. Your edits remain open.".to_string())
+            } else {
+                ui.finish_close_if_ready()
+            }
+        }
+        _ => {
+            if t.docs.is_empty() {
+                return Effect<Msg>.none()
+            }
+            match event {
+                TileEvent.Cancel => t.stroke.clear(),
+                TileEvent.Begin(p) => t.begin(p),
+                TileEvent.Sample(p) => t.sample(p),
+                TileEvent.End(p) => t.end(p),
+                TileEvent.Undo | TileEvent.Redo => {
+                    t.stroke.clear()
+                    let rev = if let TileEvent.Undo = event { t.docs[0].undo() } else { t.docs[0].redo() }
+                    match rev {
+                        Result.Ok(()) => t.status = format("Level revision {}.", t.docs[0].version()),
+                        Result.Err(e) => t.status = format("Level history: {}", e),
+                    }
+                    t.rebuild()
+                }
+                TileEvent.Tool(tool) => {
+                    t.stroke.clear()
+                    t.tool = tool
+                }
+                TileEvent.Palette(by) => {
+                    t.stroke.clear()
+                    t.cycle_palette(by)
+                }
+                TileEvent.Layer(by) => {
+                    t.stroke.clear()
+                    t.cycle_layer(by)
+                }
+                TileEvent.Radius(n) => {
+                    t.stroke.clear()
+                    t.radius = (t.radius as i32 + n).max(0).min(16) as u32
+                }
+                TileEvent.Zoom(by) => t.zoom(Pixel.at(LEVEL_W as i32 / 2, LEVEL_H as i32 / 2), by),
+                TileEvent.ZoomAt(at, by) => t.zoom(at, by),
+                TileEvent.Pan(dx, dy) => {
+                    t.stroke.clear()
+                    let mut view = t.view.unwrap()
+                    match view.pan_screen(Pixel.at(dx, dy)) {
+                        Result.Ok(()) => t.view = Option.Some(view),
+                        Result.Err(e) => t.status = format("Pan: {}", e),
+                    }
+                    t.rebuild()
+                }
+                TileEvent.MoveCell(dx, dy) => {
+                    let d = t.docs[0].level()
+                    t.cursor = Pixel.at(
+                        t.cursor.x.saturating_add(dx).max(0).min(d.width as i32 - 1),
+                        t.cursor.y.saturating_add(dy).max(0).min(d.height as i32 - 1),
+                    )
+                }
+                TileEvent.ApplyCell => {
+                    t.stroke.clear()
+                    t.apply_cell()
+                }
+                _ => {}
+            }
+        }
+    }
+    Effect<Msg>.none()
+}
+priv fn tint(id: u32): u32 {
+    if id == 0 {
+        return 0x23362bff
+    }
+    match id % 6 {
+        1 => 0x85be8aff,
+        2 => 0x55919aff,
+        3 => 0xbc875bff,
+        4 => 0xd6ac60ff,
+        5 => 0xb891c5ff,
+        _ => 0x8a9db7ff,
+    }
+}
+fn fit(area: Rect): (f64, f64, f64) {
+    let s = (area.width / LEVEL_W as f64).min(area.height / LEVEL_H as f64).max(0.00001)
+    ((area.width - s * LEVEL_W as f64) * 0.5, (area.height - s * LEVEL_H as f64) * 0.5, s)
+}
+priv fn canvas_view(t: &Tiles): Element<Msg> {
+    let cells = t.frame.clone()
+    let cursor = t.cursor
+    let map_width = t.docs[0].level().width as usize
+    let mut pending = Set<usize>.new()
+    if !t.stroke.is_empty() {
+        for c in t.stroke[0].cells() {
+            pending.insert(c.y as usize * map_width + c.x as usize)
+        }
+    }
+    let shape = t.docs[0].level().grid.kind
+    canvas<Msg>(220.0, 140.0, |f: &mut DisplayList, area: Rect| {
+        f.rect(0.0, 0.0, area.width, area.height, 0.0, 0x101a15ff)
+        let (ox, oy, s) = fit(area)
+        f.save()
+        f.translate(ox, oy)
+        f.scale(s)
+        f.clip(0.0, 0.0, LEVEL_W as f64, LEVEL_H as f64)
+        if let Option.Some(rows) = cells.clone() {
+            for tile in rows.get().as_slice() {
+                let marked =
+                    tile.cell == cursor || pending.contains(&(tile.cell.y as usize * map_width + tile.cell.x as usize))
+                let color: u32 = if marked { 0xe3b56eff } else { tint(tile.tile) }
+                if shape == sprout_level2d.GridKind.Rect {
+                    let w = (tile.max.x - tile.min.x).max(1) as f64
+                    let h = (tile.max.y - tile.min.y).max(1) as f64
+                    f.rect(tile.min.x as f64, tile.min.y as f64, (w - 1.0).max(1.0), (h - 1.0).max(1.0), 0.0, color)
+                } else if tile.vertex_count >= 3 {
+                    let mut p = Path.new()
+                    p.move_to(tile.vertices[0].x as f64, tile.vertices[0].y as f64)
+                    for i in 1..tile.vertex_count {
+                        p.line_to(tile.vertices[i].x as f64, tile.vertices[i].y as f64)
+                    }
+                    p.close()
+                    let paint = Paint.rgb((color >> 24) as u8, (color >> 16) as u8, (color >> 8) as u8)
+                    f.path(&p, &paint)
+                    f.stroke(&p, &Paint.rgb(24, 38, 30), 1.0)
+                }
+            }
+        }
+        f.restore()
+    }).key("tile-canvas").named("Tile level; paint cells or use the keyboard cell controls").grow()
+}
+priv fn btn(label: str, event: TileEvent, key: str): Element<Msg> {
+    button(label).on_press(Msg.Tiles(event)).variant(ButtonVariant.Outline).key(key).height(25.0)
+}
+fn panel(t: &Tiles): Element<Msg> {
+    if t.docs.is_empty() {
+        return column([text<Msg>("Tile level editor"), text<Msg>(t.status.as_str()).key("tile-status"), row([
+                btn("Open level", TileEvent.Load(false), "tile-open").disabled(t.loading),
+                btn("New level", TileEvent.Load(true), "tile-new").disabled(t.loading),
+            ]).spacing(5.0)]).padding(10.0).spacing(7.0)
+    }
+    let d = &t.docs[0]
+    let level = d.level()
+    let ix = level.layer_index(t.layer).unwrap()
+    let style = &level.layers[ix].style
+    let current = level.layers[ix].cells[(t.cursor.y as usize * level.width as usize) + t.cursor.x as usize]
+    column([
+        row(
+            [
+                btn("Save level", TileEvent.Save, "tile-save").disabled(t.saving || !d.dirty()),
+                btn("Undo", TileEvent.Undo, "tile-undo").disabled(d.undo_count() == 0),
+                btn("Redo", TileEvent.Redo, "tile-redo").disabled(d.redo_count() == 0),
+                text<Msg>(
+                    format(
+                        "{} × {} · {}",
+                        level.width,
+                        level.height,
+                        if d.dirty() { "Modified" } else { "Saved" },
+                    ).as_str(),
+                ).key("tile-dirty"),
+            ],
+        ).spacing(4.0),
+        row(
+            [
+                btn("Brush", TileEvent.Tool(TileTool.Paint), "tile-brush"),
+                btn("Erase", TileEvent.Tool(TileTool.Erase), "tile-erase"),
+                btn("Fill", TileEvent.Tool(TileTool.Fill), "tile-fill"),
+                btn("Pick", TileEvent.Tool(TileTool.Pick), "tile-pick"),
+                btn("Palette ‹", TileEvent.Palette(-1), "tile-prev"),
+                btn("Palette ›", TileEvent.Palette(1), "tile-next"),
+            ],
+        ).spacing(3.0),
+        row(
+            [
+                btn("Layer", TileEvent.Layer(1), "tile-layer"),
+                text<Msg>(
+                    format(
+                        "{}{} · {:?} · tile {} · radius {}",
+                        style.name,
+                        if style.locked { " (locked)" } else { "" },
+                        t.tool,
+                        t.tile,
+                        t.radius,
+                    ).as_str(),
+                ).key("tile-tool"),
+                btn("−", TileEvent.Radius(-1), "tile-radius-down"),
+                btn("+", TileEvent.Radius(1), "tile-radius-up"),
+            ],
+        ).spacing(3.0),
+        canvas_view(t),
+        row(
+            [
+                btn("←", TileEvent.MoveCell(-1, 0), "tile-left"),
+                btn("→", TileEvent.MoveCell(1, 0), "tile-right"),
+                btn("↑", TileEvent.MoveCell(0, -1), "tile-up"),
+                btn("↓", TileEvent.MoveCell(0, 1), "tile-down"),
+                btn("Apply", TileEvent.ApplyCell, "tile-apply"),
+                btn("− zoom", TileEvent.Zoom(-1), "tile-zoom-out"),
+                btn("+ zoom", TileEvent.Zoom(1), "tile-zoom-in"),
+            ],
+        ).spacing(3.0),
+        text<Msg>(format("Cell {},{} = {} · {}", t.cursor.x, t.cursor.y, current, t.status).as_str()).key(
+            "tile-status",
+        ),
+    ]).padding(5.0).spacing(3.0)
+}

@@ -76,6 +76,28 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
   are not GPU frame times. Typed preview failures and editing errors also
   appear in **Console**.
 
+### Paint a tile level
+
+Open **View → Tile map**, then **Open level**. The sample project includes an
+original garden in `editor/demo/level.sprout.json`. In an empty project,
+**New level** creates a 24×16 document with four tile IDs; nothing is written
+until **Save level**. It never replaces a project file that already exists.
+
+Choose a palette ID and brush radius. A primary drag paints a continuous
+stroke as **one undo step**, Escape cancels it, the wheel zooms around the
+pointer, and middle-drag pans. **Fill**, **Erase** and **Pick** operate on the
+active layer. The cell arrows and **Apply** provide the same edits without a
+pointing device. After interacting with this pane, Ctrl/Cmd+S and
+Ctrl/Cmd+Z/Shift+Z apply to the level rather than the entity scene.
+
+The grid shows editable tile IDs as swatches and uses the level's actual
+rectangular, diamond or hex geometry and layer parallax. It is not a textured
+or animated atlas preview. Scene and level files have separate edit histories.
+**Save and close** waits for both dirty documents; a failed level write or an
+external file change leaves the editor open with its edits intact. Only entity
+scenes currently have a crash-recovery journal. See [Tile authoring](LEVELS.md)
+for the shared commands, file format and limits.
+
 From the repo root, these diagnostics exercise distinct paths:
 
 ```sh
@@ -86,6 +108,8 @@ carrot run editor/desktop -- --project editor/demo --gpu-smoke
 
 # Software Radish-only reference. It does NOT prove GPU scene submission.
 carrot run editor/desktop -- --project editor/demo --capture studio-cpu.png
+# Project-local tile document loaded into the actual Radish pane; fails if absent or malformed.
+carrot run editor/desktop -- --project editor/demo --tile-capture studio-tiles.png
 
 # Spawn and control the actual isolated preview, then verify the edit scene stayed unchanged.
 carrot run editor/desktop -- --project editor/demo --play-smoke
