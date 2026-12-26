@@ -48,3 +48,14 @@ $env:SPROUT_VIEWPORT_HZ = "60" # Use the monitor's actual refresh rate.
 On Linux x86-64, Carrot dev 0.12.1 (`831b822ad5d1`, LLVM 23.1.8) built this native executable against its matching official packages. Both offscreen frames went through wgpu-native v29.0.1.1 and Mesa lavapipe 25.0.7 (`llvmpipe (LLVM 19.1.7, 256 bits)`, Vulkan, **software adapter**). At 256×192 the left and right probes exchanged the expected green marker and dark scene RGBA values, and every pixel above the pane stayed unchanged. With no display the normal executable exited 1; forcing the headless window backend also exited 1 with `Headless window has no native GPU surface`, not a fallback or successful presentation.
 
 The host disallowed Xvfb's local display sockets. No interactive Linux window, Windows/macOS surface, physical GPU, scanout timing, or displayed FPS has been verified here. Keep the hardware acceptance step open.
+
+On the same pin the package passed formatting, `carrot check . --tests`, lint (no warnings), and **6/6 native tests**, including the retained Radish resize/pause test. Run the native suite, not only the interpreter, to exercise that case.
+
+For a Linux CI display smoke in an environment that permits local X11 sockets, install `xvfb xauth mesa-vulkan-drivers libvulkan1` from the distribution, configure the pinned provider as above and run:
+
+```sh
+SPROUT_VIEWPORT_OFFSCREEN=1 ./viewport
+xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp' env SPROUT_VIEWPORT_MEASURE=1 ./viewport
+```
+
+The first command must pass the pixel oracle; the second must reach 1,000 successful intervals and exit zero. A virtual display is a native-surface correctness smoke, not a physical-monitor performance gate.
