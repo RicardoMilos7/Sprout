@@ -61,10 +61,12 @@ characters, and up to 4 KiB per command JSON payload. These are authoring
 bounds, not ECS runtime capacities.
 
 The layer accepts no file paths, callbacks, scripts or OS handles, and does not
-write anything outside its owned scene. Live ECS synchronization, additional
-registered component codecs, prefab/asset persistence, editor and remote
-protocol are later integration work; this package does not claim their
-functionality.
+write anything outside its owned scene. The [scene/ECS adapter](../scene)
+materializes a completely validated snapshot into a new world and captures
+its supported authoring projection; there is no incremental live synchronization
+yet. Additional component codecs, prefab/asset persistence, editor and remote
+protocol remain later integration work.
+
 
 ```sh
 carrot fmt packages/commands --check
@@ -108,3 +110,8 @@ journal as the direct typed property API. Component properties cannot open
 files, invoke functions, replace the envelope, or refer to another object.
 The 96-byte actor label and eight 32-byte tags bounds are checked before
 publication, including during loading and undo.
+
+Stream persistence: `load_scene(&mut reader)` validates a full bounded scene,
+and `save_scene(&scene, &mut writer)` performs a checked write and flush.
+They accept caller-owned Carrot readers/writers only; neither opens a file.
+For file replacement, publish a temporary file only after saving succeeds.
