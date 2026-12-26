@@ -22,6 +22,7 @@ priv use gpu.{
     TextureAlpha,
     TextureFormat,
     TextureUsage,
+    TimestampQueries,
     VertexAttribute,
     VertexFormat,
 }
@@ -37,13 +38,22 @@ priv use lighting.CascadeConfig
 priv use material.{AlphaMode, PbrMaterial}
 priv use mesh.GpuMesh
 priv use occlusion.SsaoConfig
-priv use pipeline.{Render3dConfig, STAGE_A_WGSL}
+priv use pipeline.{ExposureSettings, Render3dConfig, STAGE_A_WGSL, ToneMapMode}
+priv use post.{BloomConfig, HdrMemory, HdrPost, radiance_target}
 priv use scene.{INSTANCE_STRIDE_BYTES, OpaqueBatch, RenderQueue, RetainedCommands, TransparentDraw}
 priv use scene.DrawInstance
 priv use shadows.{ShadowStats, SunShadows, sample_layout}
 priv use skybox.SkyBackground
 priv fn reject(message: str): GpuError {
     GpuError { operation: "ForwardRenderer".to_string(), message: message.to_string() }
+}
+/// Color format the lit passes write, before any post pass.
+priv fn scene_format(settings: &Render3dConfig): TextureFormat {
+    if settings.hdr_enabled {
+        TextureFormat.Rgba16Float
+    } else {
+        TextureFormat.Rgba8Unorm
+    }
 }
 priv fn attachment(device: &Device, w: u32, h: u32): Result<Texture, GpuError> {
     device.texture_with_usage(
@@ -73,6 +83,7 @@ priv fn build_pipe(
     device: &Device,
     shader: &ShaderModule,
     layout: &PipelineLayout,
+    color: TextureFormat,
     fragment: str,
     blend: bool,
     write_color: bool = true,
@@ -83,6 +94,7 @@ priv fn build_pipe(
     let mut cfg = RenderConfig.new()
     cfg.vertex_entry = "vs_main".to_string()
     cfg.fragment_entry = fragment.to_string()
+    cfg.color = color
     cfg.stride = 48
     for i in 0..3 as u32 {
         cfg.attributes.push(VertexAttribute.new(i, VertexFormat.Float32x4, i as u64 * 16))
@@ -148,11 +160,17 @@ priv struct ColorPipelines {
     solid: RenderPipeline,
     blend: RenderPipeline,
 }
+priv struct HdrTargets {
+    radiance: Texture,
+    post: HdrPost,
+    auto_present: bool,
+}
 struct ForwardRenderer {
     priv settings: Render3dConfig,
     priv max_instances: usize,
     priv max_materials: usize,
     priv color: Texture,
+    priv hdr: Option<HdrTargets>,
     priv z: Texture,
     priv motion: Option<FlowImages>,
     priv solid: RenderPipeline,
@@ -188,11 +206,8 @@ ForwardRenderer {
         ForwardRenderer,
         GpuError,
     > {
-        // BLOCKED(carrot#2130): the official attachment API cannot express sampleable RGBA16F.
-        if !settings.validate() || settings.hdr_enabled {
-            return Result.Err(
-                reject("use Render3dConfig.portable: float HDR attachments unavailable on this provider API"),
-            )
+        if !settings.validate() {
+            return Result.Err(reject("invalid renderer settings"))
         }
         if max_instances == 0 || max_instances > 1000000 || max_materials == 0 || max_materials > 65536 {
             return Result.Err(reject("capacity outside supported bounds"))
@@ -202,6 +217,18 @@ ForwardRenderer {
             return Result.Err(reject("storage capacity exceeds device limit"))
         }
         let color = device.render_target(settings.width, settings.height)?
+        let hdr = if settings.hdr_enabled {
+            Option.Some(
+                HdrTargets {
+                    radiance: radiance_target(device, settings.width, settings.height)?,
+                    post: HdrPost.new(device)?,
+                    auto_present: true,
+                },
+            )
+        } else {
+            Option.None
+        }
+        let format = scene_format(&settings)
         let z = attachment(device, settings.width, settings.height)?
         let motion = if settings.motion_vectors_enabled {
             Option.Some(flow_images(device, settings.width, settings.height)?)
@@ -243,14 +270,15 @@ ForwardRenderer {
         let layouts = [bindings, sl, colors, cl]
         let layout = device.pipeline_layout(layouts[0..4])?
         let shader = device.shader(STAGE_A_WGSL)?
-        let solid = build_pipe(device, &shader, &layout, "fs_rgba8", false)?
-        let blend = build_pipe(device, &shader, &layout, "fs_rgba8", true)?
-        let flow = build_pipe(device, &shader, &layout, "fs_motion", false)?
+        let solid = build_pipe(device, &shader, &layout, format, "fs_color", false)?
+        let blend = build_pipe(device, &shader, &layout, format, "fs_color", true)?
+        let flow = build_pipe(device, &shader, &layout, .Rgba8Unorm, "fs_motion", false)?
         let mut out = ForwardRenderer {
             settings,
             max_instances,
             max_materials,
             color,
+            hdr,
             z,
             motion,
             solid,
@@ -287,7 +315,7 @@ ForwardRenderer {
     /// Draw the current light rig's hemisphere and sun at infinite distance.
     /// No background draw is issued unless one of the sky APIs is called.
     fn set_procedural_sky(&mut self, device: &Device): Result<(), GpuError> {
-        self.sky.procedural(device, &self.solid)
+        self.sky.procedural(device, &self.solid, scene_format(&self.settings))
     }
     /// Draw an opaque equirectangular sRGB panorama. Latitude clamps at the
     /// poles; longitude repeats across the seam. Opacity is ignored.
@@ -295,13 +323,104 @@ ForwardRenderer {
         (),
         GpuError,
     > {
-        self.sky.image(device, &self.solid, image, filter)
+        self.sky.image(device, &self.solid, scene_format(&self.settings), image, filter)
     }
     fn clear_sky_background(&mut self) {
         self.sky.disable()
     }
+    /// Display-ready sRGB RGBA8, in both modes.
     fn output(&self): &Texture {
         &self.color
+    }
+    /// Linear, unexposed, premultiplied RGBA16F radiance of the last draw, or
+    /// None in portable mode. Its alpha is the scene's coverage of the clear color.
+    fn radiance(&self): Option<&Texture> {
+        match self.hdr {
+            Option.Some(h) => Option.Some(&h.radiance),
+            Option.None => Option.None,
+        }
+    }
+    priv fn scene_target(&self): &Texture {
+        match self.hdr {
+            Option.Some(h) => &h.radiance,
+            Option.None => &self.color,
+        }
+    }
+    fn exposure(&self): ExposureSettings {
+        self.settings.exposure
+    }
+    /// Takes effect with the next draw or present.
+    fn set_exposure(&mut self, ev100: f32): Result<(), GpuError> {
+        if !ev100.is_finite() {
+            return Result.Err(reject("exposure must be finite"))
+        }
+        self.settings.exposure = ExposureSettings { ev100 }
+        Result.Ok(())
+    }
+    fn set_tonemap(&mut self, mode: ToneMapMode) {
+        self.settings.tonemap = mode
+    }
+    /// Turn bloom on or off. Needs an HDR renderer: a clamped target has no
+    /// brighter-than-white light left to spread.
+    fn set_bloom(&mut self, device: &Device, bloom: Option<BloomConfig>): Result<(), GpuError> {
+        let (w, h) = (self.settings.width, self.settings.height)
+        match self.hdr {
+            Option.Some(mut t) => t.post.configure(device, w, h, bloom),
+            Option.None => {
+                if bloom.is_none() {
+                    return Result.Ok(())
+                }
+                Result.Err(reject("bloom needs Render3dConfig.hdr; the portable target clamps radiance"))
+            }
+        }
+    }
+    /// With `enabled` false, draws stop at `radiance()` and the caller finishes
+    /// the frame with `present`, normally after a temporal resolve.
+    fn set_auto_present(&mut self, enabled: bool): Result<(), GpuError> {
+        match self.hdr {
+            Option.Some(mut h) => h.auto_present = enabled,
+            Option.None => return Result.Err(reject("only an HDR renderer has a separate present pass")),
+        }
+        Result.Ok(())
+    }
+    /// Expose, bloom and tone-map `source` (RGBA16F, this renderer's size) into
+    /// `output()`. `clear` is the display color behind uncovered pixels.
+    fn present(&self, device: &Device, source: &Texture, clear: u32): Result<(), GpuError> {
+        self.finish(device, source, clear, Option.None)
+    }
+    /// `present`, with GPU timestamps in four slots: 0 and 1 bound the first
+    /// bloom pass and stay unwritten without bloom, 2 and 3 bound the tone map.
+    /// Slot 2 minus slot 0 is therefore the whole bloom chain.
+    fn present_timed(
+        &self,
+        device: &Device,
+        source: &Texture,
+        clear: u32,
+        timer: &TimestampQueries,
+    ): Result<(), GpuError> {
+        self.finish(device, source, clear, Option.Some(timer))
+    }
+    priv fn finish(
+        &self,
+        device: &Device,
+        source: &Texture,
+        clear: u32,
+        timer: Option<&TimestampQueries>,
+    ): Result<(), GpuError> {
+        match self.hdr {
+            Option.Some(h) => h.post.run(device, &self.settings, source, &self.color, clear, timer),
+            Option.None => Result.Err(reject("only an HDR renderer has a separate present pass")),
+        }
+    }
+    /// Texel storage added by HDR; zero in portable mode.
+    fn hdr_memory(&self): HdrMemory {
+        match self.hdr {
+            Option.Some(h) => HdrMemory {
+                radiance: h.radiance.width() as u64 * h.radiance.height() as u64 * 8,
+                bloom: h.post.bloom_bytes(),
+            },
+            Option.None => HdrMemory { radiance: 0, bloom: 0 },
+        }
     }
     /// Current image displacement in target pixels (+right, +down) for temporal reconstruction.
     fn raster_jitter(&self, camera: &Camera3d): [f32; 2] {
@@ -335,11 +454,21 @@ ForwardRenderer {
         let color = device.render_target(w, h)?
         let z = attachment(device, w, h)?
         let motion = if cfg.motion_vectors_enabled { Option.Some(flow_images(device, w, h)?) } else { Option.None }
+        let radiance = if cfg.hdr_enabled { Option.Some(radiance_target(device, w, h)?) } else { Option.None }
+        if let Option.Some(mut t) = self.hdr {
+            let bloom = t.post.bloom()
+            t.post.configure(device, w, h, bloom)?
+        }
         if let Option.Some(occ) = self.clusters.ambient_depth() {
             let settings = occ.config
             self.clusters.enable_ao(device, &self.solid.bind_group_layout(3)?, w, h, settings)?
         }
         self.color = color
+        if let Option.Some(mut t) = self.hdr {
+            if let Option.Some(image) = radiance {
+                t.radiance = image
+            }
+        }
         self.z = z
         self.motion = motion
         self.settings = cfg
@@ -466,18 +595,19 @@ ForwardRenderer {
             let l = d.pipeline_layout(b[0..4])?
             let shader = d.shader(STAGE_A_WGSL)?
             let entry = if mask == 1 {
-                "fs_clustered_rgba8"
+                "fs_clustered_color"
             } else if mask == 2 {
-                "fs_probes_rgba8"
+                "fs_probes_color"
             } else if mask == 3 {
-                "fs_clustered_probes_rgba8"
+                "fs_clustered_probes_color"
             } else {
-                "fs_ssao_rgba8"
+                "fs_ssao_color"
             }
+            let color = scene_format(&self.settings)
             self.feature_pipes[mask - 1] = Option.Some(
                 ColorPipelines {
-                    solid: build_pipe(d, &shader, &l, entry, false)?,
-                    blend: build_pipe(d, &shader, &l, entry, true)?,
+                    solid: build_pipe(d, &shader, &l, color, entry, false)?,
+                    blend: build_pipe(d, &shader, &l, color, entry, true)?,
                 },
             )
         }
@@ -503,7 +633,7 @@ ForwardRenderer {
             let only = d.pipeline_layout(g[0..1])?
             let shader = d.shader(STAGE_A_WGSL)?
             self.ao_prepass = Option.Some(AmbientDepthPipes {
-                cutout: build_pipe(d, &shader, &l, "fs_ao_depth", false, false)?,
+                cutout: build_pipe(d, &shader, &l, scene_format(&self.settings), "fs_ao_depth", false, false)?,
                 one_sided: opaque_depth_pipeline(d, &shader, &only, false)?,
                 two_sided: opaque_depth_pipeline(d, &shader, &only, true)?,
             })
@@ -649,7 +779,7 @@ ForwardRenderer {
         }
         let cmd = d.command_encoder()?
         let mut p = if cutout {
-            cmd.begin_render_depth(&self.color, &occ.image, 0)?
+            cmd.begin_render_depth(self.scene_target(), &occ.image, 0)?
         } else {
             cmd.begin_depth_only(&occ.image)?
         }
@@ -872,7 +1002,7 @@ ForwardRenderer {
         cam[35] = 1.0
         cam[36] = self.settings.exposure.exposure_scale()
         cam[37] = self.settings.tonemap.as_u32() as f32
-        cam[38] = 0.0
+        cam[38] = if self.hdr.is_some() { 1.0 } else { 0.0 }
         cam[39] = if self.settings.motion_vectors_enabled { 1.0 } else { 0.0 }
         cam[40] = jitter[0]
         cam[41] = jitter[1]
@@ -888,7 +1018,9 @@ ForwardRenderer {
         let ao = self.clusters.ambient_depth().is_some()
         let cluster_group = self.clusters.sampled(camera)
         self.submit(
-            device.command_encoder()?.begin_render_depth(&self.color, &self.z, clear)?,
+            device
+                .command_encoder()?
+                .begin_render_depth(self.scene_target(), &self.z, if self.hdr.is_some() { 0 } else { clear })?,
             batches,
             transparent,
             group,
@@ -916,6 +1048,11 @@ ForwardRenderer {
                 true,
             )?
             motion_draws = calls
+        }
+        if let Option.Some(h) = self.hdr {
+            if h.auto_present {
+                self.present(device, &h.radiance, clear)?
+            }
         }
         Result.Ok(
             ForwardStats {

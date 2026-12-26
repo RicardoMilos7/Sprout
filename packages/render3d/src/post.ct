@@ -1,0 +1,292 @@
+//! Exposure, bloom and tone mapping as GPU passes of their own. The scene pass
+//! stores linear radiance in RGBA16F; this chain turns it into display RGBA8.
+priv use gpu.{
+    BindGroup,
+    BlendComponent,
+    BlendState,
+    Buffer,
+    BufferUsage,
+    ColorTargetConfig,
+    ColorWrites,
+    Device,
+    GpuError,
+    RenderConfig,
+    RenderPipeline,
+    Sampler,
+    Texture,
+    TextureFormat,
+    TextureUsage,
+    TimestampQueries,
+}
+
+priv use pipeline.{Render3dConfig, STAGE_A_WGSL}
+
+/// Largest finite half float; radiance is clamped here before it is stored.
+const MAX_RADIANCE: f32 = 65504.0
+/// 7680x4320. One RGBA16F target of this size is already 253 MiB.
+const MAX_HDR_PIXELS: u64 = 33177600
+const MAX_BLOOM_LEVELS: u32 = 6
+
+/// Light that spreads out of pixels brighter than the display can show.
+/// `threshold` is in exposed units: 1.0 is where a clamped target would clip.
+struct BloomConfig : Copy, Clone, Eq, Debug {
+    threshold: f32,
+    knee: f32,
+    intensity: f32,
+    levels: u32,
+}
+BloomConfig {
+    fn default(): BloomConfig {
+        BloomConfig { threshold: 1.0, knee: 0.5, intensity: 0.5, levels: 5 }
+    }
+    fn valid(&self): bool {
+        self.threshold.is_finite()
+            && self.threshold >= 0.0
+            && self.threshold <= 1000.0
+            && self.knee.is_finite()
+            && self.knee >= 0.0
+            && self.knee <= self.threshold
+            && self.intensity.is_finite()
+            && self.intensity >= 0.0
+            && self.intensity <= 10.0
+            && self.levels >= 1
+            && self.levels <= MAX_BLOOM_LEVELS
+    }
+}
+
+/// Bytes of texel storage behind an HDR frame. Drivers may pad allocations.
+struct HdrMemory : Copy, Clone, Eq, Debug {
+    radiance: u64,
+    bloom: u64,
+}
+
+priv fn problem(message: str): GpuError {
+    GpuError { operation: "HdrPost".to_string(), message: message.to_string() }
+}
+priv fn half_float(d: &Device, w: u32, h: u32): Result<Texture, GpuError> {
+    d.texture_with_usage(
+        w,
+        h,
+        TextureFormat.Rgba16Float,
+        TextureUsage.render_attachment().combine(TextureUsage.texture_binding()),
+    )
+}
+fn radiance_target(d: &Device, w: u32, h: u32): Result<Texture, GpuError> {
+    if w as u64 * h as u64 > MAX_HDR_PIXELS {
+        return Result.Err(problem("HDR extent exceeds the 7680x4320 pixel budget; use Render3dConfig.portable"))
+    }
+    half_float(d, w, h)
+}
+/// Halved extents, coarsest last, that stay at least two pixels wide and tall.
+fn bloom_extents(w: u32, h: u32, levels: u32): List<(u32, u32)> {
+    let mut out: List<(u32, u32)> = .new()
+    let mut size = (w / 2, h / 2)
+    while out.len() < levels as usize && size.0 >= 2 && size.1 >= 2 {
+        out.push(size)
+        size = (size.0 / 2, size.1 / 2)
+    }
+    out
+}
+priv struct BloomLevel {
+    image: Texture,
+    /// Samples the next finer level; unused by the first, which reads the scene.
+    finer: Option<BindGroup>,
+    /// Samples the next coarser level; absent on the last.
+    coarser: Option<BindGroup>,
+}
+struct HdrPost {
+    priv first: RenderPipeline,
+    priv down: RenderPipeline,
+    priv up: RenderPipeline,
+    priv last: RenderPipeline,
+    priv params: Buffer,
+    priv samp: Sampler,
+    priv dark: Texture,
+    priv levels: List<BloomLevel>,
+    priv bloom: Option<BloomConfig>,
+}
+HdrPost {
+    fn new(d: &Device): Result<HdrPost, GpuError> {
+        let source = format("{STAGE_A_WGSL}{POST_WGSL}")
+        let shader = d.shader(source.as_str())?
+        let mut cfg = RenderConfig.new()
+        cfg.vertex_entry = "vs_post".to_string()
+        cfg.color = TextureFormat.Rgba16Float
+        cfg.fragment_entry = "fs_bloom_first".to_string()
+        let first = d.render_pipeline(&shader, &cfg)?
+        cfg.fragment_entry = "fs_bloom_down".to_string()
+        let down = d.render_pipeline(&shader, &cfg)?
+        cfg.fragment_entry = "fs_bloom_up".to_string()
+        let sum = BlendComponent.new(.One, .One)
+        let up = d.render_pipeline_color(
+            &shader,
+            &cfg,
+            ColorTargetConfig { writes: ColorWrites.all(), blend: Option.Some(BlendState.new(sum, sum)) },
+        )?
+        cfg.color = TextureFormat.Rgba8Unorm
+        cfg.fragment_entry = "fs_post".to_string()
+        let last = d.render_pipeline(&shader, &cfg)?
+        Result.Ok(
+            HdrPost {
+                first,
+                down,
+                up,
+                last,
+                params: d.buffer(48, BufferUsage.uniform())?,
+                samp: d.sampler(linear: true)?,
+                // WebGPU zero-initializes it: the binding for frames without bloom.
+                dark: half_float(d, 1, 1)?,
+                levels: .new(),
+                bloom: Option.None,
+            },
+        )
+    }
+    fn bloom(&self): Option<BloomConfig> {
+        self.bloom
+    }
+    /// Replace the bloom chain. Every allocation precedes the swap, so a
+    /// failure keeps the previous chain.
+    fn configure(&mut self, d: &Device, w: u32, h: u32, bloom: Option<BloomConfig>): Result<(), GpuError> {
+        let mut levels: List<BloomLevel> = .new()
+        if let Option.Some(cfg) = bloom {
+            if !cfg.valid() {
+                return Result.Err(problem("invalid bloom configuration"))
+            }
+            let sizes = bloom_extents(w, h, cfg.levels)
+            for (i, size) in sizes.iter().enumerate() {
+                let image = half_float(d, size.0, size.1)?
+                let finer: Option<BindGroup> = if i == 0 {
+                    Option.None
+                } else {
+                    levels[i - 1].coarser = Option.Some(self.sampled(&self.up, &image)?)
+                    Option.Some(self.sampled(&self.down, &levels[i - 1].image)?)
+                }
+                levels.push(BloomLevel { image, finer, coarser: Option.None })
+            }
+        }
+        self.levels = levels
+        self.bloom = bloom
+        Result.Ok(())
+    }
+    fn bloom_bytes(&self): u64 {
+        let mut n: u64 = 0
+        for l in self.levels.iter() {
+            n += l.image.width() as u64 * l.image.height() as u64 * 8
+        }
+        n
+    }
+    priv fn sampled(&self, pipe: &RenderPipeline, image: &Texture): Result<BindGroup, GpuError> {
+        let mut b = pipe.bind_group_layout(0)?.bindings()?
+        b.texture(0, &image.view()?)?
+        b.sampler(1, &self.samp)?
+        b.finish()
+    }
+    /// Expose, bloom and tone-map `scene` into `target`. With `timer`, slots 0
+    /// and 1 bound the first bloom pass (written only when bloom runs) and 2
+    /// and 3 the tone-map pass, so 2 minus 0 covers the whole bloom chain.
+    fn run(
+        &self,
+        d: &Device,
+        settings: &Render3dConfig,
+        scene: &Texture,
+        target: &Texture,
+        clear: u32,
+        timer: Option<&TimestampQueries>,
+    ): Result<(), GpuError> {
+        if scene.format() != TextureFormat.Rgba16Float {
+            return Result.Err(problem("expected linear RGBA16F radiance"))
+        }
+        if scene.width() != target.width() || scene.height() != target.height() {
+            return Result.Err(problem("radiance and output extents differ"))
+        }
+        let n = self.levels.len()
+        let cfg = self.bloom.unwrap_or(BloomConfig.default())
+        let mut v: [f32; 12] = [0.0; 12]
+        v[0] = settings.exposure.exposure_scale()
+        v[1] = settings.tonemap.as_u32() as f32
+        v[2] = if n > 0 { cfg.intensity / n as f32 } else { 0.0 }
+        for i in 0..4 as usize {
+            v[4 + i] = ((clear >> (24 - 8 * i as u32)) & 255) as f32 / 255.0
+        }
+        v[8] = cfg.threshold
+        v[9] = cfg.knee
+        let queue = d.queue()?
+        queue.write_f32(&self.params, 0, v[0..12])?
+        let mut enc = d.command_encoder()?
+        if n > 0 {
+            let mut b = self.first.bind_group_layout(0)?.bindings()?
+            b.texture(0, &scene.view()?)?
+            b.sampler(1, &self.samp)?
+            b.buffer(2, &self.params)?
+            let group = b.finish()?
+            let mut p = match timer {
+                Option.Some(q) => enc.begin_render_timed(&self.levels[0].image, q, 0, 1)?,
+                Option.None => enc.begin_render(&self.levels[0].image)?,
+            }
+            p.set_pipeline(&self.first)?
+            p.set_bind_group(0, &group)?
+            p.draw(3)?
+            enc = p.end()?
+            for l in self.levels.iter() {
+                if let Option.Some(g) = l.finer {
+                    let mut p = enc.begin_render(&l.image)?
+                    p.set_pipeline(&self.down)?
+                    p.set_bind_group(0, &g)?
+                    p.draw(3)?
+                    enc = p.end()?
+                }
+            }
+            for i in 1..n {
+                let l = &self.levels[n - 1 - i]
+                if let Option.Some(g) = l.coarser {
+                    let mut p = enc.load_render(&l.image)?
+                    p.set_pipeline(&self.up)?
+                    p.set_bind_group(0, &g)?
+                    p.draw(3)?
+                    enc = p.end()?
+                }
+            }
+        }
+        let mut b = self.last.bind_group_layout(0)?.bindings()?
+        b.texture(0, &scene.view()?)?
+        b.sampler(1, &self.samp)?
+        b.buffer(2, &self.params)?
+        b.texture(3, &(if n > 0 { &self.levels[0].image } else { &self.dark }).view()?)?
+        let group = b.finish()?
+        let mut p = match timer {
+            Option.Some(q) => enc.begin_render_timed(target, q, 2, 3)?,
+            Option.None => enc.begin_render(target)?,
+        }
+        p.set_pipeline(&self.last)?
+        p.set_bind_group(0, &group)?
+        p.draw(3)?
+        queue.submit(p.end()?.finish()?)
+    }
+}
+priv const POST_WGSL: str = embed("post.wgsl")
+
+test "bloom extents halve, stop at two pixels and honour the level budget" {
+    let sizes = bloom_extents(64, 20, 6)
+    assert_eq(sizes.len(), 3)?
+    assert_eq(sizes[0], (32 as u32, 10 as u32))?
+    assert_eq(sizes[2], (8 as u32, 2 as u32))?
+    assert_eq(bloom_extents(4096, 4096, 5).len(), 5)?
+    assert_eq(bloom_extents(3, 900, 5).len(), 0)?
+}
+test "bloom settings reject values outside their bounds" {
+    assert(BloomConfig.default().valid())?
+    let mut c = BloomConfig.default()
+    c.knee = 1.5
+    assert(!c.valid())?
+    c = BloomConfig.default()
+    c.threshold = f32.NAN
+    assert(!c.valid())?
+    c = BloomConfig.default()
+    c.intensity = -0.1
+    assert(!c.valid())?
+    c = BloomConfig.default()
+    c.levels = 0
+    assert(!c.valid())?
+    c.levels = MAX_BLOOM_LEVELS + 1
+    assert(!c.valid())?
+}
