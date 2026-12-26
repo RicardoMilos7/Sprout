@@ -614,7 +614,15 @@ UiTree {
     /// Two bounded iterative passes and a painter-order walk. Zero dynamic
     /// allocation once the tree and label runs have been prepared.
     fn layout(&mut self, viewport: Viewport): Result<(), UiError> {
-        let root = viewport.logical()?
+        let root = match viewport.logical() {
+            Result.Ok(r) => r,
+            Result.Err(e) => {
+                self.viewport = Option.None
+                self.captured = Option.None
+                self.dirty = true
+                return Result.Err(e)
+            }
+        }
         let mut i = self.nodes.len()
         while i > 0 {
             i -= 1
@@ -920,5 +928,196 @@ UiTree {
             }
         }
         Result.Ok(.None)
+    }
+}
+
+priv use gpu.{Device, GpuError, Texture}
+priv use sprout_render2d.{
+    Admission,
+    Box2,
+    Camera2d,
+    GlyphAtlas,
+    GlyphAtlasBuilder,
+    SpriteBatch,
+    SpriteRenderer,
+    TextError,
+}
+
+error enum UiRenderError : Debug {
+    Layout(UiError) "UI render/layout error: {0:?}",
+    Text(TextError) "{0}",
+    Gpu(GpuError) "{0}",
+}
+
+struct DrawStats : Copy, Clone, Debug {
+    backgrounds: usize,
+    glyphs: usize,
+    culled: usize,
+    draw_calls: usize,
+}
+
+/// One retained GPU glyph atlas and a bounded sprite command buffer for all
+/// widget backgrounds and text. Build/rebuild outside frame rendering; the
+/// actual frame path neither reshapes text nor rasterizes/upload new glyphs.
+struct UiRenderer {
+    priv backend: SpriteRenderer,
+    priv atlas: GlyphAtlas,
+    priv batch: SpriteBatch,
+    priv side: usize,
+    priv owner: NodeId,
+    priv revision: u64,
+}
+
+priv fn bake(device: &Device, tree: &UiTree, side: usize): Result<GlyphAtlas, UiRenderError> {
+    let mut builder = GlyphAtlasBuilder.new(side) orelse return Result.Err(UiRenderError.Layout(UiError.AtlasFull))
+    for node in tree.nodes.iter() {
+        builder.include(0, &tree.font, &node.run).map_err(|e| UiRenderError.Text(e))?
+    }
+    builder.finish(device).map_err(|e| UiRenderError.Gpu(e))
+}
+
+priv fn clip_box(rect: Rect): Box2 {
+    Box2 { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+UiRenderer {
+    /// Atlas side in [4,2048]; the sprite capacity bounds emitted glyphs and
+    /// backgrounds. Insufficient capacity fails before issuing a draw pass.
+    fn new(device: &Device, tree: &UiTree, atlas_side: usize, quad_capacity: usize): Result<UiRenderer, UiRenderError> {
+        if quad_capacity == 0 || quad_capacity > 131072 {
+            return Result.Err(UiRenderError.Layout(UiError.DrawFull))
+        }
+        let backend = SpriteRenderer.new(device).map_err(|e| UiRenderError.Gpu(e))?
+        let atlas = bake(device, tree, atlas_side)?
+        Result.Ok(UiRenderer {
+            backend,
+            atlas,
+            batch: SpriteBatch.new(quad_capacity),
+            side: atlas_side,
+            owner: tree.root(),
+            revision: tree.text_revision(),
+        })
+    }
+
+    /// Does nothing when all text is current. Changing labels or fonts can
+    /// allocate and upload a new atlas before drawing; failures preserve the
+    /// old prepared atlas, which cannot silently render stale content.
+    fn prepare(&mut self, device: &Device, tree: &UiTree): Result<(), UiRenderError> {
+        if self.owner != tree.root() || self.revision != tree.text_revision() {
+            let atlas = bake(device, tree, self.side)?
+            self.atlas = atlas
+            self.owner = tree.root()
+            self.revision = tree.text_revision()
+        }
+        Result.Ok(())
+    }
+
+    priv fn queue(&mut self, tree: &UiTree): Result<DrawStats, UiRenderError> {
+        if tree.dirty {
+            return Result.Err(UiRenderError.Layout(UiError.NotLaidOut))
+        }
+        if self.owner != tree.root() || self.revision != tree.text_revision() {
+            return Result.Err(UiRenderError.Layout(UiError.StaleText))
+        }
+        let view = tree.viewport orelse return Result.Err(UiRenderError.Layout(UiError.NotLaidOut))
+        let camera =
+            Camera2d.fit(
+                view.width as f32 / view.scale,
+                view.height as f32 / view.scale,
+                view.width,
+                view.height,
+                false,
+            )
+            orelse return Result.Err(UiRenderError.Layout(UiError.Viewport))
+        self.batch.begin(camera)
+        let mut stats = DrawStats { backgrounds: 0, glyphs: 0, culled: 0, draw_calls: 0 }
+        let focus = tree.focus()
+        let pressed = tree.pressed()
+        for i in tree.order.iter() {
+            let n = &tree.nodes[i]
+            if !n.shown || !n.clip.visible() {
+                continue
+            }
+            let style = n.spec.style
+            let bg = if !n.active {
+                style.disabled
+            } else if pressed == Option.Some(n.id) {
+                style.pressed
+            } else if focus == Option.Some(n.id) {
+                style.focused
+            } else {
+                style.background
+            }
+            match self.batch.rect(n.clip.x, n.clip.y, n.clip.width, n.clip.height, bg) {
+                Admission.Full => return Result.Err(UiRenderError.Layout(UiError.DrawFull)),
+                Admission.Drawn => { stats.backgrounds += 1 }
+                _ => {}
+            }
+            if !n.text.is_empty() {
+                let area = n.spec.padding.inset(n.bounds)
+                let clip = n.clip.intersect(area)
+                if clip.visible() {
+                    let spare = area.width - n.run.width as f32
+                    let rtl = n.spec.direction == Direction.RightToLeft
+                    let x =
+                        area.x +
+                        match style.text_align {
+                            Align.Center => spare * 0.5,
+                            Align.Start => if rtl { spare } else { 0.0 }
+                            Align.End => if rtl { 0.0 } else { spare }
+                        }
+                    let h = (n.run.ascent + n.run.descent) as f32
+                    let baseline = area.y + (area.height - h) * 0.5 + n.run.ascent as f32
+                    let glyphs = self.atlas.queue(
+                        &mut self.batch,
+                        0,
+                        &n.run,
+                        x,
+                        baseline,
+                        style.foreground,
+                        Option.Some(clip_box(clip)),
+                    )
+                    if glyphs.full > 0 {
+                        return Result.Err(UiRenderError.Layout(UiError.DrawFull))
+                    }
+                    if glyphs.missing > 0 {
+                        return Result.Err(UiRenderError.Layout(UiError.StaleText))
+                    }
+                    stats.glyphs += glyphs.drawn
+                    stats.culled += glyphs.culled
+                }
+            }
+        }
+        stats.draw_calls = self.batch.draw_count()
+        Result.Ok(stats)
+    }
+
+    priv fn check_target(&self, target: &Texture, tree: &UiTree): Result<(), UiRenderError> {
+        let v = tree.viewport orelse return Result.Err(UiRenderError.Layout(UiError.NotLaidOut))
+        if v.width != target.width() || v.height != target.height() {
+            return Result.Err(UiRenderError.Layout(UiError.Viewport))
+        }
+        Result.Ok(())
+    }
+
+    /// Draw to an offscreen target or a window's frame target, clearing first.
+    fn draw(&mut self, device: &mut Device, target: &Texture, tree: &UiTree, background: u32): Result<
+        DrawStats,
+        UiRenderError,
+    > {
+        self.check_target(target, tree)?
+        let stats = self.queue(tree)?
+        self.backend
+            .draw_atlas(device, target, &self.batch, self.atlas.texture(), background)
+            .map_err(|e| UiRenderError.Gpu(e))?
+        Result.Ok(stats)
+    }
+
+    /// Append to an existing rendered world: never clears the game underneath.
+    fn append(&mut self, device: &mut Device, target: &Texture, tree: &UiTree): Result<DrawStats, UiRenderError> {
+        self.check_target(target, tree)?
+        let stats = self.queue(tree)?
+        self.backend.append_atlas(device, target, &self.batch, self.atlas.texture()).map_err(|e| UiRenderError.Gpu(e))?
+        Result.Ok(stats)
     }
 }

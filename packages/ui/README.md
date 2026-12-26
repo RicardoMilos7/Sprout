@@ -55,5 +55,41 @@ or rebuilding a tree is setup/change work, not steady-state frame work.
 
 See `carrot test packages/ui` for nested layout, safe-area scaling, localized
 overflow, keyboard/gamepad actions, pointer/touch capture and allocation tests.
-This checkpoint is the layout/action foundation; rendered text and a GPU
-golden offscreen example are separate integration.
+## Rendering
+
+A `UiRenderer` uses the public GPU-backed `sprout_render2d` sprite and glyph
+atlas APIs. Prepare once, then append the UI over an existing game scene:
+
+```carrot fragment
+let mut renderer = UiRenderer.new(&device, &ui, 512, 2048)?
+// On text changes (outside steady frame work):
+renderer.prepare(&device, &ui)?
+// After game rendering into target (viewport physical size must match target):
+let stats = renderer.append(&mut device, &target, &ui)?
+```
+
+`draw` instead of `append` clears the target first. The retained batch uses
+nested clipped background geometry and exact cropped glyph UVs. The glyph
+atlas is rebuilt only for new text or an independently created tree; stale
+text and inadequate quad capacity reject before a GPU pass. Palette colors
+are straight RGBA8. Focused, captured and disabled colors are separate.
+The logical font size is scaled with the viewport; dedicated physical-DPI
+font atlas rasterization, multiline wrapping and full text editing are
+future refinements, not claimed here.
+
+Run the real GPU oracle:
+
+```sh
+carrot run games/ui-demo --release --locked
+# PASS 13824 RGBA pixels over two keyboard menu frames, 640 ink samples,
+# preserved underlay and failure-before-draw
+```
+
+Native Linux Vulkan llvmpipe (software adapter) passed every channel of
+13,824 pixels over two frames with a tolerance of 1 against independently
+computed rectangle and official-font glyph coverage. The menu takes Tab and
+Enter exclusively via the public input action layer; the second frame has
+the second button focused. The oracle also checks failed-capacity rendering
+leaves the previous target unchanged and stale atlas rejection. This is
+actual GPU pipeline output; it is not a physical GPU/display or native
+mobile verification.

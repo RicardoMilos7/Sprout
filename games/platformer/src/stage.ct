@@ -1,0 +1,283 @@
+//! The only integrator/contact solver is Sprout's public Jolt world. This module
+//! translates fixed-tick actions into desired lateral velocity and a jump.
+priv use sprout_physics.{
+    BodyDesc,
+    BodyHandle,
+    BodyMotion,
+    ContactEvent,
+    ContactPhase,
+    PhysicsError,
+    World2D,
+    WorldConfig,
+}
+
+priv use level.{Course, Tile}
+
+const PLAYER_HALF_W: f32 = 0.32
+const PLAYER_HALF_H: f32 = 0.42
+const RUN_SPEED: f32 = 4.8
+const JUMP_SPEED: f32 = 6.9
+priv const GRAVITY: f32 = -17.0
+
+struct StepInput : Copy, Clone, Eq, Debug {
+    horizontal: i8,
+    jump_pressed: bool,
+}
+StepInput {
+    fn idle(): StepInput {
+        StepInput { horizontal: 0, jump_pressed: false }
+    }
+}
+struct Signals : Copy, Clone, Eq, Debug {
+    jumped: bool,
+    landed: bool,
+    seed: bool,
+    goal: bool,
+    respawn: bool,
+}
+Signals {
+    fn quiet(): Signals {
+        Signals { jumped: false, landed: false, seed: false, goal: false, respawn: false }
+    }
+}
+struct PlayerView : Copy, Clone, Debug {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    grounded: bool,
+    won: bool,
+    seeds: u32,
+    seed_mask: u32,
+    deaths: u32,
+    jumps: u32,
+    ticks: u64,
+}
+error enum CourseRunError {
+    Physics(String) "physics rejected a game operation: {0}",
+    EventLoss "physics contact queue overflow or update error; replay would be incomplete",
+    Contact "physics omitted a contact its step report advertised",
+    WrongPlane "body left the 2D plane",
+    InvalidInput "horizontal input must be -1, 0 or 1",
+}
+struct Stage {
+    course: Course,
+    priv world: World2D,
+    priv inbox: List<ContactEvent>,
+    priv player: BodyHandle,
+    priv ledges: List<BodyHandle>,
+    priv contacts: List<bool>,
+    priv seeds: List<BodyHandle>,
+    priv exit: BodyHandle,
+    priv view: PlayerView,
+    priv coyote: u32,
+    priv jump_buffer: u32,
+    priv at_exit: bool,
+}
+priv fn checked<T>(r: Result<T, PhysicsError>): Result<T, CourseRunError> {
+    match r {
+        Result.Ok(v) => Result.Ok(v),
+        Result.Err(e) => Result.Err(CourseRunError.Physics(format("{:?}", e))),
+    }
+}
+priv fn sensor(w: &mut World2D, t: Tile, h: f32): Result<BodyHandle> {
+    let mut d = BodyDesc.box_at(t.x as f32 + 0.5, t.y as f32 + 0.5, 0.3, h)
+    d.motion = BodyMotion.Static
+    d.sensor = true
+    Result.Ok(checked(w.spawn(d))?)
+}
+Stage {
+    fn original(): Result<Stage> {
+        Stage.new(Course.original()?)
+    }
+    fn new(map: Course): Result<Stage> {
+        let count = (map.ledges.len() + map.seeds.len() + 2) as u32
+        let mut world = checked(
+            World2D.new(
+                WorldConfig { bodies: count.max(16), joints: 4, events: 1024, gravity_x: 0.0, gravity_y: GRAVITY },
+            ),
+        )?
+        let mut ledges = List<BodyHandle>.with_capacity(map.ledges.len())
+        let mut contacts = List<bool>.with_capacity(map.ledges.len())
+        for tile in map.ledges.iter() {
+            let half = tile.width as f32 * 0.5
+            let mut d = BodyDesc.box_at(tile.x as f32 + half, tile.y as f32 + 0.5, half, 0.5)
+            d.motion = BodyMotion.Static
+            ledges.push(checked(world.spawn(d))?)
+            contacts.push(false)
+        }
+        let mut seeds = List<BodyHandle>.with_capacity(map.seeds.len())
+        for t in map.seeds.iter() {
+            seeds.push(sensor(&mut world, t, 0.34)?)
+        }
+        let exit = sensor(&mut world, map.goal, 0.48)?
+        let x = map.spawn.x as f32 + 0.5
+        let y = map.spawn.y as f32 + 0.5
+        let mut body = BodyDesc.box_at(x, y, PLAYER_HALF_W, PLAYER_HALF_H)
+        body.motion = BodyMotion.Dynamic
+        body.lock_rotation = true
+        body.allow_sleep = false
+        body.ccd = true
+        body.friction = 0.0
+        let player = checked(world.spawn(body))?
+        let mut inbox = List<ContactEvent>.with_capacity(1024)
+        let blanks: [ContactEvent; 8] = [ContactEvent.empty(); 8]
+        for _ in 0..128 {
+            inbox.extend_from_slice(blanks[0..8])
+        }
+        Result.Ok(
+            Stage {
+                course: map,
+                inbox,
+                world,
+                player,
+                ledges,
+                contacts,
+                seeds,
+                exit,
+                view: PlayerView {
+                    x,
+                    y,
+                    vx: 0.0,
+                    vy: 0.0,
+                    grounded: false,
+                    won: false,
+                    seeds: 0,
+                    seed_mask: 0,
+                    deaths: 0,
+                    jumps: 0,
+                    ticks: 0,
+                },
+                coyote: 0,
+                jump_buffer: 0,
+                at_exit: false,
+            },
+        )
+    }
+    fn snapshot(&self): PlayerView {
+        self.view
+    }
+    /// A menu restart replaces the physics world as well as gameplay state;
+    /// there are no contact-cache or carryover-input artifacts from a prior run.
+    fn restart(&mut self): Result<()> {
+        let next = Stage.new(self.course.clone())?
+        *self = next
+        Result.Ok(())
+    }
+    /// Consume exactly one 60 Hz simulation tick. The game freezes on victory.
+    fn tick(&mut self, input: StepInput): Result<Signals> {
+        if input.horizontal < -1 || input.horizontal > 1 {
+            return Result.Err(CourseRunError.InvalidInput)
+        }
+        let mut s = Signals.quiet()
+        if self.view.won {
+            return Result.Ok(s)
+        }
+        if input.jump_pressed {
+            self.jump_buffer = 5
+        }
+        if self.view.grounded {
+            self.coyote = 4
+        }
+        let mut vy = self.view.vy
+        if self.jump_buffer > 0 && self.coyote > 0 {
+            vy = JUMP_SPEED
+            self.jump_buffer = 0
+            self.coyote = 0
+            self.view.jumps += 1
+            s.jumped = true
+            for i in 0..self.contacts.len() {
+                self.contacts[i] = false
+            }
+        } else {
+            if self.coyote > 0 {
+                self.coyote -= 1
+            }
+            if self.jump_buffer > 0 {
+                self.jump_buffer -= 1
+            }
+        }
+        checked(self.world.set_velocity(self.player, input.horizontal as f32 * RUN_SPEED, vy, 0.0))?
+        let report = checked(self.world.step(1))?
+        if report.overflow != 0 || report.update_errors != 0 {
+            return Result.Err(CourseRunError.EventLoss)
+        }
+        let n = if report.contacts == 0 { 0 as usize } else { checked(self.world.read_contacts(0, &mut self.inbox))? }
+        if n != report.contacts as usize {
+            return Result.Err(CourseRunError.Contact)
+        }
+        for i in 0..n {
+            let event = self.inbox[i]
+            if event.a != self.player && event.b != self.player {
+                continue
+            }
+            let other = if event.a == self.player { event.b } else { event.a }
+            let active = event.phase() != ContactPhase.End
+            if event.is_sensor() {
+                if other == self.exit {
+                    self.at_exit = active
+                }
+                if active {
+                    for j in 0..self.seeds.len() {
+                        if self.seeds[j] == other {
+                            let bit: u32 = 1 << j as u32
+                            if self.view.seed_mask & bit == 0 {
+                                self.view.seed_mask |= bit
+                                self.view.seeds += 1
+                                s.seed = true
+                            }
+                        }
+                    }
+                }
+            } else {
+                let ny = if event.b == self.player { event.ny } else { -event.ny }
+                for j in 0..self.ledges.len() {
+                    if self.ledges[j] == other {
+                        self.contacts[j] = active && ny > 0.55
+                    }
+                }
+            }
+        }
+        let body = checked(self.world.body_state(self.player))?
+        if body.z.abs() > 0.0001 || body.vz.abs() > 0.0001 || body.angle.abs() > 0.0001 {
+            return Result.Err(CourseRunError.WrongPlane)
+        }
+        let mut grounded = false
+        for contact in self.contacts.iter() {
+            if contact && body.vy <= 0.4 {
+                grounded = true
+                break
+            }
+        }
+        s.landed = grounded && !self.view.grounded && self.view.ticks > 0
+        self.view.x = body.x
+        self.view.y = body.y
+        self.view.vx = body.vx
+        self.view.vy = body.vy
+        self.view.grounded = grounded
+        self.view.ticks += 1
+        if self.at_exit && self.view.seeds == self.seeds.len() as u32 {
+            self.view.won = true
+            s.goal = true
+        }
+        if body.y < -1.0 && !self.view.won {
+            let x = self.course.spawn.x as f32 + 0.5
+            let y = self.course.spawn.y as f32 + 0.5
+            checked(self.world.teleport(self.player, x, y, 0.0, true))?
+            self.view.x = x
+            self.view.y = y
+            self.view.vx = 0.0
+            self.view.vy = 0.0
+            self.view.grounded = false
+            self.view.deaths += 1
+            self.coyote = 0
+            self.jump_buffer = 0
+            self.at_exit = false
+            for i in 0..self.contacts.len() {
+                self.contacts[i] = false
+            }
+            s.respawn = true
+        }
+        Result.Ok(s)
+    }
+}

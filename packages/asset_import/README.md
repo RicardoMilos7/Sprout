@@ -41,3 +41,35 @@ carrot test packages/asset_import --lib --locked --release
 ```
 
 The [fixture recipe and provenance](src/fixtures/README.md) are included.
+
+## Authored component scenes are a separate format
+
+The catalog's lightweight `scene` and `prefab` formats describe entity and
+asset links, not arbitrary serialized ECS component records. To import the
+authoring system's actual versioned JSON, give it a `text` sidecar and
+explicitly choose the component-scene converter:
+
+```carrot
+use sprout_asset_import.{defer_authoring, materialize_authoring}
+use sprout_assets.{AssetStore, Source}
+
+// source: owned bytes + stable sidecar; for example, Source.new(...) from a host.
+fn install(store: &mut AssetStore, source: Source) {
+    let id = source.meta.id()
+    let _ = store.import(defer_authoring(source).unwrap()).unwrap()
+    let h = store.acquire(id).unwrap()
+    let instance = materialize_authoring(store.get(&h).unwrap(), 256).unwrap()
+    println("{}", instance.snapshot().unwrap())
+}
+```
+
+`canonical_authoring(text)` returns detailed `CommandError` paths. It uses
+the command package's registry, v1 migration and canonical v2 serializer;
+no second schema or file-reference loader is involved. A successful import
+stores a distinct `SAJ2\n` envelope and deterministic v2 JSON. A pack or
+disk cache never bypasses `decode_authoring`'s envelope, ID, schema and
+canonical-byte validation. `materialize_authoring` creates a **new** ECS
+world off-frame; malformed input cannot partially overwrite an existing
+world. Component paths are checked by the registered schema, not treated
+as operating-system paths. The current component registry covers the
+scene package's supported records, not arbitrary game or future schemas.
