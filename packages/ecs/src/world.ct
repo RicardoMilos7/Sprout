@@ -28,6 +28,7 @@ Table {
 /// file identities: unload detaches one and a later spawn can reuse its WorldId.
 struct World {
     priv namespace: u64,
+    priv capacity: u32,
     priv pool: SlotPool,
     priv cells: List<Option<Location>>,
     priv stable_to_live: Map<u64, RuntimeHandle>,
@@ -51,6 +52,7 @@ World {
         Option.Some(
             World {
                 namespace,
+                capacity,
                 pool,
                 cells: .new(),
                 stable_to_live: .new(),
@@ -65,6 +67,108 @@ World {
 
     fn len(&self): usize {
         self.pool.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.pool.len() == 0
+    }
+
+    fn capacity(&self): usize {
+        self.capacity as usize
+    }
+
+    fn is_alive(&self, h: RuntimeHandle): bool {
+        self.persistent_id(h).is_some()
+    }
+
+    priv fn reserve_spawn_storage(&mut self, additional: usize) {
+        self.tables[0].ids.reserve(additional)
+        let needed_cells = self.len() + additional
+        let current_cells = self.cells.len()
+        if current_cells < needed_cells {
+            self.cells.reserve(needed_cells - current_cells)
+        }
+    }
+
+    priv fn rollback_spawns(&mut self, spawned: [RuntimeHandle]) {
+        let mut i = spawned.len()
+        while i > 0 {
+            i -= 1
+            let _ = self.detach_leaf(spawned[i])
+        }
+    }
+
+    /// Atomically validate and spawn a slice of explicit stable identities in
+    /// order. Rejects the entire batch without mutating the world if capacity
+    /// would be exceeded, any ID belongs to another namespace, any ID is
+    /// already live, or the slice contains duplicate object IDs.
+    fn spawn_batch(&mut self, ids: [WorldId]): Option<List<RuntimeHandle>> {
+        let count = ids.len()
+        if count == 0 {
+            return Option.Some(List<RuntimeHandle>.new())
+        }
+        if count > (self.capacity as usize) - self.len() {
+            return Option.None
+        }
+        let mut seen: Set<u64> = .new()
+        for id in ids.iter() {
+            let object = id.object()
+            if id.world() != self.namespace || self.stable_to_live.contains_key(&object) {
+                return Option.None
+            }
+            if count > 1 {
+                if seen.contains(&object) {
+                    return Option.None
+                }
+                seen.insert(object)
+            }
+        }
+        self.reserve_spawn_storage(count)
+        let mut out = List<RuntimeHandle>.with_capacity(count)
+        for id in ids.iter() {
+            match self.spawn(id) {
+                Option.Some(h) => out.push(h),
+                Option.None => {
+                    self.rollback_spawns(out.as_slice())
+                    return Option.None
+                }
+            }
+        }
+        Option.Some(out)
+    }
+
+    /// Atomically validate and spawn `count` entities with contiguous object
+    /// IDs starting at `first_object_id` in this world's namespace. Rejects
+    /// zero start IDs, u64 overflow, exhausted capacity, and live collisions.
+    fn spawn_range(&mut self, first_object_id: u64, count: usize): Option<List<RuntimeHandle>> {
+        if count == 0 {
+            return Option.Some(List<RuntimeHandle>.new())
+        }
+        if first_object_id == 0 || count > (self.capacity as usize) - self.len() {
+            return Option.None
+        }
+        if ((count - 1) as u64) > u64.MAX - first_object_id {
+            return Option.None
+        }
+        for i in 0..count {
+            let object = first_object_id + (i as u64)
+            if self.stable_to_live.contains_key(&object) {
+                return Option.None
+            }
+        }
+        self.reserve_spawn_storage(count)
+        let mut out = List<RuntimeHandle>.with_capacity(count)
+        for i in 0..count {
+            let id = WorldId.new(self.namespace, first_object_id + (i as u64)).unwrap()
+            match self.spawn(id) {
+                Option.Some(h) => out.push(h),
+                Option.None => {
+                    self.rollback_spawns(out.as_slice())
+                    return Option.None
+                }
+            }
+        }
+        Option.Some(out)
     }
 
     /// Allocate an off-frame snapshot for authoring and serialization. Sorted
@@ -664,24 +768,111 @@ World {
         Result.Ok(())
     }
 
-    /// Iterative child-first, insertion-ordered teardown (no recursive call
-    /// stack). Descendants are destroyed, siblings outside the subtree survive.
-    /// Persisted references use the stable ID; every removed handle becomes stale.
-    fn detach(&mut self, h: RuntimeHandle): Option<WorldId> {
-        let id = self.persistent_id(h)?
-        let mut cursor = h
+    /// Collect ancestors of `entity` iteratively, nearest parent first,
+    /// excluding `entity`. Returns empty for stale/foreign/root handles.
+    /// Stack-safe for arbitrary depth and cycle-safe via a visited set.
+    fn collect_ancestors(&self, entity: RuntimeHandle): List<RuntimeHandle> {
+        let mut out: List<RuntimeHandle> = .new()
+        if !self.is_alive(entity) {
+            return out
+        }
+        let first = match self.parent(entity) {
+            Option.Some(p) => p,
+            Option.None => return out,
+        }
+        let mut visited: Set<RuntimeHandle> = .new()
+        visited.insert(entity)
+        let mut cursor = Option.Some(first)
+        while let Option.Some(p) = cursor {
+            if visited.contains(&p) || !self.is_alive(p) {
+                break
+            }
+            visited.insert(p)
+            out.push(p)
+            cursor = self.parent(p)
+        }
+        out
+    }
+
+    /// Collect all descendants of `root` iteratively in pre-order preserving
+    /// sibling insertion order, excluding `root`. Returns empty for stale,
+    /// foreign, or leaf handles without allocating. Stack-safe for arbitrary
+    /// depth and cycle-safe via a visited set.
+    fn collect_descendants(&self, root: RuntimeHandle): List<RuntimeHandle> {
+        let mut out: List<RuntimeHandle> = .new()
+        if !self.is_alive(root) {
+            return out
+        }
+        let root_links = self.node_links(root)
+        if root_links.first.is_none() {
+            return out
+        }
+        let mut visited: Set<RuntimeHandle> = .new()
+        visited.insert(root)
+        let mut stack: List<RuntimeHandle> = .new()
+        let mut sib = root_links.last
+        while let Option.Some(s) = sib {
+            if visited.contains(&s) {
+                break
+            }
+            visited.insert(s)
+            if self.is_alive(s) {
+                stack.push(s)
+            }
+            sib = self.node_links(s).prev
+        }
+        while let Option.Some(node) = stack.pop() {
+            out.push(node)
+            let nl = self.node_links(node)
+            let mut child = nl.last
+            while let Option.Some(c) = child {
+                if visited.contains(&c) {
+                    break
+                }
+                visited.insert(c)
+                if self.is_alive(c) {
+                    stack.push(c)
+                }
+                child = self.node_links(c).prev
+            }
+        }
+        out
+    }
+
+    /// Iteratively despawn `root` and all of its descendants child-first in
+    /// insertion order (O(1) call stack, zero heap allocation). Leaves zero
+    /// orphaned children and cleanly updates `root`'s parent sibling links.
+    /// Returns the exact count of despawned entities (0 if `root` is stale or
+    /// belongs to another world).
+    fn despawn_subtree(&mut self, root: RuntimeHandle): usize {
+        if !self.is_alive(root) {
+            return 0
+        }
+        let mut removed: usize = 0
+        let mut cursor = root
         loop {
             let l = self.node_links(cursor)
             if let Option.Some(c) = l.first {
                 cursor = c
                 continue
             }
-            let _ = self.detach_leaf(cursor)
-            if cursor == h {
+            if self.detach_leaf(cursor).is_some() {
+                removed += 1
+            }
+            if cursor == root {
                 break
             }
             cursor = l.parent.unwrap()
         }
+        removed
+    }
+
+    /// Iterative child-first, insertion-ordered teardown (no recursive call
+    /// stack). Descendants are destroyed, siblings outside the subtree survive.
+    /// Persisted references use the stable ID; every removed handle becomes stale.
+    fn detach(&mut self, h: RuntimeHandle): Option<WorldId> {
+        let id = self.persistent_id(h)?
+        let _ = self.despawn_subtree(h)
         Option.Some(id)
     }
 }
@@ -796,4 +987,99 @@ test "world journal rolls MAX to zero and never reuses a detached entity stamp" 
     let b = world.spawn(id).unwrap()
     assert(world.changed_at<i32>(a).is_none())?
     assert(world.changed_at<i32>(b).is_none())?
+}
+
+test "cycle-safe traversals terminate and despawn_subtree clears relation entries" {
+    let mut world = World.new(77, 8).unwrap()
+    let a = world.spawn(WorldId.new(77, 1).unwrap()).unwrap()
+    let b = world.spawn(WorldId.new(77, 2).unwrap()).unwrap()
+    let c = world.spawn(WorldId.new(77, 3).unwrap()).unwrap()
+    // Corrupt parent/child/prev links directly to prove traversals never hang.
+    world.relations.insert(
+        a,
+        Links {
+            parent: Option.Some(c),
+            first: Option.Some(b),
+            last: Option.Some(b),
+            prev: Option.None,
+            next: Option.None,
+        },
+    )
+    world.relations.insert(
+        b,
+        Links {
+            parent: Option.Some(a),
+            first: Option.Some(c),
+            last: Option.Some(c),
+            prev: Option.Some(b),
+            next: Option.None,
+        },
+    )
+    world.relations.insert(
+        c,
+        Links {
+            parent: Option.Some(b),
+            first: Option.Some(a),
+            last: Option.Some(a),
+            prev: Option.None,
+            next: Option.None,
+        },
+    )
+    let anc = world.collect_ancestors(a)
+    assert_eq(anc.len(), 2)?
+    assert_eq(anc[0], c)?
+    assert_eq(anc[1], b)?
+    let desc = world.collect_descendants(a)
+    assert_eq(desc.len(), 2)?
+    assert_eq(desc[0], b)?
+    assert_eq(desc[1], c)?
+
+    // Reset to a valid tree and verify relations map drains completely on despawn_subtree.
+    world.relations.clear()
+    assert(world.reparent(b, Option.Some(a)).is_ok())?
+    assert(world.reparent(c, Option.Some(b)).is_ok())?
+    assert_eq(world.relations.len(), 3)?
+    assert_eq(world.despawn_subtree(a), 3)?
+    assert_eq(world.relations.len(), 0)?
+    assert(world.is_empty())?
+}
+
+test "spawn_batch and spawn_range reject invalid requests atomically without journal noise" {
+    let mut world = World.new(55, 4).unwrap()
+    world.watch_structure(true)
+    let existing = world.spawn(WorldId.new(55, 10).unwrap()).unwrap()
+    assert_eq(world.publish_frame(), 1)?
+
+    let mut dup_ids: List<WorldId> = .new()
+    dup_ids.push(WorldId.new(55, 20).unwrap())
+    dup_ids.push(WorldId.new(55, 20).unwrap())
+    assert(world.spawn_batch(dup_ids.as_slice()).is_none())?
+    let mut live_ids: List<WorldId> = .new()
+    live_ids.push(WorldId.new(55, 21).unwrap())
+    live_ids.push(WorldId.new(55, 10).unwrap())
+    assert(world.spawn_batch(live_ids.as_slice()).is_none())?
+    let mut foreign_ids: List<WorldId> = .new()
+    foreign_ids.push(WorldId.new(55, 22).unwrap())
+    foreign_ids.push(WorldId.new(56, 23).unwrap())
+    assert(world.spawn_batch(foreign_ids.as_slice()).is_none())?
+    let mut too_many: List<WorldId> = .new()
+    for i in 30..34 {
+        too_many.push(WorldId.new(55, i as u64).unwrap())
+    }
+    assert(world.spawn_batch(too_many.as_slice()).is_none())?
+
+    assert(world.spawn_range(0, 1).is_none())?
+    assert(world.spawn_range(u64.MAX, 2).is_none())?
+    assert(world.spawn_range(9, 2).is_none())?
+    assert(world.spawn_range(100, 4).is_none())?
+
+    assert_eq(world.len(), 1)?
+    assert(world.is_alive(existing))?
+    assert_eq(world.publish_frame(), 0)?
+
+    let ok_range = world.spawn_range(100, 3).unwrap()
+    assert_eq(ok_range.len(), 3)?
+    assert_eq(world.len(), 4)?
+    assert_eq(world.capacity(), 4)?
+    assert_eq(world.publish_frame(), 3)?
 }
