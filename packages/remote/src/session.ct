@@ -1,0 +1,429 @@
+//! Headless remote session wrapping `sprout_commands.Session` with isolated
+//! Edit/Play/Paused state, bounded frame stepping, input injection, logs,
+//! deterministic profiler snapshots, and offscreen frame receipts.
+priv use std.hash.Hasher
+
+priv use sprout_commands.{Actor, Command, CommandError, ComponentAddress, Entity, Session}
+
+priv use security.{RemoteError, make_remote_error}
+
+const MAX_STEP_FRAMES: u32 = 3600
+const MAX_LOG_ENTRIES: usize = 4096
+const MAX_INPUT_EVENTS: usize = 4096
+
+/// Execution mode for a headless remote session.
+enum PlayMode : Copy, Clone, Eq, Debug, Serialize {
+    Edit,
+    Playing,
+    Paused,
+}
+
+PlayMode {
+    fn as_str(&self): str {
+        match *self {
+            PlayMode.Edit => "Edit",
+            PlayMode.Playing => "Playing",
+            PlayMode.Paused => "Paused",
+        }
+    }
+}
+
+/// Record of an input action injected during play or pause.
+struct InputEvent : Clone, Debug, Serialize {
+    frame: u64,
+    action: String,
+    value: f64,
+}
+
+/// Deterministic headless profiler receipt.
+struct ProfilerSnapshot : Clone, Debug, Serialize {
+    mode: String,
+    frame: u64,
+    entity_count: usize,
+    input_count: usize,
+    log_count: usize,
+    samples: u64,
+}
+
+/// Deterministic receipt representing an offscreen frame capture.
+struct ScreenshotReceipt : Clone, Debug, Serialize {
+    label: String,
+    mode: String,
+    frame: u64,
+    entity_count: usize,
+    scene_hash: String,
+}
+
+/// Wraps an authoring `sprout_commands.Session` with isolated play-mode state.
+/// Edit-mode commands route directly to `edit_scene`, guaranteeing identical
+/// canonical snapshots and undo/redo history to the editor and CLI. Entering
+/// Play clones the edit scene into `play_scene`; stopping Play discards all
+/// play-mode mutations without touching `edit_scene`.
+struct RemoteSession {
+    priv edit_scene: Session,
+    // Holds 0 sessions in Edit mode and 1 cloned session in Playing/Paused mode
+    // so callers can borrow the active session mutably without cloning.
+    priv play_scene: List<Session>,
+    priv mode: PlayMode,
+    priv play_frame: u64,
+    priv injected_inputs: List<String>,
+    priv logs: List<String>,
+    priv profiler_samples: u64,
+}
+
+priv fn hash_text(text: str): String {
+    let mut hasher = Hasher.new()
+    hasher.write_bytes(text.as_bytes())
+    format("{:016x}", hasher.finish())
+}
+
+priv fn valid_short_text(value: str, max_bytes: usize): bool {
+    if value.is_empty() || value.len() > max_bytes {
+        return false
+    }
+    for b in value.as_bytes().iter() {
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+RemoteSession {
+    /// Create a new headless session with an empty edit scene for `world`.
+    fn new(world: str): Result<RemoteSession, CommandError> {
+        Result.Ok(RemoteSession {
+            edit_scene: Session.new(world)?,
+            play_scene: .new(),
+            mode: PlayMode.Edit,
+            play_frame: 0,
+            injected_inputs: .new(),
+            logs: .new(),
+            profiler_samples: 0,
+        })
+    }
+
+    /// Restore a headless session from a canonical version 1 or 2 snapshot.
+    fn from_snapshot(text: str): Result<RemoteSession, CommandError> {
+        Result.Ok(RemoteSession {
+            edit_scene: Session.from_snapshot(text)?,
+            play_scene: .new(),
+            mode: PlayMode.Edit,
+            play_frame: 0,
+            injected_inputs: .new(),
+            logs: .new(),
+            profiler_samples: 0,
+        })
+    }
+
+    priv fn active(&self): &Session {
+        if !self.play_scene.is_empty() {
+            &self.play_scene[0]
+        } else {
+            &self.edit_scene
+        }
+    }
+
+    priv fn push_log(&mut self, entry: String) {
+        if self.logs.len() >= MAX_LOG_ENTRIES {
+            let _ = self.logs.remove(0)
+        }
+        self.logs.push(entry)
+    }
+
+    fn mode(&self): PlayMode {
+        self.mode
+    }
+
+    fn play_frame(&self): u64 {
+        self.play_frame
+    }
+
+    fn count(&self): usize {
+        self.active().count()
+    }
+
+    fn undo_count(&self): usize {
+        self.active().undo_count()
+    }
+
+    fn redo_count(&self): usize {
+        self.active().redo_count()
+    }
+
+    /// Execute a typed command on the active session (edit scene in Edit mode,
+    /// isolated play copy in Playing/Paused mode).
+    fn execute(&mut self, cmd: Command): Result<(), CommandError> {
+        if !self.play_scene.is_empty() {
+            self.play_scene[0].execute(cmd)
+        } else {
+            self.edit_scene.execute(cmd)
+        }
+    }
+
+    /// Dispatch a wire command through `Session.dispatch` on the active session.
+    fn dispatch(&mut self, method: str, params: str): Result<(), CommandError> {
+        if !self.play_scene.is_empty() {
+            self.play_scene[0].dispatch(method, params)
+        } else {
+            self.edit_scene.dispatch(method, params)
+        }
+    }
+
+    /// Canonical snapshot of the active scene.
+    fn snapshot(&self): Result<String, CommandError> {
+        self.active().snapshot()
+    }
+
+    /// Canonical snapshot of the underlying edit scene, even while playing.
+    fn edit_snapshot(&self): Result<String, CommandError> {
+        self.edit_scene.snapshot()
+    }
+
+    fn entity(&self, id: str): Result<Entity, CommandError> {
+        self.active().entity(id)
+    }
+
+    fn read_component(&self, address: &ComponentAddress, path: str): Result<String, CommandError> {
+        self.active().read_component(address, path)
+    }
+
+    fn actor_for_entity(&self, id: str): Result<Option<Actor>, CommandError> {
+        self.active().actor_for_entity(id)
+    }
+
+    fn undo(&mut self): Result<(), CommandError> {
+        if !self.play_scene.is_empty() {
+            self.play_scene[0].undo()
+        } else {
+            self.edit_scene.undo()
+        }
+    }
+
+    fn redo(&mut self): Result<(), CommandError> {
+        if !self.play_scene.is_empty() {
+            self.play_scene[0].redo()
+        } else {
+            self.edit_scene.redo()
+        }
+    }
+
+    /// Enter Play mode by cloning the edit scene into an isolated play session,
+    /// or resume from Paused without resetting runtime state.
+    fn play_start(&mut self): Result<(), RemoteError> {
+        match self.mode {
+            PlayMode.Playing => Result.Err(
+                make_remote_error(
+                    "invalid_state",
+                    "/mode",
+                    "session is already playing",
+                    "call play.pause, play.step, or play.stop",
+                ),
+            ),
+            PlayMode.Paused => {
+                self.mode = PlayMode.Playing
+                let entry = format("play.resume frame={}", self.play_frame)
+                self.push_log(entry)
+                Result.Ok(())
+            }
+            PlayMode.Edit => {
+                let text = self.edit_scene
+                    .snapshot()
+                    .map_err(
+                        |e| make_remote_error(
+                            e.code.as_str(),
+                            e.location.as_str(),
+                            e.message.as_str(),
+                            e.suggestion.as_str(),
+                        ),
+                    )?
+                let cloned = Session
+                    .from_snapshot(text.as_str())
+                    .map_err(
+                        |e| make_remote_error(
+                            e.code.as_str(),
+                            e.location.as_str(),
+                            e.message.as_str(),
+                            e.suggestion.as_str(),
+                        ),
+                    )?
+                self.play_scene.clear()
+                self.play_scene.push(cloned)
+                self.mode = PlayMode.Playing
+                self.play_frame = 0
+                self.injected_inputs.clear()
+                self.logs.clear()
+                self.profiler_samples = 0
+                self.push_log("play.start frame=0".to_string())
+                Result.Ok(())
+            }
+        }
+    }
+
+    /// Pause a running Play session.
+    fn play_pause(&mut self): Result<(), RemoteError> {
+        if self.mode != PlayMode.Playing {
+            return Result.Err(
+                make_remote_error(
+                    "invalid_state",
+                    "/mode",
+                    "session is not currently playing",
+                    "call play.start before play.pause",
+                ),
+            )
+        }
+        self.mode = PlayMode.Paused
+        let entry = format("play.pause frame={}", self.play_frame)
+        self.push_log(entry)
+        Result.Ok(())
+    }
+
+    /// Stop Play mode and discard the isolated play scene and runtime buffers.
+    /// The edit scene remains completely untouched.
+    fn play_stop(&mut self): Result<(), RemoteError> {
+        if self.mode == PlayMode.Edit {
+            return Result.Err(
+                make_remote_error(
+                    "invalid_state",
+                    "/mode",
+                    "session is not in play mode",
+                    "call play.start before play.stop",
+                ),
+            )
+        }
+        self.play_scene.clear()
+        self.mode = PlayMode.Edit
+        self.play_frame = 0
+        self.injected_inputs.clear()
+        self.logs.clear()
+        self.profiler_samples = 0
+        Result.Ok(())
+    }
+
+    /// Advance the deterministic play clock by `count` frames in Playing or Paused mode.
+    fn step_frames(&mut self, count: u32): Result<ProfilerSnapshot, RemoteError> {
+        if self.mode == PlayMode.Edit {
+            return Result.Err(
+                make_remote_error(
+                    "invalid_state",
+                    "/mode",
+                    "cannot step frames in Edit mode",
+                    "call play.start before play.step",
+                ),
+            )
+        }
+        if count == 0 || count > MAX_STEP_FRAMES {
+            return Result.Err(
+                make_remote_error(
+                    "invalid_step_count",
+                    "/count",
+                    format("step count must be between 1 and {}", MAX_STEP_FRAMES).as_str(),
+                    "choose a bounded positive frame count",
+                ),
+            )
+        }
+        self.play_frame += count as u64
+        self.profiler_samples += count as u64
+        let entry = format("play.step count={} frame={}", count, self.play_frame)
+        self.push_log(entry)
+        Result.Ok(self.read_profiler())
+    }
+
+    /// Record a deterministic input event during Playing or Paused mode.
+    fn inject_input(&mut self, action: str, value: f64): Result<(), RemoteError> {
+        if self.mode == PlayMode.Edit {
+            return Result.Err(
+                make_remote_error(
+                    "invalid_state",
+                    "/mode",
+                    "cannot inject input in Edit mode",
+                    "call play.start before input.inject",
+                ),
+            )
+        }
+        if !valid_short_text(action, 64) {
+            return Result.Err(
+                make_remote_error(
+                    "invalid_input",
+                    "/action",
+                    "input action must be 1-64 UTF-8 bytes without control characters",
+                    "use a short action name such as 'jump' or 'move_x'",
+                ),
+            )
+        }
+        if !value.is_finite() {
+            return Result.Err(
+                make_remote_error(
+                    "invalid_input",
+                    "/value",
+                    "input value must be a finite number",
+                    "pass a finite f64 value",
+                ),
+            )
+        }
+        if self.injected_inputs.len() >= MAX_INPUT_EVENTS {
+            return Result.Err(
+                make_remote_error(
+                    "input_limit",
+                    "/inputs",
+                    "injected input buffer reached its limit",
+                    "restart play mode to reset the input buffer",
+                ),
+            )
+        }
+        let entry = format("f{}:{}:{}", self.play_frame, action, value)
+        self.injected_inputs.push(entry.clone())
+        self.push_log(format("input.inject {}", entry))
+        Result.Ok(())
+    }
+
+    /// Produce a deterministic offscreen frame receipt containing frame count,
+    /// entity count, and FNV-1a/64 hash of the active canonical scene snapshot.
+    fn capture_screenshot(&mut self, label: str): Result<ScreenshotReceipt, RemoteError> {
+        if !valid_short_text(label, 96) {
+            return Result.Err(
+                make_remote_error(
+                    "invalid_label",
+                    "/label",
+                    "screenshot label must be 1-96 UTF-8 bytes without control characters",
+                    "use a short descriptive label",
+                ),
+            )
+        }
+        let snap = self
+            .snapshot()
+            .map_err(
+                |e| make_remote_error(e.code.as_str(), e.location.as_str(), e.message.as_str(), e.suggestion.as_str()),
+            )?
+        let receipt = ScreenshotReceipt {
+            label: label.to_string(),
+            mode: self.mode.as_str().to_string(),
+            frame: self.play_frame,
+            entity_count: self.count(),
+            scene_hash: hash_text(snap.as_str()),
+        }
+        self.push_log(
+            format("screenshot.capture label={} frame={} hash={}", receipt.label, receipt.frame, receipt.scene_hash),
+        )
+        Result.Ok(receipt)
+    }
+
+    fn read_logs(&self): List<String> {
+        self.logs.clone()
+    }
+
+    fn injected_inputs(&self): List<String> {
+        self.injected_inputs.clone()
+    }
+
+    fn read_profiler(&self): ProfilerSnapshot {
+        ProfilerSnapshot {
+            mode: self.mode.as_str().to_string(),
+            frame: self.play_frame,
+            entity_count: self.count(),
+            input_count: self.injected_inputs.len(),
+            log_count: self.logs.len(),
+            samples: self.profiler_samples,
+        }
+    }
+}
