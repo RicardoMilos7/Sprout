@@ -10,6 +10,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 from threading import Event, Thread
 
 HERE = Path(__file__).resolve().parent
@@ -63,9 +64,13 @@ def browser_check(dest, browser, container, tmp, *, verifier=None, need_gpu=True
         with (tmp / "browser.log").open("w+") as log:
             proc = subprocess.Popen(cmd, stdout=log, stderr=log)
             try:
-                if not done.wait(timeout=45):
-                    log.seek(0)
-                    raise RuntimeError("no browser test result: " + log.read()[-2000:])
+                deadline = time.monotonic() + 45
+                while not done.wait(timeout=0.25):
+                    code = proc.poll()
+                    if code is not None or time.monotonic() >= deadline:
+                        log.seek(0)
+                        cause = f"browser exited {code}" if code is not None else "browser timed out"
+                        raise RuntimeError(f"{cause} without a test result: " + log.read()[-2000:])
                 if result[0].get("ok") is not True:
                     raise RuntimeError(result[0].get("text", "invalid browser result"))
                 print(result[0]["text"])
