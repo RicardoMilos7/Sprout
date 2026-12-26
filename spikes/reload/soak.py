@@ -227,6 +227,10 @@ def main():
     require(args.cycles > 0 and args.warmup >= 1, "cycles and warmup must both be positive")
     with tempfile.TemporaryDirectory(prefix="sprout-reload-") as directory:
         report = run(args, Path(directory).resolve())
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # Public run identity ties all six matrix reports to the same checkout.
+        report["ci"] = {"repository": os.environ["GITHUB_REPOSITORY"], "commit": os.environ["GITHUB_SHA"],
+                        "run_id": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

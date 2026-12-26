@@ -113,3 +113,16 @@ The initial design's private memory rose **156 KiB per 1,000 Linux swaps**. A mi
 the growth. Repeated ticks without a swap stayed flat. Do not put heap-owning atomics
 in unloadable module statics. Future threaded scripts must own their jobs and state in an
 explicit instance with a quiesce/drop lifecycle, rather than assuming process-exit rules apply.
+
+## The three-OS gate
+
+A green Linux soak, a cross-compiled object, or an artifact uploaded from a cancelled job is **not** the three-native-OS result required before M4. For one successful [M0 Actions run](https://github.com/RicardoMilos7/Sprout/actions/workflows/spikes.yml), download and unzip its three `reload-*` artifacts preserving their directory names:
+
+```sh
+gh run download RUN_ID --repo RicardoMilos7/Sprout --pattern 'reload-*' --dir target/reload-evidence
+python spikes/reload/check_evidence.py target/reload-evidence
+```
+
+The audit requires both Debug/Release runs on native Linux x64, Windows x64 MSVC, and macOS ARM64, compiled with the pinned compiler. All six reports must carry the same Actions run ID, attempt and Git commit; retrieve them from that run, not untrusted files. It recomputes memory trends from the native samples, verifies failure probes and final state, checks timing order and platform-specific unload observations, and rejects missing profiles, short smoke runs, or a superficially valid summary with different raw data.
+
+To inspect a **single locally produced pair** without claiming a whole-matrix result, run `python spikes/reload/check_evidence.py DIRECTORY --platform linux-x64` (or `windows-x64-msvc` / `macos-arm64`); name the files `reload-debug.json` and `reload-release.json`. These checks verify reported evidence, not the authenticity of arbitrary JSON.
