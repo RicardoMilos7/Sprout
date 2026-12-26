@@ -145,3 +145,36 @@ unchanged edit scene resets the motion. This uses the documented sample
 movement system (first enabled Actor, otherwise first authored entity),
 not arbitrary project gameplay. The legacy `play.*` authoring-clock API
 remains for existing scripted playtest adapters.
+
+### Actual offscreen preview PNG
+
+`scene.preview_image` is separate from the legacy scene-hash receipt. It is
+an explicit, bounded GPU capture using `sprout_render2d`'s real camera,
+sprite drawing and texture readback. The projected authored positions
+are six-pixel opaque markers; enabled Actors are gold, disabled Actors
+gray and other entities mint. It is an inspection view of an active
+scene, not an arbitrary live game's swapchain, shader pipeline or 3D
+framebuffer. No file is written.
+
+Use `{"source":"edit","width":128,"height":128}`; optional source
+`active` selects isolated legacy authoring Play state, `preview` selects
+the actual sample ECS runtime. The optional world extents default to the
+pixel dimensions and origins to 0; sizes are bounded to 256×256, up to 2,048
+entities, sixteen explicit attempts per private session and a 512 KiB
+PNG cap (base64 plus JSON fits the 1 MiB transport response limit).
+Raw JSON-RPC returns PNG base64, dimensions, actual drawn marker count,
+adapter name and software-provider flag. Private MCP returns standard
+`image/png` image content. A missing dynamic GPU provider or adapter is an
+explicit `gpu_unavailable` error, not a fabricated pixel receipt; ordinary
+headless scene, level, replay and preview simulation commands remain
+available.
+
+With the same native GPU provider environment used for the renderer
+oracles, run:
+
+    python3 packages/remote/tests/check_preview_image.py /path/to/sprout
+
+This subprocess regression decodes PNG pixels independently, checks exact
+background/marker colors and clipping, then measures movement through the
+actual ECS preview and verifies unchanged edit pixels. It also checks
+standard MCP image content and a deliberately unavailable provider.

@@ -1,0 +1,181 @@
+//! Explicit off-frame GPU-authored scene thumbnail. Uses the real shared
+//! camera, sprite renderer and GPU readback; never calls scene-hash a pixel.
+priv use gpu.Device
+priv use images.{ColorType, Image, encode_png}
+priv use sprout_commands.Session
+priv use sprout_render2d.{Admission, Box2, Camera2d, SpriteBatch, SpriteRenderer}
+
+priv use security.{RemoteError, make_remote_error}
+
+const MAX_PREVIEW_IMAGE_SIDE: u32 = 256
+const MAX_PREVIEW_MARKERS: usize = 2048
+const MAX_PNG_BYTES: usize = 512 * 1024
+
+struct CaptureSettings : Copy, Clone {
+    width: u32,
+    height: u32,
+    world_width: f32,
+    world_height: f32,
+    origin_x: f32,
+    origin_y: f32,
+}
+
+struct CaptureImage : Serialize {
+    width: u32,
+    height: u32,
+    drawn: usize,
+    entity_count: usize,
+    adapter: String,
+    software: bool,
+    kind: String,
+    png_base64: String,
+}
+
+priv fn image_failure(code: str, message: str, suggestion: str): RemoteError {
+    make_remote_error(code, "/preview_image", message, suggestion)
+}
+
+/// Fresh device for an explicit off-frame capture, preserving headless-only
+/// operation and avoiding device ownership inside the general RemoteServer.
+fn capture_scene(snapshot: str, settings: CaptureSettings): Result<CaptureImage, RemoteError> {
+    let w = settings.width
+    let h = settings.height
+    if w == 0
+        || h == 0
+        || w > MAX_PREVIEW_IMAGE_SIDE
+        || h > MAX_PREVIEW_IMAGE_SIDE
+        || !settings.origin_x.is_finite()
+        || !settings.origin_y.is_finite()
+        || settings.origin_x.abs() > 1000000.0
+        || settings.origin_y.abs() > 1000000.0
+        || !settings.world_width.is_finite()
+        || !settings.world_height.is_finite()
+        || settings.world_width < 0.01
+        || settings.world_height < 0.01
+        || settings.world_width > 1000000.0
+        || settings.world_height > 1000000.0 {
+        return Result.Err(
+            image_failure(
+                "preview_image_bounds",
+                "invalid preview camera or image extent",
+                "use 1–256 pixel sides and finite bounded world coordinates",
+            ),
+        )
+    }
+    let scene = Session
+        .from_snapshot(snapshot)
+        .map_err(|_| image_failure("preview_image_scene", "invalid preview document", "load a validated scene"))?
+    if scene.count() > MAX_PREVIEW_MARKERS {
+        return Result.Err(
+            image_failure(
+                "preview_image_bounds",
+                "too many authored markers for private preview",
+                "use a scene with at most 2048 entities",
+            ),
+        )
+    }
+    let cam =
+        Camera2d.viewport(
+            settings.origin_x,
+            settings.origin_y,
+            settings.world_width,
+            settings.world_height,
+            Box2 { x: 0.0, y: 0.0, width: w as f32, height: h as f32 },
+            true,
+        )
+        orelse return Result.Err(
+            image_failure("preview_image_bounds", "invalid preview camera", "use a valid world viewport"),
+        )
+    // Rasterize the actual authored/preview positions as opaque six-pixel
+    // markers with the shared logical-pixel projector, clipping and painter
+    // order. This is a 2D inspection view, not a game-swapchain capture.
+    let mut device = Device
+        .open()
+        .map_err(
+            |_| image_failure(
+                "gpu_unavailable",
+                "no compatible offscreen GPU provider or adapter",
+                "install/configure the supported GPU provider or use snapshot tools",
+            ),
+        )?
+    let info = device.info()
+    let target = device
+        .render_target(w, h)
+        .map_err(
+            |_| image_failure(
+                "preview_render_failed",
+                "GPU render target allocation failed",
+                "choose a smaller preview",
+            ),
+        )?
+    let renderer = SpriteRenderer
+        .new(&device)
+        .map_err(
+            |_| image_failure(
+                "preview_render_failed",
+                "sprite renderer creation failed",
+                "check GPU provider compatibility",
+            ),
+        )?
+    let mut batch = SpriteBatch.new(scene.count().max(1))
+    batch.begin(cam)
+    let marker = 6.0 / cam.zoom()
+    for e in scene.entities() {
+        let color: u32 = if let Option.Some(actor) = scene
+            .actor_for_entity(e.id.as_str())
+            .map_err(
+                |_| image_failure(
+                    "preview_image_scene",
+                    "invalid authored actor",
+                    "inspect the scene's component records",
+                ),
+            )? {
+            if actor.enabled {
+                0xffc857ff
+            } else {
+                0x808080ff
+            }
+        } else {
+            0x78ddbaff
+        }
+        let status = batch.rect(e.position.x - marker * 0.5, e.position.y - marker * 0.5, marker, marker, color)
+        if status != Admission.Drawn && status != Admission.Culled {
+            return Result.Err(
+                image_failure(
+                    "preview_render_failed",
+                    "unexpected sprite admission failure",
+                    "check authored positions and camera bounds",
+                ),
+            )
+        }
+    }
+    renderer
+        .draw(&mut device, &target, &batch, 0x12202aff)
+        .map_err(|_| image_failure("preview_render_failed", "offscreen GPU draw failed", "check the GPU device"))?
+    let rgba = device
+        .read_rgba(&target)
+        .map_err(|_| image_failure("preview_render_failed", "GPU readback failed", "check the GPU device"))?
+    let image = Image
+        .from_raw(w, h, ColorType.Rgba8, rgba)
+        .map_err(|_| image_failure("preview_render_failed", "invalid GPU pixel length", "retry the preview"))?
+    let png = encode_png(&image).map_err(
+        |_| image_failure("preview_encode_failed", "PNG compression failed", "retry the preview"),
+    )?
+    if png.len() > MAX_PNG_BYTES {
+        return Result.Err(
+            image_failure("preview_image_bounds", "PNG exceeds the response budget", "choose a smaller preview"),
+        )
+    }
+    Result.Ok(
+        CaptureImage {
+            width: w,
+            height: h,
+            drawn: batch.len(),
+            entity_count: scene.count(),
+            adapter: info.name,
+            software: info.software,
+            kind: "authored_2d_gpu_preview".to_string(),
+            png_base64: encoding.base64_encode(png.as_slice()),
+        },
+    )
+}
