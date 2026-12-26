@@ -112,3 +112,17 @@ let _ = renderer.draw(&device, &camera, &visible, 0x182338ff)?
 The optional last two numbers are upstream caster reach in world units and receiver bias in normalized light depth. One selected directional light supports 1–4 PSSM splits: the fitter intersects the actual perspective/off-center/orthographic camera frustum, snaps a stable radius to shadow texels, and extends toward the light for offscreen occluders. Opaque and alpha-masked geometry writes a tiled GPU depth atlas; blended objects do not cast. The forward BRDF uses tile-clamped 3×3 PCF and receiver-plane depth correction. The temporary color attachment allows fragment discard for masked casters even on providers whose depth-only pipeline has no fragment shader.
 
 The atlas is retained across frames. Refresh it after moving a caster or receiver camera; a changed camera or light direction deliberately falls back to **unshadowed** rather than applying a stale map. Same-view raster jitter does not require refitting. Use `clear_sun_shadows()` to turn it off. Tile size is subject to the device texture limit and a 16-million-texel atlas budget. Cascades do not currently overlap/fade at splits, and spot/point-light shadows are not implemented.
+
+### Sky background
+
+By default the renderer leaves the clear color behind your scene. Enable a procedural sky from the current `LightRig` or switch to an authored equirectangular image:
+
+```carrot
+renderer.set_procedural_sky(&device)?
+// Or upload once: straight RGBA8 panorama, sRGB RGB. Texture alpha is ignored.
+renderer.set_sky_panorama(&device, &panorama)? // optional third argument: .Nearest or .Linear
+// Later: restore plain clears and release the panorama binding.
+renderer.clear_sky_background()
+```
+
+The optional background draws one far-depth triangle **after opaque geometry and before transparency**, with no depth writes. It reconstructs viewing rays from the actual projection (including off-center or orthographic views), responds to camera rotation and raster jitter, and has no translation parallax. In a panorama `-Z` is the horizontal center, `+X` the three-quarter meridian, `+Z` the wrap seam; `+Y` is the top pole. U repeats and V clamps; the default filter blends texels in linear light. Both sky modes share the scene's exposure and tone-map. Sky pixels have invalid motion so the portable temporal resolver displays current sky, rather than inventing object motion at infinity. A sky panorama is a **background**, not a substitute for reflection probes, image-based lighting, a floating HDR attachment, or physical GPU evidence.
