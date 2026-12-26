@@ -41,6 +41,10 @@ def check():
     check_case(exe, ["games/replay", "replay hot loop", "--lib"],
                "replay hot loop setup", "replay hot loop setup plus ten thousand frames", single_unit=True)
 
+    check_case(exe, ["packages/animation", "skinning allocation probe", "--lib"],
+               "skinning allocation probe one frame", "skinning allocation probe one thousand frames",
+               single_unit=True, rounds="1000 frames")
+
     if sys.platform.startswith("linux"):
         # Native workers still have a real allocation blocker (carrot#2125).
         # This checks only the reusable serial path; no parallel claim.
