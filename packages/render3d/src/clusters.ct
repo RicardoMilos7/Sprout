@@ -1,8 +1,23 @@
 //! Bounded forward+ light bins built on the GPU. Unsupported views, stale
 //! lights, depth ranges and full bins fall back to the exact all-light path.
-priv use gpu.{BindGroup, BindGroupLayout, Binding, Buffer, BufferUsage, ComputePipeline, Device, GpuError, MapMode}
+//! Fragment bind group 3 also holds independent authored irradiance probes;
+//! replacing either resource rebuilds bindings without invalidating the other.
+priv use gpu.{
+    BindGroup,
+    BindGroupLayout,
+    Binding,
+    Buffer,
+    BufferUsage,
+    ComputePipeline,
+    Device,
+    GpuError,
+    MapMode,
+    Queue,
+}
+priv use sprout_lighting_probes.{ProbeGrid, ShCoeffs}
 
 priv use camera.Camera3d
+priv use probes.GpuProbes
 priv use scene.ViewStamp
 priv fn bad(s: str): GpuError {
     GpuError { operation: "LightClusters".to_string(), message: s.to_string() }
@@ -72,13 +87,23 @@ struct ClusterCensus : Copy, Clone, Debug {
     peak_normal_lights: u32,
 }
 fn cluster_layout(device: &Device): Result<BindGroupLayout, GpuError> {
-    let a = [Binding.new(1, .Uniform, .Fragment), Binding.new(2, .ReadOnlyStorage, .Fragment)]
-    device.bind_group_layout(a[0..2])
+    let a = [
+        Binding.new(1, .Uniform, .Fragment),
+        Binding.new(2, .ReadOnlyStorage, .Fragment),
+        Binding.new(3, .Uniform, .Fragment),
+        Binding.new(4, .ReadOnlyStorage, .Fragment),
+    ]
+    device.bind_group_layout(a[0..4])
 }
-priv fn read_group(layout: &BindGroupLayout, params: &Buffer, data: &Buffer): Result<BindGroup, GpuError> {
+priv fn read_group(layout: &BindGroupLayout, params: &Buffer, data: &Buffer, volume: &GpuProbes): Result<
+    BindGroup,
+    GpuError,
+> {
     let mut b = layout.bindings()?
     b.buffer(1, params)?
     b.buffer(2, data)?
+    b.buffer(3, &volume.bounds)?
+    b.buffer(4, &volume.rows)?
     b.finish()
 }
 priv struct Slots {
@@ -95,11 +120,12 @@ priv fn allocate(
     points: &Buffer,
     spots: &Buffer,
     size: u64,
+    probes: &GpuProbes,
 ): Result<Slots, GpuError> {
     let params = device.buffer(144, BufferUsage.uniform())?
     let data = device.buffer(size, BufferUsage.storage())?
     let stats = device.buffer(16, BufferUsage.storage())?
-    let reader = read_group(layout, &params, &data)?
+    let reader = read_group(layout, &params, &data, probes)?
     let mut w = pipe.bind_group_layout(0)?.bindings()?
     w.buffer(0, &params)?
     w.buffer(1, points)?
@@ -120,6 +146,10 @@ priv fn within_jitter(c: &Camera3d, w: u32, h: u32, guard: f32): bool {
 }
 struct LightClusters {
     priv fallback: BindGroup,
+    priv empty_params: Buffer,
+    priv empty_ids: Buffer,
+    priv empty_probes: GpuProbes,
+    priv probes: Option<GpuProbes>,
     priv pipe: Option<ComputePipeline>,
     priv res: Option<Slots>,
     priv stamp: Option<GridStamp>,
@@ -130,14 +160,69 @@ LightClusters {
         // selects full lights before any potentially invalid table lookup.
         let z = device.buffer(144, BufferUsage.uniform())?
         let data = device.buffer(4, BufferUsage.storage())?
+        let none = GpuProbes.empty(device)?
+        let fallback = read_group(layout, &z, &data, &none)?
         Result.Ok(
             LightClusters {
-                fallback: read_group(layout, &z, &data)?,
+                fallback,
+                empty_params: z,
+                empty_ids: data,
+                empty_probes: none,
+                probes: Option.None,
                 pipe: Option.None,
                 res: Option.None,
                 stamp: Option.None,
             },
         )
+    }
+    priv fn volume(&self): &GpuProbes {
+        match self.probes {
+            Option.Some(v) => &v,
+            Option.None => &self.empty_probes,
+        }
+    }
+    fn has_probes(&self): bool {
+        self.probes.is_some()
+    }
+    priv fn readers(&self, layout: &BindGroupLayout, v: &GpuProbes): Result<(BindGroup, Option<BindGroup>), GpuError> {
+        let blank = read_group(layout, &self.empty_params, &self.empty_ids, v)?
+        let active = match self.res {
+            Option.Some(r) => Option.Some(read_group(layout, &r.params, &r.data, v)?),
+            Option.None => Option.None,
+        }
+        Result.Ok((blank, active))
+    }
+    priv fn install_readers(&mut self, empty: BindGroup, active: Option<BindGroup>) {
+        self.fallback = empty
+        if let Option.Some(group) = active {
+            let mut r = self.res.take().unwrap()
+            r.reader = group
+            self.res = Option.Some(r)
+        }
+    }
+    fn upload_probes(&mut self, d: &Device, l: &BindGroupLayout, g: &ProbeGrid, strength: f32): Result<
+        usize,
+        GpuError,
+    > {
+        let v = GpuProbes.upload(d, g, strength)?
+        // Construct both readers before replacing either: a failed upload or
+        // bind must leave both the old probes and the light grid usable.
+        let (blank, active) = self.readers(l, &v)?
+        self.install_readers(blank, active)
+        self.probes = Option.Some(v)
+        Result.Ok(g.probe_count() * 112)
+    }
+    fn clear_probes(&mut self, l: &BindGroupLayout): Result<(), GpuError> {
+        if self.probes.is_none() {
+            return Result.Ok(())
+        }
+        let (blank, active) = self.readers(l, &self.empty_probes)?
+        self.install_readers(blank, active)
+        self.probes = Option.None
+        Result.Ok(())
+    }
+    fn update_probe(&self, q: &Queue, x: usize, y: usize, z: usize, sh: &ShCoeffs): Result<usize, GpuError> {
+        self.volume().update(q, x, y, z, sh)
     }
     fn invalidate(&mut self) {
         self.stamp = Option.None
@@ -192,7 +277,7 @@ LightClusters {
             Option.None => false,
         }
         if !fits {
-            self.res = Option.Some(allocate(device, layout, pipeline, points, spots, shape.index_bytes)?)
+            self.res = Option.Some(allocate(device, layout, pipeline, points, spots, shape.index_bytes, self.volume())?)
         }
         let r = match self.res {
             Option.Some(value) => &value,

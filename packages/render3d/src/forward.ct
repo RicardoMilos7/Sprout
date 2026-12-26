@@ -23,6 +23,7 @@ priv use gpu.{
     VertexAttribute,
     VertexFormat,
 }
+priv use sprout_lighting_probes.{ProbeGrid, ShCoeffs}
 priv use sprout_math.Vec3f
 
 priv use albedo.{BaseColorMaps, MapOptions, albedo_layout}
@@ -117,7 +118,7 @@ struct ForwardRenderer {
     priv solid: RenderPipeline,
     priv blend: RenderPipeline,
     priv flow: RenderPipeline,
-    priv clustered_pipes: Option<ColorPipelines>,
+    priv feature_pipes: [Option<ColorPipelines>; 3],
     priv group: BindGroup,
     priv queue: Queue,
     priv view: Buffer,
@@ -213,7 +214,7 @@ ForwardRenderer {
             solid,
             blend,
             flow,
-            clustered_pipes: Option.None,
+            feature_pipes: [Option.None, Option.None, Option.None],
             group,
             queue: device.queue()?,
             view,
@@ -397,6 +398,55 @@ ForwardRenderer {
         }
         Result.Ok(())
     }
+    // Bit 0 = clustered direct lights; bit 1 = diffuse probes. Compile only
+    // requested fragment variants so plain shading has neither lookup loop.
+    priv fn ensure_features(&mut self, d: &Device, mask: usize): Result<(), GpuError> {
+        if mask == 0 || mask > 3 {
+            return Result.Err(reject("unsupported lighting pipeline variant"))
+        }
+        if self.feature_pipes[mask - 1].is_none() {
+            let b = [
+                self.solid.bind_group_layout(0)?,
+                self.solid.bind_group_layout(1)?,
+                self.solid.bind_group_layout(2)?,
+                self.solid.bind_group_layout(3)?,
+            ]
+            let l = d.pipeline_layout(b[0..4])?
+            let shader = d.shader(STAGE_A_WGSL)?
+            let entry = if mask == 1 {
+                "fs_clustered_rgba8"
+            } else if mask == 2 {
+                "fs_probes_rgba8"
+            } else {
+                "fs_clustered_probes_rgba8"
+            }
+            self.feature_pipes[mask - 1] = Option.Some(
+                ColorPipelines {
+                    solid: build_pipe(d, &shader, &l, entry, false)?,
+                    blend: build_pipe(d, &shader, &l, entry, true)?,
+                },
+            )
+        }
+        Result.Ok(())
+    }
+    /// Install precomputed/artist-authored RGB SH radiance. Its diffuse
+    /// irradiance replaces the hemisphere ambient; direct lights and emissive
+    /// remain additive. Returns uploaded coefficient bytes (112 per probe).
+    fn set_irradiance_probes(&mut self, d: &Device, g: &ProbeGrid, strength: f32 = 1.0): Result<usize, GpuError> {
+        self.ensure_features(d, 2)?
+        if self.feature_pipes[0].is_some() {
+            self.ensure_features(d, 3)?
+        }
+        self.clusters.upload_probes(d, &self.solid.bind_group_layout(3)?, g, strength)
+    }
+    /// Upload exactly one probe without rebuilding the volume or light grid.
+    fn update_irradiance_probe(&self, x: usize, y: usize, z: usize, sh: &ShCoeffs): Result<usize, GpuError> {
+        self.clusters.update_probe(&self.queue, x, y, z, sh)
+    }
+    /// Release the active volume and restore the original ambient path.
+    fn clear_irradiance_probes(&mut self): Result<(), GpuError> {
+        self.clusters.clear_probes(&self.solid.bind_group_layout(3)?)
+    }
     /// Optional GPU forward+ setup. Static camera/rig uses the retained grid
     /// until explicitly refreshed. Unmatched camera/viewport/light edits use
     /// exact full light loops instead of rejecting/dropping valid lights.
@@ -410,19 +460,9 @@ ForwardRenderer {
         ClusterLayout,
         GpuError,
     > {
-        if self.clustered_pipes.is_none() {
-            let b = [
-                self.solid.bind_group_layout(0)?,
-                self.solid.bind_group_layout(1)?,
-                self.solid.bind_group_layout(2)?,
-                self.solid.bind_group_layout(3)?,
-            ]
-            let l = device.pipeline_layout(b[0..4])?
-            let shader = device.shader(STAGE_A_WGSL)?
-            self.clustered_pipes = Option.Some(ColorPipelines {
-                solid: build_pipe(device, &shader, &l, "fs_clustered_rgba8", false)?,
-                blend: build_pipe(device, &shader, &l, "fs_clustered_rgba8", true)?,
-            })
+        self.ensure_features(device, 1)?
+        if self.clusters.has_probes() {
+            self.ensure_features(device, 3)?
         }
         self.clusters.build(
             device,
@@ -509,17 +549,17 @@ ForwardRenderer {
         group: &BindGroup,
         shadow_group: &BindGroup,
         cluster_group: &BindGroup,
-        use_clusters: bool,
+        features: usize,
         motion: bool,
     ): Result<(), GpuError> {
         let mut p = pass
         if !batches.is_empty() {
             if motion {
                 p.set_pipeline(&self.flow)?
-            } else if use_clusters {
-                let pipes = match self.clustered_pipes {
+            } else if features != 0 {
+                let pipes = match self.feature_pipes[features - 1] {
                     Option.Some(value) => &value,
-                    Option.None => return Result.Err(reject("cluster pipeline missing")),
+                    Option.None => return Result.Err(reject("lighting pipeline missing")),
                 }
                 p.set_pipeline(&pipes.solid)?
             } else {
@@ -541,10 +581,10 @@ ForwardRenderer {
         if !transparent.is_empty() {
             if motion {
                 p.set_pipeline(&self.flow)?
-            } else if use_clusters {
-                let pipes = match self.clustered_pipes {
+            } else if features != 0 {
+                let pipes = match self.feature_pipes[features - 1] {
                     Option.Some(value) => &value,
-                    Option.None => return Result.Err(reject("cluster pipeline missing")),
+                    Option.None => return Result.Err(reject("lighting pipeline missing")),
                 }
                 p.set_pipeline(&pipes.blend)?
             } else {
@@ -706,7 +746,8 @@ ForwardRenderer {
             group,
             shadow_group,
             cluster_group,
-            self.clusters.applies(camera),
+            (if self.clusters.applies(camera) { 1 as usize } else { 0 as usize }) +
+                (if self.clusters.has_probes() { 2 as usize } else { 0 as usize }),
             false,
         )?
         let calls = batches.len() + transparent.len()
@@ -719,7 +760,7 @@ ForwardRenderer {
                 group,
                 shadow_group,
                 cluster_group,
-                false,
+                0,
                 true,
             )?
             motion_draws = calls

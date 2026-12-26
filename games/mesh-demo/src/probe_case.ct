@@ -1,0 +1,256 @@
+//! Compare authored L2 diffuse GI at every pixel against independent
+//! direction-space CPU convolution and world-space coefficient interpolation.
+priv use std.time.Instant
+
+priv use gpu.Device
+priv use sprout_math.{Mat4f, Transform3, Vec3f}
+priv use sprout_render3d.{
+    Camera3d,
+    ClusterConfig,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    MeshData,
+    MeshVertex,
+    PbrMaterial,
+    Render3dConfig,
+    RenderQueue,
+    SkyEnvironment,
+}
+priv use sprout_render_advanced.{ProbeGrid, ShCoeffs}
+
+priv fn quad(n: Vec3f): Result<MeshData> {
+    let v = MeshVertex { position: [-1.0, -1.0, -0.5], normal: [n.x, n.y, n.z], color: [1.0; 4], uv: [0.0; 2] }
+    let mut a = [v; 4]
+    a[1].position = [1.0, -1.0, 0.0]
+    a[2].position = [-1.0, 1.0, 0.0]
+    a[3].position = [1.0, 1.0, 0.5]
+    let ix: [u32; 6] = [0, 1, 2, 3, 2, 1]
+    Result.Ok(MeshData.from_indexed(a[0..4], ix[0..6])?)
+}
+priv fn volume(): ProbeGrid {
+    let mut g = ProbeGrid.new(Vec3f.new(-0.65, -0.45, -0.27), Vec3f.new(0.7, 1.1, 0.51), 3, 2, 2).unwrap()
+    for z in 0..2 as usize {
+        for y in 0..2 as usize {
+            for x in 0..3 as usize {
+                let mut sh = ShCoeffs.zero()
+                let k = (x + 3 * y + 6 * z) as f32
+                sh.add_ambient([0.03 + k * 0.02, 0.06 + y as f32 * 0.16, 0.02 + z as f32 * 0.15])
+                sh.add_directional_light(
+                    Vec3f.new(x as f32 - 1.0, y as f32 * 1.6 - 0.8, z as f32 * 1.4 - 0.45),
+                    [0.4 + k * 0.03, 0.65 - z as f32 * 0.38, 0.12 + x as f32 * 0.16],
+                )
+                if !g.set_probe(x, y, z, sh) {
+                    panic("fixture coefficient rejected")
+                }
+            }
+        }
+    }
+    g
+}
+priv fn encoded(linear: f32, exposure: f32): u8 {
+    let v = linear.max(0.0) * exposure
+    let l = v / (1.0 + v)
+    let s = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+priv fn check(
+    d: &Device,
+    r: &ForwardRenderer,
+    g: &ProbeGrid,
+    n: Vec3f,
+    c: &Camera3d,
+    q: &RenderQueue,
+    strength: f32,
+    exposure: f32,
+    metal: f32,
+): Result<()> {
+    let _ = r.draw(d, c, q, 0)?
+    let im = d.read_rgba(r.output())?
+    for y in 0..64 as usize {
+        for x in 0..64 as usize {
+            let wx = (x as f32 + 0.5) / 32.0 - 1.0
+            let wy = 1.0 - (y as f32 + 0.5) / 32.0
+            let e = g.sample_irradiance(Vec3f.new(wx, wy, (wx + wy) * 0.25), n)
+            let rgb: [f32; 3] = [0.8, 0.43, 0.65]
+            for ch in 0..3 as usize {
+                let want = encoded(e[ch] * rgb[ch] * (1.0 - metal) * strength / 3.14159265, exposure)
+                let got = im[(y * 64 + x) * 4 + ch]
+                if (got as i32 - want as i32).abs() > 1 {
+                    panic("SH pixel {x},{y}, channel {ch}, got {got} expected {want}")
+                }
+            }
+            if im[(y * 64 + x) * 4 + 3] != 255 {
+                panic("SH probe coverage")
+            }
+        }
+    }
+    Result.Ok(())
+}
+fn verify(d: &Device): Result<()> {
+    let mut cfg = Render3dConfig.portable(64, 64)
+    cfg.tonemap = .Reinhard
+    let exp = cfg.exposure.exposure_scale()
+    let proj = Mat4f.orthographic_rh(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0).unwrap()
+    let c = Camera3d
+        .look_at(Vec3f.new(0.0, 0.0, 3.0), Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(0.0, 1.0, 0.0), proj)
+        .unwrap()
+    let mut r = ForwardRenderer.new(d, cfg, 2, 3)?
+    let n = Vec3f.new(0.3, -0.6, 0.8).normalized().unwrap()
+    let mesh = quad(n)?
+    let bounds = mesh.bounds()
+    let id = r.add_mesh(mesh.upload(d)?)?
+    let mut rig = LightRig.new()
+    let mut env = SkyEnvironment.default()
+    env.ambient_intensity = 0.0
+    env.sun_intensity = 0.0
+    rig.set_sky(env)?
+    r.set_lights(&rig)?
+    let material = r.add_material(PbrMaterial.new([0.8, 0.43, 0.65, 1.0], 0.0, 0.8, [0.0; 3], 0.5, .Opaque, false)?)?
+    let a = [DrawInstance.new(id, material, Transform3.identity(), bounds, .Opaque)]
+    let q = RenderQueue.build(&c, a[0..1])
+    let mut g = volume()
+    check(d, &r, &g, n, &c, &q, 0.0, exp, 0.0)?
+    if r.set_irradiance_probes(d, &g, 0.7)? != 1344 {
+        panic("incorrect probe row size")
+    }
+    check(d, &r, &g, n, &c, &q, 0.7, exp, 0.0)?
+    let _ = r.update_light_clusters(d, &c, ClusterConfig.default())?
+    check(d, &r, &g, n, &c, &q, 0.7, exp, 0.0)?
+    let mut one = ShCoeffs.zero()
+    one.add_ambient([1.7, 0.12, 0.56])
+    one.add_directional_light(Vec3f.new(-0.4, 0.8, 0.9), [0.25, 1.5, 0.55])
+    if r.update_irradiance_probe(2, 1, 0, &one)? != 112 || !g.set_probe(2, 1, 0, one) {
+        panic("single probe row update")
+    }
+    check(d, &r, &g, n, &c, &q, 0.7, exp, 0.0)?
+    let mut invalid = one
+    invalid.coeffs[0][0] = f32.NAN
+    if r.update_irradiance_probe(3, 0, 0, &one).is_ok()
+        || r.update_irradiance_probe(0, 0, 0, &invalid).is_ok()
+        || r.set_irradiance_probes(d, &g, f32.NAN).is_ok() {
+        panic("invalid SH update accepted")
+    }
+    let mut damaged = g.clone()
+    damaged.dims = [100, 2, 2]
+    if r.set_irradiance_probes(d, &damaged, 1.0).is_ok() {
+        panic("bad layout accepted")
+    }
+    check(d, &r, &g, n, &c, &q, 0.7, exp, 0.0)?
+    // Replacement with an active cluster grid must rebind both readers.
+    let single = ProbeGrid.new(Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(1.0, 1.0, 1.0), 1, 1, 1).unwrap()
+    let mut flat = single
+    if !flat.set_probe(0, 0, 0, one) || r.set_irradiance_probes(d, &flat, 1.0)? != 112 {
+        panic("single probe replacement")
+    }
+    check(d, &r, &flat, n, &c, &q, 1.0, exp, 0.0)?
+    r.clear_light_clusters()
+    check(d, &r, &flat, n, &c, &q, 1.0, exp, 0.0)?
+    let metal = r.add_material(PbrMaterial.new([0.8, 0.43, 0.65, 1.0], 0.65, 0.5, [0.0; 3], 0.5, .Opaque, false)?)?
+    let ma = [DrawInstance.new(id, metal, Transform3.identity(), bounds, .Opaque)]
+    let qm = RenderQueue.build(&c, ma[0..1])
+    check(d, &r, &flat, n, &c, &qm, 1.0, exp, 0.65)?
+    // Signed SH lobes from nearby probes may cancel. Clamping each probe
+    // independently before interpolation would leak red light here.
+    let mut lobes = ProbeGrid.new(Vec3f.new(-1.0, 0.0, 0.0), Vec3f.new(2.0, 1.0, 1.0), 2, 1, 1).unwrap()
+    let mut negative = ShCoeffs.zero()
+    negative.coeffs[0][0] = -1.8
+    let mut positive = ShCoeffs.zero()
+    positive.coeffs[0][0] = 1.8
+    if !lobes.set_probe(0, 0, 0, negative) || !lobes.set_probe(1, 0, 0, positive) {
+        panic("signed probe fixture")
+    }
+    let _ = r.set_irradiance_probes(d, &lobes)?
+    check(d, &r, &lobes, n, &c, &q, 1.0, exp, 0.0)?
+    r.clear_irradiance_probes()?
+    if r.update_irradiance_probe(0, 0, 0, &one).is_ok() {
+        panic("updated disabled volume")
+    }
+    check(d, &r, &g, n, &c, &q, 0.0, exp, 0.0)?
+    println(
+        "PASS 10 x 4096 GPU-vs-SH pixel probes: trilinear 3D/outside clamps, authored normal, patch/replace/reject/clear, signed-cancellation, metal and clustered combinations",
+    )
+    Result.Ok(())
+}
+
+/// Completed-frame cost, not just queue submission. All modes deliberately
+/// produce the same image, including eight-neighbour interpolation in grid.
+fn bench(d: &Device, mode: str, samples: usize): Result<()> {
+    if samples < 5 || samples > 600 || (mode != "off" && mode != "flat" && mode != "grid") {
+        panic("use SPROUT_PROBE_POLICY=off|flat|grid; 5..600 samples")
+    }
+    let mut cfg = Render3dConfig.portable(256, 192)
+    cfg.tonemap = .Reinhard
+    cfg.motion_vectors_enabled = false
+    let exp = cfg.exposure.exposure_scale()
+    let proj = Mat4f.orthographic_rh(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0)?
+    let c = Camera3d.look_at(Vec3f.new(0.0, 0.0, 3.0), Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(0.0, 1.0, 0.0), proj)?
+    let mut r = ForwardRenderer.new(d, cfg, 1, 1)?
+    let rgb: [f32; 3] = [0.34, 0.19, 0.11]
+    let mut rig = LightRig.new()
+    let mut env = SkyEnvironment.default()
+    env.zenith_color = rgb
+    env.horizon_color = rgb
+    env.ground_color = rgb
+    env.ambient_intensity = 1.0
+    env.sun_intensity = 0.0
+    rig.set_sky(env)?
+    r.set_lights(&rig)?
+    let mut sh = ShCoeffs.zero()
+    sh.add_ambient(rgb)
+    let axes = if mode == "flat" { 1 as usize } else { 3 as usize }
+    let mut g = ProbeGrid.new(Vec3f.new(-1.0, -1.0, -1.0), Vec3f.new(1.0, 1.0, 1.0), axes, axes, axes).unwrap()
+    for z in 0..axes {
+        for y in 0..axes {
+            for x in 0..axes {
+                if !g.set_probe(x, y, z, sh) {
+                    panic("benchmark fixture")
+                }
+            }
+        }
+    }
+    let bytes = if mode != "off" { r.set_irradiance_probes(d, &g, 1.0)? } else { 0 }
+    let n = Vec3f.new(0.3, -0.6, 0.8).normalized().unwrap()
+    let m = quad(n)?
+    let bounds = m.bounds()
+    let id = r.add_mesh(m.upload(d)?)?
+    let mat = r.add_material(PbrMaterial.new([1.0; 4], 0.0, 0.8, [0.0; 3], 0.5, .Opaque, false)?)?
+    let a = [DrawInstance.new(id, mat, Transform3.identity(), bounds, .Opaque)]
+    let _ = r.prepare(d, RenderQueue.build(&c, a[0..1]))?
+    let qu = d.queue()?
+    let mut submit = List<u64>.with_capacity(samples)
+    let mut done = List<u64>.with_capacity(samples)
+    for i in 0..samples + 10 {
+        let start = Instant.now()
+        let _ = r.draw_prepared(d, &c, 0)?
+        let submitted = start.elapsed().as_micros()
+        qu.on_submitted_work_done()?
+        let completed = start.elapsed().as_micros()
+        if i >= 10 {
+            submit.push(submitted)
+            done.push(completed)
+        }
+    }
+    let im = d.read_rgba(r.output())?
+    for i in 0..256 * 192 as usize {
+        for ch in 0..3 as usize {
+            let got = im[i * 4 + ch]
+            let want = encoded(rgb[ch], exp)
+            if (got as i32 - want as i32).abs() > 1 {
+                panic("identical-output SH bench {mode} pixel {i} channel {ch} got {got} expected {want}")
+            }
+        }
+    }
+    submit.sort()
+    done.sort()
+    let median = (samples - 1) * 50 / 100
+    let p99 = (samples - 1) * 99 / 100
+    println(
+        "SH policy={mode} frames={samples} lit=49152 rows_bytes={bytes} submit_p50_us={} submit_p99_us={} completed_p50_us={} completed_p99_us={}",
+        submit[median],
+        submit[p99],
+        done[median],
+        done[p99],
+    )
+    Result.Ok(())
+}

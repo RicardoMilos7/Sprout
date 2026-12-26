@@ -141,3 +141,28 @@ let _ = renderer.draw(&device, &camera, &visible, 0x182338ff)?
 The compute shader intersects each tile and logarithmic depth slice with conservative world-space point/spot range spheres using the actual jittered projection. The fragment shader then evaluates the **original** PBR functions in original source order for just those candidates. Directional lights remain global. The default is 32-pixel tiles, 16 slices from 0.1–250 view-space units and up to 40 candidates per cell. Tune `tile_pixels`, `depth_slices`, `near`, `far` and `lights_per_cell` for the scene. The checked table is bounded by the device storage limit, 262,144 cells, and 16 MiB. `grid.index_bytes` is the index allocation required, not total renderer VRAM.
 
 **Correctness takes priority over occupancy:** a full cell evaluates *every* light instead of dropping contributions; so do fragments outside the specified depth range. The table can be reused across frames and moving mesh instances. Rebuild after a changed view/projection, viewport or light rig; drawing before rebuilding uses the exhaustive reference automatically. By default jitter changes also invalidate the grid. For temporal AA, pass a bounded guard (for example `update_light_clusters(&device, &camera, config, 1.0)?`): cells expand conservatively and the stable view can reuse the same table across raster offsets of up to one pixel in either direction. A larger offset falls back; this is a tradeoff between rebuild cost and slightly larger lists. `clear_light_clusters()` opts out. Optional `read_light_cluster_census(&device)?` reads only four counters for inspection (normal and overflowing cells, retained local-light indices, largest normal occupancy). Leave synchronous readback outside the frame loop. Dense full-screen lights may not benefit; compare build cost as well as steady-state draw time.
+
+### Diffuse lighting from an authored probe volume
+
+Use `ProbeGrid` and `ShCoeffs` from `sprout_lighting_probes` (also reexported by `sprout_render_advanced`). For example, light a room from two authored samples, then change only one when a nearby lamp turns on:
+
+```carrot
+let mut grid = ProbeGrid.new(Vec3f.new(-2.0, 0.0, 0.0),
+    Vec3f.new(4.0, 1.0, 1.0), 2, 1, 1).unwrap()
+let mut left = ShCoeffs.zero()
+left.add_ambient([0.03, 0.06, 0.09])
+left.add_directional_light(Vec3f.new(0.5, 0.8, 0.1), [1.0, 0.4, 0.1])
+let _ = grid.set_probe(0, 0, 0, left)
+let mut right = ShCoeffs.zero()
+right.add_ambient([0.08, 0.09, 0.12])
+let _ = grid.set_probe(1, 0, 0, right)
+let bytes = renderer.set_irradiance_probes(&device, &grid, 1.0)? // 224 coefficient bytes
+right.add_directional_light(Vec3f.new(-0.2, 0.9, 0.4), [0.2, 0.5, 1.0])
+let patched = renderer.update_irradiance_probe(1, 0, 0, &right)? // only 112 bytes
+// To use the ordinary sky ambient again and release the volume:
+renderer.clear_irradiance_probes()?
+```
+
+The forward shader trilinearly interpolates L2 RGB irradiance using each fragment's **world position and shaded normal**, then adds Lambertian diffuse (`irradiance × albedo × (1 − metallic) / π`). The volume replaces only the legacy sky ambient. Direct lights, emissive materials, shadows, background, exposure and motion keep their existing behavior. It works with and without clustered lights; changing one probe does not re-bin those lights. Out-of-volume positions clamp to the nearest boundary, so fully enclosed rooms should use an appropriately placed volume. This regular grid has no per-cell geometry/visibility; it can leak light across thin walls. It does **not** bake the scene, trace rays, produce dynamic bounced lighting or add specular reflections.
+
+Upload validates finite coefficients and finite positive dimensions/spacing; at most 131,072 probes (14 MiB of coefficient rows, subject to adapter limits). Strength is finite in [0,64]. The checked GPU representation is 112 bytes per cell plus a 48-byte volume header; `set_irradiance_probes` returns the **coefficient bytes**, excluding that header. The renderer owns the upload independently of the source grid; after a CPU-side edit, explicitly patch or replace the GPU volume. Failed replacement or out-of-range updates leave the previous volume active. Native tests run on software Vulkan; physical GPU/device acceptance is separate.
