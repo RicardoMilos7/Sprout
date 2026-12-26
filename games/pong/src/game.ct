@@ -1,0 +1,375 @@
+//! Fixed-point, two-player arcade rules. The only ball and paddle transforms
+//! live in ECS components: presentation and replay read the same storage.
+use sprout_core.{FixedClock, StepBatch}
+use sprout_ecs.{RuntimeHandle, World, WorldId}
+
+const COURT_W: i32 = 320
+const COURT_H: i32 = 180
+const SCALE: i32 = 16
+const STEP_NS: u64 = 10_000_000
+const PADDLE_HALF_H: i32 = 17
+const PADDLE_HALF_W: i32 = 2
+const BALL_HALF: i32 = 3
+const PADDLE_INSET: i32 = 14
+const WIN_POINTS: u32 = 7
+priv const PADDLE_STEP: i32 = 48
+priv const BASE_DX: i32 = 53
+priv const MAX_DX: i32 = 129
+priv const MAX_DY: i32 = 89
+priv const SERVE_TICKS: u32 = 30
+
+struct Body : Copy, Clone, Eq, Debug {
+    x: i32,
+    y: i32,
+}
+struct Speed : Copy, Clone, Eq, Debug {
+    x: i32,
+    y: i32,
+}
+struct Ball {}
+enum Side : Copy, Clone, Eq, Debug {
+    Left,
+    Right,
+}
+struct Paddle : Copy, Clone {
+    side: Side,
+}
+enum Phase : Copy, Clone, Eq, Debug {
+    Serving,
+    Rally,
+    Won(Side),
+}
+struct InputFrame : Copy, Clone, Eq, Debug {
+    left: i8,
+    right: i8,
+    serve: bool,
+    reset: bool,
+}
+InputFrame {
+    fn neutral(): InputFrame {
+        InputFrame { left: 0, right: 0, serve: false, reset: false }
+    }
+}
+struct Snapshot : Copy, Clone, Eq, Debug {
+    tick: u64,
+    phase: Phase,
+    left_score: u32,
+    right_score: u32,
+    left_y: i32,
+    right_y: i32,
+    ball: Body,
+    speed: Speed,
+    serve_left: bool,
+    serve_remaining: u32,
+}
+struct Match {
+    priv world: World,
+    priv left: RuntimeHandle,
+    priv right: RuntimeHandle,
+    priv ball: RuntimeHandle,
+    priv clock: FixedClock,
+    priv ticks: u64,
+    priv phase: Phase,
+    priv ls: u32,
+    priv rs: u32,
+    priv serve_left: bool,
+    priv serve_remaining: u32,
+    priv left_axis: i32,
+    priv right_axis: i32,
+    priv serve_held: bool,
+    priv reset_held: bool,
+    priv serve_edge: bool,
+    priv reset_edge: bool,
+}
+
+priv fn court_center(): Body {
+    Body { x: COURT_W * SCALE / 2, y: COURT_H * SCALE / 2 }
+}
+priv fn axis(n: i8): i32 {
+    if n < 0 {
+        -1
+    } else if n > 0 {
+        1
+    } else {
+        0
+    }
+}
+priv fn paddle_y(y: i32): i32 {
+    y.max(PADDLE_HALF_H * SCALE).min((COURT_H - PADDLE_HALF_H) * SCALE)
+}
+
+/// Reflect at a physical top/bottom plane. Speeds are capped well below the
+/// court height, so a full fixed tick (and each contact segment) crosses at most one wall.
+priv fn reflect_y(y: i32, dy: i32): (i32, i32) {
+    let lo = BALL_HALF * SCALE
+    let hi = (COURT_H - BALL_HALF) * SCALE
+    if y < lo || y == lo && dy < 0 {
+        return (2 * lo - y, dy.abs())
+    }
+    if y > hi || y == hi && dy > 0 {
+        return (2 * hi - y, -dy.abs())
+    }
+    (y, dy)
+}
+
+Match {
+    fn new(): Match {
+        let mut world = World.new(0x504f4e47, 3).unwrap()
+        let left = world.spawn(WorldId.new(0x504f4e47, 1).unwrap()).unwrap()
+        let right = world.spawn(WorldId.new(0x504f4e47, 2).unwrap()).unwrap()
+        let ball = world.spawn(WorldId.new(0x504f4e47, 3).unwrap()).unwrap()
+        let c = court_center()
+        assert(world.add(left, Paddle { side: Side.Left }))
+        assert(world.add(right, Paddle { side: Side.Right }))
+        assert(world.add(left, Body { x: PADDLE_INSET * SCALE, y: c.y }))
+        assert(world.add(right, Body { x: (COURT_W - PADDLE_INSET) * SCALE, y: c.y }))
+        assert(world.add(ball, Ball {}))
+        assert(world.add(ball, c))
+        assert(world.add(ball, Speed { x: 0, y: 0 }))
+        Match {
+            world,
+            left,
+            right,
+            ball,
+            clock: FixedClock.new(STEP_NS, 8).unwrap(),
+            ticks: 0,
+            phase: Phase.Serving,
+            ls: 0,
+            rs: 0,
+            serve_left: false,
+            serve_remaining: SERVE_TICKS,
+            left_axis: 0,
+            right_axis: 0,
+            serve_held: false,
+            reset_held: false,
+            serve_edge: false,
+            reset_edge: false,
+        }
+    }
+
+    fn snapshot(&self): Snapshot {
+        Snapshot {
+            tick: self.ticks,
+            phase: self.phase,
+            left_score: self.ls,
+            right_score: self.rs,
+            left_y: self.world.snapshot<Body>(self.left).unwrap().y,
+            right_y: self.world.snapshot<Body>(self.right).unwrap().y,
+            ball: self.world.snapshot<Body>(self.ball).unwrap(),
+            speed: self.world.snapshot<Speed>(self.ball).unwrap(),
+            serve_left: self.serve_left,
+            serve_remaining: self.serve_remaining,
+        }
+    }
+
+    priv fn sample(&mut self, input: InputFrame) {
+        self.left_axis = axis(input.left)
+        self.right_axis = axis(input.right)
+        self.serve_edge = self.serve_edge || input.serve && !self.serve_held
+        self.reset_edge = self.reset_edge || input.reset && !self.reset_held
+        self.serve_held = input.serve
+        self.reset_held = input.reset
+    }
+
+    /// Replay one exactly 10 ms tick. Boolean inputs are button states (not auto-repeat events).
+    fn tick(&mut self, input: InputFrame) {
+        self.sample(input)
+        self.fixed_tick()
+    }
+
+    /// Sample host input, then spend up to eight fixed ticks. A press/release
+    /// between ticks is latched; held buttons do not repeat or reset each frame.
+    fn advance(&mut self, elapsed_ns: u64, input: InputFrame): StepBatch {
+        self.sample(input)
+        let batch = self.clock.advance(elapsed_ns)
+        for _ in 0..batch.steps {
+            self.fixed_tick()
+        }
+        batch
+    }
+
+    priv fn set_ball(&mut self, body: Body, speed: Speed) {
+        let _ = self.world.replace(self.ball, body).unwrap()
+        let _ = self.world.replace(self.ball, speed).unwrap()
+    }
+    priv fn move_paddle(&mut self, h: RuntimeHandle, step: i32): i32 {
+        let mut p = self.world.snapshot<Body>(h).unwrap()
+        let old = p.y
+        p.y = paddle_y(old + step)
+        let _ = self.world.replace(h, p).unwrap()
+        p.y - old
+    }
+    priv fn new_game(&mut self) {
+        self.phase = Phase.Serving
+        self.ls = 0
+        self.rs = 0
+        self.serve_left = false
+        self.serve_remaining = SERVE_TICKS
+        let c = court_center()
+        let _ = self.world.replace(self.left, Body { x: PADDLE_INSET * SCALE, y: c.y }).unwrap()
+        let _ = self.world.replace(self.right, Body { x: (COURT_W - PADDLE_INSET) * SCALE, y: c.y }).unwrap()
+        self.set_ball(c, Speed { x: 0, y: 0 })
+    }
+    priv fn score(&mut self, side: Side) {
+        if side == Side.Left {
+            self.ls += 1
+            self.serve_left = false
+        } else {
+            self.rs += 1
+            self.serve_left = true
+        }
+        self.set_ball(court_center(), Speed { x: 0, y: 0 })
+        if self.ls == WIN_POINTS || self.rs == WIN_POINTS {
+            self.phase = Phase.Won(side)
+            self.serve_remaining = 0
+        } else {
+            self.phase = Phase.Serving
+            self.serve_remaining = SERVE_TICKS
+        }
+    }
+
+    priv fn fixed_tick(&mut self) {
+        self.ticks = self.ticks.wrapping_add(1)
+        let serve = self.serve_edge
+        let reset = self.reset_edge
+        self.serve_edge = false
+        self.reset_edge = false
+        if reset {
+            self.new_game()
+            return
+        }
+        if let Phase.Won(_) = self.phase {
+            return
+        }
+        let ls = self.left_axis * PADDLE_STEP
+        let rs = self.right_axis * PADDLE_STEP
+        let left = self.left
+        let right = self.right
+        let lmove = self.move_paddle(left, ls)
+        let rmove = self.move_paddle(right, rs)
+        if self.phase == Phase.Serving {
+            if self.serve_remaining > 0 {
+                self.serve_remaining -= 1
+            }
+            if !serve && self.serve_remaining > 0 {
+                return
+            }
+            let dy = match (self.ls + self.rs) % 4 {
+                0 => 17,
+                1 => -22,
+                2 => 29,
+                _ => -15,
+            }
+            let dx = if self.serve_left { -BASE_DX } else { BASE_DX }
+            self.phase = Phase.Rally
+            self.serve_remaining = 0
+            self.set_ball(court_center(), Speed { x: dx, y: dy })
+            return
+        }
+        let b = self.world.snapshot<Body>(self.ball).unwrap()
+        let s = self.world.snapshot<Speed>(self.ball).unwrap()
+        let toward_left = s.x < 0
+        let dx = s.x.abs()
+        let paddle = if toward_left { self.left } else { self.right }
+        let pad = self.world.snapshot<Body>(paddle).unwrap()
+        let plane = if toward_left {
+            pad.x + (PADDLE_HALF_W + BALL_HALF) * SCALE
+        } else {
+            pad.x - (PADDLE_HALF_W + BALL_HALF) * SCALE
+        }
+        let dist = if toward_left { b.x - plane } else { plane - b.x }
+        let reach = (PADDLE_HALF_H + BALL_HALF) * SCALE
+        // Sweep to the leading face, even when the ball moves farther than a
+        // paddle's full thickness. A behind-the-paddle ball can only score.
+        if dx > 0 && dist >= 0 && dist <= dx {
+            let at = reflect_y(b.y + s.y * dist / dx, s.y)
+            let offset = at.0 - pad.y
+            if offset.abs() <= reach {
+                let step = if toward_left { lmove } else { rmove }
+                let spin = (offset * MAX_DY / reach + step / 3).max(-MAX_DY).min(MAX_DY)
+                let mag = (dx + 4).min(MAX_DX)
+                let bx = if toward_left { mag } else { -mag }
+                let remain = dx - dist
+                let by = reflect_y(at.0 + spin * remain / dx, spin)
+                self.set_ball(Body { x: plane + bx * remain / dx, y: by.0 }, Speed { x: bx, y: by.1 })
+                return
+            }
+        }
+        let nx = b.x + s.x
+        if nx <= -BALL_HALF * SCALE {
+            self.score(Side.Right)
+            return
+        }
+        if nx >= (COURT_W + BALL_HALF) * SCALE {
+            self.score(Side.Left)
+            return
+        }
+        let by = reflect_y(b.y + s.y, s.y)
+        self.set_ball(Body { x: nx, y: by.0 }, Speed { x: s.x, y: by.1 })
+    }
+}
+
+test "swept paddle face catches fast grazing contact and does not hit from behind" {
+    let mut m = Match.new()
+    let plane = (PADDLE_INSET + PADDLE_HALF_W + BALL_HALF) * SCALE
+    let edge = court_center().y + (PADDLE_HALF_H + BALL_HALF) * SCALE
+    m.phase = Phase.Rally
+    m.set_ball(Body { x: plane + 60, y: edge }, Speed { x: -MAX_DX, y: 0 })
+    m.tick(InputFrame.neutral())
+    let hit = m.snapshot()
+    assert(hit.speed.x > 0 && hit.ball.x >= plane)?
+    assert_eq(hit.speed.y, MAX_DY)?
+    m.set_ball(Body { x: plane + 60, y: edge + 1 }, Speed { x: -MAX_DX, y: 0 })
+    m.tick(InputFrame.neutral())
+    assert(m.snapshot().speed.x < 0)?
+    m.set_ball(Body { x: plane - 1, y: court_center().y }, Speed { x: -MAX_DX, y: 0 })
+    m.tick(InputFrame.neutral())
+    assert(m.snapshot().speed.x < 0)?
+}
+
+test "both scoring edges award one point, end at seven and held reset only restarts once" {
+    let mut m = Match.new()
+    m.phase = Phase.Rally
+    m.set_ball(Body { x: -BALL_HALF * SCALE + 1, y: 0 }, Speed { x: -33, y: 5 })
+    m.tick(InputFrame.neutral())
+    assert_eq(m.snapshot().right_score, 1)?
+    assert_eq(m.snapshot().phase, Phase.Serving)?
+    m.phase = Phase.Rally
+    m.ls = 6
+    m.set_ball(Body { x: (COURT_W + BALL_HALF) * SCALE - 1, y: 0 }, Speed { x: 33, y: 5 })
+    m.tick(InputFrame.neutral())
+    assert_eq(m.snapshot().phase, Phase.Won(Side.Left))?
+    assert_eq(m.snapshot().left_score, 7)?
+    m.tick(InputFrame.neutral())
+    assert_eq(m.snapshot().left_score, 7)?
+    let reset = InputFrame { left: 0, right: 0, serve: false, reset: true }
+    m.tick(reset)
+    assert_eq(m.snapshot().left_score + m.snapshot().right_score, 0)?
+    assert_eq(m.snapshot().serve_remaining, SERVE_TICKS)?
+    m.tick(reset)
+    assert_eq(m.snapshot().serve_remaining, SERVE_TICKS - 1)?
+}
+
+test "wall reflection agrees with unit substeps including exact wall contacts" {
+    let lo = BALL_HALF * SCALE
+    let hi = (COURT_H - BALL_HALF) * SCALE
+    for n in 0..190 {
+        let start = if n % 2 == 0 { lo + n / 2 } else { hi - n / 2 }
+        for v in -MAX_DY..=MAX_DY {
+            let got = reflect_y(start + v, v)
+            let mut y = start
+            let mut dir = if v < 0 { -1 } else { 1 }
+            for _ in 0..v.abs() {
+                if y == lo && dir < 0 || y == hi && dir > 0 {
+                    dir = -dir
+                }
+                y += dir
+            }
+            if y == lo && dir < 0 || y == hi && dir > 0 {
+                dir = -dir
+            }
+            assert_eq(got.0, y)?
+            assert_eq(got.1, dir * v.abs())?
+        }
+    }
+}

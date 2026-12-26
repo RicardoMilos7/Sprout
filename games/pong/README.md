@@ -1,0 +1,34 @@
+# Sprout Pong
+
+Two paddles, first to seven. This checkpoint is the **headless rules and replay**
+for [#28](https://github.com/RicardoMilos7/Sprout/issues/28). A native playable
+window is a separate acceptance check, not implied by a successful replay.
+
+```sh
+carrot run games/pong
+carrot test games/pong
+```
+
+The included [action recording](src/replays/rally.json) is replayed through
+the same Sprout ECS world as a running game. Exact result: **487 ticks, left
+3 : right 1**, rally in progress, paddle centers 1680 and 1200, ball
+(3090, 1610), velocity (53, 17) in sixteenths of a logical pixel per tick.
+The Playfield is 320 × 180 logical pixels. The ball and each paddle have
+actual generational ECS entities, not render-only dummy components.
+
+At a fixed tick, sample the two signed vertical axes (negative is up). Serve
+launches early; otherwise a new ball serves automatically after 30 ticks.
+Reset restarts the match. The public `Match.advance(elapsed_ns,input)`
+latches short presses and runs at 100 Hz with at most eight catch-up ticks.
+All simulation arithmetic is integer fixed point: paddle faces are swept,
+grazing their edge counts as a hit, paddle contact/spin changes the outgoing
+angle, the whole ball must cross a goal to score. Scoring and winning stop the
+ball. A held reset does not repeatedly erase the next match.
+
+The version-1 JSON recording contains run lengths in ticks. Axes are -1, 0
+or 1; `serve` and `reset` are button states, not host repeat events.
+`replay(text)` rejects oversized input, unsupported versions, zero-sized runs,
+out-of-range axes and more than 36,000 total ticks. The parsed recording is
+validated before simulation. [Renderer's separate 100,000-sprite GPU
+benchmark and acceptance criteria](https://github.com/RicardoMilos7/Sprout/issues/26)
+are not performance claims about this small match.
