@@ -1,0 +1,447 @@
+//! Authorable VFX effect graph, shapes, forces, render modes, volumetric
+//! smoke configuration, and validated color/size curves.
+priv use sprout_math.Vec3f
+
+priv use budget.PARTICLE_STRIDE_BYTES
+
+priv const PI_F32: f32 = 3.1415927
+priv const MAX_RAYMARCH_STEPS: u32 = 128
+
+error enum VfxError : Copy, Clone, Eq, Debug {
+    NonFinite "vfx parameter must be finite",
+    InvalidBounds "vfx parameter range or extent is invalid",
+    EmptyEmitter "emitter must have positive spawn_rate or non-zero burst_count",
+    InvalidCurve "curve must be non-empty with ordered stops in 0..=1 and valid values",
+    InvalidForce "force node parameters are out of range",
+    InvalidRenderMode "render mode parameters are invalid",
+    InvalidVolumetric "volumetric smoke parameters are out of range",
+    BudgetExceeded "effect exceeds particle or memory budget",
+    InvalidBudget "global budget caps must be positive and hold at least one particle",
+    TooManyEffects "active effect count exceeds global budget",
+    EffectNotFound "effect handle does not refer to an active effect",
+    InvalidTimeStep "simulation timestep dt must be finite and non-negative",
+}
+
+priv fn finite3(v: Vec3f): bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Emission volume shape in effect-local space.
+enum EmitterShape : Copy, Clone, Debug {
+    Point,
+    Sphere(f32),
+    Cone {
+        angle_rad: f32,
+        radius: f32,
+    },
+    BoxExtents(Vec3f),
+}
+
+EmitterShape {
+    fn validate(&self): Result<(), VfxError> {
+        match *self {
+            EmitterShape.Point => Result.Ok(()),
+            EmitterShape.Sphere(radius) => {
+                if !radius.is_finite() {
+                    return Result.Err(VfxError.NonFinite)
+                }
+                if radius <= 0.0 {
+                    return Result.Err(VfxError.InvalidBounds)
+                }
+                Result.Ok(())
+            }
+            EmitterShape.Cone { angle_rad, radius } => {
+                if !angle_rad.is_finite() || !radius.is_finite() {
+                    return Result.Err(VfxError.NonFinite)
+                }
+                if angle_rad <= 0.0 || angle_rad >= PI_F32 * 0.5 || radius < 0.0 {
+                    return Result.Err(VfxError.InvalidBounds)
+                }
+                Result.Ok(())
+            }
+            EmitterShape.BoxExtents(ext) => {
+                if !finite3(ext) {
+                    return Result.Err(VfxError.NonFinite)
+                }
+                if ext.x <= 0.0 || ext.y <= 0.0 || ext.z <= 0.0 {
+                    return Result.Err(VfxError.InvalidBounds)
+                }
+                Result.Ok(())
+            }
+        }
+    }
+}
+
+/// Force or collision operator applied each fixed simulation step.
+enum ForceNode : Copy, Clone, Debug {
+    Gravity(Vec3f),
+    Drag(f32),
+    Turbulence {
+        strength: f32,
+        frequency: f32,
+    },
+    Attractor {
+        position: Vec3f,
+        strength: f32,
+        min_dist: f32,
+    },
+    PlaneCollision {
+        height_y: f32,
+        restitution: f32,
+        friction: f32,
+    },
+}
+
+ForceNode {
+    fn validate(&self): Result<(), VfxError> {
+        match *self {
+            ForceNode.Gravity(g) => {
+                if !finite3(g) {
+                    return Result.Err(VfxError.NonFinite)
+                }
+                Result.Ok(())
+            }
+            ForceNode.Drag(k) => {
+                if !k.is_finite() {
+                    return Result.Err(VfxError.NonFinite)
+                }
+                if k < 0.0 {
+                    return Result.Err(VfxError.InvalidForce)
+                }
+                Result.Ok(())
+            }
+            ForceNode.Turbulence { strength, frequency } => {
+                if !strength.is_finite() || !frequency.is_finite() {
+                    return Result.Err(VfxError.NonFinite)
+                }
+                if strength < 0.0 || frequency <= 0.0 {
+                    return Result.Err(VfxError.InvalidForce)
+                }
+                Result.Ok(())
+            }
+            ForceNode.Attractor { position, strength, min_dist } => {
+                if !finite3(position) || !strength.is_finite() || !min_dist.is_finite() {
+                    return Result.Err(VfxError.NonFinite)
+                }
+                if min_dist <= 0.0 {
+                    return Result.Err(VfxError.InvalidForce)
+                }
+                Result.Ok(())
+            }
+            ForceNode.PlaneCollision { height_y, restitution, friction } => {
+                if !height_y.is_finite() || !restitution.is_finite() || !friction.is_finite() {
+                    return Result.Err(VfxError.NonFinite)
+                }
+                if restitution < 0.0 || restitution > 1.0 || friction < 0.0 || friction > 1.0 {
+                    return Result.Err(VfxError.InvalidForce)
+                }
+                Result.Ok(())
+            }
+        }
+    }
+}
+
+/// Geometry representation used to render an effect's particles.
+enum VfxRenderMode : Copy, Clone, Debug {
+    BillboardSprite,
+    RibbonTrail {
+        max_segments: u32,
+        width: f32,
+    },
+    InstancedMesh {
+        mesh_id: u32,
+    },
+}
+
+VfxRenderMode {
+    fn validate(&self): Result<(), VfxError> {
+        match *self {
+            VfxRenderMode.BillboardSprite => Result.Ok(()),
+            VfxRenderMode.RibbonTrail { max_segments, width } => {
+                if !width.is_finite() {
+                    return Result.Err(VfxError.NonFinite)
+                }
+                if max_segments == 0 || width <= 0.0 {
+                    return Result.Err(VfxError.InvalidRenderMode)
+                }
+                Result.Ok(())
+            }
+            VfxRenderMode.InstancedMesh { mesh_id: _ } => Result.Ok(()),
+        }
+    }
+}
+
+/// Participating-medium parameters for volumetric smoke/explosion raymarching.
+struct VolumetricSmokeConfig : Copy, Clone, Debug {
+    enabled: bool,
+    density: f32,
+    scattering_anisotropy: f32,
+    absorption: f32,
+    max_raymarch_steps: u32,
+}
+
+VolumetricSmokeConfig {
+    fn disabled(): VolumetricSmokeConfig {
+        VolumetricSmokeConfig {
+            enabled: false,
+            density: 0.0,
+            scattering_anisotropy: 0.0,
+            absorption: 0.0,
+            max_raymarch_steps: 0,
+        }
+    }
+
+    fn default_smoke(): VolumetricSmokeConfig {
+        VolumetricSmokeConfig {
+            enabled: true,
+            density: 1.0,
+            scattering_anisotropy: 0.35,
+            absorption: 0.85,
+            max_raymarch_steps: 24,
+        }
+    }
+
+    fn validate(&self): Result<(), VfxError> {
+        if !self.density.is_finite() || !self.scattering_anisotropy.is_finite() || !self.absorption.is_finite() {
+            return Result.Err(VfxError.NonFinite)
+        }
+        if self.density < 0.0
+            || self.absorption < 0.0
+            || self.scattering_anisotropy < -0.99
+            || self.scattering_anisotropy > 0.99
+            || self.max_raymarch_steps > MAX_RAYMARCH_STEPS {
+            return Result.Err(VfxError.InvalidVolumetric)
+        }
+        if self.enabled && self.max_raymarch_steps == 0 {
+            return Result.Err(VfxError.InvalidVolumetric)
+        }
+        Result.Ok(())
+    }
+
+    /// Beer-Lambert transmittance `exp(-density * absorption * distance)` clamped to `[0, 1]`.
+    fn beer_lambert_transmittance(&self, distance: f32): f32 {
+        if !self.enabled || !distance.is_finite() || distance <= 0.0 {
+            return 1.0
+        }
+        let tau = (self.density * self.absorption * distance).max(0.0)
+        ((-tau as f64).exp() as f32).clamp(0.0, 1.0)
+    }
+
+    /// Henyey-Greenstein phase function evaluated at `cos_theta`.
+    fn henyey_greenstein_phase(&self, cos_theta: f32): f32 {
+        let g = self.scattering_anisotropy.clamp(-0.99, 0.99) as f64
+        let c = if cos_theta.is_finite() { cos_theta.clamp(-1.0, 1.0) as f64 } else { 0.0 }
+        let g2 = g * g
+        let denom = (1.0 + g2 - 2.0 * g * c).max(0.000001)
+        let num = 1.0 - g2
+        let p = num / (4.0 * 3.141592653589793 * denom * denom.sqrt())
+        p as f32
+    }
+}
+
+/// Color-over-lifetime keyframe stop with normalized time `t` in `0..=1`.
+struct ColorStop : Copy, Clone {
+    t: f32,
+    rgba: [f32; 4],
+}
+
+/// Size-over-lifetime keyframe stop with normalized time `t` in `0..=1`.
+struct SizeStop : Copy, Clone, Debug {
+    t: f32,
+    size: f32,
+}
+
+priv fn validate_color_curve(stops: [ColorStop]): Result<(), VfxError> {
+    if stops.len() == 0 {
+        return Result.Err(VfxError.InvalidCurve)
+    }
+    let mut prev_t: f32 = -1.0
+    for stop in stops {
+        if !stop.t.is_finite() {
+            return Result.Err(VfxError.NonFinite)
+        }
+        if stop.t < 0.0 || stop.t > 1.0 || stop.t < prev_t {
+            return Result.Err(VfxError.InvalidCurve)
+        }
+        for ch in stop.rgba {
+            if !ch.is_finite() {
+                return Result.Err(VfxError.NonFinite)
+            }
+            if ch < 0.0 || ch > 1.0 {
+                return Result.Err(VfxError.InvalidCurve)
+            }
+        }
+        prev_t = stop.t
+    }
+    Result.Ok(())
+}
+
+priv fn validate_size_curve(stops: [SizeStop]): Result<(), VfxError> {
+    if stops.len() == 0 {
+        return Result.Err(VfxError.InvalidCurve)
+    }
+    let mut prev_t: f32 = -1.0
+    for stop in stops {
+        if !stop.t.is_finite() || !stop.size.is_finite() {
+            return Result.Err(VfxError.NonFinite)
+        }
+        if stop.t < 0.0 || stop.t > 1.0 || stop.t < prev_t || stop.size < 0.0 {
+            return Result.Err(VfxError.InvalidCurve)
+        }
+        prev_t = stop.t
+    }
+    Result.Ok(())
+}
+
+/// Evaluates a validated color curve using linear interpolation over `t` clamped to `0..=1`.
+fn sample_color_curve(stops: [ColorStop], t: f32): [f32; 4] {
+    if stops.len() == 0 {
+        return [1.0, 1.0, 1.0, 1.0]
+    }
+    let tc = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 }
+    if tc <= stops[0].t {
+        return stops[0].rgba
+    }
+    let last_idx = stops.len() - 1
+    if tc >= stops[last_idx].t {
+        return stops[last_idx].rgba
+    }
+    for i in 1..stops.len() {
+        let b = stops[i]
+        if tc <= b.t {
+            let a = stops[i - 1]
+            let span = b.t - a.t
+            let u: f32 = if span <= 0.000001 { 0.0 } else { (tc - a.t) / span }
+            return [
+                a.rgba[0] + (b.rgba[0] - a.rgba[0]) * u,
+                a.rgba[1] + (b.rgba[1] - a.rgba[1]) * u,
+                a.rgba[2] + (b.rgba[2] - a.rgba[2]) * u,
+                a.rgba[3] + (b.rgba[3] - a.rgba[3]) * u,
+            ]
+        }
+    }
+    stops[last_idx].rgba
+}
+
+/// Evaluates a validated size curve using linear interpolation over `t` clamped to `0..=1`.
+fn sample_size_curve(stops: [SizeStop], t: f32): f32 {
+    if stops.len() == 0 {
+        return 1.0
+    }
+    let tc = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 }
+    if tc <= stops[0].t {
+        return stops[0].size
+    }
+    let last_idx = stops.len() - 1
+    if tc >= stops[last_idx].t {
+        return stops[last_idx].size
+    }
+    for i in 1..stops.len() {
+        let b = stops[i]
+        if tc <= b.t {
+            let a = stops[i - 1]
+            let span = b.t - a.t
+            let u: f32 = if span <= 0.000001 { 0.0 } else { (tc - a.t) / span }
+            return a.size + (b.size - a.size) * u
+        }
+    }
+    stops[last_idx].size
+}
+
+/// Authorable definition for a single GPU/CPU particle effect.
+struct EffectGraph : Clone {
+    emitter_shape: EmitterShape,
+    spawn_rate: f32,
+    burst_count: u32,
+    lifetime_min: f32,
+    lifetime_max: f32,
+    speed_min: f32,
+    speed_max: f32,
+    forces: List<ForceNode>,
+    color_curve: List<ColorStop>,
+    size_curve: List<SizeStop>,
+    render_mode: VfxRenderMode,
+    lit: bool,
+    sort_back_to_front: bool,
+    volumetric: VolumetricSmokeConfig,
+    max_particles: usize,
+    max_memory_bytes: usize,
+}
+
+EffectGraph {
+    /// Strict validation covering bounds, finiteness, curves, forces,
+    /// render mode, volumetric configuration, and per-effect memory budget.
+    fn validate(&self): Result<(), VfxError> {
+        self.emitter_shape.validate()?
+        if !self.spawn_rate.is_finite()
+            || !self.lifetime_min.is_finite()
+            || !self.lifetime_max.is_finite()
+            || !self.speed_min.is_finite()
+            || !self.speed_max.is_finite() {
+            return Result.Err(VfxError.NonFinite)
+        }
+        if self.spawn_rate < 0.0 {
+            return Result.Err(VfxError.InvalidBounds)
+        }
+        if self.spawn_rate == 0.0 && self.burst_count == 0 {
+            return Result.Err(VfxError.EmptyEmitter)
+        }
+        if self.lifetime_min <= 0.0 || self.lifetime_max < self.lifetime_min {
+            return Result.Err(VfxError.InvalidBounds)
+        }
+        if self.speed_min < 0.0 || self.speed_max < self.speed_min {
+            return Result.Err(VfxError.InvalidBounds)
+        }
+        for force in self.forces.iter() {
+            force.validate()?
+        }
+        validate_color_curve(self.color_curve.as_slice())?
+        validate_size_curve(self.size_curve.as_slice())?
+        self.render_mode.validate()?
+        self.volumetric.validate()?
+        if self.max_particles == 0 {
+            return Result.Err(VfxError.InvalidBounds)
+        }
+        let required = match self.max_particles.checked_mul(PARTICLE_STRIDE_BYTES) {
+            Option.Some(bytes) => bytes,
+            Option.None => return Result.Err(VfxError.BudgetExceeded),
+        }
+        if required > self.max_memory_bytes {
+            return Result.Err(VfxError.BudgetExceeded)
+        }
+        Result.Ok(())
+    }
+
+    /// Preset rising smoke plume with volumetric shading enabled.
+    fn default_smoke(): EffectGraph {
+        let mut forces = List<ForceNode>.new()
+        forces.push(ForceNode.Gravity(Vec3f.new(0.0, 1.5, 0.0)))
+        forces.push(ForceNode.Drag(0.35))
+        forces.push(ForceNode.Turbulence { strength: 0.6, frequency: 0.75 })
+        let mut colors = List<ColorStop>.new()
+        colors.push(ColorStop { t: 0.0, rgba: [0.35, 0.35, 0.35, 0.0] })
+        colors.push(ColorStop { t: 0.15, rgba: [0.45, 0.45, 0.45, 0.7] })
+        colors.push(ColorStop { t: 1.0, rgba: [0.25, 0.25, 0.25, 0.0] })
+        let mut sizes = List<SizeStop>.new()
+        sizes.push(SizeStop { t: 0.0, size: 0.4 })
+        sizes.push(SizeStop { t: 1.0, size: 2.2 })
+        EffectGraph {
+            emitter_shape: EmitterShape.Cone { angle_rad: 0.35, radius: 0.4 },
+            spawn_rate: 24.0,
+            burst_count: 8,
+            lifetime_min: 1.5,
+            lifetime_max: 3.0,
+            speed_min: 0.6,
+            speed_max: 1.6,
+            forces,
+            color_curve: colors,
+            size_curve: sizes,
+            render_mode: VfxRenderMode.BillboardSprite,
+            lit: true,
+            sort_back_to_front: true,
+            volumetric: VolumetricSmokeConfig.default_smoke(),
+            max_particles: 256,
+            max_memory_bytes: 256 * PARTICLE_STRIDE_BYTES,
+        }
+    }
+}
