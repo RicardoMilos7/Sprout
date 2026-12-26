@@ -1,0 +1,94 @@
+//! Each phase has a three-part ownership boundary: snapshot inputs on the
+//! caller, run independent owned jobs, then publish outputs in stable order.
+//! A worker never receives a manufactured alias into the mutation-capable ECS.
+priv use sprout_jobs.{Batch, JobPool}
+
+priv use planner.Plan
+
+/// Kept on admission failure, so an undersized scratch buffer is not lost.
+struct RejectedBatch<I, O> {
+    required: usize,
+    batch: Batch<I, O>,
+}
+
+/// The original preallocated batch is returned to the caller for the next frame.
+struct Dispatch<I, O> {
+    batch: Batch<I, O>,
+    phases: usize,
+    completed: usize,
+    steals: usize,
+    worker_mask: u64,
+}
+
+priv fn run<C, I, O, P: FnMut(&C, usize): I, A: FnMut(&mut C, usize, O), D: FnMut(Batch<I, O>): Batch<I, O>>(
+    plan: &Plan,
+    context: &mut C,
+    scratch: Batch<I, O>,
+    prepare: P,
+    apply: A,
+    dispatch: D,
+): Result<Dispatch<I, O>, RejectedBatch<I, O>> {
+    let mut batch = scratch
+    if batch.capacity() < plan.max_width() {
+        return Result.Err(RejectedBatch { required: plan.max_width(), batch })
+    }
+    let mut snapshot = prepare
+    let mut publish = apply
+    let mut execute = dispatch
+    let mut completed: usize = 0
+    let mut steals: usize = 0
+    let mut mask: u64 = 0
+    batch.reset()
+    for phase in 0..plan.phase_count() {
+        let ids = plan.systems_in(phase)
+        for id in ids {
+            // Capacity was validated before touching the world; each stage is
+            // admitted atomically with respect to the external apply callback.
+            let result = batch.submit(snapshot(&*context, id))
+            if result.is_err() {
+                panic("scheduler admitted more jobs than its precomputed phase width")
+            }
+        }
+        batch = execute(batch)
+        let stats = batch.stats()
+        completed += stats.completed
+        steals += stats.stolen
+        mask = mask | stats.worker_mask
+        for slot in 0..ids.len() {
+            let item = batch.take_result(slot).expect("a completed scheduler phase lost an output")
+            publish(&mut *context, ids[slot], item)
+        }
+        batch.reset()
+    }
+    Result.Ok(Dispatch { batch, phases: plan.phase_count(), completed, steals, worker_mask: mask })
+}
+
+/// Portable deterministic path for browser/WASI or a single-threaded host.
+/// Every input in a phase observes the same pre-publish state, just as on workers.
+fn run_inline<C, I, O, P: FnMut(&C, usize): I, A: FnMut(&mut C, usize, O), F: Fn(I): O>(
+    plan: &Plan,
+    context: &mut C,
+    batch: Batch<I, O>,
+    prepare: P,
+    compute: F,
+    apply: A,
+): Result<Dispatch<I, O>, RejectedBatch<I, O>> {
+    run(plan, &mut *context, batch, prepare, apply, |input: Batch<I, O>| {
+        let mut work = input
+        let _ = work.run_serial(|item: I| compute(item))
+        work
+    })
+}
+
+/// Native parallel path: the caller constructs a JobPool once, not once per
+/// phase/frame. Its operation consumes Send inputs and produces Send outputs.
+fn run_parallel<C, I: Send, O: Send, P: FnMut(&C, usize): I, A: FnMut(&mut C, usize, O)>(
+    plan: &Plan,
+    context: &mut C,
+    batch: Batch<I, O>,
+    pool: &mut JobPool<I, O>,
+    prepare: P,
+    apply: A,
+): Result<Dispatch<I, O>, RejectedBatch<I, O>> {
+    run(plan, &mut *context, batch, prepare, apply, |input: Batch<I, O>| pool.run(input))
+}

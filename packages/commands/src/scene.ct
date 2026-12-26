@@ -1,0 +1,499 @@
+//! Versioned typed edit scene and inverse-command journal. Edits validate before
+//! mutation; undo/redo store only changed records, not entire scene copies.
+priv use std.serialize.deny_unknown_fields
+
+priv use json
+priv use sprout_core.WorldId
+priv use sprout_reflect.{ComponentSchema, component, component_schema}
+
+/// Limits apply to hostile edit-scene input, not runtime ECS capacities.
+const MAX_SCENE_BYTES: usize = 8388608
+const MAX_COMMAND_BYTES: usize = 4096
+const MAX_ENTITIES: usize = 4096
+const MAX_NAME_BYTES: usize = 96
+
+struct CommandError : Clone, Debug, Eq, Serialize {
+    code: String,
+    location: String,
+    message: String,
+    suggestion: String,
+}
+
+priv fn make_error(code: str, location: str, message: str, suggestion: str): CommandError {
+    CommandError {
+        code: code.to_string(),
+        location: location.to_string(),
+        message: message.to_string(),
+        suggestion: suggestion.to_string(),
+    }
+}
+
+#[deny_unknown_fields, component("sprout.command.Position", 1)]
+struct Position : Copy, Clone, Serialize, Deserialize, Debug {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+Position {
+    fn origin(): Position {
+        Position { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    fn valid(&self): bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+/// A durable object identity is 16 lowercase hex digits, never an ECS slot or
+/// a JSON number that could lose precision in JS. IDs are local to a world.
+#[deny_unknown_fields, component("sprout.command.Create", 1)]
+struct Entity : Clone, Serialize, Deserialize, Debug {
+    id: String,
+    name: String,
+    parent: Option<String>,
+    position: Position,
+}
+
+#[deny_unknown_fields, component("sprout.command.Delete", 1)]
+struct Id : Clone, Serialize, Deserialize, Debug {
+    id: String,
+}
+
+#[deny_unknown_fields, component("sprout.command.Rename", 1)]
+struct Rename : Clone, Serialize, Deserialize, Debug {
+    id: String,
+    name: String,
+}
+
+#[deny_unknown_fields, component("sprout.command.Reparent", 1)]
+struct Reparent : Clone, Serialize, Deserialize, Debug {
+    id: String,
+    parent: Option<String>,
+}
+
+#[deny_unknown_fields, component("sprout.command.SetPosition", 1)]
+struct SetPosition : Clone, Serialize, Deserialize, Debug {
+    id: String,
+    position: Position,
+}
+
+enum Command : Clone, Debug {
+    Create(Entity),
+    Delete(Id),
+    Rename(Rename),
+    Reparent(Reparent),
+    SetPosition(SetPosition),
+}
+
+#[deny_unknown_fields]
+priv struct Snapshot : Clone, Serialize, Deserialize {
+    version: u32,
+    world: String,
+    entities: List<Entity>,
+}
+
+/// A session owns one edit scene. Saving serializes state, not runtime handles
+/// or journal history. Restore a checkpoint with `from_snapshot`.
+struct Session {
+    priv scene: Snapshot,
+    priv undo_stack: List<Command>,
+    priv redo_stack: List<Command>,
+}
+
+priv fn number(id: str): Option<u64> {
+    if id.len() != 16 {
+        return Option.None
+    }
+    let mut n: u64 = 0
+    for b in id.as_bytes().iter() {
+        let v = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else { return Option.None }
+        n = n * 16 + v as u64
+    }
+    if n == 0 {
+        Option.None
+    } else {
+        Option.Some(n)
+    }
+}
+
+priv fn validate_id(id: str, location: str): Result<(), CommandError> {
+    if number(id).is_none() {
+        return Result.Err(
+            make_error(
+                "invalid_id",
+                location,
+                "expected a nonzero 16-digit lowercase hexadecimal ID",
+                "choose a durable object ID",
+            ),
+        )
+    }
+    Result.Ok(())
+}
+
+priv fn validate_name(name: str): Result<(), CommandError> {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        return Result.Err(make_error("invalid_name", "/name", "name is empty or too long", "use 1–96 UTF-8 bytes"))
+    }
+    for b in name.as_bytes().iter() {
+        if b < 32 || b == 127 {
+            return Result.Err(
+                make_error("invalid_name", "/name", "name has a control character", "remove control characters"),
+            )
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn validate_position(p: Position): Result<(), CommandError> {
+    if !p.valid() {
+        return Result.Err(
+            make_error(
+                "invalid_position",
+                "/position",
+                "position has a non-finite coordinate",
+                "use finite f32 coordinates",
+            ),
+        )
+    }
+    Result.Ok(())
+}
+
+Snapshot {
+    // IDs have canonical equal widths: lexical and numeric order coincide.
+    priv fn locate(&self, id: str): (usize, bool) {
+        let mut lo: usize = 0
+        let mut hi = self.entities.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if self.entities[mid].id.as_str() < id {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        (lo, lo < self.entities.len() && self.entities[lo].id.as_str() == id)
+    }
+
+    priv fn index(&self, id: str): Result<usize, CommandError> {
+        validate_id(id, "/id")?
+        let (i, found) = self.locate(id)
+        if !found {
+            return Result.Err(
+                make_error(
+                    "missing_entity",
+                    "/id",
+                    "entity does not exist in this world",
+                    "query the scene and choose a live ID",
+                ),
+            )
+        }
+        Result.Ok(i)
+    }
+
+    priv fn check_parent(&self, id: str, parent: &Option<String>): Result<(), CommandError> {
+        let mut next = (*parent).clone()
+        let mut depth: usize = 0
+        while let Option.Some(p) = next {
+            validate_id(p.as_str(), "/parent")?
+            if p.as_str() == id || depth >= self.entities.len() {
+                return Result.Err(
+                    make_error(
+                        "hierarchy_cycle",
+                        "/parent",
+                        "parent would form a cycle",
+                        "choose a different parent or null",
+                    ),
+                )
+            }
+            let (i, found) = self.locate(p.as_str())
+            if !found {
+                return Result.Err(
+                    make_error(
+                        "missing_parent",
+                        "/parent",
+                        "parent does not exist",
+                        "create the parent first or use null",
+                    ),
+                )
+            }
+            next = self.entities[i].parent.clone()
+            depth += 1
+        }
+        Result.Ok(())
+    }
+
+    priv fn validate_entity(&self, e: &Entity): Result<(), CommandError> {
+        validate_id(e.id.as_str(), "/id")?
+        validate_name(e.name.as_str())?
+        validate_position(e.position)?
+        self.check_parent(e.id.as_str(), &e.parent)
+    }
+
+    /// Apply exactly one validated edit and return its inverse. Operations
+    /// that fail have not written a byte of the scene or either journal.
+    priv fn edit(&mut self, cmd: Command): Result<Command, CommandError> {
+        match cmd {
+            Command.Create(e) => {
+                self.validate_entity(&e)?
+                let (i, found) = self.locate(e.id.as_str())
+                if found {
+                    return Result.Err(
+                        make_error("duplicate_entity", "/id", "ID already exists", "use a different durable ID"),
+                    )
+                }
+                if self.entities.len() == MAX_ENTITIES {
+                    return Result.Err(
+                        make_error(
+                            "scene_limit",
+                            "/entities",
+                            "edit scene is at its entity limit",
+                            "split the authoring scene",
+                        ),
+                    )
+                }
+                let reverse = Command.Delete(Id { id: e.id.clone() })
+                self.entities.insert(i, e)
+                Result.Ok(reverse)
+            }
+            Command.Delete(r) => {
+                let i = self.index(r.id.as_str())?
+                for e in self.entities.iter() {
+                    if let Option.Some(p) = e.parent {
+                        if p.as_str() == r.id.as_str() {
+                            return Result.Err(
+                                make_error(
+                                    "has_children",
+                                    "/id",
+                                    "entity has children",
+                                    "reparent or delete children first",
+                                ),
+                            )
+                        }
+                    }
+                }
+                Result.Ok(Command.Create(self.entities.remove(i)))
+            }
+            Command.Rename(r) => {
+                let i = self.index(r.id.as_str())?
+                validate_name(r.name.as_str())?
+                let before = self.entities[i].name.clone()
+                self.entities[i].name = r.name
+                Result.Ok(Command.Rename(Rename { id: r.id, name: before }))
+            }
+            Command.Reparent(r) => {
+                let i = self.index(r.id.as_str())?
+                self.check_parent(r.id.as_str(), &r.parent)?
+                let before = self.entities[i].parent.clone()
+                self.entities[i].parent = r.parent
+                Result.Ok(Command.Reparent(Reparent { id: r.id, parent: before }))
+            }
+            Command.SetPosition(r) => {
+                let i = self.index(r.id.as_str())?
+                validate_position(r.position)?
+                let before = self.entities[i].position
+                self.entities[i].position = r.position
+                Result.Ok(Command.SetPosition(SetPosition { id: r.id, position: before }))
+            }
+        }
+    }
+}
+
+Session {
+    /// Start an empty scene with a durable world namespace.
+    ///
+    /// ```carrot
+    /// # use sprout_commands.Session
+    /// let scene = Session.new("0000000000000001").unwrap()
+    /// assert_eq(scene.count(), 0)
+    /// ```
+    fn new(world: str): Result<Session, CommandError> {
+        validate_id(world, "/world")?
+        Result.Ok(Session {
+            scene: Snapshot { version: 1, world: world.to_string(), entities: .new() },
+            undo_stack: .new(),
+            redo_stack: .new(),
+        })
+    }
+
+    fn from_snapshot(text: str): Result<Session, CommandError> {
+        let _ = json.Document
+            .parse_with_limits(text, json.Limits.new(MAX_SCENE_BYTES, 16, 100000))
+            .map_err(|e| make_error("invalid_json", "/", format("{}", e).as_str(), "supply bounded UTF-8 scene JSON"))?
+        let scene = json
+            .from_str_strict_integers<Snapshot>(text)
+            .map_err(
+                |e| make_error(
+                    "invalid_scene",
+                    "/",
+                    format("{}", e).as_str(),
+                    "use the documented version 1 scene shape",
+                ),
+            )?
+        if scene.version != 1 {
+            return Result.Err(
+                make_error(
+                    "scene_version",
+                    "/version",
+                    "unsupported scene version",
+                    "migrate from a supported version",
+                ),
+            )
+        }
+        validate_id(scene.world.as_str(), "/world")?
+        if scene.entities.len() > MAX_ENTITIES {
+            return Result.Err(
+                make_error("scene_limit", "/entities", "edit scene has too many entities", "split the authoring scene"),
+            )
+        }
+        // Verify the canonical order before binary search or parent traversal.
+        for i in 1..scene.entities.len() {
+            if scene.entities[i - 1].id.as_str() >= scene.entities[i].id.as_str() {
+                return Result.Err(
+                    make_error("scene_order", "/entities", "duplicate or out-of-order ID", "sort unique IDs lexically"),
+                )
+            }
+        }
+        for e in scene.entities.iter() {
+            scene.validate_entity(&e)?
+        }
+        Result.Ok(Session { scene, undo_stack: .new(), redo_stack: .new() })
+    }
+
+    fn count(&self): usize {
+        self.scene.entities.len()
+    }
+    fn undo_count(&self): usize {
+        self.undo_stack.len()
+    }
+    fn redo_count(&self): usize {
+        self.redo_stack.len()
+    }
+
+    fn entity(&self, id: str): Result<Entity, CommandError> {
+        let i = self.scene.index(id)?
+        Result.Ok(self.scene.entities[i].clone())
+    }
+
+    /// Translate a scene identity to the ECS stable identity; never to an
+    /// ephemeral RuntimeHandle. Missing/deleted entities do not resolve.
+    fn world_id(&self, id: str): Result<WorldId, CommandError> {
+        let _ = self.scene.index(id)?
+        Result.Ok(WorldId.new(number(self.scene.world.as_str()).unwrap(), number(id).unwrap()).unwrap())
+    }
+
+    /// Stable text order independent of the order in which entities arrived.
+    fn snapshot(&self): Result<String, CommandError> {
+        json
+            .to_string_pretty(&self.scene)
+            .map_err(|e| make_error("encode_scene", "/", format("{}", e).as_str(), "validate the scene"))
+    }
+
+    fn execute(&mut self, cmd: Command): Result<(), CommandError> {
+        let inverse = self.scene.edit(cmd)?
+        self.undo_stack.push(inverse)
+        self.redo_stack.clear()
+        Result.Ok(())
+    }
+
+    fn undo(&mut self): Result<(), CommandError> {
+        let cmd =
+            self.undo_stack.last()
+            orelse return Result.Err(make_error("empty_undo", "/", "nothing to undo", "apply an edit first"))
+        let inverse = self.scene.edit((*cmd).clone())?
+        let _ = self.undo_stack.pop()
+        self.redo_stack.push(inverse)
+        Result.Ok(())
+    }
+
+    fn redo(&mut self): Result<(), CommandError> {
+        let cmd =
+            self.redo_stack.last()
+            orelse return Result.Err(make_error("empty_redo", "/", "nothing to redo", "undo an edit first"))
+        let inverse = self.scene.edit((*cmd).clone())?
+        let _ = self.redo_stack.pop()
+        self.undo_stack.push(inverse)
+        Result.Ok(())
+    }
+}
+
+priv fn unknown(name: str): CommandError {
+    make_error(
+        "unknown_command",
+        "/command",
+        format("unknown edit command {}", name).as_str(),
+        "query the command schema",
+    )
+}
+
+priv fn decode<T: Deserialize>(text: str): Result<T, CommandError> {
+    json
+        .from_str_strict_integers<T>(text)
+        .map_err(
+            |e| make_error("invalid_params", "/params", format("{}", e).as_str(), "match the reflected command schema"),
+        )
+}
+
+/// Transport-neutral typed schema. The name is a method, the returned schema
+/// is derived from its *actual* request record, not another hand-written list
+/// of parameter types that can drift.
+fn command_schema(name: str): Result<ComponentSchema, CommandError> {
+    let schema = match name {
+        "create_entity" => component_schema<Entity>(),
+        "delete_entity" => component_schema<Id>(),
+        "rename_entity" => component_schema<Rename>(),
+        "reparent_entity" => component_schema<Reparent>(),
+        "set_position" => component_schema<SetPosition>(),
+        "undo" | "redo" => component_schema<History>(),
+        _ => return Result.Err(unknown(name)),
+    }
+    schema.map_err(|e| make_error("schema_error", "/command", format("{}", e).as_str(), "report the schema mismatch"))
+}
+
+fn decode_command(name: str, text: str): Result<Command, CommandError> {
+    let _ = json.Document
+        .parse_with_limits(text, json.Limits.new(MAX_COMMAND_BYTES, 12, 128))
+        .map_err(
+            |e| make_error(
+                "invalid_json",
+                "/params",
+                format("{}", e).as_str(),
+                "supply bounded JSON without duplicate keys",
+            ),
+        )?
+    match name {
+        "create_entity" => Result.Ok(Command.Create(decode<Entity>(text)?)),
+        "delete_entity" => Result.Ok(Command.Delete(decode<Id>(text)?)),
+        "rename_entity" => Result.Ok(Command.Rename(decode<Rename>(text)?)),
+        "reparent_entity" => Result.Ok(Command.Reparent(decode<Reparent>(text)?)),
+        "set_position" => Result.Ok(Command.SetPosition(decode<SetPosition>(text)?)),
+        _ => Result.Err(unknown(name)),
+    }
+}
+
+#[deny_unknown_fields, component("sprout.command.History", 1)]
+priv struct History : Deserialize {}
+
+/// Discover every edit/journal operation implemented by the shared command layer.
+fn command_names(): [str; 7] {
+    ["create_entity", "delete_entity", "rename_entity", "reparent_entity", "set_position", "undo", "redo"]
+}
+
+Session {
+    /// Apply a transport method. Every edit path funnels through execute();
+    /// journal methods validate their empty request before mutating history.
+    fn dispatch(&mut self, method: str, params: str): Result<(), CommandError> {
+        if method == "undo" || method == "redo" {
+            let _ = json.Document
+                .parse_with_limits(params, json.Limits.new(MAX_COMMAND_BYTES, 12, 128))
+                .map_err(|e| make_error("invalid_json", "/params", format("{}", e).as_str(), "supply an empty object"))?
+            let _ = decode<History>(params)?
+            if method == "undo" {
+                self.undo()
+            } else {
+                self.redo()
+            }
+        } else {
+            self.execute(decode_command(method, params)?)
+        }
+    }
+}
