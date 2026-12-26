@@ -1,0 +1,47 @@
+# sprout_math
+
+Use `Transform2` and `Transform3` for affine local/world transforms, and the
+official Carrot math types re-exported here for matrices, rotations and camera
+projection (`Mat4f`, `Quatf`, `Vec3f`, `Vector<N>`). Sprout adds `Vec2f`
+with two f32 components. None of the transform operations allocates.
+
+## Coordinate contract
+
+- Distances are world units (metres for physics); angles are radians.
+  Right-handed 3D: +X right, +Y up, camera forward −Z. 2D is +X right and
+  +Y up, not window pixels. Convert screen coordinates at the viewport boundary.
+- Matrices store columns contiguously and act on column vectors. Translation
+  is the fourth column of a 4×4 matrix. `parent.times(&child)` applies the
+  **child first**; `trs(t, r, s)` applies scale, then rotation, then translation.
+  Points are multiplied with w=1 and directions with w=0. Projective matrices
+  belong to `Mat4f`, not `Transform3`.
+- Positive 2D rotation is counterclockwise; 3D axis/angle follows the
+  right-hand rule. Use `Quatf.from_axis_angle` rather than constructing an
+  unnormalized quaternion. `q.times(&r)` matches matrix composition; inverse
+  undoes the rotation.
+- Affine composition preserves reflections, nonuniform scaling and shear. A
+  zero scale is a legitimate projection but has **no inverse**. The checked
+  methods return `None` on nonfinite input/output, overflow, or a rejected
+  inversion. Inversion uses f64 intermediates and rejects linear bases with
+  estimated infinity-norm condition number ≥ 1,000,000; this is scale-relative,
+  not a fixed determinant cutoff. Uniformly small, well-conditioned transforms
+  may be invertible. Translation does not enter the condition estimate.
+- Output storage is f32. For the moderate coordinate magnitudes in these
+  examples, comparisons use `|a-b| ≤ 2e-5 × (1+max(|a|,|b|))`. Avoid exact
+  equality after rotation, composition or inversion. Source columns are not a
+  general GPU-uniform ABI: pack buffer fields using the shader's required layout.
+
+## Run it
+
+```sh
+carrot run packages/math --example move_points
+# 2D: (12, 7)
+# 3D: (3, 5, 1)
+carrot test packages/math --test affine
+carrot test packages/math --test affine --release --max-heap-allocs 0
+```
+
+[The complete example](examples/move_points.ct) imports only `sprout_math`.
+Tests cover CPU/shader matrix orientation, parent-child order, translation vs
+directions, normalized/invalid axes, degenerate bases, and inverse round
+trips on 2D and 3D point grids.
