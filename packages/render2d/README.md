@@ -36,3 +36,14 @@ Create `SpriteRenderer.new(&device)` and `SpriteBatch.new(max_visible)` **once**
 - Draw shared debug lines or bounds **after** world geometry using [sprout_render](../render/README.md). Keep straight colors as the API expects rather than premultiplying twice.
 
 Use the [verified sprite benchmark](../../games/sprites-demo/README.md) to compare preparation, completion-fenced frame time, uploads and RSS. Software-adapter pixels are real; the 100k-at-60-FPS **physical hardware** gate remains open.
+
+### Sparse retained edits
+
+Each tint or position stream tracks at most eight disjoint dirty ranges in
+fixed storage. Neighboring edits coalesce; overflow merges the closest two
+ranges so submitted GPU writes remain bounded. Dense changes are still one
+write and a static frame still sends nothing. `Upload.geometry_writes` and
+`color_writes` report the actual queue writes alongside their byte counts.
+Editing only slots 0 and 99,999 in a 100k scene now sends 8 tint bytes, not a
+400,000-byte span (or 32 position bytes, not 1,600,000). This is an exact
+payload reduction for that workload, not a claim about physical GPU FPS.
