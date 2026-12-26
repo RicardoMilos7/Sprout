@@ -14,6 +14,7 @@ priv use sprout_commands.{
     component_names,
     load_scene,
 }
+priv use sprout_remote.{DEFAULT_MAX_REQUEST_BYTES, RemoteConfig, RemoteError, RemoteServer}
 
 priv use scaffold.create_project
 
@@ -31,11 +32,25 @@ priv enum Action : Args, Deserialize {
     Create(CreateArgs),
     Edit(EditArgs),
     Query(QueryArgs),
+    Remote(RemoteArgs),
     Build(CompileArgs),
     Run(CompileArgs),
     Test(CompileArgs),
     Import(UnsupportedArgs),
     Export(UnsupportedArgs),
+}
+
+priv struct RemoteArgs : Args, Deserialize {
+    #[Arg(help: "Explicitly enable remote JSON-RPC/MCP dispatch (disabled by default)")] enable: bool,
+    #[Arg(default: "127.0.0.1", help: "Loopback host (127.0.0.1, localhost, or ::1)")] host: String,
+    #[Arg(default: "0", help: "Optional port metadata (0 for stdio dispatch)")] port: u16,
+    #[Arg(help: "Strong bearer token (>= 16 bytes) for request authentication")] token: Option<String>,
+    #[Arg(help: "Canonical project root directory for path containment")] project_root: Option<String>,
+    #[Arg(default: "0000000000000001", help: "Initial durable world ID (16 lowercase hex digits)")] world: String,
+    #[Arg(help: "Single JSON-RPC 2.0 / MCP request JSON (omit to read newline-delimited batch from stdin)")]
+    request: Option<String>,
+    #[Arg(help: "Maximum request size in bytes")] max_request_bytes: Option<usize>,
+    #[Arg(help: "Machine-readable diagnostics")] json: bool,
 }
 
 priv struct CreateArgs : Args, Deserialize {
@@ -263,6 +278,89 @@ priv fn unsupported(feature: str, machine: bool): i32 {
     )
 }
 
+priv fn from_remote_err(e: RemoteError): CommandError {
+    CommandError { code: e.code, location: e.location, message: e.message, suggestion: e.suggestion }
+}
+
+priv fn remote_config_from_args(a: &RemoteArgs): Result<RemoteConfig, CommandError> {
+    if !a.enable {
+        return Result.Err(
+            fault(
+                "remote_disabled",
+                "/enable",
+                "remote JSON-RPC/MCP server is disabled by default",
+                "pass --enable along with --host, --token, and --project-root",
+            ),
+        )
+    }
+    let config = RemoteConfig {
+        enabled: true,
+        bind_host: a.host.clone(),
+        port: a.port,
+        token: a.token.clone() orelse String.new(),
+        project_root: a.project_root.clone() orelse String.new(),
+        max_request_bytes: a.max_request_bytes orelse DEFAULT_MAX_REQUEST_BYTES,
+    }
+    config.validate().map_err(|e| from_remote_err(e))?
+    Result.Ok(config)
+}
+
+priv fn run_remote_requests(a: &RemoteArgs, requests: &List<String>): Result<List<String>, CommandError> {
+    let config = remote_config_from_args(a)?
+    let mut server = RemoteServer.new(config, a.world.as_str()).map_err(|e| from_remote_err(e))?
+    let mut responses = List<String>.new()
+    for req in requests.iter() {
+        let trimmed = req.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        responses.push(server.handle_request(trimmed))
+    }
+    Result.Ok(responses)
+}
+
+priv fn remote_dispatch(a: RemoteArgs, global_json: bool): i32 {
+    let machine = global_json || a.json
+    let mut requests = List<String>.new()
+    if let Option.Some(single) = a.request.clone() {
+        requests.push(single)
+    } else {
+        let mut reader = io.stdin()
+        let raw = match reader.read_to_string() {
+            Result.Ok(text) => text,
+            Result.Err(e) => return report(
+                &fault("stdin_read", "/", format("{}", e).as_str(), "pipe newline-delimited JSON-RPC requests"),
+                machine,
+                1,
+            ),
+        }
+        for line in raw.lines() {
+            if !line.trim().is_empty() {
+                requests.push(line.to_string())
+            }
+        }
+    }
+    match run_remote_requests(&a, &requests) {
+        Result.Ok(responses) => {
+            if responses.is_empty() {
+                return report(
+                    &usage("remote requires --request JSON or newline-delimited JSON-RPC requests on stdin"),
+                    machine,
+                    2,
+                )
+            }
+            for resp in responses.iter() {
+                let status = output(resp.as_str(), 0)
+                if status != 0 {
+                    return status
+                }
+            }
+            0
+        }
+        Result.Err(f) => report(&f, machine, if f.code.as_str() == "usage" { 2 } else { 1 }),
+    }
+}
+
 priv fn dispatch(cli: Cli): i32 {
     let machine = cli.json
     match cli.action {
@@ -289,6 +387,7 @@ priv fn dispatch(cli: Cli): i32 {
             write_result(result, machine || requested_json)
         }
         Action.Query(q) => write_result(query(&q), machine || q.json),
+        Action.Remote(a) => remote_dispatch(a, machine),
         Action.Build(a) => compile("build", a, machine),
         Action.Run(a) => compile("run", a, machine),
         Action.Test(a) => compile("test", a, machine),
@@ -355,4 +454,88 @@ test "bounded parser accepts exact UTF-8 scene, rejects oversized and malformed 
     let huge = " ".repeat(MAX_SCENE_BYTES + 1)
     let mut c = rw.Cursor.from_text(huge.as_str())
     assert_eq(load_scene(&mut c).unwrap_err().code.as_str(), "scene_limit")?
+}
+
+test "remote subcommand is disabled by default and rejects non-loopback hosts and weak tokens" {
+    let token = "sprout-cli-remote-token-0123456789"
+    let disabled_cli = Cli.try_parse(&args.split_args("remote --host 127.0.0.1")).unwrap()
+    match disabled_cli.action {
+        Action.Remote(a) => { assert_eq(remote_config_from_args(&a).unwrap_err().code.as_str(), "remote_disabled")? }
+        _ => assert(false)?,
+    }
+
+    let non_loopback_cmd = format("remote --enable --host 0.0.0.0 --token {} --project-root .", token)
+    let non_loopback_cli = Cli.try_parse(&args.split_args(non_loopback_cmd.as_str())).unwrap()
+    match non_loopback_cli.action {
+        Action.Remote(a) => { assert_eq(remote_config_from_args(&a).unwrap_err().code.as_str(), "non_loopback_host")? }
+        _ => assert(false)?,
+    }
+
+    let weak_cli = Cli
+        .try_parse(&args.split_args("remote --enable --host 127.0.0.1 --token short --project-root ."))
+        .unwrap()
+    match weak_cli.action {
+        Action.Remote(a) => { assert_eq(remote_config_from_args(&a).unwrap_err().code.as_str(), "weak_token")? }
+        _ => assert(false)?,
+    }
+}
+
+test "remote subcommand rejects unauthorized token and dispatches MCP tools/list, scene.dispatch, and scene.snapshot" {
+    let token = "sprout-cli-remote-token-0123456789"
+    let cmd = format("remote --enable --host 127.0.0.1 --token {} --project-root F:/projects/demo", token)
+    let parsed = Cli.try_parse(&args.split_args(cmd.as_str())).unwrap()
+    let remote_args = match parsed.action {
+        Action.Remote(a) => a,
+        _ => panic("expected remote subcommand"),
+    }
+
+    // Unauthorized request returns exact JSON-RPC -32001 error
+    let mut bad_reqs = List<String>.new()
+    bad_reqs.push(
+        r#"{"jsonrpc":"2.0","id":1,"method":"scene.snapshot","params":{"auth_token":"wrong-token-value-123456789"}}"#.to_string(),
+    )
+    let bad_resps = run_remote_requests(&remote_args, &bad_reqs).unwrap()
+    assert_eq(bad_resps.len(), 1 as usize)?
+    let bad_doc = json.Document.parse(bad_resps[0].as_str()).unwrap()
+    assert_eq(bad_doc.pointer("/error/code").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(-32001))?
+    assert_eq(bad_doc.pointer("/error/data/code").unwrap().unwrap().as_str(), Option.Some("unauthorized"))?
+
+    // End-to-end MCP tools/list + scene.dispatch + scene.snapshot batch
+    let mut batch = List<String>.new()
+    batch.push(
+        format(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{{\"auth_token\":\"{}\"}}}}",
+            token,
+        ),
+    )
+    batch.push(
+        format(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"scene.dispatch\",\"params\":{{\"auth_token\":\"{}\",\"method\":\"create_entity\",\"params\":{{\"id\":\"0000000000000001\",\"name\":\"Fern\",\"parent\":null,\"position\":{{\"x\":3,\"y\":4,\"z\":0}}}}}}}}",
+            token,
+        ),
+    )
+    batch.push(
+        format(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"scene.snapshot\",\"params\":{{\"auth_token\":\"{}\"}}}}",
+            token,
+        ),
+    )
+
+    let resps = run_remote_requests(&remote_args, &batch).unwrap()
+    assert_eq(resps.len(), 3 as usize)?
+
+    let tools_doc = json.Document.parse(resps[0].as_str()).unwrap()
+    let tools = tools_doc.pointer("/result/tools").unwrap().unwrap().as_array().unwrap()
+    assert(tools.len() >= 13)?
+
+    let dispatch_doc = json.Document.parse(resps[1].as_str()).unwrap()
+    assert_eq(dispatch_doc.pointer("/result/ok").unwrap().unwrap().as_bool(), Option.Some(true))?
+    assert_eq(dispatch_doc.pointer("/result/count").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1))?
+
+    let snap_doc = json.Document.parse(resps[2].as_str()).unwrap()
+    let snap_text = snap_doc.pointer("/result/snapshot").unwrap().unwrap().as_str().unwrap().to_string()
+    assert_eq(snap_doc.pointer("/result/entity_count").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1))?
+    let scene_doc = json.Document.parse(snap_text.as_str()).unwrap()
+    assert_eq(scene_doc.pointer("/entities/0/name").unwrap().unwrap().as_str(), Option.Some("Fern"))?
+    assert_eq(scene_doc.pointer("/entities/0/id").unwrap().unwrap().as_str(), Option.Some("0000000000000001"))?
 }

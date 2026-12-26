@@ -1,0 +1,1685 @@
+//! Editor workspace state: dockable layout persistence, command palette
+//! registry, prefab instance overrides, autosave/crash recovery journal, and
+//! cancelable background task queue. Zero `unsafe`, fully headless and testable.
+priv use std.atomic.AtomicBool
+
+priv use json
+priv use json.Value
+priv use sprout_commands.CommandError
+
+priv use model.EditorModel
+
+const DOCK_LAYOUT_VERSION: u32 = 1
+const MIN_SPLIT_RATIO: f32 = 0.1
+const MAX_SPLIT_RATIO: f32 = 0.9
+const MAX_DOCK_DEPTH: usize = 32
+const MAX_WORKSPACE_JSON_BYTES: usize = 1048576
+const MAX_WORKSPACE_JSON_DEPTH: usize = 48
+const MAX_WORKSPACE_JSON_NODES: usize = 8192
+const DEFAULT_MAX_RECOVERY_SNAPSHOTS: usize = 64
+
+priv fn ws_fail(code: str, location: str, message: str, suggestion: str): CommandError {
+    CommandError {
+        code: code.to_string(),
+        location: location.to_string(),
+        message: message.to_string(),
+        suggestion: suggestion.to_string(),
+    }
+}
+
+priv fn quote_json(text: str): String {
+    json.to_string(&text.to_string()).unwrap_or(String.from("\"\""))
+}
+
+priv fn get_str_field(obj: &Value, key: str): Option<String> {
+    match obj.get(key) {
+        Option.Some(Value.String(s)) => Option.Some(s),
+        _ => Option.None,
+    }
+}
+
+priv fn check_only_keys(obj: &Value, allowed: str, location: str): Result<(), CommandError> {
+    if let Value.Object(entries) = *obj {
+        for pair in entries.iter() {
+            let mut ok = false
+            for key in allowed.split(",") {
+                if pair.0.as_str() == key {
+                    ok = true
+                    break
+                }
+            }
+            if !ok {
+                return Result.Err(
+                    ws_fail(
+                        "unknown_field",
+                        format("{}/{}", location, pair.0).as_str(),
+                        format("unexpected field '{}'", pair.0).as_str(),
+                        "remove unknown fields or check schema version",
+                    ),
+                )
+            }
+        }
+        return Result.Ok(())
+    }
+    Result.Err(ws_fail("invalid_type", location, "expected a JSON object", "provide a valid JSON object"))
+}
+
+// Render a parsed JSON value in canonical form with sorted object keys and no
+// insignificant whitespace so diffs and persisted payloads stay deterministic.
+priv fn render_canonical(node: &Value, out: &mut String): Result<(), CommandError> {
+    match *node {
+        Value.Null => out.push_str("null"),
+        Value.Bool(v) => out.push_str(if v { "true" } else { "false" }),
+        Value.Number(n) => out.push_str(n.text()),
+        Value.String(s) => out.push_str(quote_json(s.as_str()).as_str()),
+        Value.Array(items) => {
+            out.push('[')
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',')
+                }
+                render_canonical(item, &mut *out)?
+            }
+            out.push(']')
+        }
+        Value.Object(entries) => {
+            let mut sorted: List<(String, usize)> = .with_capacity(entries.len())
+            for (i, pair) in entries.iter().enumerate() {
+                sorted.push((pair.0.clone(), i))
+            }
+            sorted.sort_by(|a: &(String, usize), b: &(String, usize)|: Ordering { a.0.cmp(&b.0) })
+            out.push('{')
+            for (i, item) in sorted.iter().enumerate() {
+                if i > 0 {
+                    out.push(',')
+                }
+                out.push_str(quote_json(item.0.as_str()).as_str())
+                out.push(':')
+                render_canonical(&entries[item.1].1, &mut *out)?
+            }
+            out.push('}')
+        }
+    }
+    if out.len() > MAX_WORKSPACE_JSON_BYTES {
+        return Result.Err(
+            ws_fail(
+                "payload_too_large",
+                "/",
+                "canonical JSON exceeds maximum workspace size",
+                "reduce payload size",
+            ),
+        )
+    }
+    Result.Ok(())
+}
+
+priv fn canonicalize_json(text: str, location: str): Result<String, CommandError> {
+    let limits = json.Limits.new(MAX_WORKSPACE_JSON_BYTES, MAX_WORKSPACE_JSON_DEPTH, MAX_WORKSPACE_JSON_NODES)
+    let doc = json.Document
+        .parse_with_limits(text, limits)
+        .map_err(
+            |e| ws_fail(
+                "invalid_json",
+                location,
+                format("{}", e).as_str(),
+                "supply valid UTF-8 JSON without duplicate keys",
+            ),
+        )?
+    let mut out = String.new()
+    render_canonical(doc.root(), &mut out)?
+    Result.Ok(out)
+}
+
+priv fn validate_pointer_path(path: str, location: str): Result<(), CommandError> {
+    if path.is_empty() || !path.starts_with("/") {
+        return Result.Err(
+            ws_fail(
+                "invalid_pointer",
+                location,
+                "override path must be a non-empty JSON Pointer starting with '/'",
+                "use a path such as '/health' or '/transform/position/x'",
+            ),
+        )
+    }
+    for b in path.as_bytes().iter() {
+        if b == 0 {
+            return Result.Err(
+                ws_fail("invalid_pointer", location, "override path contains a null byte", "remove control characters"),
+            )
+        }
+    }
+    for segment in path[1..path.len()].split("/") {
+        if segment.is_empty() || segment == ".." || segment == "." {
+            return Result.Err(
+                ws_fail(
+                    "invalid_pointer",
+                    location,
+                    "override path contains an empty or traversal segment",
+                    "use canonical JSON Pointer segments without '.' or '..'",
+                ),
+            )
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn contains_null(text: str): bool {
+    for b in text.as_bytes().iter() {
+        if b == 0 {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 1. Dockable Layout Persistence
+// ---------------------------------------------------------------------------
+
+/// Built-in editor dock panels.
+enum PanelKind : Copy, Clone, Eq, Debug {
+    SceneTree,
+    Inspector,
+    Viewport2D,
+    Viewport3D,
+    AssetBrowser,
+    Console,
+    Profiler,
+    Schedule,
+    Settings,
+}
+
+PanelKind {
+    fn as_str(&self): str {
+        match *self {
+            PanelKind.SceneTree => "SceneTree",
+            PanelKind.Inspector => "Inspector",
+            PanelKind.Viewport2D => "Viewport2D",
+            PanelKind.Viewport3D => "Viewport3D",
+            PanelKind.AssetBrowser => "AssetBrowser",
+            PanelKind.Console => "Console",
+            PanelKind.Profiler => "Profiler",
+            PanelKind.Schedule => "Schedule",
+            PanelKind.Settings => "Settings",
+        }
+    }
+
+    fn from_str(name: str): Option<PanelKind> {
+        match name {
+            "SceneTree" => Option.Some(PanelKind.SceneTree),
+            "Inspector" => Option.Some(PanelKind.Inspector),
+            "Viewport2D" => Option.Some(PanelKind.Viewport2D),
+            "Viewport3D" => Option.Some(PanelKind.Viewport3D),
+            "AssetBrowser" => Option.Some(PanelKind.AssetBrowser),
+            "Console" => Option.Some(PanelKind.Console),
+            "Profiler" => Option.Some(PanelKind.Profiler),
+            "Schedule" => Option.Some(PanelKind.Schedule),
+            "Settings" => Option.Some(PanelKind.Settings),
+            _ => Option.None,
+        }
+    }
+
+    fn all(): [PanelKind; 9] {
+        [
+            PanelKind.SceneTree,
+            PanelKind.Inspector,
+            PanelKind.Viewport2D,
+            PanelKind.Viewport3D,
+            PanelKind.AssetBrowser,
+            PanelKind.Console,
+            PanelKind.Profiler,
+            PanelKind.Schedule,
+            PanelKind.Settings,
+        ]
+    }
+}
+
+/// Split orientation between two dock subtrees.
+enum DockSplit : Copy, Clone, Eq, Debug {
+    Horizontal,
+    Vertical,
+}
+
+DockSplit {
+    fn as_str(&self): str {
+        match *self {
+            DockSplit.Horizontal => "Horizontal",
+            DockSplit.Vertical => "Vertical",
+        }
+    }
+
+    fn from_str(name: str): Option<DockSplit> {
+        match name {
+            "Horizontal" => Option.Some(DockSplit.Horizontal),
+            "Vertical" => Option.Some(DockSplit.Vertical),
+            _ => Option.None,
+        }
+    }
+}
+
+/// Recursive binary dock tree node.
+enum DockNode : Clone, Debug {
+    Leaf(PanelKind),
+    Split {
+        axis: DockSplit,
+        ratio: f32,
+        first: Heap<DockNode>,
+        second: Heap<DockNode>,
+    },
+}
+
+DockNode {
+    fn leaf(panel: PanelKind): DockNode {
+        DockNode.Leaf(panel)
+    }
+
+    fn split(axis: DockSplit, ratio: f32, first: DockNode, second: DockNode): DockNode {
+        DockNode.Split { axis, ratio, first: Heap.new(first), second: Heap.new(second) }
+    }
+}
+
+priv fn validate_dock_node(
+    node: &DockNode,
+    seen: &mut List<PanelKind>,
+    depth: usize,
+    location: str,
+): Result<(), CommandError> {
+    if depth > MAX_DOCK_DEPTH {
+        return Result.Err(
+            ws_fail(
+                "dock_depth_limit",
+                location,
+                "dock layout exceeds maximum nesting depth",
+                "flatten deeply nested splits",
+            ),
+        )
+    }
+    match *node {
+        DockNode.Leaf(panel) => {
+            for existing in seen.iter() {
+                if existing == panel {
+                    return Result.Err(
+                        ws_fail(
+                            "duplicate_panel",
+                            location,
+                            format("panel '{}' appears more than once in dock layout", panel.as_str()).as_str(),
+                            "ensure each PanelKind appears at most once",
+                        ),
+                    )
+                }
+            }
+            seen.push(panel)
+            Result.Ok(())
+        }
+        DockNode.Split { ratio, first, second, .. } => {
+            if !ratio.is_finite() || ratio < MIN_SPLIT_RATIO || ratio > MAX_SPLIT_RATIO {
+                return Result.Err(
+                    ws_fail(
+                        "invalid_split_ratio",
+                        format("{}/ratio", location).as_str(),
+                        format("split ratio {} must be within [0.1, 0.9]", ratio).as_str(),
+                        "choose a finite split ratio between 0.1 and 0.9",
+                    ),
+                )
+            }
+            validate_dock_node(&*first, &mut *seen, depth + 1, format("{}/first", location).as_str())?
+            validate_dock_node(&*second, &mut *seen, depth + 1, format("{}/second", location).as_str())?
+            Result.Ok(())
+        }
+    }
+}
+
+priv fn collect_panels(node: &DockNode, out: &mut List<PanelKind>) {
+    match *node {
+        DockNode.Leaf(panel) => out.push(panel),
+        DockNode.Split { first, second, .. } => {
+            collect_panels(&*first, &mut *out)
+            collect_panels(&*second, &mut *out)
+        }
+    }
+}
+
+priv fn dock_node_to_json(node: &DockNode, out: &mut String) {
+    match *node {
+        DockNode.Leaf(panel) => {
+            out.push_str(format("{{\"panel\":{},\"type\":\"leaf\"}}", quote_json(panel.as_str())).as_str())
+        }
+        DockNode.Split { axis, ratio, first, second } => {
+            out.push_str(format("{{\"axis\":{},\"first\":", quote_json(axis.as_str())).as_str())
+            dock_node_to_json(&*first, &mut *out)
+            out.push_str(format(",\"ratio\":{},\"second\":", ratio).as_str())
+            dock_node_to_json(&*second, &mut *out)
+            out.push_str(r#","type":"split"}"#)
+        }
+    }
+}
+
+priv fn parse_dock_node(value: &Value, depth: usize, location: str): Result<DockNode, CommandError> {
+    if depth > MAX_DOCK_DEPTH {
+        return Result.Err(
+            ws_fail(
+                "dock_depth_limit",
+                location,
+                "dock layout JSON exceeds maximum nesting depth",
+                "simplify dock split hierarchy",
+            ),
+        )
+    }
+    let kind =
+        get_str_field(value, "type")
+        orelse return Result.Err(
+            ws_fail(
+                "missing_field",
+                format("{}/type", location).as_str(),
+                "dock node requires string field 'type'",
+                "use 'leaf' or 'split'",
+            ),
+        )
+    match kind.as_str() {
+        "leaf" => {
+            check_only_keys(value, "type,panel", location)?
+            let panel_name =
+                get_str_field(value, "panel")
+                orelse return Result.Err(
+                    ws_fail(
+                        "missing_field",
+                        format("{}/panel", location).as_str(),
+                        "leaf node requires string field 'panel'",
+                        "specify a valid PanelKind name",
+                    ),
+                )
+            let panel =
+                PanelKind.from_str(panel_name.as_str())
+                orelse return Result.Err(
+                    ws_fail(
+                        "unknown_panel",
+                        format("{}/panel", location).as_str(),
+                        format("unknown panel '{}'", panel_name).as_str(),
+                        "use one of the 9 built-in PanelKind names",
+                    ),
+                )
+            Result.Ok(DockNode.Leaf(panel))
+        }
+        "split" => {
+            check_only_keys(value, "type,axis,ratio,first,second", location)?
+            let axis_name =
+                get_str_field(value, "axis")
+                orelse return Result.Err(
+                    ws_fail(
+                        "missing_field",
+                        format("{}/axis", location).as_str(),
+                        "split node requires string field 'axis'",
+                        "use 'Horizontal' or 'Vertical'",
+                    ),
+                )
+            let axis =
+                DockSplit.from_str(axis_name.as_str())
+                orelse return Result.Err(
+                    ws_fail(
+                        "invalid_axis",
+                        format("{}/axis", location).as_str(),
+                        format("unknown split axis '{}'", axis_name).as_str(),
+                        "use 'Horizontal' or 'Vertical'",
+                    ),
+                )
+            let ratio_val =
+                value.get("ratio")
+                orelse return Result.Err(
+                    ws_fail(
+                        "missing_field",
+                        format("{}/ratio", location).as_str(),
+                        "split node requires numeric field 'ratio'",
+                        "provide a number in [0.1, 0.9]",
+                    ),
+                )
+            let ratio_f64 = match ratio_val {
+                Value.Number(n) => {
+                    n.as_f64()
+                        orelse return Result.Err(
+                            ws_fail(
+                                "invalid_split_ratio",
+                                format("{}/ratio", location).as_str(),
+                                "split ratio must be a finite number",
+                                "provide a number in [0.1, 0.9]",
+                            ),
+                        )
+                }
+                _ => return Result.Err(
+                    ws_fail(
+                        "invalid_split_ratio",
+                        format("{}/ratio", location).as_str(),
+                        "split ratio must be a number",
+                        "provide a number in [0.1, 0.9]",
+                    ),
+                ),
+            }
+            let ratio = ratio_f64 as f32
+            if !ratio.is_finite() || ratio < MIN_SPLIT_RATIO || ratio > MAX_SPLIT_RATIO {
+                return Result.Err(
+                    ws_fail(
+                        "invalid_split_ratio",
+                        format("{}/ratio", location).as_str(),
+                        format("split ratio {} must be within [0.1, 0.9]", ratio).as_str(),
+                        "choose a finite split ratio between 0.1 and 0.9",
+                    ),
+                )
+            }
+            let first_val =
+                value.get("first")
+                orelse return Result.Err(
+                    ws_fail(
+                        "missing_field",
+                        format("{}/first", location).as_str(),
+                        "split node requires 'first' child node",
+                        "provide a leaf or split node",
+                    ),
+                )
+            let second_val =
+                value.get("second")
+                orelse return Result.Err(
+                    ws_fail(
+                        "missing_field",
+                        format("{}/second", location).as_str(),
+                        "split node requires 'second' child node",
+                        "provide a leaf or split node",
+                    ),
+                )
+            let first = parse_dock_node(&first_val, depth + 1, format("{}/first", location).as_str())?
+            let second = parse_dock_node(&second_val, depth + 1, format("{}/second", location).as_str())?
+            Result.Ok(DockNode.split(axis, ratio, first, second))
+        }
+        _ => Result.Err(
+            ws_fail(
+                "invalid_dock_node",
+                format("{}/type", location).as_str(),
+                format("unknown dock node type '{}'", kind).as_str(),
+                "use 'leaf' or 'split'",
+            ),
+        ),
+    }
+}
+
+/// Persisted dockable workspace layout with strict validation.
+struct DockLayout : Clone, Debug {
+    version: u32,
+    root: Option<DockNode>,
+}
+
+DockLayout {
+    fn new(root: DockNode): Result<DockLayout, CommandError> {
+        let layout = DockLayout { version: DOCK_LAYOUT_VERSION, root: Option.Some(root) }
+        layout.validate()?
+        Result.Ok(layout)
+    }
+
+    fn empty(): DockLayout {
+        DockLayout { version: DOCK_LAYOUT_VERSION, root: Option.None }
+    }
+
+    /// Standard editor layout containing all 9 built-in panels.
+    fn default(): DockLayout {
+        let viewports = DockNode.split(
+            DockSplit.Horizontal,
+            0.5,
+            DockNode.leaf(PanelKind.Viewport3D),
+            DockNode.leaf(PanelKind.Viewport2D),
+        )
+        let bottom_right = DockNode.split(
+            DockSplit.Horizontal,
+            0.5,
+            DockNode.leaf(PanelKind.Profiler),
+            DockNode.leaf(PanelKind.Schedule),
+        )
+        let bottom_tabs = DockNode.split(
+            DockSplit.Horizontal,
+            0.5,
+            DockNode.leaf(PanelKind.Console),
+            bottom_right,
+        )
+        let bottom_row = DockNode.split(
+            DockSplit.Horizontal,
+            0.35,
+            DockNode.leaf(PanelKind.AssetBrowser),
+            bottom_tabs,
+        )
+        let center = DockNode.split(DockSplit.Vertical, 0.7, viewports, bottom_row)
+        let right = DockNode.split(
+            DockSplit.Vertical,
+            0.7,
+            DockNode.leaf(PanelKind.Inspector),
+            DockNode.leaf(PanelKind.Settings),
+        )
+        let left_and_center = DockNode.split(
+            DockSplit.Horizontal,
+            0.2,
+            DockNode.leaf(PanelKind.SceneTree),
+            center,
+        )
+        let root = DockNode.split(DockSplit.Horizontal, 0.8, left_and_center, right)
+        DockLayout { version: DOCK_LAYOUT_VERSION, root: Option.Some(root) }
+    }
+
+    fn validate(&self): Result<(), CommandError> {
+        if self.version != DOCK_LAYOUT_VERSION {
+            return Result.Err(
+                ws_fail(
+                    "invalid_version",
+                    "/version",
+                    format("unsupported dock layout version {}", self.version).as_str(),
+                    "use dock layout version 1",
+                ),
+            )
+        }
+        let mut seen = List<PanelKind>.new()
+        match self.root {
+            Option.Some(root) => { validate_dock_node(&root, &mut seen, 0, "/root")? }
+            Option.None => {
+                return Result.Err(
+                    ws_fail(
+                        "empty_layout",
+                        "/root",
+                        "dock layout must contain at least one panel",
+                        "provide a non-empty root DockNode",
+                    ),
+                )
+            }
+        }
+        if seen.is_empty() {
+            return Result.Err(
+                ws_fail(
+                    "empty_layout",
+                    "/root",
+                    "dock layout must contain at least one panel",
+                    "add at least one PanelKind leaf",
+                ),
+            )
+        }
+        Result.Ok(())
+    }
+
+    fn panels(&self): List<PanelKind> {
+        let mut out = List<PanelKind>.new()
+        if let Option.Some(root) = self.root {
+            collect_panels(&root, &mut out)
+        }
+        out
+    }
+
+    fn contains(&self, panel: PanelKind): bool {
+        for item in self.panels().iter() {
+            if item == panel {
+                return true
+            }
+        }
+        false
+    }
+
+    fn to_json(&self): Result<String, CommandError> {
+        self.validate()?
+        let mut out = String.new()
+        out.push_str(r#"{"root":"#)
+        if let Option.Some(root) = self.root {
+            dock_node_to_json(&root, &mut out)
+        }
+        out.push_str(format(",\"version\":{}}}", self.version).as_str())
+        // Pass through canonicalizer so numeric formatting matches round-trips.
+        canonicalize_json(out.as_str(), "/")
+    }
+
+    fn from_json(text: str): Result<DockLayout, CommandError> {
+        let limits = json.Limits.new(MAX_WORKSPACE_JSON_BYTES, MAX_WORKSPACE_JSON_DEPTH, MAX_WORKSPACE_JSON_NODES)
+        let doc = json.Document
+            .parse_with_limits(text, limits)
+            .map_err(
+                |e| ws_fail(
+                    "invalid_json",
+                    "/",
+                    format("{}", e).as_str(),
+                    "provide valid dock layout JSON without duplicate keys",
+                ),
+            )?
+        let root_obj = doc.root()
+        check_only_keys(root_obj, "version,root", "")?
+        let version_val =
+            root_obj.get("version")
+            orelse return Result.Err(
+                ws_fail(
+                    "missing_field",
+                    "/version",
+                    "dock layout requires integer field 'version'",
+                    "include \"version\": 1",
+                ),
+            )
+        let version_u64 = match version_val {
+            Value.Number(n) => {
+                n.as_u64()
+                    orelse return Result.Err(
+                        ws_fail(
+                            "invalid_version",
+                            "/version",
+                            "dock layout version must be a positive integer",
+                            "include \"version\": 1",
+                        ),
+                    )
+            }
+            _ => return Result.Err(
+                ws_fail(
+                    "invalid_version",
+                    "/version",
+                    "dock layout version must be an integer",
+                    "include \"version\": 1",
+                ),
+            ),
+        }
+        if version_u64 != DOCK_LAYOUT_VERSION as u64 {
+            return Result.Err(
+                ws_fail(
+                    "invalid_version",
+                    "/version",
+                    format("unsupported dock layout version {}", version_u64).as_str(),
+                    "use dock layout version 1",
+                ),
+            )
+        }
+        let node_val =
+            root_obj.get("root")
+            orelse return Result.Err(
+                ws_fail(
+                    "empty_layout",
+                    "/root",
+                    "dock layout requires non-null 'root' node",
+                    "provide a root DockNode",
+                ),
+            )
+        if let Value.Null = node_val {
+            return Result.Err(
+                ws_fail(
+                    "empty_layout",
+                    "/root",
+                    "dock layout root cannot be null",
+                    "provide a non-empty root DockNode",
+                ),
+            )
+        }
+        let node = parse_dock_node(&node_val, 0, "/root")?
+        DockLayout.new(node)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Command Palette Registry
+// ---------------------------------------------------------------------------
+
+/// Entry registered in the editor command palette.
+struct PaletteEntry : Clone, Debug, Eq, Serialize, Deserialize {
+    id: String,
+    label: String,
+    category: String,
+    shortcut: Option<String>,
+}
+
+priv struct RankedEntry {
+    tier: u8,
+    pos: usize,
+    label_lower: String,
+    entry: PaletteEntry,
+}
+
+/// Registry of editor commands with deterministic case-insensitive ranking.
+struct CommandPalette {
+    priv entries: List<PaletteEntry>,
+}
+
+CommandPalette {
+    fn new(): CommandPalette {
+        CommandPalette { entries: .new() }
+    }
+
+    fn with_defaults(): CommandPalette {
+        let mut p = CommandPalette.new()
+        let _ = p.register(
+            PaletteEntry {
+                id: "file.save".to_string(),
+                label: "Save Scene".to_string(),
+                category: "File".to_string(),
+                shortcut: Option.Some("Ctrl+S".to_string()),
+            },
+        )
+        let _ = p.register(
+            PaletteEntry {
+                id: "edit.undo".to_string(),
+                label: "Undo".to_string(),
+                category: "Edit".to_string(),
+                shortcut: Option.Some("Ctrl+Z".to_string()),
+            },
+        )
+        let _ = p.register(
+            PaletteEntry {
+                id: "edit.redo".to_string(),
+                label: "Redo".to_string(),
+                category: "Edit".to_string(),
+                shortcut: Option.Some("Ctrl+Y".to_string()),
+            },
+        )
+        let _ = p.register(
+            PaletteEntry {
+                id: "play.toggle".to_string(),
+                label: "Play / Stop".to_string(),
+                category: "Play".to_string(),
+                shortcut: Option.Some("F5".to_string()),
+            },
+        )
+        let _ = p.register(
+            PaletteEntry {
+                id: "view.scene_tree".to_string(),
+                label: "Focus Scene Tree".to_string(),
+                category: "View".to_string(),
+                shortcut: Option.None,
+            },
+        )
+        let _ = p.register(
+            PaletteEntry {
+                id: "view.inspector".to_string(),
+                label: "Focus Inspector".to_string(),
+                category: "View".to_string(),
+                shortcut: Option.None,
+            },
+        )
+        let _ = p.register(
+            PaletteEntry {
+                id: "view.console".to_string(),
+                label: "Focus Console".to_string(),
+                category: "View".to_string(),
+                shortcut: Option.None,
+            },
+        )
+        let _ = p.register(
+            PaletteEntry {
+                id: "prefab.revert_all".to_string(),
+                label: "Revert All Prefab Overrides".to_string(),
+                category: "Prefab".to_string(),
+                shortcut: Option.None,
+            },
+        )
+        p
+    }
+
+    fn register(&mut self, entry: PaletteEntry): Result<(), CommandError> {
+        if entry.id.trim().is_empty() || contains_null(entry.id.as_str()) {
+            return Result.Err(
+                ws_fail("invalid_palette_id", "/id", "palette entry id must be non-empty", "use a unique command id"),
+            )
+        }
+        if entry.label.trim().is_empty() || contains_null(entry.label.as_str()) {
+            return Result.Err(
+                ws_fail(
+                    "invalid_palette_label",
+                    "/label",
+                    "palette entry label must be non-empty",
+                    "provide a readable label",
+                ),
+            )
+        }
+        if entry.category.trim().is_empty() || contains_null(entry.category.as_str()) {
+            return Result.Err(
+                ws_fail(
+                    "invalid_palette_category",
+                    "/category",
+                    "palette entry category must be non-empty",
+                    "provide a category name",
+                ),
+            )
+        }
+        for existing in self.entries.iter() {
+            if existing.id == entry.id {
+                return Result.Err(
+                    ws_fail(
+                        "duplicate_palette_id",
+                        "/id",
+                        format("palette command '{}' is already registered", entry.id).as_str(),
+                        "choose a unique command id",
+                    ),
+                )
+            }
+        }
+        self.entries.push(entry)
+        Result.Ok(())
+    }
+
+    fn unregister(&mut self, id: str): bool {
+        let mut i: usize = 0
+        while i < self.entries.len() {
+            if self.entries[i].id.as_str() == id {
+                let _ = self.entries.remove(i)
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+
+    fn get(&self, id: str): Option<&PaletteEntry> {
+        let mut i: usize = 0
+        while i < self.entries.len() {
+            if self.entries[i].id.as_str() == id {
+                return Option.Some(&self.entries[i])
+            }
+            i += 1
+        }
+        Option.None
+    }
+
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.entries.is_empty()
+    }
+
+    fn entries(&self): [PaletteEntry] {
+        self.entries.as_slice()
+    }
+
+    /// Deterministic case-insensitive prefix/substring ranking:
+    ///   0: exact label match
+    ///   1: label prefix match
+    ///   2: id exact or prefix match
+    ///   3: label substring match (earlier offset first)
+    ///   4: category prefix/substring match (earlier offset first)
+    ///   5: id substring match (earlier offset first)
+    ///   6: shortcut substring match
+    /// Ties break deterministically by `(pos, label_lower, id)`.
+    fn search(&self, query: str): List<PaletteEntry> {
+        let q = query.trim().to_lowercase()
+        if q.is_empty() {
+            let mut all = self.entries.clone()
+            all.sort_by(
+                |a: &PaletteEntry, b: &PaletteEntry|: Ordering {
+                    a.category
+                        .to_lowercase()
+                        .cmp(&b.category.to_lowercase())
+                        .then(a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+                        .then(a.id.cmp(&b.id))
+                },
+            )
+            return all
+        }
+
+        let mut ranked: List<RankedEntry> = .new()
+        let needle = q.as_str()
+        for entry in self.entries.iter() {
+            let label_l = entry.label.to_lowercase()
+            let id_l = entry.id.to_lowercase()
+            let cat_l = entry.category.to_lowercase()
+            let rank = if label_l == needle {
+                Option.Some((0 as u8, 0 as usize))
+            } else if label_l.starts_with(needle) {
+                Option.Some((1 as u8, 0 as usize))
+            } else if id_l.starts_with(needle) {
+                Option.Some((2 as u8, 0 as usize))
+            } else if let Option.Some(pos) = label_l.find_str(needle) {
+                Option.Some((3 as u8, pos))
+            } else if let Option.Some(pos) = cat_l.find_str(needle) {
+                Option.Some((4 as u8, pos))
+            } else if let Option.Some(pos) = id_l.find_str(needle) {
+                Option.Some((5 as u8, pos))
+            } else if let Option.Some(shortcut) = entry.shortcut {
+                let sc_l = shortcut.to_lowercase()
+                sc_l.find_str(needle).map(|pos: usize|: (u8, usize) { (6 as u8, pos) })
+            } else {
+                Option.None
+            }
+            if let Option.Some((tier, pos)) = rank {
+                ranked.push(RankedEntry { tier, pos, label_lower: label_l, entry: entry.clone() })
+            }
+        }
+
+        ranked.sort_by(
+            |a: &RankedEntry, b: &RankedEntry|: Ordering {
+                a.tier
+                    .cmp(&b.tier)
+                    .then(a.pos.cmp(&b.pos))
+                    .then(a.label_lower.cmp(&b.label_lower))
+                    .then(a.entry.id.cmp(&b.entry.id))
+            },
+        )
+        let mut out: List<PaletteEntry> = .with_capacity(ranked.len())
+        for item in ranked.into_iter() {
+            out.push(item.entry)
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Prefab Instance & Override Layer
+// ---------------------------------------------------------------------------
+
+/// A single property override or base prefab entry addressed by `(entity_id, path)`.
+struct PrefabOverride : Clone, Debug, Eq, Serialize, Deserialize {
+    entity_id: String,
+    path: String,
+    value_json: String,
+}
+
+priv fn cmp_override_key(a: &PrefabOverride, b: &PrefabOverride): Ordering {
+    a.entity_id.cmp(&b.entity_id).then(a.path.cmp(&b.path))
+}
+
+priv fn validate_override(entry: &PrefabOverride, location: str): Result<PrefabOverride, CommandError> {
+    if entry.entity_id.trim().is_empty() || contains_null(entry.entity_id.as_str()) {
+        return Result.Err(
+            ws_fail(
+                "invalid_entity_id",
+                format("{}/entity_id", location).as_str(),
+                "prefab override requires a non-empty entity_id",
+                "supply the target entity ID",
+            ),
+        )
+    }
+    validate_pointer_path(entry.path.as_str(), format("{}/path", location).as_str())?
+    let canonical = canonicalize_json(entry.value_json.as_str(), format("{}/value_json", location).as_str())?
+    Result.Ok(PrefabOverride { entity_id: entry.entity_id.clone(), path: entry.path.clone(), value_json: canonical })
+}
+
+priv fn find_override_index(items: &List<PrefabOverride>, entity_id: str, path: str): Option<usize> {
+    let mut i: usize = 0
+    while i < items.len() {
+        if items[i].entity_id.as_str() == entity_id && items[i].path.as_str() == path {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Prefab instance storing canonical base defaults and a minimal sorted override layer.
+struct PrefabInstance : Clone, Debug {
+    priv instance_id: String,
+    priv prefab_id: String,
+    priv base_entries: List<PrefabOverride>,
+    priv overrides: List<PrefabOverride>,
+}
+
+PrefabInstance {
+    fn new(
+        instance_id: str,
+        prefab_id: str,
+        base_entries: List<PrefabOverride>,
+    ): Result<PrefabInstance, CommandError> {
+        if instance_id.trim().is_empty() || contains_null(instance_id) {
+            return Result.Err(
+                ws_fail(
+                    "invalid_instance_id",
+                    "/instance_id",
+                    "prefab instance_id must be non-empty",
+                    "supply a durable instance ID",
+                ),
+            )
+        }
+        if prefab_id.trim().is_empty() || contains_null(prefab_id) {
+            return Result.Err(
+                ws_fail(
+                    "invalid_prefab_id",
+                    "/prefab_id",
+                    "prefab_id must be non-empty",
+                    "supply the source prefab asset ID",
+                ),
+            )
+        }
+        let mut normalized: List<PrefabOverride> = .with_capacity(base_entries.len())
+        for (i, raw) in base_entries.iter().enumerate() {
+            let entry = validate_override(raw, format("/base/{}", i).as_str())?
+            if find_override_index(&normalized, entry.entity_id.as_str(), entry.path.as_str()).is_some() {
+                return Result.Err(
+                    ws_fail(
+                        "duplicate_base_entry",
+                        format("/base/{}", i).as_str(),
+                        format("duplicate base prefab entry ({}, {})", entry.entity_id, entry.path).as_str(),
+                        "deduplicate base prefab entries",
+                    ),
+                )
+            }
+            normalized.push(entry)
+        }
+        normalized.sort_by(|a: &PrefabOverride, b: &PrefabOverride|: Ordering { cmp_override_key(a, b) })
+        Result.Ok(PrefabInstance {
+            instance_id: instance_id.to_string(),
+            prefab_id: prefab_id.to_string(),
+            base_entries: normalized,
+            overrides: .new(),
+        })
+    }
+
+    fn instance_id(&self): str {
+        self.instance_id.as_str()
+    }
+
+    fn prefab_id(&self): str {
+        self.prefab_id.as_str()
+    }
+
+    fn base_entries(&self): [PrefabOverride] {
+        self.base_entries.as_slice()
+    }
+
+    fn overrides(&self): [PrefabOverride] {
+        self.overrides.as_slice()
+    }
+
+    /// Apply or update an override. If the canonicalized value matches the base
+    /// prefab default, any existing override for `(entity_id, path)` is removed
+    /// automatically so the override layer remains minimal.
+    fn apply_override(&mut self, override_entry: PrefabOverride): Result<(), CommandError> {
+        let entry = validate_override(&override_entry, "/override")?
+        let base_match = match find_override_index(&self.base_entries, entry.entity_id.as_str(), entry.path.as_str()) {
+            Option.Some(idx) => self.base_entries[idx].value_json == entry.value_json,
+            Option.None => false,
+        }
+        if base_match {
+            let _ = self.revert_override(entry.entity_id.as_str(), entry.path.as_str())
+            return Result.Ok(())
+        }
+        if let Option.Some(idx) = find_override_index(&self.overrides, entry.entity_id.as_str(), entry.path.as_str()) {
+            self.overrides[idx] = entry
+        } else {
+            self.overrides.push(entry)
+            self.overrides.sort_by(|a: &PrefabOverride, b: &PrefabOverride|: Ordering { cmp_override_key(a, b) })
+        }
+        Result.Ok(())
+    }
+
+    /// Revert a single override back to the base prefab default.
+    fn revert_override(&mut self, entity_id: str, path: str): bool {
+        if let Option.Some(idx) = find_override_index(&self.overrides, entity_id, path) {
+            let _ = self.overrides.remove(idx)
+            return true
+        }
+        false
+    }
+
+    /// Revert every override back to the base prefab defaults; returns count reverted.
+    fn revert_all(&mut self): usize {
+        let count = self.overrides.len()
+        self.overrides.clear()
+        count
+    }
+
+    /// Resolve the effective canonical JSON value for `(entity_id, path)`.
+    fn effective_value(&self, entity_id: str, path: str): Option<str> {
+        if let Option.Some(idx) = find_override_index(&self.overrides, entity_id, path) {
+            return Option.Some(self.overrides[idx].value_json.as_str())
+        }
+        if let Option.Some(idx) = find_override_index(&self.base_entries, entity_id, path) {
+            return Option.Some(self.base_entries[idx].value_json.as_str())
+        }
+        Option.None
+    }
+
+    /// Compute the minimal canonical diff against the base prefab, sorted by `(entity_id, path)`.
+    fn diff(&self): List<PrefabOverride> {
+        let mut out: List<PrefabOverride> = .new()
+        for entry in self.overrides.iter() {
+            let differs = match find_override_index(
+                &self.base_entries,
+                entry.entity_id.as_str(),
+                entry.path.as_str(),
+            ) {
+                Option.Some(idx) => self.base_entries[idx].value_json != entry.value_json,
+                Option.None => true,
+            }
+            if differs {
+                out.push(entry.clone())
+            }
+        }
+        out.sort_by(|a: &PrefabOverride, b: &PrefabOverride|: Ordering { cmp_override_key(a, b) })
+        out
+    }
+
+    /// Promote all active overrides into the base prefab defaults and clear the override list.
+    fn commit_overrides_to_base(&mut self): usize {
+        let count = self.overrides.len()
+        for entry in self.overrides.iter() {
+            if let Option.Some(idx) = find_override_index(
+                &self.base_entries,
+                entry.entity_id.as_str(),
+                entry.path.as_str(),
+            ) {
+                self.base_entries[idx] = entry.clone()
+            } else {
+                self.base_entries.push(entry.clone())
+            }
+        }
+        self.base_entries.sort_by(|a: &PrefabOverride, b: &PrefabOverride|: Ordering { cmp_override_key(a, b) })
+        self.overrides.clear()
+        count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Autosave & Crash Recovery Journal (Isolated Play Process)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle state of the isolated out-of-process play game instance.
+enum PlayProcessState : Clone, Debug, Eq {
+    Stopped,
+    Running(u32),
+    Paused(u32),
+    Crashed(i32, String),
+}
+
+enum ConsoleSeverity : Copy, Clone, Eq, Debug {
+    Info,
+    Warning,
+    Error,
+}
+
+struct ConsoleDiagnostic : Clone, Debug, Eq {
+    timestamp_ms: u64,
+    severity: ConsoleSeverity,
+    source: String,
+    message: String,
+}
+
+struct RecoverySnapshot : Clone, Debug, Eq {
+    revision: u64,
+    timestamp_ms: u64,
+    dirty: bool,
+    snapshot_json: String,
+}
+
+/// Timestamped autosave journal isolating play-mode process crashes from unsaved editor edits.
+struct RecoveryJournal {
+    priv max_snapshots: usize,
+    priv snapshots: List<RecoverySnapshot>,
+    priv last_saved_revision: u64,
+    priv play_state: PlayProcessState,
+    priv diagnostics: List<ConsoleDiagnostic>,
+}
+
+RecoveryJournal {
+    fn new(max_snapshots: usize): Result<RecoveryJournal, CommandError> {
+        if max_snapshots == 0 {
+            return Result.Err(
+                ws_fail(
+                    "invalid_limit",
+                    "/max_snapshots",
+                    "max_snapshots must be greater than zero",
+                    "choose a positive retention limit such as 64",
+                ),
+            )
+        }
+        Result.Ok(RecoveryJournal {
+            max_snapshots,
+            snapshots: .new(),
+            last_saved_revision: 0,
+            play_state: PlayProcessState.Stopped,
+            diagnostics: .new(),
+        })
+    }
+
+    fn default(): RecoveryJournal {
+        RecoveryJournal {
+            max_snapshots: DEFAULT_MAX_RECOVERY_SNAPSHOTS,
+            snapshots: .new(),
+            last_saved_revision: 0,
+            play_state: PlayProcessState.Stopped,
+            diagnostics: .new(),
+        }
+    }
+
+    fn record_snapshot(
+        &mut self,
+        revision: u64,
+        timestamp_ms: u64,
+        dirty: bool,
+        snapshot_json: str,
+    ): Result<(), CommandError> {
+        if revision == 0 {
+            return Result.Err(
+                ws_fail(
+                    "bad_revision",
+                    "/revision",
+                    "recovery snapshot revision must be greater than zero",
+                    "pass EditorModel.version()",
+                ),
+            )
+        }
+        if snapshot_json.trim().is_empty() {
+            return Result.Err(
+                ws_fail(
+                    "empty_snapshot",
+                    "/snapshot_json",
+                    "recovery snapshot payload must be non-empty",
+                    "pass EditorModel.snapshot()",
+                ),
+            )
+        }
+        if self.snapshots.len() >= self.max_snapshots {
+            let _ = self.snapshots.remove(0)
+        }
+        self.snapshots.push(
+            RecoverySnapshot { revision, timestamp_ms, dirty, snapshot_json: snapshot_json.to_string() },
+        )
+        Result.Ok(())
+    }
+
+    fn record_editor_state(&mut self, model: &EditorModel, timestamp_ms: u64): Result<(), CommandError> {
+        let snap = model.snapshot()?
+        self.record_snapshot(model.version(), timestamp_ms, model.dirty(), snap.as_str())
+    }
+
+    fn mark_saved(&mut self, revision: u64) {
+        self.last_saved_revision = revision
+    }
+
+    fn last_saved_revision(&self): u64 {
+        self.last_saved_revision
+    }
+
+    fn snapshots(&self): [RecoverySnapshot] {
+        self.snapshots.as_slice()
+    }
+
+    fn latest_snapshot(&self): Option<&RecoverySnapshot> {
+        if self.snapshots.is_empty() {
+            Option.None
+        } else {
+            Option.Some(&self.snapshots[self.snapshots.len() - 1])
+        }
+    }
+
+    fn latest_dirty_snapshot(&self): Option<&RecoverySnapshot> {
+        let mut i = self.snapshots.len()
+        while i > 0 {
+            i -= 1
+            if self.snapshots[i].dirty {
+                return Option.Some(&self.snapshots[i])
+            }
+        }
+        Option.None
+    }
+
+    fn dirty_revision(&self): Option<u64> {
+        self.latest_dirty_snapshot().map(|s: &RecoverySnapshot|: u64 { s.revision })
+    }
+
+    fn play_state(&self): &PlayProcessState {
+        &self.play_state
+    }
+
+    fn diagnostics(&self): [ConsoleDiagnostic] {
+        self.diagnostics.as_slice()
+    }
+
+    fn set_play_running(&mut self, pid: u32, timestamp_ms: u64) {
+        self.play_state = PlayProcessState.Running(pid)
+        self.diagnostics.push(
+            ConsoleDiagnostic {
+                timestamp_ms,
+                severity: ConsoleSeverity.Info,
+                source: "play_process".to_string(),
+                message: format("play process started (pid={})", pid),
+            },
+        )
+    }
+
+    fn set_play_paused(&mut self, pid: u32, timestamp_ms: u64) {
+        self.play_state = PlayProcessState.Paused(pid)
+        self.diagnostics.push(
+            ConsoleDiagnostic {
+                timestamp_ms,
+                severity: ConsoleSeverity.Info,
+                source: "play_process".to_string(),
+                message: format("play process paused (pid={})", pid),
+            },
+        )
+    }
+
+    fn stop_play(&mut self, timestamp_ms: u64) {
+        self.play_state = PlayProcessState.Stopped
+        self.diagnostics.push(
+            ConsoleDiagnostic {
+                timestamp_ms,
+                severity: ConsoleSeverity.Info,
+                source: "play_process".to_string(),
+                message: "play process stopped".to_string(),
+            },
+        )
+    }
+
+    /// Isolate an out-of-process play crash: transition play state to `Crashed`,
+    /// emit an Error diagnostic to the console log, and leave all edit snapshots untouched.
+    fn record_play_crash(&mut self, exit_code: i32, reason: str, timestamp_ms: u64) {
+        let why = reason.to_string()
+        self.play_state = PlayProcessState.Crashed(exit_code, why.clone())
+        self.diagnostics.push(
+            ConsoleDiagnostic {
+                timestamp_ms,
+                severity: ConsoleSeverity.Error,
+                source: "play_process".to_string(),
+                message: format("isolated play process crashed (exit_code={}): {}", exit_code, why),
+            },
+        )
+    }
+
+    /// Recover the latest editor snapshot (including unsaved edits) intact.
+    fn recover_editor(&self): Result<EditorModel, CommandError> {
+        let latest =
+            self.latest_snapshot()
+            orelse return Result.Err(
+                ws_fail(
+                    "no_recovery_snapshot",
+                    "/snapshots",
+                    "no autosave snapshot is available for recovery",
+                    "record an edit snapshot before attempting recovery",
+                ),
+            )
+        EditorModel.open_snapshot(latest.snapshot_json.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Background Cancelable Task Queue
+// ---------------------------------------------------------------------------
+
+enum TaskKind : Clone, Debug, Eq {
+    Import,
+    Build,
+    Save,
+    Export,
+    Bake,
+    Custom(String),
+}
+
+enum TaskStatus : Copy, Clone, Eq, Debug {
+    Queued,
+    Running,
+    Completed,
+    Canceled,
+    Failed,
+}
+
+/// Shareable atomic cancellation token for background tasks.
+struct CancellationToken : Clone {
+    priv flag: Shared<AtomicBool>,
+}
+
+CancellationToken {
+    fn new(): CancellationToken {
+        CancellationToken { flag: Shared.new(AtomicBool.new(false)) }
+    }
+
+    fn cancel(&self) {
+        self.flag.get().store(true)
+    }
+
+    fn is_canceled(&self): bool {
+        self.flag.get().load()
+    }
+}
+
+struct BackgroundTask : Clone {
+    id: u64,
+    kind: TaskKind,
+    label: String,
+    progress: f32,
+    status: TaskStatus,
+    error_message: Option<String>,
+    priv token: CancellationToken,
+}
+
+BackgroundTask {
+    fn token(&self): CancellationToken {
+        self.token.clone()
+    }
+
+    fn is_canceled(&self): bool {
+        self.status == TaskStatus.Canceled || self.token.is_canceled()
+    }
+}
+
+/// Non-blocking queue of cancelable background editor tasks.
+struct TaskQueue {
+    priv next_id: u64,
+    priv tasks: List<BackgroundTask>,
+}
+
+TaskQueue {
+    fn new(): TaskQueue {
+        TaskQueue { next_id: 1, tasks: .new() }
+    }
+
+    fn enqueue(&mut self, kind: TaskKind, label: str): Result<(u64, CancellationToken), CommandError> {
+        if label.trim().is_empty() || contains_null(label) {
+            return Result.Err(
+                ws_fail(
+                    "invalid_task_label",
+                    "/label",
+                    "background task label must be non-empty",
+                    "provide a descriptive task label",
+                ),
+            )
+        }
+        if self.next_id == u64.MAX {
+            return Result.Err(
+                ws_fail("task_id_exhausted", "/id", "background task ID counter exhausted", "restart task queue"),
+            )
+        }
+        let id = self.next_id
+        self.next_id += 1
+        let token = CancellationToken.new()
+        self.tasks.push(
+            BackgroundTask {
+                id,
+                kind,
+                label: label.to_string(),
+                progress: 0.0,
+                status: TaskStatus.Queued,
+                error_message: Option.None,
+                token: token.clone(),
+            },
+        )
+        Result.Ok((id, token))
+    }
+
+    fn get(&self, id: u64): Option<&BackgroundTask> {
+        let mut i: usize = 0
+        while i < self.tasks.len() {
+            if self.tasks[i].id == id {
+                return Option.Some(&self.tasks[i])
+            }
+            i += 1
+        }
+        Option.None
+    }
+
+    priv fn index_of(&self, id: u64): Option<usize> {
+        for (i, task) in self.tasks.iter().enumerate() {
+            if task.id == id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn tasks(&self): [BackgroundTask] {
+        self.tasks.as_slice()
+    }
+
+    fn active_count(&self): usize {
+        let mut count: usize = 0
+        for task in self.tasks.iter() {
+            if task.status == TaskStatus.Queued || task.status == TaskStatus.Running {
+                count += 1
+            }
+        }
+        count
+    }
+
+    fn start(&mut self, id: u64): Result<(), CommandError> {
+        let idx =
+            self.index_of(id)
+            orelse return Result.Err(
+                ws_fail("task_not_found", "/id", format("unknown task id {}", id).as_str(), "check queued task IDs"),
+            )
+        let task = &mut self.tasks[idx]
+        if task.status != TaskStatus.Queued {
+            return Result.Err(
+                ws_fail("invalid_task_state", "/status", "only queued tasks can be started", "enqueue a new task"),
+            )
+        }
+        if task.token.is_canceled() {
+            task.status = TaskStatus.Canceled
+            return Result.Ok(())
+        }
+        task.status = TaskStatus.Running
+        Result.Ok(())
+    }
+
+    fn update_progress(&mut self, id: u64, progress: f32): Result<(), CommandError> {
+        if !progress.is_finite() || progress < 0.0 || progress > 1.0 {
+            return Result.Err(
+                ws_fail(
+                    "invalid_progress",
+                    "/progress",
+                    format("progress {} must be within [0.0, 1.0]", progress).as_str(),
+                    "report normalized finite progress between 0.0 and 1.0",
+                ),
+            )
+        }
+        let idx =
+            self.index_of(id)
+            orelse return Result.Err(
+                ws_fail("task_not_found", "/id", format("unknown task id {}", id).as_str(), "check active task IDs"),
+            )
+        let task = &mut self.tasks[idx]
+        if task.token.is_canceled() {
+            task.status = TaskStatus.Canceled
+            return Result.Err(
+                ws_fail(
+                    "task_canceled",
+                    "/status",
+                    format("task {} has been canceled", id).as_str(),
+                    "stop reporting progress after cancellation",
+                ),
+            )
+        }
+        if task.status != TaskStatus.Running {
+            return Result.Err(
+                ws_fail(
+                    "invalid_task_state",
+                    "/status",
+                    "progress can only be updated on a running task",
+                    "start the task first",
+                ),
+            )
+        }
+        task.progress = progress
+        Result.Ok(())
+    }
+
+    fn complete(&mut self, id: u64): Result<(), CommandError> {
+        let idx =
+            self.index_of(id)
+            orelse return Result.Err(
+                ws_fail("task_not_found", "/id", format("unknown task id {}", id).as_str(), "check active task IDs"),
+            )
+        let task = &mut self.tasks[idx]
+        if task.status != TaskStatus.Running {
+            return Result.Err(
+                ws_fail(
+                    "invalid_task_state",
+                    "/status",
+                    "only running tasks can be completed",
+                    "start the task before completing",
+                ),
+            )
+        }
+        if task.token.is_canceled() {
+            task.status = TaskStatus.Canceled
+            return Result.Ok(())
+        }
+        task.progress = 1.0
+        task.status = TaskStatus.Completed
+        Result.Ok(())
+    }
+
+    fn fail(&mut self, id: u64, reason: str): Result<(), CommandError> {
+        let idx =
+            self.index_of(id)
+            orelse return Result.Err(
+                ws_fail("task_not_found", "/id", format("unknown task id {}", id).as_str(), "check active task IDs"),
+            )
+        let task = &mut self.tasks[idx]
+        if task.status != TaskStatus.Queued && task.status != TaskStatus.Running {
+            return Result.Err(
+                ws_fail(
+                    "invalid_task_state",
+                    "/status",
+                    "cannot fail a task that is already finished",
+                    "inspect task status before calling fail",
+                ),
+            )
+        }
+        task.status = TaskStatus.Failed
+        task.error_message = Option.Some(reason.to_string())
+        Result.Ok(())
+    }
+
+    fn cancel(&mut self, id: u64): Result<(), CommandError> {
+        let idx =
+            self.index_of(id)
+            orelse return Result.Err(
+                ws_fail("task_not_found", "/id", format("unknown task id {}", id).as_str(), "check active task IDs"),
+            )
+        let task = &mut self.tasks[idx]
+        match task.status {
+            TaskStatus.Queued | TaskStatus.Running => {
+                task.token.cancel()
+                task.status = TaskStatus.Canceled
+                Result.Ok(())
+            }
+            TaskStatus.Canceled => Result.Ok(()),
+            TaskStatus.Completed | TaskStatus.Failed => Result.Err(
+                ws_fail(
+                    "invalid_task_state",
+                    "/status",
+                    "cannot cancel a completed or failed task",
+                    "only queued or running tasks can be canceled",
+                ),
+            ),
+        }
+    }
+
+    /// Reconcile any externally triggered cancellation tokens with queue state.
+    fn poll_cancellations(&mut self): usize {
+        let mut canceled: usize = 0
+        for task in self.tasks.iter_mut() {
+            if (task.status == TaskStatus.Queued || task.status == TaskStatus.Running) && task.token.is_canceled() {
+                task.status = TaskStatus.Canceled
+                canceled += 1
+            }
+        }
+        canceled
+    }
+
+    fn clear_finished(&mut self): usize {
+        let mut removed: usize = 0
+        let mut i: usize = 0
+        while i < self.tasks.len() {
+            let done = match self.tasks[i].status {
+                TaskStatus.Completed | TaskStatus.Canceled | TaskStatus.Failed => true,
+                _ => false,
+            }
+            if done {
+                let _ = self.tasks.remove(i)
+                removed += 1
+            } else {
+                i += 1
+            }
+        }
+        removed
+    }
+}
