@@ -1,0 +1,214 @@
+//! Bake each (face, glyph) once during asset preparation. Shaping, wrapping,
+//! bidi and hinting are owned by Carrot's official fonts package; do not
+//! reconstruct glyph positions from Unicode or byte indices in the renderer.
+priv use fonts.{Font, GlyphRun}
+priv use gpu.{Device, GpuError, Texture}
+
+priv use camera.Box2
+priv use sprites.{Admission, AtlasRegion, SpriteBatch}
+
+error enum TextError : Clone, Eq, Debug {
+    AtlasFull "glyph atlas is full; create another page or increase page size",
+    InvalidBitmap "glyph has inconsistent raster dimensions",
+    TooManyGlyphs "page exceeds 65536 unique glyphs",
+}
+struct GlyphStats : Copy, Clone, Debug {
+    drawn: usize,
+    culled: usize,
+    full: usize,
+    missing: usize,
+}
+priv struct GlyphSlot : Copy, Clone {
+    region: Option<AtlasRegion>,
+    left: i32,
+    top: i32,
+    width: usize,
+    height: usize,
+    color: bool,
+}
+priv fn key(face: u32, glyph: u32): u64 {
+    ((face as u64) << 32) | glyph as u64
+}
+struct GlyphAtlasBuilder {
+    priv side: usize,
+    priv pixels: List<u8>,
+    priv slots: Map<u64, GlyphSlot>,
+    priv next_x: usize,
+    priv next_y: usize,
+    priv row_h: usize,
+}
+GlyphAtlasBuilder {
+    /// At most 16 MiB of RGBA pixels. Each distinct font/size/raster policy
+    /// must keep its own face key, even if its glyph IDs happen to match.
+    fn new(side: usize): Option<GlyphAtlasBuilder> {
+        if side < 4 || side > 2048 {
+            return Option.None
+        }
+        let mut pixels = List<u8>.try_with_capacity(side * side * 4).ok()?
+        pixels.resize(side * side * 4, 0)
+        Option.Some(
+            GlyphAtlasBuilder { side, pixels, slots: Map<u64, GlyphSlot>.new(), next_x: 1, next_y: 1, row_h: 0 },
+        )
+    }
+    fn glyph_count(&self): usize {
+        self.slots.len()
+    }
+
+    /// Cache an already-shaped run. On overflow, earlier glyphs remain valid;
+    /// increase the side or start another page rather than dropping a glyph.
+    fn include(&mut self, face: u32, font: &Font, run: &GlyphRun): Result<(), TextError> {
+        for g in run.glyphs.iter() {
+            let k = key(face, g.id)
+            if self.slots.contains_key(&k) {
+                continue
+            }
+            if self.slots.len() >= 65536 {
+                return Result.Err(TextError.TooManyGlyphs)
+            }
+            let color = font.rasterize_color(g.id, self.pixels.len())
+            if let Option.Some(img) = color {
+                self.place(k, img.width, img.height, img.left, img.top, img.rgba.as_slice(), true)?
+            } else {
+                let mask = font.rasterize(g.id)
+                self.place(k, mask.width, mask.height, mask.left, mask.top, mask.coverage.as_slice(), false)?
+            }
+        }
+        Result.Ok(())
+    }
+    priv fn place(&mut self, k: u64, w: usize, h: usize, left: i32, top: i32, src: [u8], color: bool): Result<
+        (),
+        TextError,
+    > {
+        if w == 0 || h == 0 {
+            self.slots.insert(k, GlyphSlot { region: Option.None, left, top, width: 0, height: 0, color })
+            return Result.Ok(())
+        }
+        if w > self.side - 2 || h > self.side - 2 {
+            return Result.Err(TextError.AtlasFull)
+        }
+        let channels: usize = if color { 4 } else { 1 }
+        if src.len() != w * h * channels {
+            return Result.Err(TextError.InvalidBitmap)
+        }
+        let mut x = self.next_x
+        let mut y = self.next_y
+        let mut row_h = self.row_h
+        if x + w >= self.side {
+            x = 1
+            y += row_h + 1
+            row_h = 0
+        }
+        if y + h >= self.side {
+            return Result.Err(TextError.AtlasFull)
+        }
+        let region = AtlasRegion.pixels(self.side as u32, self.side as u32, x as u32, y as u32, w as u32, h as u32)
+        for row in 0..h {
+            for col in 0..w {
+                let idx = ((y + row) * self.side + x + col) * 4
+                let s = (row * w + col) * channels
+                if color {
+                    for j in 0..4 as usize {
+                        self.pixels[idx + j] = src[s + j]
+                    }
+                } else {
+                    self.pixels[idx] = 255
+                    self.pixels[idx + 1] = 255
+                    self.pixels[idx + 2] = 255
+                    self.pixels[idx + 3] = src[s]
+                }
+            }
+        }
+        self.next_x = x + w + 1
+        self.next_y = y
+        self.row_h = row_h.max(h)
+        self.slots.insert(k, GlyphSlot { region, left, top, width: w, height: h, color })
+        Result.Ok(())
+    }
+    /// Upload once after all static labels have been included. Rebuild a page
+    /// on a replaced device instead of using a texture from another device.
+    fn finish(self, device: &Device): Result<GlyphAtlas, GpuError> {
+        let texture = device.rgba_texture(self.side as u32, self.side as u32, self.pixels.as_slice())?
+        Result.Ok(GlyphAtlas { texture, slots: self.slots })
+    }
+}
+struct GlyphAtlas {
+    priv texture: Texture,
+    priv slots: Map<u64, GlyphSlot>,
+}
+GlyphAtlas {
+    fn texture(&self): &Texture {
+        &self.texture
+    }
+    /// (x, y) is the baseline, not the top left. Clip is in the same logical
+    /// coordinates as the sprites. Cropping adjusts both geometry and UVs;
+    /// half a glyph is never stretched across a clipped area.
+    fn queue(
+        &self,
+        batch: &mut SpriteBatch,
+        face: u32,
+        run: &GlyphRun,
+        x: f32,
+        y: f32,
+        tint: u32,
+        clip: Option<Box2> = Option.None,
+    ): GlyphStats {
+        let mut stats = GlyphStats { drawn: 0, culled: 0, full: 0, missing: 0 }
+        for g in run.glyphs.iter() {
+            let k = key(face, g.id)
+            let slot = match self.slots.get(&k) {
+                Option.Some(s) => s,
+                Option.None => {
+                    stats.missing += 1
+                    continue
+                }
+            }
+            let mut uv = match slot.region {
+                Option.Some(r) => r,
+                Option.None => {
+                    stats.culled += 1
+                    continue
+                }
+            }
+            let mut dst = Box2 {
+                x: x + g.x as f32 + slot.left as f32,
+                y: y + g.y as f32 - slot.top as f32,
+                width: slot.width as f32,
+                height: slot.height as f32,
+            }
+            if let Option.Some(c) = clip {
+                if !c.valid() || !dst.valid() {
+                    stats.culled += 1
+                    continue
+                }
+                let x0 = dst.x.max(c.x)
+                let x1 = (dst.x + dst.width).min(c.x + c.width)
+                let y0 = dst.y.max(c.y)
+                let y1 = (dst.y + dst.height).min(c.y + c.height)
+                if x0 >= x1 || y0 >= y1 {
+                    stats.culled += 1
+                    continue
+                }
+                uv = match uv.crop(
+                    ((x0 - dst.x) / dst.width).max(0.0),
+                    ((y0 - dst.y) / dst.height).max(0.0),
+                    ((x1 - dst.x) / dst.width).min(1.0),
+                    ((y1 - dst.y) / dst.height).min(1.0),
+                ) {
+                    Option.Some(v) => v,
+                    Option.None => {
+                        stats.culled += 1
+                        continue
+                    }
+                }
+                dst = Box2 { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+            }
+            let modulation = if slot.color { 0xffffff00 | (tint & 255) } else { tint }
+            match batch.sprite(dst, uv, modulation) {
+                Admission.Drawn => stats.drawn += 1,
+                Admission.Full => stats.full += 1,
+                _ => stats.culled += 1,
+            }
+        }
+        stats
+    }
+}
