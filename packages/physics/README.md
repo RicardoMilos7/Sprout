@@ -85,10 +85,11 @@ fn main() {
   if bounds subsequently grow. `native_allocations` reports process-global
   successful Jolt requests; attribute deltas only with one live world,
   independently of Carrot operation counters and bridge setup memory.
-  Engine mutex callback allocations remain tracked under Carrot #2125.
+  The engine's own job dispatch allocates nothing per frame.
   No general zero-allocation game-loop claim.
 
-No browser physics pass: [Carrot #2117](https://github.com/RicardoMilos7/carrot/issues/2117).
+No browser physics pass. Carrot can now link freestanding WebAssembly objects;
+Sprout still has to build Jolt and Box2D as such objects.
 Mobile builds require like-target Jolt archives and native SDK linking;
 the M0 Android linked proof is not an M3 device execution. Keep target
 checks and hosted CI distinct from native runtime claims.

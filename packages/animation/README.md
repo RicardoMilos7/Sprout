@@ -65,7 +65,7 @@ Raw measurements: [CSV](bench/skinning-linux-2026-12-26.csv). Reproduce with
 The allocating comparator uses the improved exact-sized output allocation,
 not the old growing-list path.
 
-In the native Release metric test (single codegen unit; carrot#2126), one
+In the native Release metric test, one
 and 1,000 evaluated frames both made **11 heap requests / 1,860 bytes**, all
 in setup. No additional heap requests or bytes occurred in the reused-frame
 path. This is measured CPU palette generation, not GPU skinning throughput.

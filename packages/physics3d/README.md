@@ -6,7 +6,7 @@ slope-aware 3D character preview. This is intentionally a platform-neutral
 approximation; the production native rigid-body backend required by ENGINE
 §5 is Jolt via [`sprout_physics.World3D`](../physics/README.md#unrestricted-native-3d-rigid-bodies).
 The preview is not a claim of native Jolt or browser Jolt support (the latter
-remains blocked by [Carrot #2117](https://github.com/RicardoMilos7/carrot/issues/2117)).
+still needs Jolt built as a freestanding WebAssembly object).
 
 ## Coordinate Convention
 

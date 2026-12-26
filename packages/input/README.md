@@ -86,9 +86,7 @@ The allocation gate measures complete 1-frame and 1,000-frame traces, including
 initial storage and binding construction:
 
 ```sh
-# BLOCKED(carrot#2126): monolithic instrumentation until multi-unit reports
-# return real allocation counters. The budget remains an exact inclusive cap.
-CARROT_CODEGEN_UNITS=1 CARROT_DIRECT_ARCHIVES=0 carrot test . 'input allocation probe' \
+carrot test . 'input allocation probe' \
     --max-heap-allocs 5 --max-heap-bytes 25504 --format json
 ```
 

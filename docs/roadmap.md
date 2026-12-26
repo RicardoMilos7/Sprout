@@ -11,12 +11,9 @@ M0 → M1 → M2 → M3 → M4 → M5 → M6 → M7 → M8 → M14
 
 M14 deliberately follows M8: verify world/asset streaming and eviction on a real traversal **before** building content-heavy features. Within a milestone, each issue has prerequisites and acceptance criteria. Leave an unpassed gate open; when an upstream limitation blocks work, link its reproduction and exit plan rather than marking it done.
 
-Stage A has two independently blocked subdeliverables: [#96 authored glTF
-vertex and material import](https://github.com/RicardoMilos7/Sprout/issues/96)
-([Carrot #2129](https://github.com/RicardoMilos7/carrot/issues/2129)) and
-[#97 float HDR intermediate](https://github.com/RicardoMilos7/Sprout/issues/97)
-([Carrot #2130](https://github.com/RicardoMilos7/carrot/issues/2130)).
-Existing LDR/material paths and other unblocked rendering work continue.
+Stage A now imports authored glTF vertices and materials (#96) and renders through
+a float HDR target (#97). Sampling the metallic-roughness, normal, occlusion and
+emissive maps is the next material step.
 
 
 ## M0: start here

@@ -47,8 +47,7 @@ directions, normalized/invalid axes, degenerate bases, and inverse round
 trips on 2D and 3D point grids.
 
 The demo is a normal Carrot workspace package with an explicit path dependency,
-so its executable and external API tests share the committed workspace lock. This avoids [Carrot #2123](https://github.com/RicardoMilos7/carrot/issues/2123)
-without dropping locked-mode verification.
+so its executable and external API tests share the committed workspace lock.
 ## Affine composition timing
 
 `Transform3.times` now writes the column-major result directly without

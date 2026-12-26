@@ -69,7 +69,7 @@ The [contact-click demo](../../games/audio-demo) generates original nonmusical P
 
 On the pinned Linux x64 build, Release one-block and 1,000-block probes both took **24 heap allocations / 5,217 bytes including identical setup**: zero additional heap events or bytes for 16,000 frames. The gate submits controls, writes the stream, and mixes four filtered/routed clip voices and one stream. These are allocation metrics, not all-platform timing guarantees. Three tests explicitly require native threads (refill/cancel, concurrent FIFO, paced Null/simulated removal); browser Wasm passes the portable PCM tests and does not claim to run those three.
 
-The test suite does not prove a physical speaker worked or a real device was unplugged. Mobile native output is **BLOCKED(carrot#2118)** on the [pinned Carrot backend](https://github.com/RicardoMilos7/carrot/issues/2118): keep the explicit OS sinks and physical-device checklist in the [platform spike](../../spikes/platforms), not an implicit silent backend.
+The test suite does not prove a physical speaker worked or a real device was unplugged. The pinned Carrot now has AAudio and iOS backends, so `GameAudioDevice.open` can select them, but Sprout has **not run them on a device**. Until it has, keep the explicit OS sinks and the physical-device checklist in the [platform spike](../../spikes/platforms).
 
 ### What was actually exercised on this pin
 

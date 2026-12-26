@@ -73,11 +73,11 @@ a device/Simulator app linked to the three like-target archives. Never substitut
 the device ARM64 object for Simulator ARM64. A cross-built archive is **not**
 a Windows/macOS/iOS/Android execution result.
 
-**Browser:** [Carrot #2117](https://github.com/RicardoMilos7/carrot/issues/2117).
-With Carrot `831b822ad5d1`, a reachable `c fn` is refused with E0314 on
-`wasm32-browser`; even a compatible relocatable Wasm object passed via
-`--link-lib` is rejected. This spike does not disguise a JavaScript or CPU
-approximation as Jolt. No browser build/runtime pass.
+**Browser:** not built. At the recorded pin Carrot refused C objects on
+`wasm32-browser`. It now links freestanding WebAssembly objects passed with
+`--link-lib`, so the remaining work is Sprout's: build Jolt without a host C++
+runtime, then run it. This spike does not disguise a JavaScript or CPU
+approximation as Jolt.
 
 ### Recorded scope on Carrot `831b822ad5d1`
 
