@@ -1,0 +1,2485 @@
+//! The code editor's state: open files, what the language server said about
+//! them, the lists and prompts over the text, and saving. The view only reads
+//! this, and anything that has to happen later is left in `wants` for Studio.
+priv use std.channel.Channel
+
+priv use tempfile.TempFile
+
+priv use code_complete.{Suggest, expand}
+priv use code_lsp.{Answer, Call, Completion, FileEdit, Fix, Hint, Lsp, News, Place, Problem, Symbol, clean_path}
+priv use code_syntax.{Colours, Language, is_keyword}
+priv use code_text.{CodeText, Edit, Motion, Pos, Touched, indent_of, is_word}
+
+/// Larger files are data, not something to edit by hand.
+const MAX_FILE: usize = 4000000
+
+enum CodeEvent : Clone {
+    /// News of one run of the server. Older runs are ignored.
+    News(usize, News),
+    Open(String),
+    Goto(Place),
+    Jump(Pos),
+    Show(usize),
+    Close(usize),
+    /// A command of the code editor by name.
+    Do(String),
+    Files(String),
+    Methods(String),
+    Find(String),
+    With(String),
+    Prompt(String),
+    Submit,
+    Pick(usize),
+    Menu(String),
+    // From the keyboard and the pointer over the text.
+    Type(String),
+    Paste(String),
+    Move(Motion, bool),
+    Press(Pos, usize, bool, bool),
+    Drag(Pos),
+    PickLine(usize, bool),
+    Fold(usize),
+    Scroll(f64, f64),
+    ScrollTo(f64),
+    /// Scroll the list of methods.
+    ListTo(f64),
+    Focus(bool),
+    Rest(Pos),
+    Leave,
+    // Timers.
+    Sync,
+    Detail,
+    CheckDisk,
+}
+enum Want : Clone {
+    After(String, u64, CodeEvent),
+    Focus(String),
+    Copy(String),
+    /// Read the clipboard and send it back as `Paste`.
+    Paste,
+    /// Something for the console: whether it is a problem, and what.
+    Say(bool, String),
+    Help(String),
+}
+
+enum Server : Clone, Eq, Debug {
+    Off,
+    Starting,
+    Ready,
+    Failed(String),
+}
+
+struct CodeFile {
+    path: String,
+    name: String,
+    text: CodeText,
+    colours: Colours,
+    readonly: bool,
+    /// What the file held when it was last read or written.
+    priv disk: String,
+    /// Someone else changed it while it also has changes here.
+    conflict: bool,
+    /// First row and column shown.
+    top: f64,
+    left: f64,
+    /// How far the list of its methods is scrolled.
+    list_top: f64,
+    /// Folded lines, and the runs of lines they hide (first, last).
+    folds: List<usize>,
+    skips: List<(usize, usize)>,
+    symbols: List<Symbol>,
+    /// Functions that fill in an interface, for the mark beside them.
+    fills: List<usize>,
+    problems: List<Problem>,
+    hints: List<Hint>,
+    marks: List<(Pos, Pos)>,
+    priv sent: Option<u64>,
+}
+CodeFile {
+    fn new(path: str, name: str, text: str, readonly: bool): CodeFile {
+        let body = CodeText.new(text)
+        let colours = Colours.new(body.lines.as_slice(), Language.of(path))
+        let mut out = CodeFile {
+            path: path.to_string(),
+            name: name.to_string(),
+            text: body,
+            colours,
+            readonly,
+            disk: text.to_string(),
+            conflict: false,
+            top: 0.0,
+            left: 0.0,
+            list_top: 0.0,
+            folds: .new(),
+            skips: .new(),
+            symbols: .new(),
+            fills: .new(),
+            problems: .new(),
+            hints: .new(),
+            marks: .new(),
+            sent: Option.None,
+        }
+        out.outline()
+        out
+    }
+    fn carrot(&self): bool {
+        self.colours.language == Language.Carrot
+    }
+    fn hidden(&self, line: usize): bool {
+        for (a, b) in self.skips.iter() {
+            if line >= a && line <= b {
+                return true
+            }
+        }
+        false
+    }
+    /// How many rows the file takes with its folds closed.
+    fn rows(&self): usize {
+        let mut n = self.text.lines.len()
+        for (a, b) in self.skips.iter() {
+            n -= b + 1 - a
+        }
+        n
+    }
+    fn row_of(&self, line: usize): usize {
+        let mut n = line
+        for (a, b) in self.skips.iter() {
+            if line > b {
+                n -= b + 1 - a
+            } else if line >= a {
+                return n - (line - a) - 1
+            }
+        }
+        n
+    }
+    fn line_at(&self, row: usize): usize {
+        let mut n = row
+        for (a, b) in self.skips.iter() {
+            if n >= a {
+                n += b + 1 - a
+            }
+        }
+        n.min(self.text.lines.len() - 1)
+    }
+    priv fn refold(&mut self) {
+        let mut skips = List<(usize, usize)>.new()
+        let mut kept = List<usize>.new()
+        self.folds.sort()
+        for line in self.folds.iter() {
+            if !kept.is_empty() && kept[kept.len() - 1] == line {
+                continue
+            }
+            if let Option.Some(end) = self.text.fold_end(line) {
+                kept.push(line)
+                let inner = match skips.last() {
+                    Option.Some(s) => line <= s.1,
+                    Option.None => false,
+                }
+                if !inner {
+                    skips.push((line + 1, end))
+                }
+            }
+        }
+        self.folds = kept
+        self.skips = skips
+    }
+    /// Open the folds that hide a line.
+    fn uncover(&mut self, line: usize) {
+        while self.hidden(line) {
+            let mut kept = List<usize>.new()
+            for f in self.folds.iter() {
+                let end = self.text.fold_end(f) orelse f
+                if !(line > f && line <= end) {
+                    kept.push(f)
+                }
+            }
+            if kept.len() == self.folds.len() {
+                return
+            }
+            self.folds = kept
+            self.refold()
+        }
+    }
+    /// Bring everything that points into the text up to date with an edit.
+    priv fn settle(&mut self): bool {
+        let touched = self.text.take_touched()
+        if touched.is_empty() {
+            return false
+        }
+        self.colours.update(self.text.lines.as_slice(), touched.as_slice())
+        self.marks.clear()
+        for t in touched.iter() {
+            let mut folds = List<usize>.new()
+            for f in self.folds.iter() {
+                if f <= t.line {
+                    folds.push(f)
+                } else if f >= t.line + t.old_lines {
+                    folds.push(f + t.new_lines - t.old_lines)
+                }
+            }
+            self.folds = folds
+            for i in 0..self.problems.len() {
+                self.problems[i].from = shifted(self.problems[i].from, t)
+                self.problems[i].to = shifted(self.problems[i].to, t)
+            }
+            let mut hints = List<Hint>.new()
+            for h in self.hints.iter() {
+                if h.at.line < t.line || h.at.line >= t.line + t.old_lines || t.within.is_some() {
+                    hints.push(Hint { at: shifted(h.at, t), label: h.label.clone() })
+                }
+            }
+            self.hints = hints
+        }
+        self.refold()
+        self.outline()
+        true
+    }
+    /// The declarations found by reading the lines, until the server answers.
+    priv fn outline(&mut self) {
+        if !self.carrot() {
+            return
+        }
+        let mut found = List<Symbol>.new()
+        self.fills.clear()
+        let mut fills = false
+        for (i, line) in self.text.lines.iter().enumerate() {
+            let lead = indent_of(line.as_str())
+            let words = line[lead..line.len()].strip_prefix("priv ") orelse line[lead..line.len()]
+            if lead == 0 && !words.is_empty() && !words.starts_with("}}") && !words.starts_with("//") {
+                let named = match words.chars().next() {
+                    Option.Some(c) => c.is_uppercase(),
+                    Option.None => false,
+                }
+                fills = named && words.contains(" : ") && words.ends_with("{{")
+                if named && words.ends_with("{{") {
+                    let name = words[0..words.len() - 1].trim()
+                    found.push(declared(name, 5, 0, i, lead))
+                    continue
+                }
+            }
+            for (mark, kind) in [
+                ("fn ", 12 as usize),
+                ("struct ", 23),
+                ("enum ", 10),
+                ("interface ", 11),
+                ("const ", 14),
+            ] {
+                if let Option.Some(rest) = words.strip_prefix(mark) {
+                    let mut end: usize = 0
+                    for (at, c) in rest.char_indices() {
+                        if !is_word(c) {
+                            break
+                        }
+                        end = at + c.len_utf8()
+                    }
+                    if end > 0 && lead <= 4 {
+                        if mark == "fn " && fills && lead > 0 {
+                            self.fills.push(i)
+                        }
+                        let col = line.len() - rest.len()
+                        found.push(declared(rest[0..end], kind, if lead > 0 { 1 } else { 0 }, i, col))
+                    }
+                }
+            }
+            if lead == 0 && words.starts_with("test \"") {
+                let name = words[5..words.len()].strip_suffix("{{") orelse words[5..words.len()]
+                found.push(declared(name.trim(), 1, 0, i, 5))
+            }
+        }
+        self.symbols = found
+    }
+    fn problem_at(&self, pos: Pos): Option<Problem> {
+        let mut best: Option<Problem> = Option.None
+        for p in self.problems.iter() {
+            if !pos.before(p.from) && !p.to.before(pos) {
+                let worse = match best.clone() {
+                    Option.Some(b) => p.level < b.level,
+                    Option.None => true,
+                }
+                if worse {
+                    best = Option.Some(p.clone())
+                }
+            }
+        }
+        best
+    }
+    /// How many errors and warnings there are.
+    fn trouble(&self): (usize, usize) {
+        let (mut bad, mut warned): (usize, usize) = (0, 0)
+        for p in self.problems.iter() {
+            if p.level == 1 {
+                bad += 1
+            } else if p.level == 2 {
+                warned += 1
+            }
+        }
+        (bad, warned)
+    }
+}
+priv fn declared(name: str, kind: usize, depth: usize, line: usize, col: usize): Symbol {
+    let at = Pos.new(line, col)
+    Symbol { name: name.to_string(), detail: String.new(), kind, depth, from: at, to: at, at }
+}
+priv fn shifted(p: Pos, t: Touched): Pos {
+    if p.line >= t.line + t.old_lines {
+        return Pos.new(p.line + t.new_lines - t.old_lines, p.col)
+    }
+    if p.line == t.line {
+        if let Option.Some((col, gone, added)) = t.within {
+            if p.col >= col + gone && p.col > col {
+                return Pos.new(p.line, p.col + added - gone)
+            }
+        }
+    }
+    Pos.new(p.line.min(t.line + t.new_lines.max(1) - 1), p.col)
+}
+
+struct FindBar : Clone {
+    needle: String,
+    with: String,
+    replacing: bool,
+    exact: bool,
+    whole: bool,
+    hits: List<(Pos, Pos)>,
+}
+enum Asking : Copy, Clone, Eq, Debug {
+    Line,
+    Symbol,
+    File,
+    Rename,
+    Script,
+}
+struct Choice : Clone {
+    label: String,
+    detail: String,
+    path: String,
+    at: Pos,
+}
+struct Prompt : Clone {
+    asks: Asking,
+    text: String,
+    choices: List<Choice>,
+    pick: usize,
+}
+/// Places found, listed below the text.
+struct Results : Clone {
+    title: String,
+    rows: List<Choice>,
+}
+/// A card over the text about one place in it.
+struct Card : Clone {
+    at: Pos,
+    problem: Option<Problem>,
+    text: String,
+}
+/// Settings that change what the desk does, not how it looks.
+struct CodeWays : Copy, Clone {
+    no_format: bool,
+    no_hints: bool,
+    no_suggest: bool,
+}
+
+priv enum Waits : Copy, Clone, Eq {
+    Symbols,
+    Names,
+    Hints,
+    Hover(Pos),
+    Goto,
+    Uses,
+    Marks,
+    Suggest,
+    Detail(usize),
+    Call,
+    Rename,
+    Format(bool),
+    Fixes,
+}
+priv struct Ticket : Clone {
+    id: usize,
+    path: String,
+    version: u64,
+    kind: Waits,
+}
+
+struct CodeDesk {
+    root: String,
+    /// The Carrot package the server looks after.
+    package: Option<String>,
+    program: String,
+    files: List<CodeFile>,
+    active: usize,
+    priv lsp: List<Lsp>,
+    server: Server,
+    run: usize,
+    priv tickets: List<Ticket>,
+    priv heard: Map<String, List<Problem>>,
+    /// Typing goes to the text.
+    focused: bool,
+    sidebar: bool,
+    sorted: bool,
+    filter: String,
+    methods: String,
+    menu: String,
+    find: Option<FindBar>,
+    prompt: Option<Prompt>,
+    results: Option<Results>,
+    suggest: Option<Suggest>,
+    call: Option<(Pos, Call)>,
+    card: Option<Card>,
+    fixes: List<Fix>,
+    fix: usize,
+    priv stops: List<(Pos, Pos)>,
+    priv back: List<Place>,
+    priv ahead: List<Place>,
+    zoom: f64,
+    ways: CodeWays,
+    /// How much of the text fits, as last laid out.
+    rows: f64,
+    cols: f64,
+    /// Size of the text's canvas, and whether the pointer is over something
+    /// other than text.
+    wide: f64,
+    tall: f64,
+    pointing: bool,
+    /// Width of the whole panel, and height of its list of methods.
+    room: f64,
+    listed: f64,
+    /// The last thing to tell the user, shown below the text.
+    said: (bool, String),
+    wants: List<Want>,
+}
+CodeDesk {
+    fn new(root: str, package: Option<String>): CodeDesk {
+        CodeDesk {
+            root: clean_path(root),
+            package: package.map(|p: String| clean_path(p.as_str())),
+            program: "carrot".to_string(),
+            files: .new(),
+            active: 0,
+            lsp: .new(),
+            server: Server.Off,
+            run: 0,
+            tickets: .new(),
+            heard: .new(),
+            focused: false,
+            sidebar: true,
+            sorted: false,
+            filter: String.new(),
+            methods: String.new(),
+            menu: String.new(),
+            find: Option.None,
+            prompt: Option.None,
+            results: Option.None,
+            suggest: Option.None,
+            call: Option.None,
+            card: Option.None,
+            fixes: .new(),
+            fix: 0,
+            stops: .new(),
+            back: .new(),
+            ahead: .new(),
+            zoom: 1.0,
+            ways: CodeWays { no_format: false, no_hints: false, no_suggest: false },
+            rows: 40.0,
+            cols: 100.0,
+            wide: 760.0,
+            tall: 520.0,
+            pointing: false,
+            room: 1000.0,
+            listed: 200.0,
+            said: (false, String.new()),
+            wants: .new(),
+        }
+    }
+    fn any(&self): bool {
+        !self.files.is_empty()
+    }
+    fn file(&self): Option<&CodeFile> {
+        if self.active < self.files.len() {
+            Option.Some(&self.files[self.active])
+        } else {
+            Option.None
+        }
+    }
+    fn dirty(&self): bool {
+        for i in 0..self.files.len() {
+            if self.files[i].text.dirty() {
+                return true
+            }
+        }
+        false
+    }
+    fn dirty_names(&self): List<String> {
+        let mut out = List<String>.new()
+        for i in 0..self.files.len() {
+            if self.files[i].text.dirty() {
+                out.push(self.files[i].name.clone())
+            }
+        }
+        out
+    }
+    /// Whether the server still owes an answer.
+    fn waiting(&self): bool {
+        !self.tickets.is_empty()
+    }
+    /// Whether completions are on screen. A list still being asked for is not.
+    fn listing(&self): bool {
+        match self.suggest {
+            Option.Some(s) => !s.shown.is_empty(),
+            Option.None => false,
+        }
+    }
+    fn can_back(&self): bool {
+        !self.back.is_empty()
+    }
+    fn can_ahead(&self): bool {
+        !self.ahead.is_empty()
+    }
+    priv fn say(&mut self, bad: bool, text: String) {
+        self.wants.push(Want.Say(bad, text))
+    }
+    priv fn after(&mut self, key: str, ms: u64, event: CodeEvent) {
+        self.wants.push(Want.After(key.to_string(), ms, event))
+    }
+
+    // ---- The server ----
+
+    /// Whether to start a server now: a Carrot file is open and none runs.
+    fn needs_server(&self): bool {
+        if self.server != Server.Off {
+            return false
+        }
+        for i in 0..self.files.len() {
+            if self.files[i].carrot() {
+                return true
+            }
+        }
+        false
+    }
+    fn connect<M: Send>(&mut self, news: Channel<M>, wrap: Fn(News): M + Send) {
+        let root = self.package.clone() orelse self.root.clone()
+        self.tickets.clear()
+        match Lsp.start(self.program.as_str(), root.as_str(), news, wrap) {
+            Result.Ok(lsp) => {
+                self.lsp.clear()
+                self.lsp.push(lsp)
+                self.server = Server.Starting
+            }
+            Result.Err(why) => {
+                self.server = Server.Failed(why.clone())
+                self.say(true, format("Code completion is off. {} Is Carrot installed and on PATH?", why))
+            }
+        }
+    }
+    fn stop_server(&mut self) {
+        self.lsp.clear()
+        self.tickets.clear()
+        self.server = Server.Off
+        self.run += 1
+        for i in 0..self.files.len() {
+            self.files[i].sent = Option.None
+        }
+    }
+    fn ready(&self): bool {
+        self.server == Server.Ready && !self.lsp.is_empty()
+    }
+    /// Tell the server what it does not know yet.
+    priv fn flush(&mut self) {
+        if !self.ready() {
+            return
+        }
+        for i in 0..self.files.len() {
+            let f = &self.files[i]
+            if !f.carrot() {
+                continue
+            }
+            let version = f.text.version
+            match f.sent {
+                Option.Some(old) if old == version => continue,
+                Option.Some(_) => self.lsp[0].changed(f.path.as_str(), version, f.text.text().as_str()),
+                Option.None => self.lsp[0].opened(f.path.as_str(), version, f.text.text().as_str()),
+            }
+            self.files[i].sent = Option.Some(version)
+        }
+    }
+    priv fn expect(&mut self, id: usize, kind: Waits) {
+        let f = &self.files[self.active]
+        let (path, version) = (f.path.clone(), f.text.version)
+        self.tickets.push(Ticket { id, path, version, kind })
+        if self.tickets.len() > 200 {
+            let _ = self.tickets.remove(0)
+        }
+    }
+    priv fn on_server(&self): bool {
+        self.ready() && self.any() && self.files[self.active].carrot()
+    }
+    /// Ask about a place in the shown file.
+    priv fn ask(&mut self, what: str, at: Pos, kind: Waits): bool {
+        if !self.on_server() {
+            return false
+        }
+        self.flush()
+        let path = self.files[self.active].path.clone()
+        let id = self.lsp[0].place(what, path.as_str(), at)
+        self.expect(id, kind)
+        true
+    }
+    /// Ask again for everything that is shown about the file.
+    priv fn study(&mut self) {
+        self.flush()
+        if !self.on_server() {
+            return
+        }
+        let path = self.files[self.active].path.clone()
+        let id = self.lsp[0].file("symbols", path.as_str())
+        self.expect(id, Waits.Symbols)
+        let id = self.lsp[0].file("names", path.as_str())
+        self.expect(id, Waits.Names)
+        if !self.ways.no_hints {
+            let end = self.files[self.active].text.end()
+            let id = self.lsp[0].hints(path.as_str(), Pos.new(0, 0), end)
+            self.expect(id, Waits.Hints)
+        }
+        let at = self.files[self.active].text.caret()
+        if at.empty() {
+            let _ = self.ask("marks", at.head, Waits.Marks)
+        }
+    }
+    priv fn hear(&mut self, news: News) {
+        match news {
+            News.Ready => {
+                self.server = Server.Ready
+                self.study()
+            }
+            News.Gone(why) => {
+                self.lsp.clear()
+                self.tickets.clear()
+                self.server = Server.Failed(why.clone())
+                self.say(true, format("{} Use Debug > Restart language server to try again.", why))
+            }
+            News.Problems(path, list) => {
+                for i in 0..self.files.len() {
+                    if same_path(self.files[i].path.as_str(), path.as_str()) {
+                        self.files[i].problems = list.clone()
+                    }
+                }
+                let _ = self.heard.insert(path, list)
+            }
+            News.Reply(id, answer) => {
+                let mut found: Option<Ticket> = Option.None
+                for i in 0..self.tickets.len() {
+                    if self.tickets[i].id == id {
+                        found = Option.Some(self.tickets.remove(i))
+                        break
+                    }
+                }
+                if let Option.Some(t) = found {
+                    self.take(t, answer)
+                }
+            }
+        }
+    }
+    priv fn index_of(&self, path: str): Option<usize> {
+        for i in 0..self.files.len() {
+            if same_path(self.files[i].path.as_str(), path) {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+    priv fn take(&mut self, t: Ticket, answer: Answer) {
+        let Option.Some(i) = self.index_of(t.path.as_str()) else {
+            return
+        }
+        let fresh = self.files[i].text.version == t.version
+        let shown = i == self.active
+        if let Answer.Failed(why) = answer {
+            match t.kind {
+                Waits.Rename => self.say(true, format("Rename: {}", why)),
+                Waits.Format(false) => self.say(true, format("Format: {}", why)),
+                _ => {}
+            }
+            return
+        }
+        match (t.kind, answer) {
+            (Waits.Symbols, Answer.Symbols(list)) if fresh && !list.is_empty() => self.files[i].symbols = list,
+            (Waits.Names, Answer.Names(list)) if fresh => self.files[i].colours.resolve(list),
+            (Waits.Hints, Answer.Hints(list)) if fresh => self.files[i].hints = list,
+            (Waits.Marks, Answer.Marks(list)) if fresh => self.files[i].marks = list,
+            (Waits.Hover(at), Answer.Hover(text)) if shown => {
+                if let Option.Some(card) = self.card.clone() {
+                    if card.at == at {
+                        if text.is_empty() && card.problem.is_none() {
+                            self.card = Option.None
+                        } else {
+                            self.card = Option.Some(Card { at, problem: card.problem, text })
+                        }
+                    }
+                }
+            }
+            (Waits.Goto, Answer.Places(list)) if shown => {
+                if list.is_empty() {
+                    self.say(false, "Nothing is declared here.".to_string())
+                } else {
+                    self.goto(list[0].clone())
+                }
+            }
+            (Waits.Uses, Answer.Places(list)) => {
+                let title = format("{} uses", list.len())
+                let mut rows = List<Choice>.new()
+                for p in list.iter() {
+                    rows.push(self.described(&p))
+                }
+                self.results = Option.Some(Results { title, rows })
+            }
+            (Waits.Suggest, Answer.Completions(list)) if shown => {
+                let at = self.files[i].text.caret().head
+                if let Option.Some(mut_box) = self.suggest.clone() {
+                    let mut list_box = mut_box
+                    if list_box.from.line == at.line && !at.before(list_box.from) {
+                        let typed = self.files[i].text.slice(list_box.from, at)
+                        list_box.fill(list, typed.as_str())
+                        self.suggest = Option.Some(list_box)
+                        self.tidy_suggest()
+                    }
+                }
+            }
+            (Waits.Detail(n), Answer.Detail(Option.Some(item))) => {
+                if let Option.Some(mut list_box) = self.suggest {
+                    list_box.learn(n, item)
+                }
+            }
+            (Waits.Call, Answer.Call(found)) if shown => {
+                let at = self.files[i].text.caret().head
+                self.call = found.map(|c: Call| (at, c))
+            }
+            (Waits.Rename, Answer.Edits(files)) => {
+                let n = files.len()
+                if n == 0 {
+                    self.say(true, "Rename: this name cannot be changed.".to_string())
+                } else {
+                    self.change_files(files)
+                    self.say(false, format("Renamed in {} files. Save all with Ctrl+Shift+S.", n))
+                }
+            }
+            (Waits.Format(saving), Answer.Edits(files)) if fresh => {
+                if files.is_empty() || files[0].edits.is_empty() {
+                    return
+                }
+                self.files[i].text.apply(files[0].edits.clone())
+                self.edited(i)
+                if saving {
+                    let _ = self.write(i, false)
+                }
+            }
+            (Waits.Fixes, Answer.Fixes(list)) if shown && fresh => {
+                if list.is_empty() {
+                    self.say(false, "There is no quick fix here.".to_string())
+                }
+                self.fix = 0
+                self.fixes = list
+            }
+            _ => {}
+        }
+    }
+    priv fn described(&self, p: &Place): Choice {
+        let mut words = String.new()
+        if let Option.Some(i) = self.index_of(p.path.as_str()) {
+            let line = p.from.line.min(self.files[i].text.lines.len() - 1)
+            words = self.files[i].text.line(line).trim().to_string()
+        } else if let Result.Ok(text) = project.read_text(p.path.as_str(), MAX_FILE) {
+            words = text.lines().nth(p.from.line).map(|l: str| l.trim().to_string()) orelse String.new()
+        }
+        Choice {
+            label: words,
+            detail: format("{}:{}", self.short(p.path.as_str()), p.from.line + 1),
+            path: p.path.clone(),
+            at: p.from,
+        }
+    }
+    /// A path as a person of this project would say it.
+    fn short(&self, path: str): String {
+        let inside = path.strip_prefix(self.root.as_str()) orelse return base_name(path).to_string()
+        (inside.strip_prefix("/") orelse inside).to_string()
+    }
+
+    // ---- Files ----
+
+    /// Open a file, or show it when it is open already.
+    fn open(&mut self, path: str): bool {
+        let path = clean_path(path)
+        if let Option.Some(i) = self.index_of(path.as_str()) {
+            self.show(i)
+            return true
+        }
+        match project.read_text(path.as_str(), MAX_FILE) {
+            Result.Ok(text) => {
+                let mine = path.starts_with(format("{}/", self.root).as_str())
+                let mut f = CodeFile.new(path.as_str(), base_name(path.as_str()), text.as_str(), !mine)
+                if let Option.Some(list) = self.heard.get(&path) {
+                    f.problems = (*list).clone()
+                }
+                self.files.push(f)
+                self.active = self.files.len() - 1
+                self.settle_popups()
+                self.study()
+                true
+            }
+            Result.Err(why) => {
+                self.say(true, why)
+                false
+            }
+        }
+    }
+    fn show(&mut self, i: usize) {
+        if i < self.files.len() && i != self.active {
+            self.active = i
+            self.settle_popups()
+            self.refind()
+            self.study()
+        }
+    }
+    priv fn close(&mut self, i: usize) {
+        if i >= self.files.len() {
+            return
+        }
+        if self.files[i].text.dirty() && !self.files[i].conflict {
+            if self.write(i, false).is_err() {
+                return
+            }
+        }
+        let gone = self.files.remove(i)
+        if self.ready() && gone.sent.is_some() {
+            self.lsp[0].closed(gone.path.as_str())
+        }
+        if self.active > i || self.active >= self.files.len() {
+            self.active = self.active.saturating_sub(1)
+        }
+        self.settle_popups()
+        if self.any() {
+            self.study()
+        }
+    }
+    /// Write one file. A file someone else changed is not overwritten unless
+    /// `over` says so.
+    fn write(&mut self, i: usize, over: bool): Result<(), String> {
+        let path = self.files[i].path.clone()
+        if self.files[i].readonly {
+            return Result.Err(format("{} belongs to the toolchain and is read only.", self.files[i].name))
+        }
+        if !over && fs.exists(path.as_str()) {
+            let now = project.read_text(path.as_str(), MAX_FILE) orelse self.files[i].disk.clone()
+            if now != self.files[i].disk {
+                self.files[i].conflict = true
+                let why = format("{} was also changed outside Studio. Choose which to keep.", self.files[i].name)
+                self.say(true, why.clone())
+                return Result.Err(why)
+            }
+        }
+        let text = self.files[i].text.encode()
+        let done = write_whole(path.as_str(), text.as_str())
+        match done.clone() {
+            Result.Ok(()) => {
+                let f = &mut self.files[i]
+                let mark = f.text.mark()
+                f.text.mark_saved(mark)
+                f.disk = text
+                f.conflict = false
+                if self.ready() && self.files[i].carrot() {
+                    self.flush()
+                    self.lsp[0].saved(path.as_str())
+                }
+            }
+            Result.Err(why) => self.say(true, why),
+        }
+        done
+    }
+    fn save(&mut self, i: usize) {
+        if i >= self.files.len() || self.write(i, false).is_err() {
+            return
+        }
+        if !self.ways.no_format && self.ready() && self.files[i].carrot() {
+            // The file is safe already; a tidier version follows if there is one.
+            let path = self.files[i].path.clone()
+            let id = self.lsp[0].format_file(path.as_str(), 4, true)
+            let version = self.files[i].text.version
+            self.tickets.push(Ticket { id, path, version, kind: Waits.Format(true) })
+        }
+    }
+    /// Save everything that changed. False when something could not be saved.
+    fn save_all(&mut self): bool {
+        let mut good = true
+        for i in 0..self.files.len() {
+            if self.files[i].text.dirty() {
+                good = self.write(i, false).is_ok() && good
+            }
+        }
+        good
+    }
+    /// Notice what other programs did to the open files.
+    priv fn check_disk(&mut self) {
+        for i in 0..self.files.len() {
+            let path = self.files[i].path.clone()
+            let Result.Ok(now) = project.read_text(path.as_str(), MAX_FILE) else {
+                continue
+            }
+            if now == self.files[i].disk {
+                continue
+            }
+            if self.files[i].text.dirty() {
+                self.files[i].conflict = true
+            } else {
+                self.reload(i, now)
+            }
+        }
+    }
+    priv fn reload(&mut self, i: usize, now: String) {
+        let end = self.files[i].text.end()
+        let at = self.files[i].text.caret().head
+        let edit = Edit { from: Pos.new(0, 0), to: end, text: now.replace("\r\n", "\n") }
+        self.files[i].text.apply(List<Edit>.from([edit]))
+        let back = self.files[i].text.clamp(at)
+        self.files[i].text.select(back, back)
+        let mark = self.files[i].text.mark()
+        self.files[i].text.mark_saved(mark)
+        self.files[i].disk = now
+        self.files[i].conflict = false
+        self.edited(i)
+    }
+    /// Apply changes to several files, opening those that are not open yet.
+    priv fn change_files(&mut self, files: List<FileEdit>) {
+        let was = self.active
+        for f in files.iter() {
+            if self.index_of(f.path.as_str()).is_none() && !self.open(f.path.as_str()) {
+                continue
+            }
+            let Option.Some(i) = self.index_of(f.path.as_str()) else {
+                continue
+            }
+            if !self.files[i].readonly {
+                self.files[i].text.apply(f.edits.clone())
+                self.edited(i)
+            }
+        }
+        self.active = was
+        self.after("code-sync", 60, CodeEvent.Sync)
+    }
+    /// The project's sources, for opening one by name.
+    fn sources(&self): List<String> {
+        let mut out = List<String>.new()
+        let mut left = List<(String, usize)>.from([(self.root.clone(), 0)])
+        while let Option.Some((folder, depth)) = left.pop() {
+            let Result.Ok(entries) = fs.read_dir_entries(folder.as_str()) else {
+                continue
+            }
+            for found in entries {
+                let Result.Ok(e) = found else {
+                    continue
+                }
+                let name = e.name.clone()
+                if name.starts_with(".") || name.as_str() == "target" || e.is_symlink() || out.len() >= 3000 {
+                    continue
+                }
+                let path = format("{}/{}", folder, name)
+                if e.is_dir() {
+                    if depth < 12 {
+                        left.push((path, depth + 1))
+                    }
+                } else if name.ends_with(".ct")
+                    || name.ends_with(".toml")
+                    || name.ends_with(".json")
+                    || name.ends_with(".md") {
+                    out.push(path)
+                }
+            }
+        }
+        out.sort()
+        out
+    }
+
+    // ---- Editing ----
+
+    /// Something in file `i` changed: colours, folds, finds and the server follow.
+    priv fn edited(&mut self, i: usize) {
+        let touched = self.files[i].settle()
+        if touched {
+            self.refind()
+            self.after("code-sync", 60, CodeEvent.Sync)
+        }
+        if i == self.active {
+            self.reveal()
+        }
+    }
+    priv fn settle_popups(&mut self) {
+        self.suggest = Option.None
+        self.call = Option.None
+        self.card = Option.None
+        self.fixes.clear()
+        self.stops.clear()
+        self.menu.clear()
+    }
+    /// Scroll so that the caret can be seen.
+    fn reveal(&mut self) {
+        if !self.any() {
+            return
+        }
+        let (rows, cols) = (self.rows, self.cols)
+        let f = &mut self.files[self.active]
+        let at = f.text.caret().head
+        f.uncover(at.line)
+        let row = f.row_of(at.line) as f64
+        let edge = 2.0.min((rows - 1.0) * 0.5).max(0.0)
+        if row < f.top + edge {
+            f.top = row - edge
+        } else if row > f.top + rows - 1.0 - edge {
+            f.top = row - rows + 1.0 + edge
+        }
+        let col = code_text.display_col(f.text.line(at.line), at.col, f.text.tab) as f64
+        if col < f.left + 2.0 {
+            f.left = col - 2.0
+        } else if col > f.left + cols - 6.0 {
+            f.left = col - cols + 6.0
+        }
+        self.clamp_scroll()
+    }
+    priv fn clamp_scroll(&mut self) {
+        let f = &mut self.files[self.active]
+        let last = (f.rows() as f64 - 1.0).max(0.0)
+        f.top = f.top.clamp(0.0, last)
+        f.left = f.left.clamp(0.0, 4000.0)
+    }
+    /// Put a place in the middle of the view.
+    priv fn centre(&mut self) {
+        let rows = self.rows
+        let f = &mut self.files[self.active]
+        let at = f.text.caret().head
+        f.uncover(at.line)
+        let row = f.row_of(at.line) as f64
+        if row < f.top + 3.0 || row > f.top + rows - 4.0 {
+            f.top = row - rows * 0.4
+        }
+        self.reveal()
+    }
+    fn here(&self): Option<Place> {
+        let f = self.file()?
+        let at = f.text.caret().head
+        Option.Some(Place { path: f.path.clone(), from: at, to: at })
+    }
+    /// Remember this place, to come back to it.
+    priv fn leave(&mut self) {
+        if let Option.Some(p) = self.here() {
+            if self.back.is_empty() || self.back[self.back.len() - 1] != p {
+                self.back.push(p)
+            }
+            if self.back.len() > 100 {
+                let _ = self.back.remove(0)
+            }
+            self.ahead.clear()
+        }
+    }
+    fn goto(&mut self, place: Place) {
+        self.leave()
+        self.visit(place)
+    }
+    priv fn visit(&mut self, place: Place) {
+        if !self.open(place.path.as_str()) {
+            return
+        }
+        let f = &mut self.files[self.active]
+        let at = f.text.clamp(place.from)
+        f.text.select(at, at)
+        self.settle_popups()
+        self.centre()
+        self.focused = true
+    }
+    priv fn moved(&mut self) {
+        self.reveal()
+        self.card = Option.None
+        self.fixes.clear()
+        let at = self.files[self.active].text.caret().head
+        let away = match self.suggest.clone() {
+            Option.Some(s) => at.line != s.from.line || at.before(s.from),
+            Option.None => false,
+        }
+        if away {
+            self.suggest = Option.None
+        }
+        let far = match self.call.clone() {
+            Option.Some((from, _)) => from.line != at.line,
+            Option.None => false,
+        }
+        if far {
+            self.call = Option.None
+        } else if self.call.is_some() {
+            let _ = self.ask("call", at, Waits.Call)
+        }
+        self.files[self.active].marks.clear()
+        self.after("code-marks", 180, CodeEvent.Do("marks".to_string()))
+    }
+    /// Run one change on the shown text, unless it may not change.
+    priv fn change<F: FnOnce(&mut CodeText)>(&mut self, act: F): bool {
+        if !self.any() {
+            return false
+        }
+        if self.files[self.active].readonly {
+            let note = format("{} is read only.", self.files[self.active].name)
+            self.say(false, note)
+            return false
+        }
+        let i = self.active
+        let mark = self.files[i].text.version
+        act(&mut self.files[i].text)
+        let changed = self.files[i].text.version != mark
+        self.card = Option.None
+        self.fixes.clear()
+        if changed {
+            self.shift_stops()
+        }
+        self.edited(i)
+        changed
+    }
+    priv fn shift_stops(&mut self) {
+        // Stops ahead on the same line move with what was typed before them.
+        let touched = self.files[self.active].text.peek_touched()
+        for i in 0..self.stops.len() {
+            for t in touched.iter() {
+                self.stops[i] = (shifted(self.stops[i].0, t), shifted(self.stops[i].1, t))
+            }
+        }
+    }
+    priv fn word_start(&self): Pos {
+        let f = &self.files[self.active]
+        let at = f.text.caret().head
+        let line = f.text.line(at.line)
+        let mut start = at.col
+        while start > 0 {
+            let mut prev = start - 1
+            while !line.is_char_boundary(prev) {
+                prev -= 1
+            }
+            if !is_word(line[prev..start].chars().next() orelse ' ') {
+                break
+            }
+            start = prev
+        }
+        Pos.new(at.line, start)
+    }
+    /// Open the list of completions, or bring it up to date.
+    fn offer(&mut self, asked: bool) {
+        if !self.any() || self.files[self.active].readonly {
+            return
+        }
+        let from = self.word_start()
+        let f = &self.files[self.active]
+        let at = f.text.caret().head
+        if !asked && f.colours.quoted(at.line, at.col) {
+            self.suggest = Option.None
+            return
+        }
+        let typed = f.text.slice(from, at)
+        let member = from.col > 0 && f.text.line(from.line).as_bytes()[from.col - 1] == 46
+        let number = match typed.chars().next() {
+            Option.Some(c) => c.is_ascii_digit(),
+            Option.None => false,
+        }
+        if number {
+            self.suggest = Option.None
+            return
+        }
+        let same = match self.suggest.clone() {
+            Option.Some(old) => old.from == from,
+            Option.None => false,
+        }
+        if same {
+            if let Option.Some(mut s) = self.suggest {
+                s.narrow(typed.as_str())
+            }
+        } else {
+            let mut fresh = Suggest.new(from)
+            if !member && f.carrot() {
+                fresh.fill(local_words(f, at), typed.as_str())
+            }
+            self.suggest = Option.Some(fresh)
+            let _ = self.ask("complete", at, Waits.Suggest)
+        }
+        self.tidy_suggest()
+    }
+    priv fn tidy_suggest(&mut self) {
+        if let Option.Some(s) = self.suggest.clone() {
+            // An empty list stays while its answer is on the way.
+            let mut waiting = false
+            for t in self.tickets.iter() {
+                waiting = waiting || t.kind == Waits.Suggest
+            }
+            if s.shown.is_empty() && !waiting {
+                self.suggest = Option.None
+            } else if !s.shown.is_empty() {
+                self.after("code-detail", 90, CodeEvent.Detail)
+            }
+        }
+    }
+    priv fn accept(&mut self) {
+        let Option.Some(s) = self.suggest.take() else {
+            return
+        }
+        let Option.Some(item) = s.chosen() else {
+            return
+        }
+        let at = self.files[self.active].text.caret().head
+        let mut from = s.from
+        if let Option.Some((a, _)) = item.over {
+            if a.line == at.line && a.before(from) {
+                from = a
+            }
+        }
+        let line = self.files[self.active].text.line(at.line).to_string()
+        let lead = line[0..indent_of(line.as_str())].to_string()
+        let (mut body, mut stops) = if item.snippet {
+            expand(item.insert.as_str(), lead.as_str())
+        } else {
+            (item.insert.clone(), List<(usize, usize)>.new())
+        }
+        // The brackets are there already.
+        if line[at.col..line.len()].starts_with("(") {
+            if let Option.Some(open) = body.find_str("(") {
+                body.truncate(open)
+                stops.clear()
+            }
+        }
+        let mut edits = item.extra.clone()
+        edits.push(Edit { from, to: at, text: body.clone() })
+        let _ = self.change(|t: &mut CodeText| {
+            t.single()
+            t.apply(edits)
+        })
+        let end = self.files[self.active].text.caret().head
+        let start = back_from(end, body.as_str(), from.col)
+        self.stops.clear()
+        for (a, b) in stops.iter() {
+            self.stops.push((forward(start, body[0..a]), forward(start, body[0..b])))
+        }
+        let holds = body.contains("(")
+        if !self.stops.is_empty() {
+            self.next_stop()
+        }
+        if holds {
+            let at = self.files[self.active].text.caret().head
+            let _ = self.ask("call", at, Waits.Call)
+        }
+    }
+    priv fn next_stop(&mut self): bool {
+        if self.stops.is_empty() {
+            return false
+        }
+        let (a, b) = self.stops.remove(0)
+        let t = &mut self.files[self.active].text
+        let (a, b) = (t.clamp(a), t.clamp(b))
+        t.select(a, b)
+        self.reveal()
+        true
+    }
+    priv fn typed(&mut self, text: str) {
+        let picked = self.suggest.is_some()
+        if !self.change(|t: &mut CodeText| t.type_text(text)) && self.files[self.active].readonly {
+            return
+        }
+        let mut last = ' '
+        for c in text.chars() {
+            last = c
+        }
+        let at = self.files[self.active].text.caret().head
+        if last == '(' || last == ',' {
+            let _ = self.ask("call", at, Waits.Call)
+        } else if last == ')' {
+            self.call = Option.None
+        } else if self.call.is_some() {
+            let _ = self.ask("call", at, Waits.Call)
+        }
+        if self.ways.no_suggest && !picked {
+            return
+        }
+        if is_word(last) || last == '.' {
+            if last == '.' {
+                self.suggest = Option.None
+            }
+            self.offer(false)
+        } else {
+            self.suggest = Option.None
+        }
+    }
+
+    // ---- Find and prompts ----
+
+    fn refind(&mut self) {
+        if !self.any() {
+            return
+        }
+        let t = &self.files[self.active].text
+        if let Option.Some(mut bar) = self.find {
+            let hits = t.find(bar.needle.as_str(), bar.exact, bar.whole)
+            bar.hits = hits
+        }
+    }
+    priv fn step_find(&mut self, down: bool, from_start: bool = false) {
+        let Option.Some(bar) = self.find.clone() else {
+            return
+        }
+        if bar.hits.is_empty() || !self.any() {
+            return
+        }
+        let c = self.files[self.active].text.caret()
+        let mut pick = if down { bar.hits[0] } else { bar.hits[bar.hits.len() - 1] }
+        if down {
+            let at = if from_start { c.start() } else { c.end() }
+            for h in bar.hits.iter() {
+                if !h.0.before(at) {
+                    pick = h
+                    break
+                }
+            }
+        } else {
+            for h in bar.hits.iter() {
+                if h.1.before(c.end()) && !(h.0 == c.start()) {
+                    pick = h
+                }
+            }
+        }
+        self.files[self.active].text.select(pick.0, pick.1)
+        self.centre()
+    }
+    /// Which hit is selected, counted from one.
+    fn hit(&self): usize {
+        let (Option.Some(bar), Option.Some(f)) = (self.find.clone(), self.file()) else {
+            return 0
+        }
+        let c = f.text.caret()
+        for (i, h) in bar.hits.iter().enumerate() {
+            if h.0 == c.start() && h.1 == c.end() {
+                return i + 1
+            }
+        }
+        0
+    }
+    priv fn open_find(&mut self, replacing: bool) {
+        if !self.any() {
+            return
+        }
+        let c = self.files[self.active].text.caret()
+        let chosen = if c.start().line == c.end().line {
+            self.files[self.active].text.slice(c.start(), c.end())
+        } else {
+            String.new()
+        }
+        let mut bar =
+            self.find.clone()
+            orelse FindBar {
+                needle: String.new(),
+                with: String.new(),
+                replacing,
+                exact: false,
+                whole: false,
+                hits: .new(),
+            }
+        bar.replacing = replacing
+        if !chosen.is_empty() {
+            bar.needle = chosen
+        }
+        self.find = Option.Some(bar)
+        self.refind()
+        self.focused = false
+        self.wants.push(Want.Focus("code-find".to_string()))
+    }
+    priv fn replace(&mut self, all: bool) {
+        let Option.Some(bar) = self.find.clone() else {
+            return
+        }
+        let mut edits = List<Edit>.new()
+        let c = self.files[self.active].text.caret()
+        for h in bar.hits.iter() {
+            if all || (h.0 == c.start() && h.1 == c.end()) {
+                edits.push(Edit { from: h.0, to: h.1, text: bar.with.clone() })
+            }
+        }
+        let n = edits.len()
+        if n > 0 {
+            let _ = self.change(|t: &mut CodeText| t.apply(edits))
+        }
+        if all {
+            self.say(false, format("Replaced {} matches.", n))
+        } else {
+            self.step_find(true, true)
+        }
+    }
+    priv fn ask_user(&mut self, asks: Asking, text: String) {
+        self.settle_popups()
+        self.prompt = Option.Some(Prompt { asks, text, choices: .new(), pick: 0 })
+        self.choose()
+        self.focused = false
+        self.wants.push(Want.Focus("code-prompt".to_string()))
+    }
+    /// Fill the list under the prompt.
+    priv fn choose(&mut self) {
+        let Option.Some(old) = self.prompt.clone() else {
+            return
+        }
+        let mut p = old
+        let mut all = List<(i32, Choice)>.new()
+        match p.asks {
+            Asking.File => {
+                for path in self.sources() {
+                    let name = base_name(path.as_str()).to_string()
+                    // A match in the name itself comes before one in its folder.
+                    let by_name = code_complete.score(name.as_str(), p.text.as_str()).map(|n: i32| n + 100000)
+                    let by_path = code_complete.score(self.short(path.as_str()).as_str(), p.text.as_str())
+                    if let Option.Some(score) = by_name.or(by_path) {
+                        all.push(
+                            (
+                                score,
+                                Choice {
+                                    label: name,
+                                    detail: self.short(path.as_str()),
+                                    path: path.clone(),
+                                    at: Pos.new(0, 0),
+                                },
+                            ),
+                        )
+                    }
+                }
+            }
+            Asking.Symbol => {
+                let f = &self.files[self.active]
+                for s in f.symbols.iter() {
+                    if let Option.Some(score) = code_complete.score(s.name.as_str(), p.text.as_str()) {
+                        all.push(
+                            (
+                                score,
+                                Choice {
+                                    label: s.name.clone(),
+                                    detail: format("line {}", s.at.line + 1),
+                                    path: f.path.clone(),
+                                    at: s.at,
+                                },
+                            ),
+                        )
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !p.text.is_empty() {
+            all.sort_by(|a: &(i32, Choice), b: &(i32, Choice)|: Ordering { b.0.cmp(&a.0) })
+        }
+        p.choices = .new()
+        for (_, c) in all.into_iter() {
+            if p.choices.len() < 200 {
+                p.choices.push(c)
+            }
+        }
+        p.pick = 0
+        self.prompt = Option.Some(p)
+    }
+    priv fn submit(&mut self) {
+        let Option.Some(p) = self.prompt.take() else {
+            return
+        }
+        self.focused = true
+        match p.asks {
+            Asking.File | Asking.Symbol => {
+                if p.pick < p.choices.len() {
+                    let c = p.choices[p.pick].clone()
+                    self.goto(Place { path: c.path, from: c.at, to: c.at })
+                }
+            }
+            Asking.Line => {
+                let mut parts = List<usize>.new()
+                for part in p.text.split(":") {
+                    parts.push(json.from_str<usize>(part.trim()) orelse 0)
+                }
+                if parts[0] > 0 {
+                    let col = if parts.len() > 1 { parts[1].saturating_sub(1) } else { 0 }
+                    if let Option.Some(here) = self.here() {
+                        let at = Pos.new(parts[0] - 1, col)
+                        self.goto(Place { path: here.path, from: at, to: at })
+                    }
+                }
+            }
+            Asking.Rename => {
+                let name = p.text.trim().to_string()
+                if !name.is_empty() && self.on_server() {
+                    self.flush()
+                    let f = &self.files[self.active]
+                    let (path, at) = (f.path.clone(), f.text.caret().head)
+                    let id = self.lsp[0].rename(path.as_str(), at, name.as_str())
+                    self.expect(id, Waits.Rename)
+                }
+            }
+            Asking.Script => self.new_script(p.text.trim()),
+        }
+    }
+    /// Start a script file and list it in the package's `scripts` function.
+    priv fn new_script(&mut self, name: str) {
+        let Option.Some(package) = self.package.clone() else {
+            self.say(true, "This project has no script package.".to_string())
+            return
+        }
+        let mut id = String.new()
+        for c in name.chars() {
+            if is_word(c) && c.is_ascii() {
+                id.push(c.to_ascii_lowercase())
+            } else if c == ' ' || c == '-' {
+                id.push('_')
+            }
+        }
+        let bad = id.is_empty() || id.as_bytes()[0] < 95 || is_keyword(id.as_str())
+        let path = format("{}/src/{}.ct", package, id)
+        if bad || fs.exists(path.as_str()) {
+            self.say(true, format("\"{}\" is taken or is not a name a script can have.", name))
+            return
+        }
+        let mut kind = String.new()
+        for word in id.split("_") {
+            if !word.is_empty() {
+                kind.push_str(word[0..1].to_uppercase().as_str())
+                kind.push_str(word[1..word.len()])
+            }
+        }
+        let body = SCRIPT.replace("Name", kind.as_str())
+        if let Result.Err(why) = write_whole(path.as_str(), body.as_str()) {
+            self.say(true, why)
+            return
+        }
+        // The list of scripts is a function that starts with an empty `Scripts`.
+        let mut listed = false
+        for file in self.sources() {
+            if !file.ends_with(".ct") {
+                continue
+            }
+            let text = project.read_text(file.as_str(), MAX_FILE) orelse continue
+            let Option.Some(line) = text.lines().position(|l: str| l.contains("= Scripts.new()")) else {
+                continue
+            }
+            let words = text.lines().nth(line).unwrap().trim()
+            let list = words.split(" ").filter(|w: &str| *w != "let" && *w != "mut").next() orelse "all"
+            let list = list.split(":").next() orelse "all"
+            let used = text.lines().position(|l: str| l.starts_with("priv use ") || l.starts_with("use ")) orelse 0
+            let added = format("    {}.add(\"{}\", || {} {{ speed: 1.0 }})\n", list, id, kind)
+            let edits = List<Edit>.from([
+                Edit { from: Pos.new(used, 0), to: Pos.new(used, 0), text: format("priv use {}.{}\n", id, kind) },
+                Edit { from: Pos.new(line + 1, 0), to: Pos.new(line + 1, 0), text: added },
+            ])
+            self.change_files(List<FileEdit>.from([FileEdit { path: file.clone(), edits }]))
+            if let Option.Some(i) = self.index_of(file.as_str()) {
+                listed = self.write(i, false).is_ok()
+            }
+            break
+        }
+        self.goto(Place { path, from: Pos.new(0, 0), to: Pos.new(0, 0) })
+        self.say(
+            !listed,
+            if listed {
+                format("Made the script {}. Pick it in the Inspector to use it.", id)
+            } else {
+                format("Made {}.ct. Add it to your Scripts list to use it.", id)
+            },
+        )
+    }
+    /// Open the source of a script by the name scenes use for it.
+    fn open_script(&mut self, script: str): bool {
+        let Option.Some(place) = self.find_script(script) else {
+            self.say(true, format("No source of the script \"{}\" was found in this project.", script))
+            return false
+        }
+        self.goto(place)
+        true
+    }
+    priv fn find_script(&self, script: str): Option<Place> {
+        let home = self.package.clone() orelse self.root.clone()
+        let mut texts = List<(String, String)>.new()
+        for path in self.sources() {
+            if path.ends_with(".ct") && path.starts_with(home.as_str()) {
+                if let Result.Ok(text) = project.read_text(path.as_str(), MAX_FILE) {
+                    texts.push((path.clone(), text))
+                }
+            }
+        }
+        let wanted = format("\"{}\"", script)
+        let mut listed: Option<Place> = Option.None
+        for (path, text) in texts.iter() {
+            for (i, line) in text.lines().enumerate() {
+                if !line.contains(".add(") || !line.contains(wanted.as_str()) {
+                    continue
+                }
+                let at = Pos.new(i, 0)
+                listed = Option.Some(Place { path: path.clone(), from: at, to: at })
+                let bar = line.rfind_str("||") orelse continue
+                let made = line[bar + 2..line.len()].trim()
+                let mut kind = String.new()
+                for c in made.chars() {
+                    if is_word(c) {
+                        kind.push(c)
+                    } else if c == '.' {
+                        kind.clear()
+                    } else {
+                        break
+                    }
+                }
+                let head = format("struct {}", kind)
+                for (path, text) in texts.iter() {
+                    for (n, line) in text.lines().enumerate() {
+                        let plain = line.strip_prefix("priv ") orelse line
+                        let rest = plain.strip_prefix(head.as_str()) orelse continue
+                        if rest.is_empty() || !is_word(rest.chars().next() orelse ' ') {
+                            let at = Pos.new(n, 0)
+                            return Option.Some(Place { path: path.clone(), from: at, to: at })
+                        }
+                    }
+                }
+            }
+        }
+        listed
+    }
+    /// What to show when Code is opened with nothing in it: the scripts.
+    fn open_first(&mut self) {
+        if self.any() {
+            return
+        }
+        let Option.Some(home) = self.package.clone() else {
+            return
+        }
+        for name in ["scripts.ct", "lib.ct", "main.ct"] {
+            let path = format("{}/src/{}", home, name)
+            if fs.exists(path.as_str()) {
+                let _ = self.open(path.as_str())
+                return
+            }
+        }
+    }
+    fn restart_server(&mut self) {
+        self.stop_server()
+    }
+
+    // ---- Events ----
+
+    fn update(&mut self, event: CodeEvent) {
+        match event {
+            CodeEvent.Do(_) | CodeEvent.Type(_) | CodeEvent.Press(_, _, _, _) | CodeEvent.Submit => self.said.1.clear(),
+            _ => {}
+        }
+        match event {
+            CodeEvent.News(run, news) => {
+                if run == self.run {
+                    self.hear(news)
+                }
+            }
+            CodeEvent.Open(path) => {
+                self.leave()
+                let _ = self.open(path.as_str())
+                self.focused = true
+            }
+            CodeEvent.Goto(place) => self.goto(place),
+            CodeEvent.Show(i) => {
+                self.leave()
+                self.show(i)
+                self.focused = true
+            }
+            CodeEvent.Close(i) => self.close(i),
+            CodeEvent.Files(text) => self.filter = text,
+            CodeEvent.Methods(text) => self.methods = text,
+            CodeEvent.Find(text) => {
+                if let Option.Some(mut bar) = self.find {
+                    bar.needle = text
+                }
+                self.refind()
+                self.step_find(true, true)
+            }
+            CodeEvent.With(text) => {
+                if let Option.Some(mut bar) = self.find {
+                    bar.with = text
+                }
+            }
+            CodeEvent.Prompt(text) => {
+                if let Option.Some(mut p) = self.prompt {
+                    p.text = text
+                }
+                self.choose()
+            }
+            CodeEvent.Submit => self.submit(),
+            CodeEvent.Menu(name) => self.menu = if self.menu == name { String.new() } else { name },
+            CodeEvent.Focus(on) => {
+                self.focused = on && self.any()
+                if !on {
+                    self.suggest = Option.None
+                    self.call = Option.None
+                    self.card = Option.None
+                }
+            }
+            CodeEvent.CheckDisk => self.check_disk(),
+            CodeEvent.Sync => self.study(),
+            CodeEvent.Do(command) => self.run_command(command.as_str()),
+            // The rest is about the shown text.
+            _ if !self.any() => {}
+            CodeEvent.Jump(at) => {
+                if let Option.Some(here) = self.here() {
+                    self.goto(Place { path: here.path, from: at, to: at })
+                }
+            }
+            CodeEvent.Pick(i) => {
+                if !self.fixes.is_empty() {
+                    self.fix = i
+                    self.use_fix()
+                } else if self.prompt.is_some() {
+                    if let Option.Some(mut p) = self.prompt {
+                        p.pick = i
+                    }
+                    self.submit()
+                } else if self.suggest.is_some() {
+                    if let Option.Some(mut s) = self.suggest {
+                        s.pick = i
+                    }
+                    self.accept()
+                }
+            }
+            CodeEvent.Type(text) => self.typed(text.as_str()),
+            CodeEvent.Paste(text) => {
+                self.suggest = Option.None
+                let _ = self.change(|t: &mut CodeText| t.paste(text.as_str()))
+            }
+            CodeEvent.Move(motion, extend) => {
+                let f = &mut self.files[self.active]
+                let skips = f.skips.clone()
+                f.text.go(motion, extend, |line: usize| {
+                    for (a, b) in skips.iter() {
+                        if line >= a && line <= b {
+                            return true
+                        }
+                    }
+                    false
+                })
+                self.stops.clear()
+                self.moved()
+            }
+            CodeEvent.Press(at, clicks, extend, add) => {
+                self.settle_popups()
+                self.focused = true
+                let t = &mut self.files[self.active].text
+                if add {
+                    t.toggle_caret(at)
+                } else if clicks == 2 {
+                    let (a, b) = t.word_at(at)
+                    t.select(a, b)
+                } else if clicks > 2 {
+                    let next = t.clamp(Pos.new(at.line + 1, 0))
+                    let to = if next.line == at.line { t.clamp(Pos.new(at.line, usize.MAX)) } else { next }
+                    t.select(Pos.new(at.line, 0), to)
+                } else {
+                    let from = if extend { t.caret().anchor } else { at }
+                    t.select(from, at)
+                }
+                self.after("code-marks", 180, CodeEvent.Do("marks".to_string()))
+            }
+            CodeEvent.Drag(at) => {
+                let t = &mut self.files[self.active].text
+                let from = t.caret().anchor
+                t.select(from, at)
+                self.reveal()
+            }
+            CodeEvent.PickLine(line, extend) => {
+                self.settle_popups()
+                self.focused = true
+                let t = &mut self.files[self.active].text
+                let from = if extend { t.caret().anchor } else { Pos.new(line, 0) }
+                let to = t.clamp(Pos.new(line + 1, 0))
+                t.select(from, to)
+            }
+            CodeEvent.Fold(line) => {
+                let f = &mut self.files[self.active]
+                if let Option.Some(i) = f.folds.iter().position(|l: usize| l == line) {
+                    let _ = f.folds.remove(i)
+                } else {
+                    f.folds.push(line)
+                    // A caret inside the fold waits on its first line.
+                    if let Option.Some(end) = f.text.fold_end(line) {
+                        let at = f.text.caret().head
+                        if at.line > line && at.line <= end {
+                            let edge = f.text.clamp(Pos.new(line, usize.MAX))
+                            f.text.select(edge, edge)
+                        }
+                    }
+                }
+                f.refold()
+                self.clamp_scroll()
+            }
+            CodeEvent.Scroll(dx, dy) => {
+                self.card = Option.None
+                let f = &mut self.files[self.active]
+                f.top += dy
+                f.left += dx
+                self.clamp_scroll()
+            }
+            CodeEvent.ScrollTo(top) => {
+                self.card = Option.None
+                self.files[self.active].top = top
+                self.clamp_scroll()
+            }
+            CodeEvent.ListTo(top) => self.files[self.active].list_top = top,
+            CodeEvent.Rest(at) => {
+                if self.listing() || !self.fixes.is_empty() {
+                    return
+                }
+                let problem = self.files[self.active].problem_at(at)
+                let line = self.files[self.active].text.line(at.line)
+                let on_word = at.col < line.len() && is_word(line[at.col..line.len()].chars().next() orelse ' ')
+                if problem.is_none() && !on_word {
+                    self.card = Option.None
+                    return
+                }
+                self.card = Option.Some(Card { at, problem, text: String.new() })
+                if on_word
+                    && !self.ask("hover", at, Waits.Hover(at))
+                    && self.files[self.active].problem_at(at).is_none() {
+                    self.card = Option.None
+                }
+            }
+            CodeEvent.Leave => self.card = Option.None,
+            CodeEvent.Detail => {
+                let Option.Some(s) = self.suggest.clone() else {
+                    return
+                }
+                if let Option.Some(item) = s.chosen() {
+                    if item.doc.is_empty() && !item.raw.is_empty() && self.on_server() {
+                        let n = s.shown[s.pick]
+                        let id = self.lsp[0].detail(item.raw.as_str())
+                        self.expect(id, Waits.Detail(n))
+                    }
+                }
+            }
+        }
+    }
+    priv fn use_fix(&mut self) {
+        if self.fix < self.fixes.len() {
+            let edits = self.fixes[self.fix].edits.clone()
+            self.fixes.clear()
+            self.change_files(edits)
+        }
+    }
+    /// Commands by name, for menus, keys and the palette.
+    fn run_command(&mut self, command: str) {
+        self.menu.clear()
+        match command {
+            "file.open" => return self.ask_user(Asking.File, String.new()),
+            "file.new" => return self.ask_user(Asking.Script, String.new()),
+            "server.restart" => return self.restart_server(),
+            "file.save_all" => {
+                let n = self.dirty_names().len()
+                if self.save_all() && n > 0 {
+                    self.say(false, format("Saved {} files.", n))
+                }
+                return
+            }
+            "back" | "ahead" => {
+                let place = if command == "back" { self.back.pop() } else { self.ahead.pop() }
+                if let (Option.Some(p), here) = (place, self.here()) {
+                    if let Option.Some(h) = here {
+                        if command == "back" {
+                            self.ahead.push(h)
+                        } else {
+                            self.back.push(h)
+                        }
+                    }
+                    self.visit(p)
+                }
+                return
+            }
+            "sidebar" => {
+                self.sidebar = !self.sidebar
+                return
+            }
+            "sort" => {
+                self.sorted = !self.sorted
+                return
+            }
+            "zoom.in" | "zoom.out" | "zoom.reset" => {
+                let next = match command {
+                    "zoom.in" => self.zoom + 0.1,
+                    "zoom.out" => self.zoom - 0.1,
+                    _ => 1.0,
+                }
+                self.zoom = ((next * 10.0).round() / 10.0).clamp(0.5, 3.0)
+                return
+            }
+            "results.close" => {
+                self.results = Option.None
+                return
+            }
+            "docs" => {
+                self.wants.push(Want.Help(String.new()))
+                return
+            }
+            "prompt.up" | "prompt.down" => {
+                if let Option.Some(mut p) = self.prompt {
+                    let n = p.choices.len()
+                    if n > 0 {
+                        let step: usize = if command == "prompt.down" { 1 } else { n - 1 }
+                        p.pick = (p.pick + step) % n
+                    }
+                }
+                return
+            }
+            _ => {}
+        }
+        if command == "escape" {
+            self.escape()
+            return
+        }
+        if !self.any() {
+            return
+        }
+        let i = self.active
+        let count = self.files.len()
+        match command {
+            "file.save" => self.save(i),
+            "file.close" => self.close(i),
+            "file.next" => self.show((i + 1) % count),
+            "file.previous" => self.show((i + count - 1) % count),
+            "file.reload" => {
+                let path = self.files[i].path.clone()
+                match project.read_text(path.as_str(), MAX_FILE) {
+                    Result.Ok(now) => self.reload(i, now),
+                    Result.Err(why) => self.say(true, why),
+                }
+            }
+            "file.overwrite" => {
+                let _ = self.write(i, true)
+            }
+            "undo" | "redo" => {
+                let undo = command == "undo"
+                self.suggest = Option.None
+                self.stops.clear()
+                let _ = self.change(|t: &mut CodeText| {
+                    let _ = if undo { t.undo() } else { t.redo() }
+                })
+            }
+            "copy" => {
+                let taken = self.files[i].text.copy()
+                self.wants.push(Want.Copy(taken))
+            }
+            "cut" => {
+                let taken = self.files[i].text.copy()
+                let _ = self.change(|t: &mut CodeText| {
+                    let _ = t.cut()
+                })
+                self.wants.push(Want.Copy(taken))
+            }
+            "paste" => self.wants.push(Want.Paste),
+            "select_all" => self.files[i].text.select_all(),
+            "newline" => {
+                if self.suggest.is_some() && !self.suggest.clone().unwrap().shown.is_empty() {
+                    self.accept()
+                } else if !self.fixes.is_empty() {
+                    self.use_fix()
+                } else {
+                    self.suggest = Option.None
+                    let _ = self.change(|t: &mut CodeText| t.newline())
+                }
+            }
+            "tab" => {
+                if self.suggest.is_some() && !self.suggest.clone().unwrap().shown.is_empty() {
+                    self.accept()
+                } else if !self.next_stop() {
+                    let _ = self.change(|t: &mut CodeText| t.indent())
+                }
+            }
+            "outdent" => {
+                let _ = self.change(|t: &mut CodeText| t.outdent())
+            }
+            "erase" | "erase.word" | "delete" | "delete.word" => {
+                let back = command.starts_with("erase")
+                let word = command.ends_with(".word")
+                let open = self.suggest.is_some()
+                let _ = self.change(|t: &mut CodeText| t.erase(back, word))
+                if open && back {
+                    let at = self.files[i].text.caret().head
+                    if self.word_start() == at {
+                        self.suggest = Option.None
+                    } else {
+                        self.offer(false)
+                    }
+                }
+            }
+            "comment" => {
+                let _ = self.change(|t: &mut CodeText| t.toggle_comment())
+            }
+            "lines.up" | "lines.down" => {
+                let down = command == "lines.down"
+                let _ = self.change(|t: &mut CodeText| t.move_lines(down))
+            }
+            "lines.duplicate" => {
+                let _ = self.change(|t: &mut CodeText| t.duplicate_lines())
+            }
+            "lines.delete" => {
+                let _ = self.change(|t: &mut CodeText| t.delete_lines())
+            }
+            "line.below" => {
+                let skips = |_l: usize| false
+                self.files[i].text.go(Motion.End, false, skips)
+                let _ = self.change(|t: &mut CodeText| t.newline())
+            }
+            "caret.up" | "caret.down" => {
+                self.files[i].text.caret_beside(command == "caret.down")
+                self.reveal()
+            }
+            "select.next" => {
+                self.files[i].text.select_next()
+                self.reveal()
+            }
+            "suggest" => self.offer(true),
+            "suggest.up" | "suggest.down" | "suggest.page_up" | "suggest.page_down" => self.step_list(command),
+            "marks" => {
+                let c = self.files[i].text.caret()
+                if c.empty() {
+                    let _ = self.ask("marks", c.head, Waits.Marks)
+                }
+            }
+            "goto.definition" => {
+                let at = self.files[i].text.caret().head
+                if !self.ask("definition", at, Waits.Goto) {
+                    self.say(false, "The language server is not ready yet.".to_string())
+                }
+            }
+            "goto.uses" => {
+                let at = self.files[i].text.caret().head
+                if !self.ask("references", at, Waits.Uses) {
+                    self.say(false, "The language server is not ready yet.".to_string())
+                }
+            }
+            "goto.line" => self.ask_user(Asking.Line, String.new()),
+            "goto.symbol" => self.ask_user(Asking.Symbol, String.new()),
+            "goto.problem" | "goto.problem_back" => self.step_problem(command == "goto.problem"),
+            "problems" => self.list_problems(),
+            "rename" => {
+                let t = &self.files[i].text
+                let (a, b) = t.word_at(t.caret().head)
+                let word = t.slice(a, b)
+                if self.on_server() {
+                    self.ask_user(Asking.Rename, word)
+                } else {
+                    self.say(false, "The language server is not ready yet.".to_string())
+                }
+            }
+            "fix" => {
+                if self.on_server() {
+                    self.flush()
+                    let f = &self.files[i]
+                    let at = f.text.caret()
+                    let mut about = List<Problem>.new()
+                    for p in f.problems.iter() {
+                        if p.from.line <= at.end().line && p.to.line >= at.start().line {
+                            about.push(p.clone())
+                        }
+                    }
+                    let path = f.path.clone()
+                    let id = self.lsp[0].fixes(path.as_str(), at.start(), at.end(), about.as_slice())
+                    self.expect(id, Waits.Fixes)
+                }
+            }
+            "format" => {
+                if self.on_server() && !self.files[i].readonly {
+                    self.flush()
+                    let path = self.files[i].path.clone()
+                    let id = self.lsp[0].format_file(path.as_str(), 4, true)
+                    self.expect(id, Waits.Format(false))
+                }
+            }
+            "hover" => {
+                let at = self.files[i].text.caret().head
+                self.update(CodeEvent.Rest(at))
+            }
+            "find" => self.open_find(false),
+            "replace" => self.open_find(true),
+            "find.next" => self.step_find(true),
+            "find.previous" => self.step_find(false),
+            "find.case" | "find.whole" => {
+                if let Option.Some(mut bar) = self.find {
+                    if command == "find.case" {
+                        bar.exact = !bar.exact
+                    } else {
+                        bar.whole = !bar.whole
+                    }
+                }
+                self.refind()
+            }
+            "replace.one" => self.replace(false),
+            "replace.all" => self.replace(true),
+            "fold" => {
+                let line = self.files[i].text.caret().head.line
+                let mut at = line + 1
+                while at > 0 {
+                    at -= 1
+                    if let Option.Some(end) = self.files[i].text.fold_end(at) {
+                        if end >= line {
+                            self.update(CodeEvent.Fold(at))
+                            return
+                        }
+                    }
+                }
+            }
+            "fold.all" => {
+                let f = &mut self.files[i]
+                f.folds.clear()
+                for line in 0..f.text.lines.len() {
+                    if f.text.fold_end(line).is_some() {
+                        f.folds.push(line)
+                    }
+                }
+                f.refold()
+                let at = f.text.caret().head
+                if f.hidden(at.line) {
+                    let mut up = at.line
+                    while up > 0 && f.hidden(up) {
+                        up -= 1
+                    }
+                    f.text.select(Pos.new(up, 0), Pos.new(up, 0))
+                }
+                self.clamp_scroll()
+            }
+            "fold.none" => {
+                self.files[i].folds.clear()
+                self.files[i].refold()
+            }
+            "help.word" => {
+                let t = &self.files[i].text
+                let (a, b) = t.word_at(t.caret().head)
+                self.wants.push(Want.Help(t.slice(a, b)))
+            }
+            _ => self.say(true, format("Unknown code command: {}", command)),
+        }
+    }
+    priv fn step_list(&mut self, command: str) {
+        let down = command.ends_with("down")
+        let by: usize = if command.contains("page") { 8 } else { 1 }
+        if !self.fixes.is_empty() {
+            let n = self.fixes.len()
+            self.fix = if down { (self.fix + 1) % n } else { (self.fix + n - 1) % n }
+            return
+        }
+        if let Option.Some(mut s) = self.suggest {
+            s.step(by, down)
+        }
+        self.after("code-detail", 90, CodeEvent.Detail)
+    }
+    /// Close the topmost thing, and only that.
+    priv fn escape(&mut self) {
+        if self.prompt.is_some() {
+            self.prompt = Option.None
+            self.focused = true
+        } else if self.listing() || !self.fixes.is_empty() {
+            self.suggest = Option.None
+            self.fixes.clear()
+        } else if self.call.is_some() || self.card.is_some() {
+            self.call = Option.None
+            self.card = Option.None
+        } else if !self.stops.is_empty() {
+            self.stops.clear()
+        } else if self.find.is_some() {
+            self.find = Option.None
+            self.focused = true
+        } else if self.results.is_some() {
+            self.results = Option.None
+        } else if self.any() {
+            let t = &mut self.files[self.active].text
+            if t.carets.len() > 1 {
+                t.single()
+            } else {
+                let at = t.caret().head
+                t.select(at, at)
+            }
+        }
+    }
+    priv fn step_problem(&mut self, down: bool) {
+        let f = &self.files[self.active]
+        if f.problems.is_empty() {
+            self.say(false, "No problems in this file.".to_string())
+            return
+        }
+        let mut order = List<Problem>.new()
+        for p in f.problems.iter() {
+            order.push(p.clone())
+        }
+        order.sort_by(|a: &Problem, b: &Problem|: Ordering {
+            (a.from.line, a.from.col).cmp(&(b.from.line, b.from.col))
+        })
+        let at = f.text.caret().head
+        let mut pick = if down { order[0].clone() } else { order[order.len() - 1].clone() }
+        for p in order.iter() {
+            if down && at.before(p.from) {
+                pick = p.clone()
+                break
+            }
+            if !down && p.from.before(at) {
+                pick = p.clone()
+            }
+        }
+        let path = f.path.clone()
+        self.goto(Place { path, from: pick.from, to: pick.from })
+        self.card = Option.Some(Card { at: pick.from, problem: Option.Some(pick), text: String.new() })
+    }
+    priv fn list_problems(&mut self) {
+        let mut rows = List<Choice>.new()
+        for i in 0..self.files.len() {
+            let f = &self.files[i]
+            for p in f.problems.iter() {
+                let mark = match p.level {
+                    1 => "Error",
+                    2 => "Warning",
+                    _ => "Note",
+                }
+                rows.push(Choice {
+                    label: format("{}: {}", mark, p.text.lines().next() orelse ""),
+                    detail: format("{}:{}", f.name, p.from.line + 1),
+                    path: f.path.clone(),
+                    at: p.from,
+                })
+            }
+        }
+        self.results = if self.results.is_some() {
+            Option.None
+        } else {
+            Option.Some(Results { title: format("{} problems in open files", rows.len()), rows })
+        }
+    }
+}
+
+priv fn add(word: str, kind: usize, seen: &mut Set<String>, out: &mut List<Completion>) {
+    if word.len() > 2 && seen.insert(word.to_string()) {
+        out.push(code_complete.plain(word, kind))
+    }
+}
+/// Names already in the file and the language's own words, so there is always
+/// something to complete with.
+priv fn local_words(f: &CodeFile, at: Pos): List<Completion> {
+    let mut seen = Set<String>.new()
+    let mut out = List<Completion>.new()
+    for i in 0..f.text.lines.len() {
+        if out.len() > 2000 {
+            break
+        }
+        let line = f.text.line(i)
+        for s in f.colours.line(i).iter() {
+            let here = i == at.line && s.start <= at.col && at.col <= s.end
+            match s.tok {
+                code_syntax.Tok.Comment | code_syntax.Tok.Doc | code_syntax.Tok.Text | code_syntax.Tok.Mark => {}
+                code_syntax.Tok.Number | code_syntax.Tok.Escape | code_syntax.Tok.Attribute => {}
+                code_syntax.Tok.Keyword => {}
+                _ if here => {}
+                code_syntax.Tok.Function => add(line[s.start..s.end], 3, &mut seen, &mut out),
+                code_syntax.Tok.Type => add(line[s.start..s.end], 22, &mut seen, &mut out),
+                _ => add(line[s.start..s.end], 6, &mut seen, &mut out),
+            }
+        }
+    }
+    for word in code_syntax.KEYWORDS {
+        add(word, 14, &mut seen, &mut out)
+    }
+    out
+}
+
+const SCRIPT: str = r#"//! What this script does, in a sentence.
+priv use sprout_script.{Game, Script, Vec3}
+
+struct Name : Serialize, Deserialize {
+    /// Shown as a setting in the Inspector.
+    speed: f32,
+}
+
+Name : Script {
+    fn start(&mut self, game: &Game): Result<()> {
+        game.log("ready")
+        Result.Ok(())
+    }
+    fn update(&mut self, game: &Game): Result<()> {
+        game.shift(Vec3.new(self.speed * game.dt()))
+        Result.Ok(())
+    }
+}
+"#
+
+priv fn write_whole(path: str, text: str): Result<(), String> {
+    let cut = path.rfind_str("/") orelse return Result.Err(format("{} is not a full path.", path))
+    let mut pending = TempFile.new_in(path[0..cut]).map_err(|e| format("Save {}: {}", path, e))?
+    pending.write_all(text.as_bytes()).map_err(|e| format("Save {}: {}", path, e))?
+    pending.persist_closed(path).map_err(|e| format("Save {}: {}", path, e))
+}
+fn base_name(path: str): str {
+    match path.rfind_str("/") {
+        Option.Some(i) => path[i + 1..path.len()],
+        Option.None => path,
+    }
+}
+priv fn same_path(a: str, b: str): bool {
+    if target.os == target.Os.Windows {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+/// Where text of this shape ends when it starts at `from`.
+priv fn forward(from: Pos, text: str): Pos {
+    let mut out = from
+    for (i, line) in text.split("\n").enumerate() {
+        out = if i == 0 { Pos.new(from.line, from.col + line.len()) } else { Pos.new(from.line + i, line.len()) }
+    }
+    out
+}
+priv fn back_from(end: Pos, text: str, col: usize): Pos {
+    let lines = text.split("\n").count() - 1
+    if lines == 0 {
+        Pos.new(end.line, end.col - text.len())
+    } else {
+        Pos.new(end.line - lines, col)
+    }
+}
+
+priv fn desk_with(text: str): CodeDesk {
+    let root = clean_path(env.current_dir().unwrap().as_str())
+    fs.create_dir_all("src").unwrap()
+    fs.write("src/main.ct", text.as_bytes()).unwrap()
+    let mut d = CodeDesk.new(root.as_str(), Option.Some(root.clone()))
+    let path = format("{}/src/main.ct", root)
+    let _ = d.open(path.as_str())
+    d
+}
+priv fn put(d: &mut CodeDesk, line: usize, col: usize) {
+    d.update(CodeEvent.Press(Pos.new(line, col), 1, false, false))
+}
+
+test "typing offers names of the file and accepting one writes it" {
+    let mut d = desk_with("fn wander(speed: i32) {{}}\n\nfn main() {{\n    \n}}\n")
+    put(&mut d, 3, 4)
+    d.update(CodeEvent.Type("w".to_string()))
+    d.update(CodeEvent.Type("a".to_string()))
+    assert_eq(d.suggest.clone().unwrap().chosen().unwrap().label.as_str(), "wander")?
+    d.run_command("tab")
+    assert_eq(d.files[0].text.line(3), "    wander")?
+    assert(d.suggest.is_none() && d.dirty())?
+    d.update(CodeEvent.Type(" ".to_string()))
+    d.update(CodeEvent.Type("/".to_string()))
+    d.update(CodeEvent.Type("/".to_string()))
+    d.update(CodeEvent.Type("w".to_string()))
+    assert(d.suggest.is_none())?
+}
+
+test "a completion fills its places in turn" {
+    let mut d = desk_with("fn main() {{\n    sh\n}}\n")
+    put(&mut d, 1, 6)
+    let mut item = code_complete.plain("shift", 2)
+    item.insert = "shift(${{1:by}}, ${{2:to}})".to_string()
+    item.snippet = true
+    item.extra = List<Edit>.from([Edit { from: Pos.new(0, 0), to: Pos.new(0, 0), text: "use a.b\n".to_string() }])
+    let mut s = Suggest.new(Pos.new(1, 4))
+    s.fill(List<Completion>.from([item]), "sh")
+    d.suggest = Option.Some(s)
+    d.run_command("newline")
+    assert_eq(d.files[0].text.line(2), "    shift(by, to)")?
+    d.update(CodeEvent.Type("speed".to_string()))
+    d.run_command("tab")
+    d.update(CodeEvent.Type("1".to_string()))
+    assert_eq(d.files[0].text.line(2), "    shift(speed, 1)")?
+    d.run_command("tab")
+    assert_eq(d.files[0].text.caret().head, Pos.new(2, 19))?
+    assert_eq(d.files[0].text.line(0), "use a.b")?
+}
+
+test "folds hide lines, move with edits and open for the caret" {
+    let mut d = desk_with("fn a() {{\n    1\n    2\n}}\nfn b() {{\n    3\n}}\n")
+    d.update(CodeEvent.Fold(4))
+    assert_eq((d.files[0].rows(), d.files[0].line_at(5)), (7, 6))?
+    put(&mut d, 0, 0)
+    d.run_command("newline")
+    assert(d.files[0].hidden(6) && !d.files[0].hidden(5))?
+    d.update(CodeEvent.Jump(Pos.new(6, 2)))
+    assert(d.files[0].skips.is_empty())?
+    d.run_command("fold.all")
+    assert_eq(d.files[0].skips.len(), 2)?
+    d.run_command("fold.none")
+    assert(d.files[0].skips.is_empty())?
+}
+
+test "find steps through matches and replaces them" {
+    let mut d = desk_with("one two One\none\n")
+    d.run_command("replace")
+    d.update(CodeEvent.Find("one".to_string()))
+    assert_eq(d.find.clone().unwrap().hits.len(), 3)?
+    d.run_command("find.next")
+    assert_eq(d.hit(), 2)?
+    d.run_command("find.previous")
+    assert_eq(d.hit(), 1)?
+    d.run_command("find.previous")
+    assert_eq(d.hit(), 3)?
+    d.run_command("find.case")
+    d.update(CodeEvent.With("1".to_string()))
+    d.run_command("replace.all")
+    assert_eq(d.files[0].text.text().as_str(), "1 two One\n1\n")?
+    d.run_command("undo")
+    assert_eq(d.files[0].text.line(1), "one")?
+}
+
+test "a save never hides what another program wrote" {
+    let mut d = desk_with("a\n")
+    d.update(CodeEvent.Type("x".to_string()))
+    d.run_command("file.save")
+    assert_eq(project.read_text("src/main.ct", MAX_FILE).unwrap().as_str(), "xa\n")?
+    assert(!d.dirty())?
+    // A clean file simply follows.
+    fs.write("src/main.ct", "other\n".as_bytes()).unwrap()
+    d.update(CodeEvent.CheckDisk)
+    assert_eq(d.files[0].text.line(0), "other")?
+    assert(!d.dirty())?
+    d.update(CodeEvent.Type("y".to_string()))
+    fs.write("src/main.ct", "third\n".as_bytes()).unwrap()
+    d.run_command("file.save")
+    assert(d.files[0].conflict && !d.save_all())?
+    assert_eq(project.read_text("src/main.ct", MAX_FILE).unwrap().as_str(), "third\n")?
+    d.run_command("file.overwrite")
+    assert(!d.files[0].conflict && !d.dirty())?
+    assert(project.read_text("src/main.ct", MAX_FILE).unwrap().contains("ther"))?
+}
+
+test "a script's name leads to its source, and a new one is listed" {
+    let mut d = desk_with(
+        "use sprout_script.Scripts\n\nfn scripts(): Scripts {{\n    let mut all = Scripts.new()\n    all.add(\"player\", || Player {{ speed: 1.0 }})\n    all\n}}\nstruct PlayerInfo {{}}\nstruct Player {{}}\n",
+    )
+    assert(d.open_script("player"))?
+    assert_eq(d.here().unwrap().from.line, 8)?
+    assert(!d.open_script("ghost"))?
+    d.run_command("file.new")
+    d.update(CodeEvent.Prompt("Fire fly".to_string()))
+    d.update(CodeEvent.Submit)
+    let made = project.read_text("src/fire_fly.ct", MAX_FILE).unwrap()
+    assert(made.contains("FireFly : Script {{"))?
+    let list = project.read_text("src/main.ct", MAX_FILE).unwrap()
+    assert(list.starts_with("priv use fire_fly.FireFly\n"))?
+    assert(list.contains("    all.add(\"fire_fly\", || FireFly {{ speed: 1.0 }})\n"))?
+    assert(d.open_script("fire_fly"))?
+    assert_eq(d.file().unwrap().name.as_str(), "fire_fly.ct")?
+}
+
+test "back and forward retrace jumps, and prompts find places" {
+    let mut d = desk_with("fn a() {{}}\nfn b() {{}}\nfn long_name() {{}}\n")
+    d.run_command("goto.line")
+    d.update(CodeEvent.Prompt("2:4".to_string()))
+    d.update(CodeEvent.Submit)
+    assert_eq(d.here().unwrap().from, Pos.new(1, 3))?
+    d.run_command("goto.symbol")
+    d.update(CodeEvent.Prompt("lng".to_string()))
+    d.update(CodeEvent.Submit)
+    assert_eq(d.here().unwrap().from.line, 2)?
+    d.run_command("back")
+    assert_eq(d.here().unwrap().from, Pos.new(1, 3))?
+    d.run_command("ahead")
+    assert_eq(d.here().unwrap().from.line, 2)?
+    d.run_command("file.open")
+    d.update(CodeEvent.Prompt("main".to_string()))
+    assert_eq(d.prompt.clone().unwrap().choices[0].label.as_str(), "main.ct")?
+    d.run_command("escape")
+    assert(d.prompt.is_none() && d.focused)?
+}

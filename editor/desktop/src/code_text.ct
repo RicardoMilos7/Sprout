@@ -1,0 +1,1539 @@
+//! The text of one open file: lines, carets, edits and undo. It knows nothing
+//! about files, windows or the language server. Columns are UTF-8 bytes, which
+//! is also what the language server is asked to count in.
+
+/// Undo steps kept for each file.
+priv const HISTORY: usize = 2000
+/// Carets one file may have.
+priv const MOST_CARETS: usize = 2000
+
+struct Pos : Copy, Clone, Eq, Debug {
+    line: usize,
+    col: usize,
+}
+Pos {
+    fn new(line: usize, col: usize): Pos {
+        Pos { line, col }
+    }
+    fn before(self, other: Pos): bool {
+        self.line < other.line || (self.line == other.line && self.col < other.col)
+    }
+}
+
+/// One selection. `head` moves; `want` is the display column kept while moving
+/// up and down through shorter lines.
+struct Caret : Copy, Clone, Eq, Debug {
+    anchor: Pos,
+    head: Pos,
+    want: Option<usize>,
+}
+Caret {
+    fn at(pos: Pos): Caret {
+        Caret { anchor: pos, head: pos, want: Option.None }
+    }
+    fn span(anchor: Pos, head: Pos): Caret {
+        Caret { anchor, head, want: Option.None }
+    }
+    fn empty(self): bool {
+        self.anchor == self.head
+    }
+    fn start(self): Pos {
+        if self.head.before(self.anchor) {
+            self.head
+        } else {
+            self.anchor
+        }
+    }
+    fn end(self): Pos {
+        if self.head.before(self.anchor) {
+            self.anchor
+        } else {
+            self.head
+        }
+    }
+}
+
+/// Replace `from..to` with `text`. The edits of one change use the positions
+/// from before it, in order and without overlap.
+struct Edit : Clone, Eq, Debug {
+    from: Pos,
+    to: Pos,
+    text: String,
+}
+
+/// Which lines a change replaced, for whatever is kept per line.
+struct Touched : Copy, Clone, Eq, Debug {
+    line: usize,
+    old_lines: usize,
+    new_lines: usize,
+    /// For a change inside one line: where it was, and the bytes gone and added.
+    within: Option<(usize, usize, usize)>,
+}
+
+enum Motion : Copy, Clone, Eq, Debug {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up(usize),
+    Down(usize),
+    Home,
+    End,
+    Top,
+    Bottom,
+}
+
+/// Edits of the same kind right after each other undo together.
+priv enum Kind : Copy, Clone, Eq {
+    Typing,
+    Erasing,
+    Other,
+}
+
+priv struct Step {
+    undo: List<Edit>,
+    redo: List<Edit>,
+    before: List<Caret>,
+    after: List<Caret>,
+    kind: Kind,
+    id: u64,
+}
+
+struct CodeText {
+    lines: List<String>,
+    /// Never empty, sorted, not overlapping.
+    carets: List<Caret>,
+    /// The caret that was added or moved last; the view follows it.
+    lead: usize,
+    /// Changes with every edit, for the language server.
+    version: u64,
+    tab: usize,
+    crlf: bool,
+    priv undo: List<Step>,
+    priv redo: List<Step>,
+    // Identity of the text as it is and as it was saved.
+    priv base: u64,
+    priv saved: u64,
+    priv ids: u64,
+    // The next edit starts an undo step of its own.
+    priv apart: bool,
+    priv touched: List<Touched>,
+}
+
+fn is_word(c: char): bool {
+    c == '_' || c.is_alphanumeric()
+}
+/// Cells a character takes in the grid. Tabs are handled by the caller.
+fn cells(c: char): usize {
+    let n = c as u32
+    if n < 0x300 {
+        1
+    } else if n <= 0x36f || n == 0x200b || n == 0x200d || (n >= 0xfe00 && n <= 0xfe0f) {
+        0
+    } else if (n >= 0x1100 && n <= 0x115f)
+        || (n >= 0x2e80 && n <= 0xa4cf)
+        || (n >= 0xac00 && n <= 0xd7a3)
+        || (n >= 0xf900 && n <= 0xfaff)
+        || (n >= 0xfe30 && n <= 0xfe6f)
+        || (n >= 0xff00 && n <= 0xff60)
+        || (n >= 0x1f300 && n <= 0x1faff)
+        || (n >= 0x20000 && n <= 0x3fffd) {
+        2
+    } else {
+        1
+    }
+}
+/// The display column of byte `col`.
+fn display_col(line: str, col: usize, tab: usize): usize {
+    let mut at: usize = 0
+    for (i, c) in line.char_indices() {
+        if i >= col {
+            break
+        }
+        at += if c == '\t' { tab - at % tab } else { cells(c) }
+    }
+    at
+}
+/// The byte whose cell is nearest to display column `want`.
+fn byte_col(line: str, want: f64, tab: usize): usize {
+    let mut at: usize = 0
+    for (i, c) in line.char_indices() {
+        let wide = if c == '\t' { tab - at % tab } else { cells(c) }
+        if want < at as f64 + wide as f64 * 0.5 {
+            return i
+        }
+        at += wide
+    }
+    line.len()
+}
+priv fn char_before(line: str, col: usize): Option<char> {
+    let mut found: Option<char> = Option.None
+    if col == 0 || col > line.len() {
+        return found
+    }
+    let mut i = col - 1
+    while !line.is_char_boundary(i) {
+        i -= 1
+    }
+    for c in line[i..col].chars() {
+        found = Option.Some(c)
+    }
+    found
+}
+priv fn char_after(line: str, col: usize): Option<char> {
+    if col >= line.len() {
+        return Option.None
+    }
+    line[col..line.len()].chars().next()
+}
+fn indent_of(line: str): usize {
+    for (i, c) in line.char_indices() {
+        if c != ' ' && c != '\t' {
+            return i
+        }
+    }
+    line.len()
+}
+priv fn closer(c: char): Option<char> {
+    match c {
+        '(' => Option.Some(')'),
+        '[' => Option.Some(']'),
+        '{' => Option.Some('}'),
+        '"' => Option.Some('"'),
+        '\'' => Option.Some('\''),
+        _ => Option.None,
+    }
+}
+/// The end of `text` when it is inserted at `from`.
+priv fn end_of(from: Pos, text: str): Pos {
+    let mut line = from.line
+    let mut start: usize = 0
+    for (i, b) in text.as_bytes().iter().enumerate() {
+        if b == 10 {
+            line += 1
+            start = i + 1
+        }
+    }
+    if line == from.line {
+        Pos.new(line, from.col + text.len())
+    } else {
+        Pos.new(line, text.len() - start)
+    }
+}
+
+CodeText {
+    fn new(text: str, tab: usize = 4): CodeText {
+        let crlf = text.contains("\r\n")
+        CodeText {
+            lines: split_lines(text),
+            carets: List<Caret>.from([Caret.at(Pos.new(0, 0))]),
+            lead: 0,
+            version: 1,
+            tab,
+            crlf,
+            undo: .new(),
+            redo: .new(),
+            base: 0,
+            saved: 0,
+            ids: 0,
+            apart: true,
+            touched: .new(),
+        }
+    }
+    /// The whole text with `\n` line ends, as the language server sees it.
+    fn text(&self): String {
+        self.lines.join("\n")
+    }
+    /// The text as it is written to disk.
+    fn encode(&self): String {
+        self.lines.join(if self.crlf { "\r\n" } else { "\n" })
+    }
+    fn line(&self, index: usize): str {
+        self.lines[index].as_str()
+    }
+    fn end(&self): Pos {
+        let last = self.lines.len() - 1
+        Pos.new(last, self.lines[last].len())
+    }
+    fn caret(&self): Caret {
+        self.carets[self.lead.min(self.carets.len() - 1)]
+    }
+    /// The nearest position that exists, on a character boundary.
+    fn clamp(&self, pos: Pos): Pos {
+        if pos.line >= self.lines.len() {
+            return self.end()
+        }
+        let line = self.lines[pos.line].as_str()
+        let mut col = pos.col.min(line.len())
+        while !line.is_char_boundary(col) {
+            col -= 1
+        }
+        Pos.new(pos.line, col)
+    }
+    fn slice(&self, from: Pos, to: Pos): String {
+        if from.line == to.line {
+            return self.lines[from.line].as_str()[from.col..to.col].to_string()
+        }
+        let mut out = String.new()
+        let first = self.lines[from.line].as_str()
+        out.push_str(first[from.col..first.len()])
+        for i in from.line + 1..to.line {
+            out.push('\n')
+            out.push_str(self.lines[i])
+        }
+        out.push('\n')
+        out.push_str(self.lines[to.line].as_str()[0..to.col])
+        out
+    }
+    // ---- Change tracking ----
+
+    priv fn stamp(&self): u64 {
+        match self.undo.last() {
+            Option.Some(step) => step.id,
+            Option.None => self.base,
+        }
+    }
+    fn dirty(&self): bool {
+        self.stamp() != self.saved
+    }
+    /// Identity of the current text, to mark as saved once it is on disk.
+    fn mark(&self): u64 {
+        self.stamp()
+    }
+    fn mark_saved(&mut self, mark: u64) {
+        self.saved = mark
+        self.apart = true
+    }
+    fn can_undo(&self): bool {
+        !self.undo.is_empty()
+    }
+    fn can_redo(&self): bool {
+        !self.redo.is_empty()
+    }
+    /// What was changed since the last `take_touched`.
+    fn peek_touched(&self): List<Touched> {
+        self.touched.clone()
+    }
+    /// The lines changed since the last call, oldest change first.
+    fn take_touched(&mut self): List<Touched> {
+        mem.replace(&mut self.touched, List<Touched>.new())
+    }
+
+    // ---- Edits ----
+
+    /// Apply sorted edits and return the ones that take them back.
+    priv fn splice(&mut self, edits: [Edit]): List<Edit> {
+        let mut back = List<Edit>.with_capacity(edits.len())
+        // Where the end of the previous edit was and is now.
+        let mut old = Pos.new(0, 0)
+        let mut now = Pos.new(0, 0)
+        for e in edits {
+            let from = if e.from.line == old.line {
+                Pos.new(now.line, now.col + e.from.col - old.col)
+            } else {
+                Pos.new(e.from.line + now.line - old.line, e.from.col)
+            }
+            let end = end_of(from, e.text.as_str())
+            back.push(Edit { from, to: end, text: self.slice(e.from, e.to) })
+            old = e.to
+            now = end
+        }
+        for n in 0..edits.len() {
+            let e = &edits[edits.len() - 1 - n]
+            let mut fresh: List<String> = e.text.as_str().split("\n").map(|s: str| s.to_string()).collect()
+            let count = fresh.len()
+            let tail = self.lines[e.to.line].as_str()[e.to.col..self.lines[e.to.line].len()].to_string()
+            let head = self.lines[e.from.line].as_str()[0..e.from.col].to_string()
+            fresh[0] = head + fresh[0].as_str()
+            fresh[count - 1].push_str(tail)
+            self.touched.push(
+                Touched {
+                    line: e.from.line,
+                    old_lines: e.to.line - e.from.line + 1,
+                    new_lines: count,
+                    within: if count == 1 && e.from.line == e.to.line {
+                        Option.Some((e.from.col, e.to.col - e.from.col, e.text.len()))
+                    } else {
+                        Option.None
+                    },
+                },
+            )
+            if count == 1 && e.from.line == e.to.line {
+                self.lines[e.from.line] = fresh.pop().unwrap()
+            } else {
+                let mut rest = self.lines.split_off(e.from.line)
+                let after = rest.split_off(e.to.line - e.from.line + 1)
+                self.lines.append(fresh)
+                self.lines.append(after)
+            }
+        }
+        self.version += 1
+        back
+    }
+    priv fn commit(&mut self, edits: List<Edit>, after: Option<List<Caret>>, kind: Kind) {
+        if edits.is_empty() {
+            return
+        }
+        let before = self.carets.clone()
+        let back = self.splice(edits.as_slice())
+        self.carets = match after {
+            Option.Some(list) => list,
+            Option.None => back.iter().map(|e: &Edit| Caret.at(e.to)).collect(),
+        }
+        self.tidy()
+        self.redo.clear()
+        self.ids += 1
+        let joined =
+            !self.apart
+            && kind != Kind.Other
+            && match self.undo.last() {
+                Option.Some(last) => last.kind == kind && last.after == before && self.saved != last.id,
+                Option.None => false,
+            }
+        self.apart = false
+        if joined && self.join(&edits, &back) {
+            return
+        }
+        self.undo.push(Step { undo: back, redo: edits, before, after: self.carets.clone(), kind, id: self.ids })
+        if self.undo.len() > HISTORY {
+            self.base = self.undo.remove(0).id
+        }
+    }
+    /// Grow the last undo step by plain typing or erasing at the same places.
+    priv fn join(&mut self, edits: &List<Edit>, back: &List<Edit>): bool {
+        let end = self.undo.len() - 1
+        let typing = self.undo[end].kind == Kind.Typing
+        // One caret is by far the most common; several stay separate steps.
+        if edits.len() != 1 || self.undo[end].redo.len() != 1 {
+            return false
+        }
+        let e = &edits[0]
+        let (after, id) = (self.carets.clone(), self.ids)
+        let step = &mut self.undo[end]
+        if typing {
+            if e.from != e.to || e.from != step.undo[0].to {
+                return false
+            }
+            step.redo[0].text.push_str(e.text)
+            step.undo[0].to = back[0].to
+        } else if e.to == step.redo[0].from {
+            // Backspace: what goes now stood before what went earlier.
+            step.undo[0].from = e.from
+            step.undo[0].to = e.from
+            step.undo[0].text = back[0].text + step.undo[0].text.as_str()
+            step.redo[0].from = e.from
+        } else {
+            return false
+        }
+        step.after = after
+        step.id = id
+        true
+    }
+    /// Apply edits from outside, such as formatting or a rename. They may come
+    /// in any order. The carets stay on the text they were on.
+    fn apply(&mut self, edits: List<Edit>) {
+        let mut sorted = List<Edit>.new()
+        for e in edits.into_iter() {
+            let from = self.clamp(e.from)
+            let to = self.clamp(e.to)
+            if to.before(from) || self.slice(from, to) == e.text {
+                continue
+            }
+            sorted.push(Edit { from, to, text: e.text.replace("\r\n", "\n") })
+        }
+        sorted.sort_by(|a: &Edit, b: &Edit|: Ordering { (a.from.line, a.from.col).cmp(&(b.from.line, b.from.col)) })
+        let mut last = Pos.new(0, 0)
+        for e in sorted.iter() {
+            if e.from.before(last) {
+                return
+            }
+            last = e.to
+        }
+        let mut after = List<Caret>.new()
+        for c in self.carets.iter() {
+            after.push(Caret.span(moved(sorted.as_slice(), c.anchor), moved(sorted.as_slice(), c.head)))
+        }
+        self.apart = true
+        self.commit(sorted, Option.Some(after), Kind.Other)
+        self.apart = true
+    }
+    fn undo(&mut self): bool {
+        let step = self.undo.pop() orelse return false
+        let _ = self.splice(step.undo.as_slice())
+        self.carets = step.before.clone()
+        self.lead = 0
+        self.apart = true
+        self.redo.push(step)
+        true
+    }
+    fn redo(&mut self): bool {
+        let step = self.redo.pop() orelse return false
+        let _ = self.splice(step.redo.as_slice())
+        self.carets = step.after.clone()
+        self.lead = 0
+        self.apart = true
+        self.undo.push(step)
+        true
+    }
+    /// Replace every selection with `text`.
+    fn insert(&mut self, text: str) {
+        let clean = text.replace("\r\n", "\n")
+        self.replace_each(|_i: usize, _c: Caret| clean.clone(), Kind.Other)
+    }
+    priv fn replace_each<F: Fn(usize, Caret): String>(&mut self, make: F, kind: Kind) {
+        let mut edits = List<Edit>.new()
+        for (i, c) in self.carets.iter().enumerate() {
+            edits.push(Edit { from: c.start(), to: c.end(), text: make(i, c) })
+        }
+        self.commit(edits, Option.None, kind)
+    }
+    /// Text from the keyboard: closes brackets and quotes, types over a closing
+    /// one, and wraps a selection in the pair.
+    fn type_text(&mut self, text: str) {
+        let mut only: Option<char> = Option.None
+        if text.chars().count() == 1 {
+            only = text.chars().next()
+        }
+        let Option.Some(c) = only else {
+            self.insert(text)
+            return
+        }
+        let pair = closer(c)
+        if let Option.Some(end) = pair {
+            let mut wraps = true
+            for caret in self.carets.iter() {
+                wraps = wraps && !caret.empty()
+            }
+            if wraps {
+                self.wrap(c, end)
+                return
+            }
+        }
+        let is_quote = c == '"' || c == '\''
+        let mut over = c == ')' || c == ']' || c == '}' || is_quote
+        let mut close = pair.is_some()
+        for caret in self.carets.iter() {
+            let line = self.lines[caret.head.line].as_str()
+            let next = char_after(line, caret.head.col)
+            over = over && caret.empty() && next == Option.Some(c)
+            // Only before a space or a closing mark, so typing inside a word is plain.
+            close =
+                close
+                && caret.empty()
+                && match next {
+                    Option.Some(n) => n == ' ' || n == ')' || n == ']' || n == '}' || n == ',' || n == ';' || n == '\t',
+                    Option.None => true,
+                }
+            if is_quote {
+                let prev = char_before(line, caret.head.col)
+                close =
+                    close
+                    && match prev {
+                        Option.Some(p) => !is_word(p) && p != c && p != '\\',
+                        Option.None => true,
+                    }
+            }
+        }
+        if over {
+            let mut next = List<Caret>.new()
+            for caret in self.carets.iter() {
+                next.push(Caret.at(Pos.new(caret.head.line, caret.head.col + c.len_utf8())))
+            }
+            self.carets = next
+            // The caret moved without an edit; what is typed next still belongs here.
+            let end = self.undo.len()
+            if end > 0 {
+                self.undo[end - 1].after = self.carets.clone()
+                self.undo[end - 1].kind = Kind.Other
+            }
+            return
+        }
+        if close {
+            let mut both = String.new()
+            both.push(c)
+            both.push(pair.unwrap())
+            let mut after = List<Caret>.new()
+            let mut edits = List<Edit>.new()
+            let mut line = usize.MAX
+            let mut extra: usize = 0
+            for caret in self.carets.iter() {
+                if caret.head.line != line {
+                    line = caret.head.line
+                    extra = 0
+                }
+                edits.push(Edit { from: caret.head, to: caret.head, text: both.clone() })
+                after.push(Caret.at(Pos.new(line, caret.head.col + extra + 1)))
+                extra += 2
+            }
+            self.commit(edits, Option.Some(after), Kind.Other)
+            return
+        }
+        // A closing brace alone on its line goes back to its opening line's indent.
+        if c == '}' || c == ')' || c == ']' {
+            if self.carets.len() == 1 && self.carets[0].empty() {
+                let at = self.carets[0].head
+                let line = self.lines[at.line].as_str()
+                if at.col > 0 && indent_of(line) >= at.col {
+                    if let Option.Some(open) = self.opening(at) {
+                        let start = self.lines[open.line].as_str()
+                        let mut whole = start[0..indent_of(start)].to_string()
+                        whole.push(c)
+                        self.commit(
+                            List<Edit>.from([Edit { from: Pos.new(at.line, 0), to: at, text: whole }]),
+                            Option.None,
+                            Kind.Other,
+                        )
+                        return
+                    }
+                }
+            }
+        }
+        // A space ends a word, so undo takes back a word at a time.
+        if c == ' ' {
+            self.apart = true
+        }
+        self.replace_each(|_i: usize, _c: Caret| text.to_string(), Kind.Typing)
+    }
+    priv fn wrap(&mut self, open: char, close: char) {
+        let mut edits = List<Edit>.new()
+        let mut after = List<Caret>.new()
+        for c in self.carets.iter() {
+            let mut whole = String.new()
+            whole.push(open)
+            whole.push_str(self.slice(c.start(), c.end()))
+            whole.push(close)
+            edits.push(Edit { from: c.start(), to: c.end(), text: whole })
+        }
+        // Keep the inner text selected.
+        let mut line = usize.MAX
+        let mut extra: usize = 0
+        for c in self.carets.iter() {
+            let (a, b) = (c.start(), c.end())
+            if a.line != line {
+                extra = 0
+            }
+            let from = Pos.new(a.line, a.col + extra + 1)
+            let to = if a.line == b.line { Pos.new(b.line, b.col + extra + 1) } else { b }
+            extra = if a.line == b.line { extra + 2 } else { 1 }
+            line = b.line
+            after.push(Caret.span(from, to))
+        }
+        self.commit(edits, Option.Some(after), Kind.Other)
+    }
+    /// A new line that keeps the indent, one step deeper after an opening bracket.
+    fn newline(&mut self) {
+        let mut edits = List<Edit>.new()
+        let mut split = false
+        for c in self.carets.iter() {
+            let from = c.start()
+            let line = self.lines[from.line].as_str()
+            let indent = line[0..indent_of(line).min(from.col)].to_string()
+            let before = line[0..from.col].trim_end()
+            let opens = before.ends_with("{{") || before.ends_with("(") || before.ends_with("[")
+            let end = self.lines[c.end().line].as_str()
+            let rest = end[c.end().col..end.len()].trim_start()
+            let closes = rest.starts_with("}}") || rest.starts_with(")") || rest.starts_with("]")
+            let mut text = "\n".to_string() + indent.as_str()
+            if opens {
+                text.push_str(" ".repeat(self.tab))
+                if closes && self.carets.len() == 1 {
+                    split = true
+                    text.push('\n')
+                    text.push_str(indent)
+                }
+            } else if before.trim_start().starts_with("///") || before.trim_start().starts_with("//!") {
+                // Documentation goes on.
+                text.push_str(before.trim_start()[0..3])
+                text.push(' ')
+            }
+            edits.push(Edit { from, to: c.end(), text })
+        }
+        let mut after: Option<List<Caret>> = Option.None
+        if split {
+            let from = edits[0].from
+            let inner = indent_of(self.lines[from.line]).min(from.col) + self.tab
+            after = Option.Some(List<Caret>.from([Caret.at(Pos.new(from.line + 1, inner))]))
+        }
+        self.commit(edits, after, Kind.Other)
+    }
+    /// Delete the selection, or one character or word on the given side.
+    fn erase(&mut self, back: bool, word: bool) {
+        let mut edits = List<Edit>.new()
+        let mut last = Pos.new(0, 0)
+        for c in self.carets.iter() {
+            let mut from = c.start()
+            let mut to = c.end()
+            if c.empty() {
+                let line = self.lines[c.head.line].as_str()
+                if back {
+                    from = self.step(c.head, if word { Motion.WordLeft } else { Motion.Left })
+                    let lead = line[0..c.head.col]
+                    if !word && c.head.col > 0 && lead.trim().is_empty() && !lead.contains("\t") {
+                        from = Pos.new(c.head.line, (c.head.col - 1) / self.tab * self.tab)
+                    } else if !word {
+                        // Remove an empty pair as a whole.
+                        if let Option.Some(open) = char_before(line, c.head.col) {
+                            if closer(open).is_some() && char_after(line, c.head.col) == closer(open) {
+                                to = Pos.new(c.head.line, c.head.col + 1)
+                            }
+                        }
+                    }
+                } else {
+                    to = self.step(c.head, if word { Motion.WordRight } else { Motion.Right })
+                }
+            }
+            if from.before(last) {
+                from = last
+            }
+            if from.before(to) {
+                last = to
+                edits.push(Edit { from, to, text: String.new() })
+            }
+        }
+        self.commit(edits, Option.None, Kind.Erasing)
+    }
+    /// The lines every caret touches, without repeats.
+    priv fn chosen_lines(&self): List<usize> {
+        let mut out = List<usize>.new()
+        for c in self.carets.iter() {
+            let (a, b) = (c.start(), c.end())
+            // A selection that ends at the start of a line does not include it.
+            let last = if b.col == 0 && b.line > a.line { b.line - 1 } else { b.line }
+            for i in a.line..last + 1 {
+                if out.is_empty() || out[out.len() - 1] < i {
+                    out.push(i)
+                }
+            }
+        }
+        out
+    }
+    /// Tab: indent selected lines, or insert spaces up to the next tab stop.
+    fn indent(&mut self) {
+        let mut several = false
+        for c in self.carets.iter() {
+            several = several || c.anchor.line != c.head.line
+        }
+        if several {
+            let mut edits = List<Edit>.new()
+            for i in self.chosen_lines() {
+                if !self.lines[i].is_empty() {
+                    edits.push(Edit { from: Pos.new(i, 0), to: Pos.new(i, 0), text: " ".repeat(self.tab) })
+                }
+            }
+            self.apply(edits)
+            return
+        }
+        let tab = self.tab
+        let mut pads = List<String>.new()
+        for c in self.carets.iter() {
+            let at = display_col(self.lines[c.start().line], c.start().col, tab)
+            pads.push(" ".repeat(tab - at % tab))
+        }
+        self.replace_each(|i: usize, _c: Caret| pads[i].clone(), Kind.Other)
+    }
+    fn outdent(&mut self) {
+        let mut edits = List<Edit>.new()
+        for i in self.chosen_lines() {
+            let line = self.lines[i].as_str()
+            let n = if line.starts_with("\t") { 1 as usize } else { indent_of(line).min(self.tab) }
+            if n > 0 {
+                edits.push(Edit { from: Pos.new(i, 0), to: Pos.new(i, n), text: String.new() })
+            }
+        }
+        self.apply(edits)
+    }
+    fn toggle_comment(&mut self) {
+        let mut lines = List<usize>.new()
+        let mut all = true
+        let mut indent = usize.MAX
+        for i in self.chosen_lines() {
+            let line = self.lines[i].as_str()
+            if !line.trim().is_empty() {
+                lines.push(i)
+                all = all && line.trim_start().starts_with("//")
+                indent = indent.min(indent_of(line))
+            }
+        }
+        let mut edits = List<Edit>.new()
+        for i in lines {
+            let line = self.lines[i].as_str()
+            if all {
+                let at = indent_of(line)
+                let n: usize = if line[at..line.len()].starts_with("// ") { 3 } else { 2 }
+                edits.push(Edit { from: Pos.new(i, at), to: Pos.new(i, at + n), text: String.new() })
+            } else {
+                edits.push(Edit { from: Pos.new(i, indent), to: Pos.new(i, indent), text: "// ".to_string() })
+            }
+        }
+        self.apply(edits)
+    }
+    /// The run of lines the first to last caret covers.
+    priv fn block(&self): (usize, usize) {
+        let lines = self.chosen_lines()
+        (lines[0], lines[lines.len() - 1])
+    }
+    fn move_lines(&mut self, down: bool) {
+        let (a, b) = self.block()
+        if (down && b + 1 >= self.lines.len()) || (!down && a == 0) {
+            return
+        }
+        let mut after = List<Caret>.new()
+        for c in self.carets.iter() {
+            let go = |p: Pos|: Pos {
+                if down {
+                    Pos.new(p.line + 1, p.col)
+                } else {
+                    Pos.new(p.line - 1, p.col)
+                }
+            }
+            after.push(Caret.span(go(c.anchor), go(c.head)))
+        }
+        let (from, to) = if down { (a, b + 1) } else { (a - 1, b) }
+        let mut list = List<String>.new()
+        for i in from..to + 1 {
+            list.push(self.lines[i].clone())
+        }
+        if down {
+            let last = list.pop().unwrap()
+            list.insert(0, last)
+        } else {
+            let first = list.remove(0)
+            list.push(first)
+        }
+        let edit = Edit { from: Pos.new(from, 0), to: Pos.new(to, self.lines[to].len()), text: list.join("\n") }
+        // A selection can end at the start of the line after the block.
+        let count = self.lines.len()
+        for i in 0..after.len() {
+            after[i].anchor.line = after[i].anchor.line.min(count - 1)
+            after[i].head.line = after[i].head.line.min(count - 1)
+        }
+        self.commit(List<Edit>.from([edit]), Option.Some(after), Kind.Other)
+    }
+    fn duplicate_lines(&mut self) {
+        let (a, b) = self.block()
+        let from = Pos.new(a, 0)
+        let to = Pos.new(b, self.lines[b].len())
+        let copy = "\n".to_string() + self.slice(from, to).as_str()
+        let mut after = List<Caret>.new()
+        let n = b - a + 1
+        for c in self.carets.iter() {
+            after.push(
+                Caret.span(Pos.new(c.anchor.line + n, c.anchor.col), Pos.new(c.head.line + n, c.head.col)),
+            )
+        }
+        self.commit(List<Edit>.from([Edit { from: to, to, text: copy }]), Option.Some(after), Kind.Other)
+    }
+    fn delete_lines(&mut self) {
+        let (a, b) = self.block()
+        let col = self.caret().head.col
+        let (from, to, line) = if b + 1 < self.lines.len() {
+            (Pos.new(a, 0), Pos.new(b + 1, 0), a)
+        } else if a > 0 {
+            (Pos.new(a - 1, self.lines[a - 1].len()), Pos.new(b, self.lines[b].len()), a - 1)
+        } else {
+            (Pos.new(0, 0), Pos.new(b, self.lines[b].len()), 0 as usize)
+        }
+        self.commit(
+            List<Edit>.from([Edit { from, to, text: String.new() }]),
+            Option.Some(List<Caret>.from([Caret.at(Pos.new(line, col))])),
+            Kind.Other,
+        )
+    }
+    /// Selected text, one line per caret; whole lines where nothing is selected.
+    fn copy(&self): String {
+        let mut parts = List<String>.new()
+        let mut some = false
+        for c in self.carets.iter() {
+            some = some || !c.empty()
+        }
+        if !some {
+            for i in self.chosen_lines() {
+                parts.push(self.lines[i].clone())
+            }
+            return parts.join("\n") + "\n"
+        }
+        for c in self.carets.iter() {
+            if !c.empty() {
+                parts.push(self.slice(c.start(), c.end()))
+            }
+        }
+        parts.join("\n")
+    }
+    fn cut(&mut self): String {
+        let out = self.copy()
+        let mut some = false
+        for c in self.carets.iter() {
+            some = some || !c.empty()
+        }
+        if some {
+            self.replace_each(|_i: usize, _c: Caret| String.new(), Kind.Other)
+        } else {
+            self.delete_lines()
+        }
+        out
+    }
+    /// Paste. As many lines as carets go one to each; a copied whole line goes
+    /// above the caret's line.
+    fn paste(&mut self, text: str) {
+        let clean = text.replace("\r\n", "\n")
+        if self.carets.len() > 1 {
+            let body = clean.as_str().strip_suffix("\n") orelse clean.as_str()
+            let parts: List<String> = body.split("\n").map(|s: str| s.to_string()).collect()
+            if parts.len() == self.carets.len() {
+                self.replace_each(|i: usize, _c: Caret| parts[i].clone(), Kind.Other)
+                return
+            }
+        } else if self.carets[0].empty() && clean.ends_with("\n") && clean.as_str().split("\n").count() == 2 {
+            let at = self.carets[0].head
+            let start = Pos.new(at.line, 0)
+            self.commit(
+                List<Edit>.from([Edit { from: start, to: start, text: clean }]),
+                Option.Some(List<Caret>.from([Caret.at(Pos.new(at.line + 1, at.col))])),
+                Kind.Other,
+            )
+            return
+        }
+        self.insert(clean)
+    }
+
+    // ---- Carets ----
+
+    /// Sort carets and merge the ones that touch.
+    priv fn tidy(&mut self) {
+        let lead = self.caret()
+        let mut all = List<Caret>.new()
+        for c in self.carets.iter() {
+            let mut one = Caret.span(self.clamp(c.anchor), self.clamp(c.head))
+            one.want = c.want
+            all.push(one)
+        }
+        all.sort_by(|a: &Caret, b: &Caret|: Ordering {
+            let (x, y) = ((*a).start(), (*b).start())
+            (x.line, x.col).cmp(&(y.line, y.col))
+        })
+        let mut out = List<Caret>.new()
+        for c in all {
+            let end = out.len()
+            if end > 0 {
+                let last = out[end - 1]
+                let touch = c.start().before(last.end()) || (c.start() == last.end() && (c.empty() || last.empty()))
+                if touch {
+                    let stop = if last.end().before(c.end()) { c.end() } else { last.end() }
+                    let flipped = c.head.before(c.anchor) || last.head.before(last.anchor)
+                    out[end - 1] = if flipped { Caret.span(stop, last.start()) } else { Caret.span(last.start(), stop) }
+                    continue
+                }
+            }
+            out.push(c)
+        }
+        out.truncate(MOST_CARETS)
+        self.lead = 0
+        for (i, c) in out.iter().enumerate() {
+            if !lead.head.before(c.start()) {
+                self.lead = i
+            }
+        }
+        self.carets = out
+    }
+    /// Leave one caret.
+    fn select(&mut self, anchor: Pos, head: Pos) {
+        self.carets = List<Caret>.from([Caret.span(self.clamp(anchor), self.clamp(head))])
+        self.lead = 0
+        self.apart = true
+    }
+    fn select_many(&mut self, spans: [(Pos, Pos)]) {
+        if spans.is_empty() {
+            return
+        }
+        let mut all = List<Caret>.new()
+        for (a, b) in spans {
+            all.push(Caret.span(a, b))
+        }
+        self.carets = all
+        self.lead = self.carets.len() - 1
+        self.apart = true
+        self.tidy()
+    }
+    fn select_all(&mut self) {
+        let end = self.end()
+        self.select(Pos.new(0, 0), end)
+    }
+    /// Add a caret, or remove the one already there.
+    fn toggle_caret(&mut self, pos: Pos) {
+        let at = self.clamp(pos)
+        self.apart = true
+        for i in 0..self.carets.len() {
+            if self.carets[i].empty() && self.carets[i].head == at && self.carets.len() > 1 {
+                let _ = self.carets.remove(i)
+                self.lead = 0
+                return
+            }
+        }
+        self.carets.push(Caret.at(at))
+        self.lead = self.carets.len() - 1
+        self.tidy()
+    }
+    fn single(&mut self) {
+        let c = self.caret()
+        self.carets = List<Caret>.from([c])
+        self.lead = 0
+    }
+    /// Another caret on the line above the first or below the last.
+    fn caret_beside(&mut self, down: bool) {
+        let edge = if down { self.carets[self.carets.len() - 1] } else { self.carets[0] }
+        if (down && edge.head.line + 1 >= self.lines.len()) || (!down && edge.head.line == 0) {
+            return
+        }
+        let want = edge.want orelse display_col(self.lines[edge.head.line], edge.head.col, self.tab)
+        let line = if down { edge.head.line + 1 } else { edge.head.line - 1 }
+        let mut fresh = Caret.at(Pos.new(line, byte_col(self.lines[line], want as f64, self.tab)))
+        fresh.want = Option.Some(want)
+        self.carets.push(fresh)
+        self.lead = self.carets.len() - 1
+        self.apart = true
+        self.tidy()
+    }
+    fn word_at(&self, pos: Pos): (Pos, Pos) {
+        let at = self.clamp(pos)
+        let line = self.lines[at.line].as_str()
+        let mut a = at.col
+        let mut b = at.col
+        while let Option.Some(c) = char_before(line, a) {
+            if !is_word(c) {
+                break
+            }
+            a -= c.len_utf8()
+        }
+        while let Option.Some(c) = char_after(line, b) {
+            if !is_word(c) {
+                break
+            }
+            b += c.len_utf8()
+        }
+        if a == b {
+            if let Option.Some(c) = char_after(line, b) {
+                b += c.len_utf8()
+            }
+        }
+        (Pos.new(at.line, a), Pos.new(at.line, b))
+    }
+    /// Select the word at the caret, then each next place with the same text.
+    fn select_next(&mut self) {
+        let c = self.caret()
+        if c.empty() {
+            let (a, b) = self.word_at(c.head)
+            self.select(a, b)
+            return
+        }
+        let needle = self.slice(c.start(), c.end())
+        if needle.contains("\n") {
+            return
+        }
+        let from = self.carets[self.carets.len() - 1].end()
+        let count = self.lines.len()
+        for n in 0..count + 1 {
+            let i = (from.line + n) % count
+            let line = self.lines[i].as_str()
+            let skip = if n == 0 { from.col } else { 0 }
+            if let Option.Some(found) = line[skip..line.len()].find_str(needle) {
+                let a = Pos.new(i, skip + found)
+                let fresh = Caret.span(a, Pos.new(i, a.col + needle.len()))
+                for old in self.carets.iter() {
+                    if old.start() == a {
+                        return
+                    }
+                }
+                self.carets.push(fresh)
+                self.lead = self.carets.len() - 1
+                self.apart = true
+                self.tidy()
+                return
+            }
+        }
+    }
+    priv fn step(&self, at: Pos, motion: Motion): Pos {
+        let line = self.lines[at.line].as_str()
+        match motion {
+            Motion.Left => match char_before(line, at.col) {
+                Option.Some(c) => Pos.new(at.line, at.col - c.len_utf8()),
+                Option.None => if at.line > 0 { Pos.new(at.line - 1, self.lines[at.line - 1].len()) } else { at }
+            }
+            Motion.Right => match char_after(line, at.col) {
+                Option.Some(c) => Pos.new(at.line, at.col + c.len_utf8()),
+                Option.None => if at.line + 1 < self.lines.len() { Pos.new(at.line + 1, 0) } else { at }
+            }
+            Motion.WordLeft => {
+                if at.col == 0 {
+                    return self.step(at, Motion.Left)
+                }
+                let mut col = at.col
+                while let Option.Some(c) = char_before(line, col) {
+                    if c != ' ' && c != '\t' {
+                        break
+                    }
+                    col -= c.len_utf8()
+                }
+                let word = match char_before(line, col) {
+                    Option.Some(c) => is_word(c),
+                    Option.None => return Pos.new(at.line, col),
+                }
+                while let Option.Some(c) = char_before(line, col) {
+                    if is_word(c) != word || c == ' ' || c == '\t' {
+                        break
+                    }
+                    col -= c.len_utf8()
+                }
+                Pos.new(at.line, col)
+            }
+            Motion.WordRight => {
+                if at.col == line.len() {
+                    return self.step(at, Motion.Right)
+                }
+                let mut col = at.col
+                while let Option.Some(c) = char_after(line, col) {
+                    if c != ' ' && c != '\t' {
+                        break
+                    }
+                    col += c.len_utf8()
+                }
+                let word = match char_after(line, col) {
+                    Option.Some(c) => is_word(c),
+                    Option.None => return Pos.new(at.line, col),
+                }
+                while let Option.Some(c) = char_after(line, col) {
+                    if is_word(c) != word || c == ' ' || c == '\t' {
+                        break
+                    }
+                    col += c.len_utf8()
+                }
+                Pos.new(at.line, col)
+            }
+            Motion.Home => {
+                // First to the text, then to the margin.
+                let text = indent_of(line)
+                Pos.new(at.line, if at.col == text { 0 } else { text })
+            }
+            Motion.End => Pos.new(at.line, line.len()),
+            Motion.Top => Pos.new(0, 0),
+            Motion.Bottom => self.end(),
+            Motion.Up(_) | Motion.Down(_) => at,
+        }
+    }
+    /// Move every caret. `hidden` tells which lines are folded away.
+    fn go<F: Fn(usize): bool>(&mut self, motion: Motion, extend: bool, hidden: F) {
+        self.apart = true
+        let mut out = List<Caret>.new()
+        for c in self.carets.iter() {
+            let (up, count) = match motion {
+                Motion.Up(n) => (true, n),
+                Motion.Down(n) => (false, n),
+                _ => {
+                    let head = if !extend && !c.empty() && motion == Motion.Left {
+                        c.start()
+                    } else if !extend && !c.empty() && motion == Motion.Right {
+                        c.end()
+                    } else {
+                        let mut next = self.step(c.head, motion)
+                        // Step over folded lines.
+                        while hidden(next.line) {
+                            if next.before(c.head) {
+                                next = Pos.new(next.line - 1, self.lines[next.line - 1].len())
+                            } else if next.line + 1 < self.lines.len() {
+                                next = Pos.new(next.line + 1, 0)
+                            } else {
+                                next = c.head
+                                break
+                            }
+                        }
+                        next
+                    }
+                    out.push(Caret.span(if extend { c.anchor } else { head }, head))
+                    continue
+                }
+            }
+            let want = c.want orelse display_col(self.lines[c.head.line], c.head.col, self.tab)
+            let mut line = c.head.line
+            let mut left = count
+            let mut edge = false
+            while left > 0 {
+                let mut next = line
+                loop {
+                    if (up && next == 0) || (!up && next + 1 >= self.lines.len()) {
+                        edge = true
+                        break
+                    }
+                    next = if up { next - 1 } else { next + 1 }
+                    if !hidden(next) {
+                        break
+                    }
+                }
+                if edge {
+                    break
+                }
+                line = next
+                left -= 1
+            }
+            let col = if edge && line == c.head.line {
+                if up {
+                    0 as usize
+                } else {
+                    self.lines[line].len()
+                }
+            } else {
+                byte_col(self.lines[line], want as f64, self.tab)
+            }
+            let head = Pos.new(line, col)
+            let mut fresh = Caret.span(if extend { c.anchor } else { head }, head)
+            fresh.want = Option.Some(want)
+            out.push(fresh)
+        }
+        self.carets = out
+        self.tidy()
+    }
+
+    // ---- Reading ----
+
+    /// The bracket that is still open at `pos`. Text in quotes is skipped roughly:
+    /// this only places indents and highlights.
+    fn opening(&self, pos: Pos): Option<Pos> {
+        let mut depth: i32 = 0
+        let mut looked: usize = 0
+        for n in 0..pos.line + 1 {
+            let i = pos.line - n
+            let line = self.lines[i].as_str()
+            let limit = if n == 0 { pos.col } else { line.len() }
+            let marks = brackets(line[0..limit])
+            for k in 0..marks.len() {
+                let (col, c) = marks[marks.len() - 1 - k]
+                if c == ')' || c == ']' || c == '}' {
+                    depth += 1
+                } else if depth == 0 {
+                    return Option.Some(Pos.new(i, col))
+                } else {
+                    depth -= 1
+                }
+            }
+            looked += 1
+            if looked > 4000 {
+                break
+            }
+        }
+        Option.None
+    }
+    /// The two brackets of the pair next to the caret.
+    fn pair_at(&self, pos: Pos): Option<(Pos, Pos)> {
+        let line = self.lines[pos.line].as_str()
+        for (col, c) in brackets(line) {
+            if col != pos.col && col + 1 != pos.col {
+                continue
+            }
+            let here = Pos.new(pos.line, col)
+            if c == ')' || c == ']' || c == '}' {
+                return self.opening(here).map(|open: Pos| (open, here))
+            }
+            return self.closing(Pos.new(pos.line, col + 1)).map(|end: Pos| (here, end))
+        }
+        Option.None
+    }
+    priv fn closing(&self, pos: Pos): Option<Pos> {
+        let mut depth: i32 = 0
+        for i in pos.line..self.lines.len().min(pos.line + 4000) {
+            for (col, c) in brackets(self.lines[i]) {
+                if i == pos.line && col < pos.col {
+                    continue
+                }
+                if c == '(' || c == '[' || c == '{' {
+                    depth += 1
+                } else if depth == 0 {
+                    return Option.Some(Pos.new(i, col))
+                } else {
+                    depth -= 1
+                }
+            }
+        }
+        Option.None
+    }
+    /// The last line of the block that `line` opens by indentation.
+    fn fold_end(&self, line: usize): Option<usize> {
+        let text = self.lines[line].as_str()
+        if text.trim().is_empty() {
+            return Option.None
+        }
+        let indent = display_col(text, indent_of(text), self.tab)
+        let mut end = line
+        for i in line + 1..self.lines.len() {
+            let next = self.lines[i].as_str()
+            if next.trim().is_empty() {
+                continue
+            }
+            if display_col(next, indent_of(next), self.tab) <= indent {
+                break
+            }
+            end = i
+        }
+        if end > line {
+            Option.Some(end)
+        } else {
+            Option.None
+        }
+    }
+    /// Every place with `needle`, at most `limit` of them.
+    fn find(&self, needle: str, exact_case: bool, whole: bool, limit: usize = 5000): List<(Pos, Pos)> {
+        let mut out = List<(Pos, Pos)>.new()
+        if needle.is_empty() || needle.contains("\n") {
+            return out
+        }
+        // Only ASCII letters are folded, so that offsets stay those of the text.
+        let sought = if exact_case { needle.to_string() } else { ascii_lower(needle) }
+        for i in 0..self.lines.len() {
+            let line = self.lines[i].as_str()
+            let folded = if exact_case { String.new() } else { ascii_lower(line) }
+            let hay = if exact_case { line } else { folded.as_str() }
+            let mut from: usize = 0
+            while let Option.Some(found) = hay[from..hay.len()].find_str(sought) {
+                let a = from + found
+                let b = a + sought.len()
+                let inside =
+                    whole
+                    && (
+                        char_before(line, a).map(is_word) == Option.Some(true)
+                            || char_after(line, b).map(is_word) == Option.Some(true)
+                    )
+                if !inside {
+                    out.push((Pos.new(i, a), Pos.new(i, b)))
+                    if out.len() >= limit {
+                        return out
+                    }
+                }
+                from = b
+            }
+        }
+        out
+    }
+}
+
+priv fn split_lines(text: str): List<String> {
+    let clean = if text.contains("\r") { text.replace("\r\n", "\n") } else { text.to_string() }
+    clean.as_str().split("\n").map(|s: str| s.to_string()).collect()
+}
+priv fn ascii_lower(text: str): String {
+    let mut bytes = text.as_bytes().to_list()
+    for i in 0..bytes.len() {
+        if bytes[i] >= 65 && bytes[i] <= 90 {
+            bytes[i] += 32
+        }
+    }
+    String.from_utf8(bytes) orelse text.to_string()
+}
+/// Where `pos` ends up after sorted `edits`.
+priv fn moved(edits: [Edit], pos: Pos): Pos {
+    let mut old = Pos.new(0, 0)
+    let mut now = Pos.new(0, 0)
+    for e in edits {
+        if pos.before(e.from) {
+            break
+        }
+        let from = if e.from.line == old.line {
+            Pos.new(now.line, now.col + e.from.col - old.col)
+        } else {
+            Pos.new(e.from.line + now.line - old.line, e.from.col)
+        }
+        if pos.before(e.to) {
+            // Inside replaced text: keep the place as far as the new text reaches.
+            let end = end_of(from, e.text)
+            let line = (from.line + pos.line - e.from.line).min(end.line)
+            return Pos.new(line, pos.col)
+        }
+        old = e.to
+        now = end_of(from, e.text)
+    }
+    if pos.line == old.line {
+        Pos.new(now.line, now.col + pos.col - old.col)
+    } else {
+        Pos.new(pos.line + now.line - old.line, pos.col)
+    }
+}
+/// Brackets of a line that are not inside quotes or a comment.
+fn brackets(line: str): List<(usize, char)> {
+    let mut out = List<(usize, char)>.new()
+    let bytes = line.as_bytes()
+    let mut quote = false
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if quote {
+            if b == 92 {
+                i += 1
+            } else if b == 34 {
+                quote = false
+            }
+        } else if b == 34 {
+            quote = true
+        } else if b == 39 && i + 2 < bytes.len() && bytes[i + 2] == 39 {
+            i += 2
+        } else if b == 47 && i + 1 < bytes.len() && bytes[i + 1] == 47 {
+            break
+        } else {
+            match b {
+                40 => out.push((i, '(')),
+                41 => out.push((i, ')')),
+                91 => out.push((i, '[')),
+                93 => out.push((i, ']')),
+                123 => out.push((i, '{')),
+                125 => out.push((i, '}')),
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn shown(_line: usize): bool {
+    false
+}
+
+test "typing undoes by word and returns to the saved state" {
+    let mut t = CodeText.new("")
+    for c in ["l", "e", "t", " ", "x"] {
+        t.type_text(c)
+    }
+    assert_eq(t.text().as_str(), "let x")?
+    assert(t.dirty())?
+    assert(t.undo())?
+    assert_eq(t.text().as_str(), "let")?
+    let saved = t.mark()
+    t.mark_saved(saved)
+    assert(!t.dirty())?
+    assert(t.undo())?
+    assert_eq(t.text().as_str(), "")?
+    assert(t.dirty() && !t.undo())?
+    assert(t.redo())?
+    assert(!t.dirty())?
+    assert(t.redo() && !t.redo())?
+    assert_eq(t.text().as_str(), "let x")?
+    t.erase(true, false)
+    t.erase(true, false)
+    assert_eq(t.text().as_str(), "let")?
+    assert(t.undo())?
+    assert_eq(t.text().as_str(), "let x")?
+}
+
+test "brackets close, are typed over, open a block and go away together" {
+    let mut t = CodeText.new("")
+    t.type_text("(")
+    assert_eq(t.text().as_str(), "()")?
+    t.type_text(")")
+    assert_eq((t.text().as_str(), t.caret().head.col), ("()", 2 as usize))?
+    t.type_text(" ")
+    t.type_text("{{")
+    t.newline()
+    assert_eq(t.text().as_str(), "() {{\n    \n}}")?
+    assert_eq(t.caret().head, Pos.new(1, 4))?
+    t.type_text("\"")
+    assert_eq(t.line(1), "    \"\"")?
+    t.erase(true, false)
+    assert_eq(t.line(1), "    ")?
+    t.erase(true, false)
+    assert_eq(t.line(1), "")?
+    // A word before a quote is an apostrophe, not a character.
+    let mut w = CodeText.new("don")
+    w.select(Pos.new(0, 3), Pos.new(0, 3))
+    w.type_text("'")
+    assert_eq(w.text().as_str(), "don'")?
+    w.select(Pos.new(0, 0), Pos.new(0, 3))
+    w.type_text("(")
+    assert_eq(w.text().as_str(), "(don)'")?
+    assert_eq(w.slice(w.caret().start(), w.caret().end()).as_str(), "don")?
+}
+
+test "several carets edit together and undo as one" {
+    let mut t = CodeText.new("ab cd\nab ef\nab")
+    t.select_next()
+    t.select_next()
+    t.select_next()
+    assert_eq(t.carets.len(), 3 as usize)?
+    t.type_text("x")
+    t.type_text("y")
+    assert_eq(t.text().as_str(), "xy cd\nxy ef\nxy")?
+    assert(t.undo() && t.undo())?
+    assert_eq(t.text().as_str(), "ab cd\nab ef\nab")?
+    t.select(Pos.new(0, 5), Pos.new(0, 5))
+    t.caret_beside(true)
+    t.caret_beside(true)
+    assert_eq(t.carets.len(), 3 as usize)?
+    // The short line keeps the wanted column for the next move.
+    t.go(Motion.Up(1), false, shown)
+    t.go(Motion.Down(1), false, shown)
+    t.single()
+    assert_eq(t.carets.len(), 1 as usize)?
+    t.toggle_caret(Pos.new(1, 0))
+    t.paste("1\n2")
+    assert_eq(t.lines.len(), 3 as usize)?
+}
+
+test "line commands move, copy, comment and delete whole lines" {
+    let mut t = CodeText.new("one\n  two\nthree")
+    t.move_lines(true)
+    assert_eq(t.text().as_str(), "  two\none\nthree")?
+    t.move_lines(false)
+    t.duplicate_lines()
+    assert_eq(t.text().as_str(), "one\none\n  two\nthree")?
+    t.select(Pos.new(1, 0), Pos.new(2, 3))
+    t.toggle_comment()
+    assert_eq(t.text().as_str(), "one\n// one\n//   two\nthree")?
+    t.toggle_comment()
+    assert_eq(t.text().as_str(), "one\none\n  two\nthree")?
+    t.indent()
+    assert_eq(t.line(2), "      two")?
+    t.outdent()
+    t.select(Pos.new(0, 0), Pos.new(0, 0))
+    let gone = t.cut()
+    assert_eq((gone.as_str(), t.text().as_str()), ("one\n", "one\n  two\nthree"))?
+    t.paste(gone)
+    assert_eq(t.text().as_str(), "one\none\n  two\nthree")?
+    t.select(Pos.new(3, 0), Pos.new(3, 0))
+    t.delete_lines()
+    assert_eq(t.text().as_str(), "one\none\n  two")?
+}
+
+test "outside edits in any order keep the caret on its text" {
+    let mut t = CodeText.new("fn a() {{}}\nfn b() {{ a() }}")
+    t.select(Pos.new(1, 11), Pos.new(1, 11))
+    t.apply(
+        List<Edit>.from([
+            Edit { from: Pos.new(1, 9), to: Pos.new(1, 10), text: "start".to_string() },
+            Edit { from: Pos.new(0, 3), to: Pos.new(0, 4), text: "start".to_string() },
+            Edit { from: Pos.new(0, 0), to: Pos.new(0, 0), text: "// go\n".to_string() },
+        ]),
+    )
+    assert_eq(t.text().as_str(), "// go\nfn start() {{}}\nfn b() {{ start() }}")?
+    assert_eq(t.caret().head, Pos.new(2, 15))?
+    assert(t.undo())?
+    assert_eq(t.text().as_str(), "fn a() {{}}\nfn b() {{ a() }}")?
+}
+
+test "wide and accented text keeps byte columns on characters" {
+    let mut t = CodeText.new("\té日x")
+    assert_eq(display_col(t.line(0), t.line(0).len(), 4), 8 as usize)?
+    assert_eq(byte_col(t.line(0), 5.2, 4), 3 as usize)?
+    t.go(Motion.End, false, shown)
+    t.go(Motion.Left, false, shown)
+    t.go(Motion.Left, false, shown)
+    assert_eq(t.caret().head.col, 3 as usize)?
+    t.erase(false, false)
+    assert_eq(t.text().as_str(), "\téx")?
+    assert_eq(t.clamp(Pos.new(0, 2)).col, 1 as usize)?
+}
+
+test "search, brackets and blocks read the text without changing it" {
+    let t = CodeText.new("fn go() {{\n    let Go = \"}}\"\n\n    going(Go)\n}}\nend")
+    assert_eq(t.find("go", false, false).len(), 4 as usize)?
+    assert_eq(t.find("Go", true, true).len(), 2 as usize)?
+    assert_eq(t.pair_at(Pos.new(0, 8)), Option.Some((Pos.new(0, 8), Pos.new(4, 0))))?
+    assert_eq(t.pair_at(Pos.new(4, 1)), Option.Some((Pos.new(0, 8), Pos.new(4, 0))))?
+    assert_eq(t.fold_end(0), Option.Some(3 as usize))?
+    assert(t.fold_end(3).is_none())?
+    let dos = CodeText.new("a\r\nb\r\n")
+    assert_eq((dos.lines.len(), dos.encode().as_str()), (3 as usize, "a\r\nb\r\n"))?
+}

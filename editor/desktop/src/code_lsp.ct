@@ -1,0 +1,911 @@
+//! The other end of `carrot lsp`: what the compiler knows about the project,
+//! as completions, problems, types and places. One thread writes requests, one
+//! reads and decodes replies, so neither a slow server nor a large reply ever
+//! holds up a frame.
+priv use std.channel.Channel
+priv use std.encoding.{URL_PATH, percent_decode_str, percent_encode}
+
+priv use json
+priv use json.{Document, Limits, Value}
+
+priv use code_syntax.{Span, Tok, server_tok}
+priv use code_text.{Edit, Pos}
+
+struct Problem : Clone, Eq, Debug {
+    from: Pos,
+    to: Pos,
+    /// 1 error, 2 warning, 3 note, 4 hint.
+    level: usize,
+    text: String,
+    code: String,
+}
+/// One thing a file declares. The list is in file order, children after their
+/// parent and one deeper.
+struct Symbol : Clone, Eq, Debug {
+    name: String,
+    detail: String,
+    kind: usize,
+    depth: usize,
+    from: Pos,
+    to: Pos,
+    at: Pos,
+}
+struct Place : Clone, Eq, Debug {
+    path: String,
+    from: Pos,
+    to: Pos,
+}
+struct FileEdit : Clone, Eq, Debug {
+    path: String,
+    edits: List<Edit>,
+}
+struct Completion : Clone, Eq, Debug {
+    label: String,
+    kind: usize,
+    detail: String,
+    doc: String,
+    insert: String,
+    snippet: bool,
+    sort: String,
+    filter: String,
+    /// The text it takes the place of, when the server says so.
+    over: Option<(Pos, Pos)>,
+    /// Changes elsewhere that go with it, such as a new `use`.
+    extra: List<Edit>,
+    /// The item as sent, to ask for its details.
+    raw: String,
+}
+struct Call : Clone, Eq, Debug {
+    label: String,
+    doc: String,
+    /// The bytes of `label` that name the argument being typed.
+    part: (usize, usize),
+}
+struct Hint : Clone, Eq, Debug {
+    at: Pos,
+    label: String,
+}
+struct Fix : Clone, Eq, Debug {
+    title: String,
+    edits: List<FileEdit>,
+}
+
+enum Answer : Clone {
+    Symbols(List<Symbol>),
+    Names(List<(usize, Span)>),
+    /// Documentation of what is under the pointer, or empty.
+    Hover(String),
+    Places(List<Place>),
+    Marks(List<(Pos, Pos)>),
+    Completions(List<Completion>),
+    Detail(Option<Completion>),
+    Call(Option<Call>),
+    Hints(List<Hint>),
+    Edits(List<FileEdit>),
+    Fixes(List<Fix>),
+    Failed(String),
+}
+enum News : Clone {
+    Ready,
+    Reply(usize, Answer),
+    Problems(String, List<Problem>),
+    Gone(String),
+}
+
+// ---- JSON ----
+
+/// Put each value in place of the next `%`. Raw text keeps JSON readable.
+priv fn fill<const N: usize>(shape: str, values: [str; N]): String {
+    let mut out = String.new()
+    for (i, part) in shape.split("%").enumerate() {
+        if i > 0 {
+            out.push_str(values[i - 1])
+        }
+        out.push_str(part)
+    }
+    out
+}
+fn quote(text: str): String {
+    json.to_string(&text.to_string()) orelse "\"\"".to_string()
+}
+/// A place in a reply that may be missing.
+priv struct Json : Copy, Clone {
+    v: Option<&Value>,
+}
+Json {
+    priv fn is_null(&self): bool {
+        match self.v {
+            Option.Some(v) => v.is_null(),
+            Option.None => true,
+        }
+    }
+}
+priv fn at(j: Json, key: str): Json {
+    let v = j.v orelse return j
+    if let Value.Object(pairs) = *v {
+        for i in 0..pairs.len() {
+            if pairs[i].0.as_str() == key {
+                return Json { v: Option.Some(&pairs[i].1) }
+            }
+        }
+    }
+    Json { v: Option.None }
+}
+priv fn items(j: Json): List<Json> {
+    let mut out = List<Json>.new()
+    let v = j.v orelse return out
+    if let Value.Array(all) = *v {
+        for i in 0..all.len() {
+            out.push(Json { v: Option.Some(&all[i]) })
+        }
+    }
+    out
+}
+/// The members of an object.
+priv fn members(j: Json): List<(str, Json)> {
+    let mut out = List<(str, Json)>.new()
+    let v = j.v orelse return out
+    if let Value.Object(all) = *v {
+        for i in 0..all.len() {
+            out.push((all[i].0.as_str(), Json { v: Option.Some(&all[i].1) }))
+        }
+    }
+    out
+}
+priv fn words(j: Json): String {
+    let v = j.v orelse return String.new()
+    match *v {
+        Value.String(s) => s.clone(),
+        _ => String.new(),
+    }
+}
+priv fn count(j: Json): usize {
+    let v = j.v orelse return 0
+    match *v {
+        Value.Number(n) => (n.as_u64() orelse 0) as usize,
+        _ => 0,
+    }
+}
+priv fn pos(v: Json): Pos {
+    Pos.new(count(at(v, "line")), count(at(v, "character")))
+}
+priv fn write_value(j: Json, out: &mut String) {
+    let Option.Some(v) = j.v else {
+        out.push_str("null")
+        return
+    }
+    match *v {
+        Value.Null => out.push_str("null"),
+        Value.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        Value.Number(n) => out.push_str(n.text()),
+        Value.String(s) => out.push_str(quote(s.as_str()).as_str()),
+        Value.Array(_) => {
+            out.push('[')
+            let all = items(j)
+            for (i, x) in all.iter().enumerate() {
+                if i > 0 {
+                    out.push(',')
+                }
+                write_value(x, out)
+            }
+            out.push(']')
+        }
+        Value.Object(_) => {
+            out.push('{')
+            let all = members(j)
+            for (i, m) in all.iter().enumerate() {
+                if i > 0 {
+                    out.push(',')
+                }
+                out.push_str(quote(m.0).as_str())
+                out.push(':')
+                write_value(m.1, out)
+            }
+            out.push('}')
+        }
+    }
+}
+
+// ---- Paths ----
+
+/// One spelling of a path, so that files compare equal however they are named.
+fn clean_path(path: str): String {
+    let raw = path.replace("\\", "/")
+    let mut p = (raw.as_str().strip_prefix("//?/") orelse raw.as_str()).to_string()
+    if p.len() > 1 && p.as_bytes()[1] == 58 {
+        p = format("{}{}", p[0..1].to_uppercase(), p[1..p.len()])
+    }
+    p
+}
+fn file_uri(path: str): String {
+    let p = clean_path(path)
+    let lead = if p.starts_with("/") { "file://" } else { "file:///" }
+    format("{}{}", lead, percent_encode(p.as_str(), URL_PATH))
+}
+fn uri_path(uri: str): String {
+    let rest = uri.strip_prefix("file://") orelse return uri.to_string()
+    let plain = percent_decode_str(rest) orelse rest.to_string()
+    let mut p = plain.as_str()
+    if p.len() > 2 && p.starts_with("/") && p.as_bytes()[2] == 58 {
+        p = p[1..p.len()]
+    }
+    clean_path(p)
+}
+
+// ---- Replies ----
+
+priv fn markup(j: Json): String {
+    let mut out = words(j)
+    if out.is_empty() {
+        out = words(at(j, "value"))
+    }
+    for x in items(j) {
+        if !out.is_empty() {
+            out.push_str("\n\n")
+        }
+        out.push_str(markup(x).as_str())
+    }
+    out
+}
+priv fn edits(v: Json): List<Edit> {
+    let mut out = List<Edit>.new()
+    for e in items(v) {
+        let r = at(e, "range")
+        out.push(Edit { from: pos(at(r, "start")), to: pos(at(r, "end")), text: words(at(e, "newText")) })
+    }
+    out
+}
+priv fn workspace_edit(v: Json): List<FileEdit> {
+    let mut out = List<FileEdit>.new()
+    for (uri, list) in members(at(v, "changes")) {
+        out.push(FileEdit { path: uri_path(uri), edits: edits(list) })
+    }
+    for change in items(at(v, "documentChanges")) {
+        let path = uri_path(words(at(at(change, "textDocument"), "uri")).as_str())
+        let list = edits(at(change, "edits"))
+        if !list.is_empty() {
+            out.push(FileEdit { path, edits: list })
+        }
+    }
+    out
+}
+priv fn symbols(v: Json, depth: usize, out: &mut List<Symbol>) {
+    for s in items(v) {
+        let r = at(s, "range")
+        let chosen = at(s, "selectionRange")
+        out.push(Symbol {
+            name: words(at(s, "name")),
+            detail: words(at(s, "detail")),
+            kind: count(at(s, "kind")),
+            depth,
+            from: pos(at(r, "start")),
+            to: pos(at(r, "end")),
+            at: pos(at(chosen, "start")),
+        })
+        symbols(at(s, "children"), depth + 1, out)
+    }
+}
+priv fn names(v: Json, legend: &Legend): List<(usize, Span)> {
+    let data = items(at(v, "data"))
+    let mut out = List<(usize, Span)>.with_capacity(data.len() / 5)
+    let (mut line, mut col): (usize, usize) = (0, 0)
+    let mut i: usize = 0
+    while i + 4 < data.len() {
+        let down = count(data[i])
+        let along = count(data[i + 1])
+        line += down
+        col = if down == 0 { col + along } else { along }
+        let kind = count(data[i + 3])
+        let marks = count(data[i + 4])
+        let name = if kind < legend.kinds.len() { legend.kinds[kind].as_str() } else { "" }
+        let constant = marks & legend.readonly != 0
+        out.push((line, Span { start: col, end: col + count(data[i + 2]), tok: server_tok(name, constant) }))
+        i += 5
+    }
+    out
+}
+priv fn places(v: Json): List<Place> {
+    let mut out = List<Place>.new()
+    let one = |p: Json|: Place {
+        let linked = at(p, "targetUri")
+        let (uri, r) = if linked.is_null() {
+            (words(at(p, "uri")), at(p, "range"))
+        } else {
+            (words(linked), at(p, "targetSelectionRange"))
+        }
+        Place { path: uri_path(uri.as_str()), from: pos(at(r, "start")), to: pos(at(r, "end")) }
+    }
+    if !members(v).is_empty() {
+        out.push(one(v))
+    }
+    for p in items(v) {
+        out.push(one(p))
+    }
+    out
+}
+priv fn completion(v: Json): Completion {
+    let label = words(at(v, "label"))
+    let edit = at(v, "textEdit")
+    let r = if at(edit, "range").is_null() { at(edit, "replace") } else { at(edit, "range") }
+    let mut insert = words(at(edit, "newText"))
+    if insert.is_empty() {
+        insert = words(at(v, "insertText"))
+    }
+    if insert.is_empty() {
+        insert = label.clone()
+    }
+    let mut raw = String.new()
+    write_value(v, &mut raw)
+    let own = |key: str|: String {
+        let s = words(at(v, key))
+        if s.is_empty() {
+            label.clone()
+        } else {
+            s
+        }
+    }
+    let (sort, filter) = (own("sortText"), own("filterText"))
+    Completion {
+        kind: count(at(v, "kind")),
+        detail: words(at(v, "detail")),
+        doc: markup(at(v, "documentation")),
+        insert,
+        snippet: count(at(v, "insertTextFormat")) == 2,
+        sort,
+        filter,
+        over: if r.is_null() { Option.None } else { Option.Some((pos(at(r, "start")), pos(at(r, "end")))) },
+        extra: edits(at(v, "additionalTextEdits")),
+        raw,
+        label: words(at(v, "label")),
+    }
+}
+priv fn call(v: Json): Option<Call> {
+    let all = items(at(v, "signatures"))
+    if all.is_empty() {
+        return Option.None
+    }
+    let sig = all[count(at(v, "activeSignature")).min(all.len() - 1)]
+    let label = words(at(sig, "label"))
+    let which = if at(sig, "activeParameter").is_null() { at(v, "activeParameter") } else { at(sig, "activeParameter") }
+    let params = items(at(sig, "parameters"))
+    let n = count(which)
+    let mut part: (usize, usize) = (0, 0)
+    if n < params.len() {
+        let name = at(params[n], "label")
+        let ends = items(name)
+        if ends.len() == 2 {
+            part = (count(ends[0]), count(ends[1]))
+        } else if let Option.Some(i) = label.find_str(words(name).as_str()) {
+            part = (i, i + words(name).len())
+        }
+    }
+    let ok =
+        part.0 <= part.1 && part.1 <= label.len() && label.is_char_boundary(part.0) && label.is_char_boundary(part.1)
+    Option.Some(Call { doc: markup(at(sig, "documentation")), part: if ok { part } else { (0, 0) }, label })
+}
+priv struct Legend {
+    kinds: List<String>,
+    readonly: usize,
+}
+priv fn answer(kind: str, v: Json, legend: &Legend): Answer {
+    match kind {
+        "symbols" => {
+            let mut out = List<Symbol>.new()
+            symbols(v, 0, &mut out)
+            Answer.Symbols(out)
+        }
+        "names" => Answer.Names(names(v, legend)),
+        "hover" => Answer.Hover(markup(at(v, "contents"))),
+        "places" => Answer.Places(places(v)),
+        "marks" => {
+            let mut out = List<(Pos, Pos)>.new()
+            for m in items(v) {
+                let r = at(m, "range")
+                out.push((pos(at(r, "start")), pos(at(r, "end"))))
+            }
+            Answer.Marks(out)
+        }
+        "complete" => {
+            let list = if at(v, "items").is_null() { v } else { at(v, "items") }
+            let mut out = List<Completion>.new()
+            for c in items(list) {
+                out.push(completion(c))
+            }
+            Answer.Completions(out)
+        }
+        "detail" => Answer.Detail(if v.is_null() { Option.None } else { Option.Some(completion(v)) }),
+        "call" => Answer.Call(call(v)),
+        "hints" => {
+            let mut out = List<Hint>.new()
+            for h in items(v) {
+                let raw = at(h, "label")
+                let mut label = words(raw)
+                for piece in items(raw) {
+                    label.push_str(words(at(piece, "value")).as_str())
+                }
+                out.push(Hint { at: pos(at(h, "position")), label })
+            }
+            Answer.Hints(out)
+        }
+        "rename" => Answer.Edits(workspace_edit(v)),
+        "format" => {
+            let list = edits(v)
+            Answer.Edits(List<FileEdit>.from([FileEdit { path: String.new(), edits: list }]))
+        }
+        _ => {
+            let mut out = List<Fix>.new()
+            for a in items(v) {
+                let list = workspace_edit(at(a, "edit"))
+                if !list.is_empty() {
+                    out.push(Fix { title: words(at(a, "title")), edits: list })
+                }
+            }
+            Answer.Fixes(out)
+        }
+    }
+}
+priv fn problems(v: Json): List<Problem> {
+    let mut out = List<Problem>.new()
+    for d in items(v) {
+        let r = at(d, "range")
+        let code = at(d, "code")
+        out.push(Problem {
+            from: pos(at(r, "start")),
+            to: pos(at(r, "end")),
+            level: count(at(d, "severity")).max(1).min(4),
+            text: words(at(d, "message")),
+            code: if count(code) > 0 { format("{}", count(code)) } else { words(code) },
+        })
+    }
+    out
+}
+
+// ---- The process ----
+
+/// One message body, or None when the server has gone.
+priv fn read_frame(out: &process.ChildStdout, held: &mut List<u8>): Option<List<u8>> {
+    let mut chunk = List<u8>.with_capacity(65536)
+    let mut looked: usize = 0
+    loop {
+        // Headers end at the first blank line.
+        let mut end: Option<usize> = Option.None
+        let mut i = looked
+        while i + 3 < held.len() {
+            if held[i] == 13 && held[i + 1] == 10 && held[i + 2] == 13 && held[i + 3] == 10 {
+                end = Option.Some(i)
+                break
+            }
+            i += 1
+        }
+        looked = i
+        if let Option.Some(head) = end {
+            let text = String.from_utf8(held.as_slice()[0..head].to_list()) orelse return Option.None
+            let mut size: usize = 0
+            for line in text.lines() {
+                let colon = line.find_str(":") orelse continue
+                let (name, value) = (line[0..colon], line[colon + 1..line.len()])
+                if name.trim().to_lowercase().as_str() == "content-length" {
+                    size = json.from_str<usize>(value.trim()) orelse return Option.None
+                }
+            }
+            if size > MAX_FRAME {
+                return Option.None
+            }
+            let total = head + 4 + size
+            while held.len() < total {
+                chunk.clear()
+                let n = out.read(&mut chunk, 65536) orelse 0
+                if n == 0 {
+                    return Option.None
+                }
+                held.extend_from_slice(chunk.as_slice())
+            }
+            let rest = held.split_off(total)
+            let body = held.split_off(head + 4)
+            *held = rest
+            return Option.Some(body)
+        }
+        chunk.clear()
+        let n = out.read(&mut chunk, 65536) orelse 0
+        if n == 0 {
+            return Option.None
+        }
+        held.extend_from_slice(chunk.as_slice())
+    }
+}
+priv const MAX_FRAME: usize = 64000000
+
+priv fn listen<M: Send, F: Fn(News): M + Send>(
+    out: process.ChildStdout,
+    asks: Channel<String>,
+    news: Channel<M>,
+    wrap: F,
+) {
+    let mut held = List<u8>.new()
+    let mut legend = Legend { kinds: .new(), readonly: 0 }
+    let mut why = "The language server stopped.".to_string()
+    while let Option.Some(body) = read_frame(&out, &mut held) {
+        let Result.Ok(text) = String.from_utf8(body) else {
+            continue
+        }
+        let Result.Ok(doc) = Document.parse_with_limits(text.as_str(), Limits.new(MAX_FRAME, 128, 8000000)) else {
+            continue
+        }
+        let v = Json { v: Option.Some(doc.root()) }
+        let method = words(at(v, "method"))
+        let id = at(v, "id")
+        if !method.is_empty() {
+            if !id.is_null() {
+                // The server asks something: nothing here needs a real answer.
+                let mut name = String.new()
+                write_value(id, &mut name)
+                let settings = items(at(at(v, "params"), "items")).len()
+                let mut empty = String.new()
+                for i in 0..settings {
+                    empty.push_str(if i == 0 { "null" } else { ",null" })
+                }
+                let result = match method.as_str() {
+                    "workspace/configuration" => format("[{}]", empty),
+                    "workspace/applyEdit" => r#"{"applied":false}"#.to_string(),
+                    _ => "null".to_string(),
+                }
+                let _ = asks.send(fill(r#"{"jsonrpc":"2.0","id":%,"result":%}"#, [name.as_str(), result.as_str()]))
+            } else if method.as_str() == "textDocument/publishDiagnostics" {
+                let p = at(v, "params")
+                let path = uri_path(words(at(p, "uri")).as_str())
+                if news.send(wrap(News.Problems(path, problems(at(p, "diagnostics"))))).is_err() {
+                    return
+                }
+            }
+            continue
+        }
+        let name = words(id)
+        let colon = name.find_str(":") orelse continue
+        let (kind, number) = (name[0..colon], name[colon + 1..name.len()])
+        let failure = at(v, "error")
+        if kind == "init" {
+            if !failure.is_null() {
+                why = words(at(failure, "message"))
+                break
+            }
+            let provider = at(at(at(v, "result"), "capabilities"), "semanticTokensProvider")
+            let table = at(provider, "legend")
+            for k in items(at(table, "tokenTypes")) {
+                legend.kinds.push(words(k))
+            }
+            let marks = items(at(table, "tokenModifiers"))
+            for (i, m) in marks.iter().enumerate() {
+                if words(m).as_str() == "readonly" {
+                    legend.readonly = 1 << i
+                }
+            }
+            let _ = asks.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#.to_string())
+            if news.send(wrap(News.Ready)).is_err() {
+                return
+            }
+            continue
+        }
+        let said = if failure.is_null() {
+            answer(kind, at(v, "result"), &legend)
+        } else {
+            Answer.Failed(words(at(failure, "message")))
+        }
+        let ticket = json.from_str<usize>(number) orelse continue
+        if news.send(wrap(News.Reply(ticket, said))).is_err() {
+            return
+        }
+    }
+    let _ = news.send(wrap(News.Gone(why)))
+    news.close()
+}
+/// Write until told to stop, then let the server leave, and end it if it stays.
+priv fn speak(child: process.Child, input: process.ChildStdin, asks: Channel<String>) {
+    let mut child = child
+    while let Option.Some(text) = asks.recv() {
+        let head = format("Content-Length: {}\r\n\r\n", text.len())
+        if input.write(head.as_str()).is_err() || input.write(text.as_str()).is_err() {
+            asks.close()
+            break
+        }
+    }
+    drop(input)
+    for _ in 0..40 {
+        match child.try_wait() {
+            Result.Ok(Option.None) => time.sleep(time.Duration.from_millis(20)),
+            _ => return,
+        }
+    }
+    let _ = child.kill()
+    let _ = child.wait()
+}
+
+struct Lsp {
+    priv asks: Channel<String>,
+    priv tickets: usize,
+    priv threads: List<thread.Thread<()>>,
+}
+priv const NO_WINDOW: u32 = 0x08000000
+Lsp {
+    /// Start the server for the package in `root`. News arrives on `news`.
+    fn start<M: Send>(program: str, root: str, news: Channel<M>, wrap: Fn(News): M + Send): Result<Lsp, String> {
+        let mut cmd = process.Command.new(program)
+        cmd.arg("lsp")
+        cmd.cwd(root)
+        cmd.stdin(process.Stdio.Piped)
+        cmd.stdout(process.Stdio.Piped)
+        cmd.stderr(process.Stdio.Null)
+        if target.os == target.Os.Windows {
+            cmd.creation_flags(NO_WINDOW)
+        }
+        let mut child = cmd.spawn().map_err(|e| format("Start {} lsp: {}", program, e))?
+        let (Option.Some(input), Option.Some(output)) = (child.stdin(), child.stdout()) else {
+            let _ = child.kill()
+            let _ = child.wait()
+            return Result.Err("The language server has no pipes.".to_string())
+        }
+        let asks = Channel<String>.unbounded()
+        let mut threads = List<thread.Thread<()>>.with_capacity(2)
+        let (a, b) = (asks.clone(), asks.clone())
+        threads.push(thread.spawn(|| listen(output, a, news, wrap)))
+        threads.push(thread.spawn(|| speak(child, input, b)))
+        let uri = quote(file_uri(root).as_str())
+        let _ = asks.send(
+            fill(
+                r#"{"jsonrpc":"2.0","id":"init:0","method":"initialize","params":{"processId":null,"rootUri":%,"workspaceFolders":[{"uri":%,"name":"project"}],"capabilities":%}}"#,
+                [uri.as_str(), uri.as_str(), CAPABILITIES],
+            ),
+        )
+        Result.Ok(Lsp { asks, tickets: 0, threads })
+    }
+    priv fn tell(&self, method: str, params: str) {
+        let _ = self.asks.send(fill(r#"{"jsonrpc":"2.0","method":"%","params":%}"#, [method, params]))
+    }
+    priv fn ask(&mut self, kind: str, method: str, params: str): usize {
+        self.tickets += 1
+        let _ = self.asks.send(
+            fill(
+                r#"{"jsonrpc":"2.0","id":"%:%","method":"%","params":%}"#,
+                [kind, format("{}", self.tickets).as_str(), method, params],
+            ),
+        )
+        self.tickets
+    }
+    fn opened(&self, path: str, version: u64, text: str) {
+        self.tell(
+            "textDocument/didOpen",
+            fill(
+                r#"{"textDocument":{"uri":%,"languageId":"carrot","version":%,"text":%}}"#,
+                [quote(file_uri(path).as_str()).as_str(), format("{}", version).as_str(), quote(text).as_str()],
+            ).as_str(),
+        )
+    }
+    fn changed(&self, path: str, version: u64, text: str) {
+        self.tell(
+            "textDocument/didChange",
+            fill(
+                r#"{"textDocument":{"uri":%,"version":%},"contentChanges":[{"text":%}]}"#,
+                [quote(file_uri(path).as_str()).as_str(), format("{}", version).as_str(), quote(text).as_str()],
+            ).as_str(),
+        )
+    }
+    fn saved(&self, path: str) {
+        self.tell("textDocument/didSave", fill(r#"{%}"#, [doc(path).as_str()]).as_str())
+    }
+    fn closed(&self, path: str) {
+        self.tell("textDocument/didClose", fill(r#"{%}"#, [doc(path).as_str()]).as_str())
+    }
+    /// Ask about a whole file: `symbols` or `names`.
+    fn file(&mut self, kind: str, path: str): usize {
+        let method = if kind == "symbols" { "textDocument/documentSymbol" } else { "textDocument/semanticTokens/full" }
+        self.ask(kind, method, fill(r#"{%}"#, [doc(path).as_str()]).as_str())
+    }
+    /// Ask about one place: `hover`, `definition`, `references`, `marks`,
+    /// `complete` or `call`.
+    fn place(&mut self, what: str, path: str, at: Pos): usize {
+        let (kind, method, more) = match what {
+            "definition" => ("places", "definition", ""),
+            "references" => ("places", "references", r#","context":{"includeDeclaration":true}"#),
+            "marks" => ("marks", "documentHighlight", ""),
+            "complete" => ("complete", "completion", ""),
+            "call" => ("call", "signatureHelp", ""),
+            _ => ("hover", "hover", ""),
+        }
+        self.ask(
+            kind,
+            format("textDocument/{}", method).as_str(),
+            fill(r#"{%,"position":%%}"#, [doc(path).as_str(), place(at).as_str(), more]).as_str(),
+        )
+    }
+    fn detail(&mut self, raw: str): usize {
+        self.ask("detail", "completionItem/resolve", raw)
+    }
+    fn hints(&mut self, path: str, from: Pos, to: Pos): usize {
+        self.ask(
+            "hints",
+            "textDocument/inlayHint",
+            fill(r#"{%,"range":%}"#, [doc(path).as_str(), range(from, to).as_str()]).as_str(),
+        )
+    }
+    fn rename(&mut self, path: str, at: Pos, name: str): usize {
+        self.ask(
+            "rename",
+            "textDocument/rename",
+            fill(
+                r#"{%,"position":%,"newName":%}"#,
+                [doc(path).as_str(), place(at).as_str(), quote(name).as_str()],
+            ).as_str(),
+        )
+    }
+    fn format_file(&mut self, path: str, tab: usize, spaces: bool): usize {
+        self.ask(
+            "format",
+            "textDocument/formatting",
+            fill(
+                r#"{%,"options":{"tabSize":%,"insertSpaces":%}}"#,
+                [doc(path).as_str(), format("{}", tab).as_str(), format("{}", spaces).as_str()],
+            ).as_str(),
+        )
+    }
+    fn fixes(&mut self, path: str, from: Pos, to: Pos, about: [Problem]): usize {
+        let mut list = List<String>.new()
+        for p in about {
+            list.push(
+                fill(
+                    r#"{"range":%,"severity":%,"code":%,"message":%}"#,
+                    [
+                        range(p.from, p.to).as_str(),
+                        format("{}", p.level).as_str(),
+                        quote(p.code.as_str()).as_str(),
+                        quote(p.text.as_str()).as_str(),
+                    ],
+                ),
+            )
+        }
+        self.ask(
+            "fixes",
+            "textDocument/codeAction",
+            fill(
+                r#"{%,"range":%,"context":{"diagnostics":[%]}}"#,
+                [doc(path).as_str(), range(from, to).as_str(), list.join(",").as_str()],
+            ).as_str(),
+        )
+    }
+    /// Let the server go. Its threads finish on their own.
+    fn stop(&mut self) {
+        self.asks.close()
+    }
+    /// Stop and wait until both threads and the process are gone.
+    fn finish(&mut self) {
+        self.stop()
+        while let Option.Some(t) = self.threads.pop() {
+            let _ = t.join()
+        }
+    }
+}
+Lsp : Drop {
+    fn drop(&mut self) {
+        self.asks.close()
+    }
+}
+priv fn doc(path: str): String {
+    fill(r#""textDocument":{"uri":%}"#, [quote(file_uri(path).as_str()).as_str()])
+}
+priv fn place(p: Pos): String {
+    fill(r#"{"line":%,"character":%}"#, [format("{}", p.line).as_str(), format("{}", p.col).as_str()])
+}
+priv fn range(from: Pos, to: Pos): String {
+    fill(r#"{"start":%,"end":%}"#, [place(from).as_str(), place(to).as_str()])
+}
+priv const CAPABILITIES: str = r#"{"general":{"positionEncodings":["utf-8"]},"workspace":{"configuration":false,"workspaceEdit":{"documentChanges":false}},"textDocument":{"synchronization":{"didSave":true},"completion":{"completionItem":{"snippetSupport":true,"documentationFormat":["markdown"],"resolveSupport":{"properties":["documentation","detail","additionalTextEdits"]}}},"hover":{"contentFormat":["markdown"]},"signatureHelp":{"signatureInformation":{"documentationFormat":["markdown"],"activeParameterSupport":true}},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"semanticTokens":{"requests":{"full":true},"tokenTypes":[],"tokenModifiers":[],"formats":["relative"]},"publishDiagnostics":{"relatedInformation":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}}},"inlayHint":{},"rename":{"prepareSupport":true}}}"#
+
+test "paths and file addresses are two spellings of one name" {
+    assert_eq(file_uri("c:\\My Games\\a#1.ct").as_str(), "file:///C:/My%20Games/a%231.ct")?
+    assert_eq(uri_path("file:///c%3A/My%20Games/a%231.ct").as_str(), "C:/My Games/a#1.ct")?
+    assert_eq(uri_path(file_uri("/home/x/ñ.ct").as_str()).as_str(), "/home/x/ñ.ct")?
+}
+
+test "replies are read whole and odd ones do no harm" {
+    let legend = Legend { kinds: List<String>.from(["type".to_string(), "variable".to_string()]), readonly: 2 }
+    let read = |kind: str, text: str|: Answer {
+        let doc = Document.parse(text).unwrap()
+        answer(kind, Json { v: Option.Some(doc.root()) }, &legend)
+    }
+    let Answer.Names(all) = read("names", r#"{"data":[0,2,3,0,0, 0,5,1,1,2, 2,1,4,9,0, 7]}"#) else {
+        panic("unexpected reply")
+    }
+    assert_eq(all.len(), 3)?
+    assert_eq(all[1], (0, Span { start: 7, end: 8, tok: Tok.Constant }))?
+    assert_eq(all[2].0, 2)?
+    let Answer.Completions(list) = read(
+        "complete",
+        r#"{"items":[{"label":"go","kind":2,"insertText":"go($1)","insertTextFormat":2,"additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"use x\n"}]},{}]}"#,
+    ) else {
+        panic("unexpected reply")
+    }
+    assert_eq(list[0].insert.as_str(), "go($1)")?
+    assert_eq(list[0].filter.as_str(), "go")?
+    assert_eq(list[0].extra.len(), 1)?
+    let Answer.Call(Option.Some(c)) = read(
+        "call",
+        r#"{"signatures":[{"label":"f(a: i32, b: str)","parameters":[{"label":"a: i32"},{"label":"b: str"}]}],"activeParameter":1}"#,
+    ) else {
+        panic("unexpected reply")
+    }
+    assert_eq(c.label[c.part.0..c.part.1], "b: str")?
+    for kind in [
+        "symbols",
+        "names",
+        "hover",
+        "places",
+        "marks",
+        "complete",
+        "detail",
+        "call",
+        "hints",
+        "rename",
+        "format",
+        "fixes",
+    ] {
+        let _ = read(kind, "null")
+        let _ = read(kind, r#"[1,{"range":3}]"#)
+    }
+}
+
+test "a missing server is a reason, not a crash" {
+    let news = Channel<News>.unbounded()
+    let r = Lsp.start("sprout-no-such-program", ".", news, |n: News| n)
+    assert(r.is_err())?
+}
+
+test "the real server answers about a real file" {
+    if (env.get("SPROUT_LSP_TESTS") orelse String.new()).is_empty() {
+        return Result.Ok(())
+    }
+    fs.create_dir("p").unwrap()
+    fs.create_dir("p/src").unwrap()
+    fs.write("p/carrot.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2027\"\n".as_bytes()).unwrap()
+    let source = "fn twice(n: i32): i32 {{\n    n * 2\n}}\nfn main() {{\n    let x = twice(4)\n    println(\"{{x}}\")\n}}\n"
+    let root = clean_path(format("{}/p", env.current_dir().unwrap()).as_str())
+    let path = format("{}/src/main.ct", root)
+    fs.write(path.as_str(), source.as_bytes()).unwrap()
+    let news = Channel<News>.unbounded()
+    let mut lsp = Lsp.start("carrot", root.as_str(), news.clone(), |n: News| n).unwrap()
+    let next = |ticket: usize|: Option<Answer> {
+        for _ in 0..4000 {
+            match news.try_recv() {
+                channel.TryRecv.Value(News.Reply(t, a)) if t == ticket => return Option.Some(a),
+                channel.TryRecv.Value(News.Gone(_)) => return Option.None,
+                channel.TryRecv.Value(_) => {}
+                _ => time.sleep(time.Duration.from_millis(10)),
+            }
+        }
+        Option.None
+    }
+    lsp.opened(path.as_str(), 1, source)
+    let t = lsp.file("symbols", path.as_str())
+    let Option.Some(Answer.Symbols(all)) = next(t) else {
+        panic("unexpected reply")
+    }
+    assert_eq(all[0].name.as_str(), "twice")?
+    let t = lsp.place("definition", path.as_str(), Pos.new(4, 14))
+    let Option.Some(Answer.Places(found)) = next(t) else {
+        panic("unexpected reply")
+    }
+    assert_eq((found[0].path.clone(), found[0].from.line), (path.clone(), 0))?
+    let t = lsp.place("hover", path.as_str(), Pos.new(4, 14))
+    let Option.Some(Answer.Hover(words)) = next(t) else {
+        panic("unexpected reply")
+    }
+    assert(words.contains("twice"))?
+    let t = lsp.place("complete", path.as_str(), Pos.new(4, 14))
+    let Option.Some(Answer.Completions(list)) = next(t) else {
+        panic("unexpected reply")
+    }
+    assert(list.iter().any(|c: &Completion| c.label.starts_with("twice")))?
+    let t = lsp.rename(path.as_str(), Pos.new(0, 4), "double")
+    let Option.Some(Answer.Edits(files)) = next(t) else {
+        panic("unexpected reply")
+    }
+    assert_eq(files[0].edits.len(), 2)?
+    lsp.finish()
+}

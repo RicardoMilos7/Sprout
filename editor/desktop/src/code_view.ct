@@ -1,0 +1,1539 @@
+//! The Code tab: menus and file name on top, open files and methods on the
+//! left, the text in the middle and its state below. The text is one canvas;
+//! `Sheet` says where everything on it is, for the painter and the pointer.
+priv use std.sync.Mutex
+
+priv use radish
+priv use radish.{
+    Align,
+    ButtonVariant,
+    CursorIcon,
+    DisplayList,
+    Element,
+    PopoverDismiss,
+    Rect,
+    Role,
+    Style,
+    TextAtlas,
+    VirtualList,
+    button,
+    canvas,
+    column_of,
+    row_of,
+    text,
+    text_input,
+}
+
+priv use code_complete.SHOWN
+priv use code_desk.{Asking, Choice, CodeEvent, CodeFile, FindBar, Prompt, Results, Server}
+priv use code_syntax.{Tok, code_spans}
+priv use code_text.{Pos, byte_col, cells, display_col, indent_of}
+priv use code_theme.CodeTheme
+priv use icons.IconSet
+priv use kit.Kit
+priv use skin.blend
+priv use studio.{Msg, Studio}
+
+const CANVAS: str = "code-canvas"
+priv const SIDE: f64 = 216.0
+priv const ROW: f64 = 34.0
+const BAR_W: f64 = 11.0
+priv const MAP_LINE: f64 = 2.0
+/// The columns a line should stay within, and must not pass.
+priv const LIMITS: [f64; 2] = [80.0, 100.0]
+
+fn code(event: CodeEvent): Msg {
+    Msg.Code(event)
+}
+fn run(command: str): Msg {
+    Msg.Code(CodeEvent.Do(command.to_string()))
+}
+
+// ---- Geometry ----
+
+struct Sheet : Copy, Clone, Debug {
+    w: f64,
+    h: f64,
+    size: f64,
+    /// Width of a character, height of a row, and where the text starts.
+    ch: f64,
+    line: f64,
+    left: f64,
+    /// Width of the minimap, or zero.
+    map: f64,
+}
+fn sheet_of(ui: &Studio, w: f64, h: f64): Sheet {
+    let size = (ui.prefs.code_size as f64 * ui.code.zoom).clamp(6.0, 60.0)
+    let ch = size * 0.625
+    let count = match ui.code.file() {
+        Option.Some(f) => f.text.lines.len(),
+        Option.None => 1,
+    }
+    let digits = format("{}", count).len().max(3) as f64
+    Sheet {
+        w,
+        h,
+        size,
+        ch,
+        line: (size * 1.55).round(),
+        left: (size * 1.5 + digits * ch + size * 1.7).round(),
+        map: if ui.prefs.code_no_map || w < 560.0 { 0.0 } else { 104.0 },
+    }
+}
+Sheet {
+    fn right(&self): f64 {
+        self.w - self.map - BAR_W
+    }
+    fn rows(&self): f64 {
+        self.h / self.line
+    }
+    fn cols(&self): f64 {
+        ((self.right() - self.left) / self.ch).max(8.0)
+    }
+    fn y(&self, f: &CodeFile, row: usize): f64 {
+        row as f64 * self.line - (f.top * self.line).round()
+    }
+    fn x(&self, f: &CodeFile, line: usize, col: usize, after_hint: bool = false): f64 {
+        self.left + (reach(f, line, col, after_hint) - f.left) * self.ch
+    }
+    /// The place in the text under a point. `inside` takes the character under
+    /// it instead of the nearest gap between two.
+    fn pos(&self, f: &CodeFile, x: f64, y: f64, inside: bool = false): Pos {
+        let row = ((y + (f.top * self.line).round()) / self.line).max(0.0) as usize
+        if row >= f.rows() {
+            return f.text.end()
+        }
+        let line = f.line_at(row)
+        let mut want = (x - self.left) / self.ch + f.left - if inside { 0.5 } else { 0.0 }
+        for h in f.hints.iter() {
+            if h.at.line != line {
+                continue
+            }
+            let from = display_col(f.text.line(line), h.at.col, f.text.tab) as f64
+            let wide = width_of(h.label.as_str()) + 1.0
+            if want <= from {
+                break
+            }
+            want = if want < from + wide { from } else { want - wide }
+        }
+        Pos.new(line, byte_col(f.text.line(line), want.max(0.0), f.text.tab))
+    }
+    /// First row shown in the minimap, and its rows per pixel of the view.
+    fn map_top(&self, f: &CodeFile): f64 {
+        let all = f.rows() as f64
+        let fits = self.h / MAP_LINE
+        if all <= fits {
+            0.0
+        } else {
+            f.top / (all - 1.0).max(1.0) * (all - fits)
+        }
+    }
+    fn map_row(&self, f: &CodeFile, y: f64): f64 {
+        self.map_top(f) + y / MAP_LINE
+    }
+}
+priv fn width_of(text: str): f64 {
+    let mut n: usize = 0
+    for c in text.chars() {
+        n += cells(c)
+    }
+    n as f64
+}
+/// Cells from the start of a line to a place in it, hints included.
+priv fn reach(f: &CodeFile, line: usize, col: usize, after_hint: bool): f64 {
+    let mut out = display_col(f.text.line(line), col, f.text.tab) as f64
+    for h in f.hints.iter() {
+        if h.at.line == line && (h.at.col < col || (after_hint && h.at.col == col)) {
+            out += width_of(h.label.as_str()) + 1.0
+        }
+    }
+    out
+}
+
+// ---- Boards: lists and cards over the text ----
+
+enum BoardKind : Copy, Clone, Eq, Debug {
+    List,
+    Fixes,
+    Card,
+}
+struct BoardLine : Clone {
+    /// Pieces of text from left to right: column, text, colour.
+    parts: List<(f64, String, u32)>,
+    chosen: bool,
+}
+struct Board : Clone {
+    kind: BoardKind,
+    area: Rect,
+    lines: List<BoardLine>,
+    line: f64,
+    size: f64,
+    /// For a list that scrolls: the part shown, from 0 to 1.
+    thumb: Option<(f64, f64)>,
+}
+Board {
+    /// The row under a point, for lists.
+    fn row(&self, y: f64): usize {
+        ((y - self.area.y - 4.0) / self.line).max(0.0) as usize
+    }
+}
+/// Break documentation into lines of at most `cols` characters.
+priv fn doc_lines(doc: str, cols: usize, theme: &CodeTheme, most: usize): List<BoardLine> {
+    let mut out = List<BoardLine>.new()
+    let mut fenced = false
+    let mut blank = true
+    for raw in doc.lines() {
+        if out.len() >= most {
+            out.push(
+                BoardLine {
+                    parts: List<(f64, String, u32)>.from([(0.0, "…".to_string(), theme.faint)]),
+                    chosen: false,
+                },
+            )
+            return out
+        }
+        let line = raw.trim_end()
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced
+            continue
+        }
+        if line.trim().is_empty() || line == "---" {
+            if !blank {
+                out.push(BoardLine { parts: .new(), chosen: false })
+            }
+            blank = true
+            continue
+        }
+        blank = false
+        if fenced {
+            let mut parts = List<(f64, String, u32)>.new()
+            for s in code_spans(line).iter() {
+                let at = display_col(line, s.start, 4)
+                if at < cols {
+                    parts.push((at as f64, clipped(line[s.start..s.end], cols - at), theme.color(s.tok)))
+                }
+            }
+            out.push(BoardLine { parts, chosen: false })
+            continue
+        }
+        let mut body = line
+        while let Option.Some(rest) = body.strip_prefix("#") {
+            body = rest
+        }
+        let heading = body.len() != line.len()
+        let mut parts = List<(f64, String, u32)>.new()
+        let mut at: usize = 0
+        for (i, piece) in body.trim_start().split("`").enumerate() {
+            let ink = if i % 2 == 1 { theme.color(Tok.Type) } else if heading { theme.accent } else { theme.ink }
+            let plain = piece.replace("**", "")
+            for word in plain.split(" ") {
+                let wide = word.chars().count()
+                if at > 0 && at + wide > cols {
+                    out.push(BoardLine { parts: mem.take(&mut parts), chosen: false })
+                    at = 0
+                }
+                if wide > 0 {
+                    parts.push((at as f64, clipped(word, cols), ink))
+                }
+                at += wide + 1
+            }
+            at = at.saturating_sub(1)
+        }
+        out.push(BoardLine { parts, chosen: false })
+    }
+    while !out.is_empty() && out[out.len() - 1].parts.is_empty() {
+        let _ = out.pop()
+    }
+    out
+}
+priv fn clipped(text: str, cols: usize): String {
+    if text.chars().count() <= cols {
+        return text.to_string()
+    }
+    let mut out = String.new()
+    for (i, c) in text.chars().enumerate() {
+        if i + 1 >= cols {
+            break
+        }
+        out.push(c)
+    }
+    out.push('…')
+    out
+}
+/// The letter and colour that stand for a kind of completion.
+priv fn badge(kind: usize, theme: &CodeTheme): (str, u32) {
+    match kind {
+        2 | 3 | 4 => ("ƒ", theme.color(Tok.Function)),
+        5 | 10 => ("p", theme.color(Tok.Property)),
+        6 => ("v", theme.color(Tok.Variable)),
+        7 | 8 | 13 | 22 | 25 => ("T", theme.color(Tok.Type)),
+        9 => ("m", theme.color(Tok.Module)),
+        12 | 20 | 21 => ("c", theme.color(Tok.Constant)),
+        14 => ("k", theme.color(Tok.Keyword)),
+        15 => ("s", theme.color(Tok.Escape)),
+        _ => ("·", theme.faint),
+    }
+}
+/// What lies over the text now, bottom to top.
+fn boards(ui: &Studio, at: &Sheet, theme: &CodeTheme): List<Board> {
+    let mut out = List<Board>.new()
+    let Option.Some(f) = ui.code.file() else {
+        return out
+    }
+    let size = (at.size * 0.94).max(8.0)
+    let (ch, line) = (size * 0.625, (size * 1.6).round())
+    let place = |pos: Pos, w: f64, h: f64, above: bool|: Rect {
+        let x = at.x(f, pos.line, pos.col).min(at.w - w - 8.0).max(4.0)
+        let y = at.y(f, f.row_of(pos.line))
+        let under = y + at.line + 3.0
+        let over = y - h - 3.0
+        let y = if (above && over >= 0.0) || (under + h > at.h && over >= 0.0) { over } else { under }
+        Rect.new(x, y, w, h)
+    }
+    let words = |parts: List<BoardLine>, pos: Pos, above: bool|: Board {
+        let mut wide: f64 = 0.0
+        for l in parts.iter() {
+            for p in l.parts.iter() {
+                wide = wide.max(p.0 + width_of(p.1.as_str()))
+            }
+        }
+        let h = parts.len() as f64 * line + 12.0
+        Board {
+            kind: BoardKind.Card,
+            area: place(pos, wide * ch + 20.0, h, above),
+            lines: parts,
+            line,
+            size,
+            thumb: Option.None,
+        }
+    }
+    let cols = (((at.w - 60.0) / ch) as usize).max(16).min(84)
+    if let Option.Some((pos, call)) = ui.code.call.clone() {
+        let mut lines = List<BoardLine>.new()
+        let mut parts = List<(f64, String, u32)>.new()
+        let label = call.label.as_str()
+        for s in code_spans(label).iter() {
+            let col = display_col(label, s.start, 4)
+            if col < cols {
+                let named = s.start >= call.part.0 && s.end <= call.part.1
+                let ink = if named { theme.accent } else { blend(theme.color(s.tok), theme.card, 0.25) }
+                parts.push((col as f64, clipped(label[s.start..s.end], cols - col), ink))
+            }
+        }
+        lines.push(BoardLine { parts, chosen: false })
+        let doc = doc_lines(call.doc.as_str(), cols, theme, 3)
+        for l in doc {
+            lines.push(l.clone())
+        }
+        let caret = f.text.caret().head
+        out.push(words(lines, Pos.new(caret.line, pos.col.min(caret.col)), true))
+    }
+    if let Option.Some(card) = ui.code.card.clone() {
+        let mut lines = List<BoardLine>.new()
+        if let Option.Some(p) = card.problem {
+            let tint = level_ink(p.level, theme)
+            let about = doc_lines(p.text.as_str(), cols - 2, theme, 10)
+            for (i, l) in about.iter().enumerate() {
+                let mut parts = List<(f64, String, u32)>.new()
+                if i == 0 {
+                    parts.push((0.0, "●".to_string(), tint))
+                }
+                for part in l.parts.iter() {
+                    parts.push((part.0 + 2.0, part.1.clone(), part.2))
+                }
+                lines.push(BoardLine { parts, chosen: false })
+            }
+            let hint = format("{}{}Ctrl+. for quick fixes", p.code, if p.code.is_empty() { "" } else { "  " })
+            lines.push(BoardLine { parts: List<(f64, String, u32)>.from([(2.0, hint, theme.faint)]), chosen: false })
+            if !card.text.is_empty() {
+                lines.push(BoardLine { parts: .new(), chosen: false })
+            }
+        }
+        for l in doc_lines(card.text.as_str(), cols, theme, 16) {
+            lines.push(l.clone())
+        }
+        if !lines.is_empty() {
+            out.push(words(lines, f.text.word_at(f.text.clamp(card.at)).0, true))
+        }
+    }
+    if let Option.Some(s) = ui.code.suggest.clone() {
+        if !s.shown.is_empty() {
+            let typed = f.text.slice(s.from, f.text.caret().head).to_lowercase()
+            let end = (s.top + SHOWN).min(s.shown.len())
+            let mut name: usize = 12
+            let mut more: usize = 0
+            for i in s.top..end {
+                name = name.max(s.item(i).label.chars().count().min(40))
+                more = more.max(s.item(i).detail.chars().count().min(38))
+            }
+            let mut lines = List<BoardLine>.new()
+            for i in s.top..end {
+                let item = s.item(i)
+                let (mark, tint) = badge(item.kind, theme)
+                let mut parts = List<(f64, String, u32)>.from([(0.0, mark.to_string(), tint)])
+                let shown = clipped(item.label.as_str(), 40)
+                let lead = typed.len()
+                if lead > 0 && shown.to_lowercase().starts_with(typed.as_str()) && shown.is_char_boundary(lead) {
+                    parts.push((2.0, shown[0..lead].to_string(), theme.accent))
+                    parts.push((2.0 + width_of(shown[0..lead]), shown[lead..shown.len()].to_string(), theme.ink))
+                } else {
+                    parts.push((2.0, shown, theme.ink))
+                }
+                if !item.detail.is_empty() {
+                    let detail = clipped(item.detail.lines().next() orelse "", 38)
+                    parts.push(
+                        (
+                            (name + 4 + more) as f64 - width_of(detail.as_str()),
+                            detail,
+                            blend(theme.card, theme.ink, 0.55),
+                        ),
+                    )
+                }
+                lines.push(BoardLine { parts, chosen: i == s.pick })
+            }
+            let wide = (name + if more > 0 { more + 4 } else { 3 }) as f64 * ch + 24.0
+            let h = lines.len() as f64 * line + 8.0
+            let mut area = place(s.from, wide, h, false)
+            // The names line up with the word they complete.
+            area.x = (area.x - 2.0 * ch - 10.0).max(4.0)
+            let all = s.shown.len() as f64
+            let thumb = if s.shown.len() > SHOWN {
+                Option.Some((s.top as f64 / all, end as f64 / all))
+            } else {
+                Option.None
+            }
+            out.push(Board { kind: BoardKind.List, area, lines, line, size, thumb })
+            if let Option.Some(item) = s.chosen() {
+                let room = at.w - area.x - area.width - 14.0
+                if !item.doc.is_empty() && room > 160.0 {
+                    let cols = ((room.min(440.0) - 20.0) / ch) as usize
+                    let lines = doc_lines(item.doc.as_str(), cols, theme, 14)
+                    let tall = lines.len() as f64 * line + 12.0
+                    let y = area.y.min(at.h - tall - 4.0).max(2.0)
+                    out.push(Board {
+                        kind: BoardKind.Card,
+                        area: Rect.new(area.x + area.width + 4.0, y, cols as f64 * ch + 20.0, tall),
+                        lines,
+                        line,
+                        size,
+                        thumb: Option.None,
+                    })
+                }
+            }
+        }
+    }
+    if !ui.code.fixes.is_empty() {
+        let mut lines = List<BoardLine>.new()
+        let mut wide: usize = 10
+        for (i, fix) in ui.code.fixes.iter().enumerate() {
+            let title = clipped(fix.title.as_str(), 70)
+            wide = wide.max(title.chars().count())
+            lines.push(BoardLine {
+                parts: List<(f64, String, u32)>.from([(0.0, "✓".to_string(), theme.good), (2.0, title, theme.ink)]),
+                chosen: i == ui.code.fix,
+            })
+        }
+        let h = lines.len() as f64 * line + 8.0
+        let area = place(f.text.caret().head, (wide + 2) as f64 * ch + 20.0, h, false)
+        out.push(Board { kind: BoardKind.Fixes, area, lines, line, size, thumb: Option.None })
+    }
+    out
+}
+priv fn level_ink(level: usize, theme: &CodeTheme): u32 {
+    match level {
+        1 => theme.bad,
+        2 => theme.warning,
+        _ => theme.note,
+    }
+}
+
+// ---- The page ----
+
+priv struct RowArt {
+    y: f64,
+    number: String,
+    current: bool,
+    tint: Option<u32>,
+    /// Filled boxes behind the text: from, to, colour.
+    boxes: List<(f64, f64, u32)>,
+    parts: List<(f64, String, u32)>,
+    hints: List<(f64, String)>,
+    waves: List<(f64, f64, u32)>,
+    steps: List<f64>,
+    tabs: List<f64>,
+    /// 0 nothing to fold, 1 open, 2 closed.
+    fold: usize,
+    fills: bool,
+    end: f64,
+}
+priv struct Art {
+    at: Sheet,
+    theme: CodeTheme,
+    rows: List<RowArt>,
+    carets: List<(f64, f64)>,
+    pair: List<(f64, f64)>,
+    limits: List<f64>,
+    map: List<(f64, f64, f64, u32)>,
+    map_view: (f64, f64),
+    /// Marks on the scroll bar and its thumb, from 0 to 1.
+    marks: List<(f64, u32)>,
+    thumb: (f64, f64),
+    boards: List<Board>,
+    focused: bool,
+}
+priv fn art_of(ui: &Studio, at: Sheet): Option<Art> {
+    let f = ui.code.file()?
+    let theme = ui.code_theme()
+    let caret = f.text.caret()
+    let first = f.top.max(0.0) as usize
+    let last = ((f.top + at.rows()) as usize + 1).min(f.rows() - 1)
+    let mut rows = List<RowArt>.new()
+    let mut limits = List<f64>.new()
+    if !ui.prefs.code_no_guides {
+        for c in LIMITS {
+            limits.push(at.left + (c - f.left) * at.ch)
+        }
+    }
+    let far = (f.left + at.cols() + 2.0) as usize
+    for row in first..last + 1 {
+        let n = f.line_at(row)
+        let words = f.text.line(n)
+        let mut art = RowArt {
+            y: at.y(f, row),
+            number: format("{}", n + 1),
+            current: n == caret.head.line,
+            tint: Option.None,
+            boxes: .new(),
+            parts: .new(),
+            hints: .new(),
+            waves: .new(),
+            steps: .new(),
+            tabs: .new(),
+            fold: if f.folds.contains(&n) { 2 } else if f.text.fold_end(n).is_some() { 1 } else { 0 },
+            fills: f.fills.contains(&n),
+            end: at.x(f, n, words.len(), true),
+        }
+        if let Option.Some(bar) = ui.code.find {
+            for h in bar.hits.iter() {
+                if h.0.line == n {
+                    let ink = blend(theme.paper, theme.warning, 0.35)
+                    art.boxes.push((at.x(f, n, h.0.col, true), at.x(f, n, h.1.col), ink))
+                }
+            }
+        }
+        for m in f.marks.iter() {
+            if m.0.line == n && m.1.line == n {
+                art.boxes.push((at.x(f, n, m.0.col, true), at.x(f, n, m.1.col), blend(theme.paper, theme.ink, 0.16)))
+            }
+        }
+        for c in f.text.carets.iter() {
+            let (a, b) = (c.start(), c.end())
+            if !c.empty() && a.line <= n && b.line >= n {
+                let from = if a.line == n { at.x(f, n, a.col, true) } else { at.left - f.left * at.ch }
+                let to = if b.line == n { at.x(f, n, b.col) } else { art.end + at.ch }
+                art.boxes.push((from, to, theme.picked))
+            }
+        }
+        for s in f.colours.line(n).iter() {
+            let col = display_col(words, s.start, f.text.tab)
+            if col > far {
+                break
+            }
+            art.parts.push((at.x(f, n, s.start, true), clipped(words[s.start..s.end], far + 40), theme.color(s.tok)))
+        }
+        for h in f.hints.iter() {
+            if h.at.line == n {
+                art.hints.push((at.x(f, n, h.at.col), h.label.clone()))
+            }
+        }
+        for p in f.problems.iter() {
+            if p.from.line > n || p.to.line < n {
+                continue
+            }
+            let ink = level_ink(p.level, &theme)
+            let from = if p.from.line == n { p.from.col } else { indent_of(words) }
+            let to = if p.to.line == n { p.to.col } else { words.len() }
+            let (a, b) = (
+                at.x(f, n, f.text.clamp(Pos.new(n, from)).col, true),
+                at.x(f, n, f.text.clamp(Pos.new(n, to)).col),
+            )
+            art.waves.push((a, b.max(a + at.ch), ink))
+            if p.from.line == n && p.level < 3 {
+                art.tint = Option.Some(blend(theme.paper, ink, 0.12))
+            }
+        }
+        // Blank lines carry on the indent around them.
+        let mut lead = display_col(words, indent_of(words), f.text.tab)
+        if words.trim().is_empty() {
+            let mut next = n + 1
+            while next < f.text.lines.len() && next < n + 40 && f.text.line(next).trim().is_empty() {
+                next += 1
+            }
+            if next < f.text.lines.len() {
+                lead = display_col(f.text.line(next), indent_of(f.text.line(next)), f.text.tab)
+            }
+        }
+        let mut step: usize = 0
+        while step < lead {
+            art.steps.push(at.left + (step as f64 - f.left) * at.ch)
+            step += f.text.tab
+        }
+        for (i, c) in words.char_indices() {
+            if c != '\t' {
+                break
+            }
+            art.tabs.push(at.x(f, n, i))
+        }
+        rows.push(art)
+    }
+    let mut carets = List<(f64, f64)>.new()
+    for c in f.text.carets.iter() {
+        if !f.hidden(c.head.line) {
+            carets.push((at.x(f, c.head.line, c.head.col), at.y(f, f.row_of(c.head.line))))
+        }
+    }
+    let mut pair = List<(f64, f64)>.new()
+    if caret.empty() {
+        if let Option.Some((a, b)) = f.text.pair_at(caret.head) {
+            for p in [a, b] {
+                if !f.hidden(p.line) {
+                    pair.push((at.x(f, p.line, p.col, true), at.y(f, f.row_of(p.line))))
+                }
+            }
+        }
+    }
+    let all = f.rows()
+    let mut map = List<(f64, f64, f64, u32)>.new()
+    let top = at.map_top(f)
+    if at.map > 0.0 {
+        let left = at.right() + 6.0
+        let unit = 0.95
+        for row in top as usize..((top + at.h / MAP_LINE) as usize + 1).min(all) {
+            let n = f.line_at(row)
+            let y = (row as f64 - top) * MAP_LINE
+            let words = f.text.line(n)
+            for s in f.colours.line(n).iter() {
+                if s.start > 100 {
+                    break
+                }
+                let ink = blend(theme.paper, theme.color(s.tok), 0.62)
+                map.push((left + s.start as f64 * unit, y, ((s.end - s.start) as f64 * unit).min(at.map - 8.0), ink))
+            }
+            let _ = words
+        }
+        for p in f.problems.iter() {
+            if p.level < 3 && !f.hidden(p.from.line) {
+                let y = (f.row_of(p.from.line) as f64 - top) * MAP_LINE
+                map.push((left, y, at.map - 8.0, blend(theme.paper, level_ink(p.level, &theme), 0.8)))
+            }
+        }
+    }
+    let total = (all as f64 - 1.0 + at.rows()).max(1.0)
+    let mut marks = List<(f64, u32)>.new()
+    for p in f.problems.iter() {
+        marks.push((f.row_of(p.from.line) as f64 / total, level_ink(p.level, &theme)))
+    }
+    if let Option.Some(bar) = ui.code.find {
+        for h in bar.hits.iter() {
+            if marks.len() < 600 {
+                marks.push((f.row_of(h.0.line) as f64 / total, blend(theme.paper, theme.warning, 0.6)))
+            }
+        }
+    }
+    marks.push((f.row_of(caret.head.line) as f64 / total, theme.faint))
+    Option.Some(Art {
+        at,
+        theme,
+        rows,
+        carets,
+        pair,
+        limits,
+        map,
+        map_view: ((f.top - top) * MAP_LINE, at.rows() * MAP_LINE),
+        marks,
+        thumb: (f.top / total, (f.top + at.rows()) / total),
+        boards: boards(ui, &at, &theme),
+        focused: ui.code.focused,
+    })
+}
+priv fn wave(frame: &mut DisplayList, from: f64, to: f64, y: f64, ink: u32) {
+    let mut x = from
+    let mut up = false
+    while x < to {
+        frame.rect(x, y + if up { 0.0 } else { 1.5 }, 2.2, 1.3, 0.0, ink)
+        up = !up
+        x += 2.0
+    }
+}
+priv fn paint(frame: &mut DisplayList, art: &Art, ink: &mut TextAtlas, icons: &IconSet) {
+    let (at, t) = (art.at, &art.theme)
+    let base = at.size * 0.36
+    let write = |ink: &mut TextAtlas, frame: &mut DisplayList, words: str, x: f64, y: f64, tint: u32| {
+        let _ = ink.line(frame, words, x, y + at.line * 0.5 + base, 0.0, 0.0, 0.0, at.size, tint)
+    }
+    frame.rect(0.0, 0.0, at.w, at.h, 0.0, t.paper)
+    frame.save()
+    frame.clip(0.0, 0.0, at.right(), at.h)
+    for r in art.rows.iter() {
+        if let Option.Some(tint) = r.tint {
+            frame.rect(at.left - 4.0, r.y, at.right(), at.line, 0.0, tint)
+        } else if r.current {
+            frame.rect(0.0, r.y, at.right(), at.line, 0.0, t.row)
+        }
+    }
+    frame.restore()
+    frame.save()
+    frame.clip(at.left - 3.0, 0.0, at.right() - at.left + 3.0, at.h)
+    for x in art.limits.iter() {
+        frame.rect(x.round(), 0.0, 1.0, at.h, 0.0, t.guide)
+    }
+    for r in art.rows.iter() {
+        for x in r.steps.iter() {
+            frame.rect(x.round(), r.y, 1.0, at.line, 0.0, t.guide)
+        }
+        for b in r.boxes.iter() {
+            frame.rect(b.0, r.y, b.1 - b.0, at.line, 2.0, b.2)
+        }
+    }
+    for p in art.pair.iter() {
+        frame.rect(p.0 - 0.5, p.1 + 1.0, at.ch + 1.0, at.line - 2.0, 2.0, t.faint)
+        frame.rect(p.0 + 0.5, p.1 + 2.0, at.ch - 1.0, at.line - 4.0, 1.0, blend(t.paper, t.ink, 0.12))
+    }
+    for r in art.rows.iter() {
+        for p in r.parts.iter() {
+            write(ink, frame, p.1.as_str(), p.0, r.y, p.2)
+        }
+        for x in r.tabs.iter() {
+            write(ink, frame, "›", x, r.y, t.faint)
+        }
+        for h in r.hints.iter() {
+            let wide = width_of(h.1.as_str()) * at.ch
+            frame.rect(h.0 + 2.0, r.y + 2.0, wide + at.ch - 4.0, at.line - 4.0, 3.0, blend(t.paper, t.ink, 0.07))
+            let small = at.size * 0.88
+            let _ = ink.line(
+                frame,
+                h.1.as_str(),
+                h.0 + at.ch * 0.5 + wide * 0.06,
+                r.y + at.line * 0.5 + base,
+                0.0,
+                0.0,
+                0.0,
+                small,
+                t.faint,
+            )
+        }
+        if r.fold == 2 {
+            let x = r.end + at.ch * 0.8
+            frame.rect(x, r.y + 3.0, at.ch * 3.4, at.line - 6.0, 3.0, blend(t.paper, t.accent, 0.25))
+            for i in 0..3 {
+                frame.rect(x + at.ch * (0.8 + i as f64 * 0.8), r.y + at.line * 0.5 - 1.0, 2.0, 2.0, 1.0, t.ink)
+            }
+        }
+        for w in r.waves.iter() {
+            wave(frame, w.0, w.1, r.y + at.line - 3.5, w.2)
+        }
+    }
+    for c in art.carets.iter() {
+        if art.focused {
+            frame.rect(c.0 - 1.0, c.1 + 1.0, 2.0, at.line - 2.0, 0.0, t.accent)
+        } else {
+            frame.rect(c.0 - 0.5, c.1 + 1.0, 1.0, at.line - 2.0, 0.0, t.faint)
+        }
+    }
+    frame.restore()
+    // The gutter: marks, numbers right aligned, folds.
+    for r in art.rows.iter() {
+        if r.fills {
+            icons.paint(frame, "override", at.size * 0.85, r.y + at.line * 0.5, at.size * 1.05, t.accent)
+        }
+        let x = at.left - at.size * 1.7 - width_of(r.number.as_str()) * at.ch
+        write(ink, frame, r.number.as_str(), x, r.y, if r.current { t.ink } else { t.faint })
+        if r.fold > 0 {
+            let icon = if r.fold == 1 { "chevron-down" } else { "chevron-right" }
+            let tint = if r.fold == 2 { t.accent } else { t.faint }
+            icons.paint(frame, icon, at.left - at.size * 0.85, r.y + at.line * 0.5, at.size * 0.95, tint)
+        }
+    }
+    if at.map > 0.0 {
+        let left = at.right()
+        frame.rect(left + 2.0, art.map_view.0, at.map - 2.0, art.map_view.1, 2.0, blend(t.paper, t.ink, 0.09))
+        for m in art.map.iter() {
+            frame.rect(m.0, m.1, m.2, 1.4, 0.0, m.3)
+        }
+    }
+    let bar = at.w - BAR_W
+    frame.rect(bar, 0.0, 1.0, at.h, 0.0, t.guide)
+    frame.rect(
+        bar + 2.5,
+        art.thumb.0 * at.h,
+        BAR_W - 4.5,
+        ((art.thumb.1 - art.thumb.0) * at.h).max(20.0),
+        3.0,
+        blend(t.paper, t.ink, 0.2),
+    )
+    for m in art.marks.iter() {
+        frame.rect(bar + 2.0, m.0 * at.h, BAR_W - 3.0, 2.0, 0.0, m.1)
+    }
+    // A soft edge under the top while something is scrolled away.
+    ink.finish(frame)
+    for b in art.boards.iter() {
+        paint_board(frame, &b, ink, t)
+    }
+}
+priv fn paint_with(frame: &mut DisplayList, art: &Art, ink: &Shared<Mutex<List<TextAtlas>>>, icons: &IconSet) {
+    // The glyphs are taken out while painting and put back for the next frame.
+    let mut atlas = ink.get().lock(|kept| kept.pop()) orelse TextAtlas.new()
+    paint(frame, art, &mut atlas, icons)
+    ink.get().lock(|kept| kept.push(atlas))
+}
+priv fn paint_board(frame: &mut DisplayList, b: &Board, ink: &mut TextAtlas, t: &CodeTheme) {
+    let a = b.area
+    for i in 0..4 {
+        let grow = 5.0 - i as f64
+        frame.rect(
+            a.x - grow,
+            a.y - grow + 2.0,
+            a.width + grow * 2.0,
+            a.height + grow * 2.0,
+            8.0,
+            if t.dark { 0x00000018 } else { 0x0000000c },
+        )
+    }
+    frame.rect(a.x - 1.0, a.y - 1.0, a.width + 2.0, a.height + 2.0, 6.0, t.edge)
+    frame.rect(a.x, a.y, a.width, a.height, 5.0, t.card)
+    let pad = if b.kind == BoardKind.Card { 6.0 } else { 4.0 }
+    frame.save()
+    frame.clip(a.x + 1.0, a.y + 1.0, a.width - 2.0, a.height - 2.0)
+    for (i, l) in b.lines.iter().enumerate() {
+        let y = a.y + pad + i as f64 * b.line
+        if l.chosen {
+            frame.rect(a.x + 3.0, y, a.width - 6.0, b.line, 4.0, t.picked)
+        }
+        for p in l.parts.iter() {
+            let x = a.x + 10.0 + p.0 * b.size * 0.625
+            let _ = ink.line(frame, p.1.as_str(), x, y + b.line * 0.5 + b.size * 0.36, 0.0, 0.0, 0.0, b.size, p.2)
+        }
+    }
+    if let Option.Some((from, to)) = b.thumb {
+        let tall = a.height - 8.0
+        frame.rect(a.x + a.width - 5.0, a.y + 4.0 + from * tall, 3.0, (to - from) * tall, 1.5, t.edge)
+    }
+    frame.restore()
+    ink.finish(frame)
+}
+priv fn page(ui: &Studio): Element<Msg> {
+    let at = sheet_of(ui, ui.code.wide.max(200.0), ui.code.tall.max(60.0))
+    let Option.Some(shown) = art_of(ui, at) else {
+        return radish.spacer<Msg>().grow()
+    }
+    let ink = ui.code_ink.clone()
+    let icons = ui.icons.clone()
+    let name = match ui.code.file() {
+        Option.Some(f) => {
+            let c = f.text.caret().head
+            format("Code editor, {}, line {} column {}", f.name, c.line + 1, c.col + 1)
+        }
+        Option.None => "Code editor".to_string(),
+    }
+    canvas<Msg>(200.0, 60.0, |frame: &mut DisplayList, _area: Rect| { paint_with(frame, &shown, &ink, &icons) })
+        .key(CANVAS)
+        .named(name.as_str())
+        .role(Role.MultilineTextInput)
+        .cursor(if ui.code.pointing { CursorIcon.Default } else { CursorIcon.Text })
+        .grow()
+}
+
+// ---- Around the page ----
+
+priv const MENUS: [(str, str); 5] = [
+    ("File", "code-file"),
+    ("Edit", "code-edit"),
+    ("Search", "code-search"),
+    ("Go To", "code-goto"),
+    ("Debug", "code-debug"),
+]
+/// Label, keys, command; an empty label is a line between groups.
+priv fn menu_rows(name: str): List<(str, str, str)> {
+    match name {
+        "File" => List<(str, str, str)>.from([
+            ("New script…", "Ctrl+N", "file.new"),
+            ("Open file…", "Ctrl+O", "file.open"),
+            ("", "", ""),
+            ("Save", "Ctrl+S", "file.save"),
+            ("Save all", "Ctrl+Shift+S", "file.save_all"),
+            ("Reload from disk", "", "file.reload"),
+            ("", "", ""),
+            ("Next file", "Ctrl+Tab", "file.next"),
+            ("Close file", "Ctrl+W", "file.close"),
+        ]),
+        "Edit" => List<(str, str, str)>.from([
+            ("Undo", "Ctrl+Z", "undo"),
+            ("Redo", "Ctrl+Y", "redo"),
+            ("", "", ""),
+            ("Cut", "Ctrl+X", "cut"),
+            ("Copy", "Ctrl+C", "copy"),
+            ("Paste", "Ctrl+V", "paste"),
+            ("Select all", "Ctrl+A", "select_all"),
+            ("Select next match", "Ctrl+D", "select.next"),
+            ("", "", ""),
+            ("Toggle comment", "Ctrl+/", "comment"),
+            ("Move line up", "Alt+Up", "lines.up"),
+            ("Move line down", "Alt+Down", "lines.down"),
+            ("Duplicate line", "Ctrl+Shift+D", "lines.duplicate"),
+            ("Delete line", "Ctrl+Shift+K", "lines.delete"),
+            ("", "", ""),
+            ("Fold", "Ctrl+Shift+[", "fold"),
+            ("Fold all", "", "fold.all"),
+            ("Unfold all", "Ctrl+Shift+]", "fold.none"),
+            ("", "", ""),
+            ("Complete word", "Ctrl+Space", "suggest"),
+            ("Format file", "Shift+Alt+F", "format"),
+        ]),
+        "Text" => List<(str, str, str)>.from([
+            ("Go to definition", "F12", "goto.definition"),
+            ("Find uses", "Shift+F12", "goto.uses"),
+            ("Rename…", "F2", "rename"),
+            ("Quick fix…", "Ctrl+.", "fix"),
+            ("Format file", "Shift+Alt+F", "format"),
+            ("", "", ""),
+            ("Cut", "Ctrl+X", "cut"),
+            ("Copy", "Ctrl+C", "copy"),
+            ("Paste", "Ctrl+V", "paste"),
+        ]),
+        "Search" => List<(str, str, str)>.from([
+            ("Find…", "Ctrl+F", "find"),
+            ("Replace…", "Ctrl+H", "replace"),
+            ("Find next", "F3", "find.next"),
+            ("Find previous", "Shift+F3", "find.previous"),
+            ("", "", ""),
+            ("Find uses", "Shift+F12", "goto.uses"),
+            ("Rename…", "F2", "rename"),
+        ]),
+        "Go To" => List<(str, str, str)>.from([
+            ("Definition", "F12", "goto.definition"),
+            ("Function…", "Ctrl+Shift+O", "goto.symbol"),
+            ("Line…", "Ctrl+G", "goto.line"),
+            ("", "", ""),
+            ("Next problem", "F8", "goto.problem"),
+            ("Previous problem", "Shift+F8", "goto.problem_back"),
+            ("", "", ""),
+            ("Back", "Alt+Left", "back"),
+            ("Forward", "Alt+Right", "ahead"),
+        ]),
+        _ => List<(str, str, str)>.from([
+            ("Quick fix…", "Ctrl+.", "fix"),
+            ("Show problems", "", "problems"),
+            ("Describe what is here", "Ctrl+I", "hover"),
+            ("", "", ""),
+            ("Restart language server", "", "server.restart"),
+        ]),
+    }
+}
+/// The open menu of the Code tab, for Studio to put over everything.
+fn code_menu(ui: &Studio, kit: &Kit): Option<Element<Msg>> {
+    let mut anchor = ""
+    for (name, key) in MENUS {
+        if ui.code.menu.as_str() == name {
+            anchor = key
+        }
+    }
+    if ui.code.menu.as_str() == "Text" {
+        anchor = "tab-menu-anchor"
+    }
+    if anchor.is_empty() || !ui.code_shown() {
+        return Option.None
+    }
+    let mut rows = List<Element<Msg>>.new()
+    for (label, keys, command) in menu_rows(ui.code.menu.as_str()) {
+        if label.is_empty() {
+            rows.push(chrome.rule(kit))
+            continue
+        }
+        let enabled = match command {
+            "file.new" | "file.open" | "server.restart" => true,
+            "undo" => ui.code.file().map(|f: &CodeFile| f.text.can_undo()) orelse false,
+            "redo" => ui.code.file().map(|f: &CodeFile| f.text.can_redo()) orelse false,
+            "back" => ui.code.can_back(),
+            "ahead" => ui.code.can_ahead(),
+            _ => ui.code.any(),
+        }
+        let key = format("code:{}", command)
+        rows.push(chrome.entry(kit, command_icon(command), label, keys, run(command), key.as_str(), enabled))
+    }
+    Option.Some(
+        radish.Popover
+            .new(anchor)
+            .side(radish.Side.Below)
+            .align(Align.Start)
+            .gap(4.0)
+            .dismissal(PopoverDismiss.Any)
+            .show(
+                column_of(rows).spacing(1.0).padding(2.0).align_children(Align.Stretch),
+                code(CodeEvent.Menu(String.new())),
+            )
+            .width(258.0)
+            .key("code-menu"),
+    )
+}
+priv fn command_icon(command: str): str {
+    match command {
+        "file.new" => "plus",
+        "file.open" => "open",
+        "file.save" | "file.save_all" => "save",
+        "file.reload" | "server.restart" => "refresh",
+        "file.close" => "close",
+        "undo" => "undo",
+        "redo" => "redo",
+        "copy" | "lines.duplicate" => "copy",
+        "find" | "goto.uses" => "search",
+        "rename" | "replace" => "edit",
+        "lines.delete" | "cut" => "trash",
+        "lines.up" => "arrow-up",
+        "lines.down" => "arrow-down",
+        "back" => "arrow-left",
+        "ahead" => "arrow-right",
+        "goto.definition" | "goto.symbol" => "code",
+        "goto.problem" | "goto.problem_back" | "problems" => "warning",
+        "hover" => "info",
+        "fix" => "check",
+        "fold" | "fold.all" => "chevron-right",
+        "fold.none" => "chevron-down",
+        _ => "command",
+    }
+}
+
+priv fn head(ui: &Studio, kit: &Kit): Element<Msg> {
+    let s = &kit.skin
+    let desk = &ui.code
+    let mut left = List<Element<Msg>>.from([
+        kit.space(2.0),
+        kit.icon_button(
+            "sidebar",
+            if desk.sidebar { "Hide files and methods (Ctrl+B)" } else { "Show files and methods (Ctrl+B)" },
+            run("sidebar"),
+            "code-sidebar",
+            desk.sidebar,
+            true,
+            26.0,
+        ),
+        kit.gap(),
+    ])
+    for (name, key) in MENUS {
+        let wide = 18.0 + name.len() as f64 * 7.4
+        left.push(
+            kit.choice(name, code(CodeEvent.Menu(name.to_string())), key, desk.menu.as_str() == name).width(wide),
+        )
+    }
+    let mut right = List<Element<Msg>>.from([radish.spacer<Msg>().grow()])
+    if desk.room >= 860.0 {
+        right.push(kit.labelled("external", "Online Docs", run("docs"), "code-docs"))
+        right.push(
+            kit.labelled("help", "Search Help", run("help.word"), "code-help", false, desk.any()),
+        )
+        right.push(kit.gap())
+    } else if desk.room >= 480.0 {
+        right.push(kit.icon_button("external", "Online Docs", run("docs"), "code-docs", false, true, 26.0))
+        right.push(kit.icon_button("help", "Search Help", run("help.word"), "code-help", false, desk.any(), 26.0))
+        right.push(kit.gap())
+    }
+    right.push(
+        kit.icon_button("chevron-left", "Back (Alt+Left)", run("back"), "code-back", false, desk.can_back(), 26.0),
+    )
+    right.push(
+        kit.icon_button(
+            "chevron-right",
+            "Forward (Alt+Right)",
+            run("ahead"),
+            "code-ahead",
+            false,
+            desk.can_ahead(),
+            26.0,
+        ),
+    )
+    right.push(kit.space(2.0))
+    let title = match desk.file() {
+        Option.Some(f) => format(
+            "{}{}{}",
+            f.name,
+            if f.text.dirty() { " (*)" } else { "" },
+            if f.readonly { " [read only]" } else { "" },
+        ),
+        Option.None => String.new(),
+    }
+    let side = |parts: List<Element<Msg>>|: Element<Msg> {
+        row_of(parts).spacing(2.0).align_children(Align.Center).height(ROW).width(1.0).grow()
+    }
+    let mut parts = List<Element<Msg>>.from([side(left)])
+    if desk.room >= 640.0 {
+        parts.push(
+            text<Msg>(title.as_str())
+                .key("code-title")
+                .styled(Style.new().foreground(s.ink).font_size(13.0))
+                .shrink(0.0),
+        )
+    }
+    parts.push(side(right))
+    row_of(parts).align_children(Align.Center).height(ROW).shrink(0.0)
+}
+priv fn filter_field(kit: &Kit, value: str, hint: str, key: str, make: Fn(String): CodeEvent): Element<Msg> {
+    let s = &kit.skin
+    radish.stack([
+            text_input<Msg>(value, hint)
+                .on_input(|typed: String| Msg.Code(make(typed)))
+                .named(hint)
+                .key(key)
+                .styled(Style.new().background(s.field).foreground(s.ink).font_size(12.5).rounded(5.0))
+                .height(28.0),
+            row_of(List<Element<Msg>>.from([
+                    radish.spacer<Msg>().grow().pointer_children_only(),
+                    kit.icon("search", 14.0, s.muted),
+                    kit.space(8.0),
+                ])).align_children(Align.Center).height(28.0).pointer_children_only(),
+        ]).height(28.0).align_children(Align.Stretch)
+}
+priv fn holds(name: str, filter: str): bool {
+    filter.trim().is_empty() || name.to_lowercase().contains(filter.trim().to_lowercase().as_str())
+}
+priv fn sidebar(ui: &Studio, kit: &Kit): Element<Msg> {
+    let s = &kit.skin
+    let desk = &ui.code
+    let mut files = List<Element<Msg>>.new()
+    for (i, f) in desk.files.iter().enumerate() {
+        if !holds(f.name.as_str(), desk.filter.as_str()) {
+            continue
+        }
+        let (bad, _) = f.trouble()
+        let icon = if f.carrot() { "script" } else { "file" }
+        // The open file has a close button, so its mark leaves room for one.
+        let mark = if !f.text.dirty() { "" } else if i == desk.active { "●        " } else { "●" }
+        let mut line = kit.line(
+            icon,
+            if bad > 0 { s.danger } else { s.muted },
+            f.name.as_str(),
+            mark,
+            code(CodeEvent.Show(i)),
+            format("code-file:{}", f.path).as_str(),
+            i == desk.active,
+        )
+        if i == desk.active {
+            line.children.push(
+                kit
+                    .icon_button(
+                        "close",
+                        format("Close {}", f.name).as_str(),
+                        code(CodeEvent.Close(i)),
+                        "code-close",
+                        false,
+                        true,
+                        20.0,
+                    )
+                    .at(SIDE - 42.0, 3.0),
+            )
+        }
+        files.push(line)
+    }
+    let mut methods = radish.spacer<Msg>()
+    if let Option.Some(f) = desk.file() {
+        let mut shown = List<(String, usize, usize, Pos)>.new()
+        for sym in f.symbols.iter() {
+            let listed = match sym.kind {
+                1 | 5 | 6 | 9 | 10 | 11 | 12 | 19 | 23 => true,
+                _ => !desk.methods.trim().is_empty(),
+            }
+            if listed && holds(sym.name.as_str(), desk.methods.as_str()) {
+                shown.push((sym.name.clone(), sym.kind, sym.depth, sym.at))
+            }
+        }
+        if desk.sorted {
+            shown.sort_by(|a: &(String, usize, usize, Pos), b: &(String, usize, usize, Pos)|: Ordering {
+                a.0.cmp(&b.0)
+            })
+        }
+        let line = f.text.caret().head.line
+        let mut current = usize.MAX
+        let mut near: usize = 0
+        for (i, m) in shown.iter().enumerate() {
+            if m.3.line <= line && (current == usize.MAX || m.3.line >= near) {
+                current = i
+                near = m.3.line
+            }
+        }
+        let theme = ui.code_theme()
+        // Only the rows on screen are made: a long file has thousands.
+        let mut list = VirtualList.fixed(shown.len(), 27.0, desk.listed)
+        let _ = list.scroll_to(f.list_top)
+        let (top, limit) = (list.offset(), list.max_offset())
+        let row = |i: usize|: Element<Msg> {
+            let m = &shown[i]
+            let (icon, tok) = match m.1 {
+                6 | 9 | 12 => ("function", Tok.Function),
+                1 => ("check", Tok.Escape),
+                8 | 7 | 13 | 14 | 22 => ("marker", Tok.Constant),
+                _ => ("cube", Tok.Type),
+            }
+            let tint = if theme.dark == s.dark { theme.color(tok) } else { s.muted }
+            let indent = if desk.sorted { 0.0 } else { m.2.min(3) as f64 * 12.0 }
+            kit.line(
+                icon,
+                tint,
+                m.0.as_str(),
+                "",
+                code(CodeEvent.Jump(m.3)),
+                format("code-method:{}", i).as_str(),
+                i == current,
+                indent,
+            )
+        }
+        let mut parts = List<Element<Msg>>.from([
+            list.view<Msg, _>(SIDE - 20.0, row, |dy: f64| code(CodeEvent.ListTo((top + dy).max(0.0).min(limit)))),
+        ])
+        if limit > 0.0 {
+            let (tall, ink) = (desk.listed, blend(s.surface, s.ink, 0.3))
+            let share = tall / (limit + tall)
+            parts.push(
+                canvas<Msg>(4.0, tall, |frame: &mut DisplayList, _area: Rect| {
+                    let thumb = (share * tall).max(18.0)
+                    frame.rect(0.0, top / limit * (tall - thumb), 4.0, thumb, 2.0, ink)
+                }).width(4.0).height(tall).pointer_children_only().at(SIDE - 17.0, 0.0),
+            )
+        }
+        methods = radish.stack_of(parts)
+    }
+    column_of(List<Element<Msg>>.from([
+            filter_field(kit, desk.filter.as_str(), "Filter Documents", "code-files-filter", CodeEvent.Files),
+            kit
+                .scroll(column_of(files).spacing(1.0).align_children(Align.Stretch))
+                .key("code-files")
+                .height(10.0)
+                .grow(2.0),
+            row_of(List<Element<Msg>>.from([
+                    filter_field(kit, desk.methods.as_str(), "Filter Methods", "code-methods-filter", CodeEvent.Methods)
+                        .width(20.0)
+                        .grow(),
+                    kit.icon_button("sort", "Sort by name", run("sort"), "code-sort", desk.sorted, true, 28.0),
+                ])).spacing(4.0).align_children(Align.Center).height(28.0).shrink(0.0),
+            methods.key("code-methods").height(10.0).grow(3.0),
+        ])).spacing(5.0).padding(6.0).align_children(Align.Stretch).width(SIDE).shrink(0.0)
+}
+priv fn small_field(kit: &Kit, value: str, hint: str, key: str, make: Fn(String): CodeEvent, submit: str): Element<
+    Msg,
+> {
+    let s = &kit.skin
+    let done = submit.to_string()
+    text_input<Msg>(value, hint)
+        .on_input(|typed: String| Msg.Code(make(typed)))
+        .on_submit(|_typed: String| run(done.as_str()))
+        .named(hint)
+        .key(key)
+        .styled(Style.new().background(s.field).foreground(s.ink).font_size(12.5).rounded(4.0))
+        .height(26.0)
+        .width(80.0)
+        .grow()
+}
+priv fn find_bar(ui: &Studio, kit: &Kit, bar: &FindBar): Element<Msg> {
+    let n = bar.hits.len()
+    let count = if bar.needle.is_empty() {
+        String.new()
+    } else if n == 0 {
+        "No results".to_string()
+    } else {
+        format("{} of {}", ui.code.hit(), n)
+    }
+    let mut rows = List<Element<Msg>>.from([
+        row_of(List<Element<Msg>>.from([
+                kit.space(4.0),
+                small_field(kit, bar.needle.as_str(), "Find", "code-find", CodeEvent.Find, "find.next"),
+                kit.choice("Aa", run("find.case"), "code-find-case", bar.exact).tooltip("Match case"),
+                kit.choice("Word", run("find.whole"), "code-find-whole", bar.whole).tooltip("Whole words"),
+                kit.caption(count.as_str()).key("code-find-count").width(76.0).shrink(0.0),
+                kit.icon_button(
+                    "arrow-up",
+                    "Previous match (Shift+F3)",
+                    run("find.previous"),
+                    "code-find-up",
+                    false,
+                    n > 0,
+                    26.0,
+                ),
+                kit.icon_button(
+                    "arrow-down",
+                    "Next match (F3)",
+                    run("find.next"),
+                    "code-find-down",
+                    false,
+                    n > 0,
+                    26.0,
+                ),
+                kit.icon_button("close", "Close (Esc)", run("escape"), "code-find-close", false, true, 26.0),
+                kit.space(4.0),
+            ])).spacing(5.0).align_children(Align.Center).height(32.0).shrink(0.0),
+    ])
+    if bar.replacing {
+        rows.push(
+            row_of(List<Element<Msg>>.from([
+                    kit.space(4.0),
+                    small_field(kit, bar.with.as_str(), "Replace with", "code-with", CodeEvent.With, "replace.one"),
+                    kit.choice("Replace", run("replace.one"), "code-replace", false, n > 0),
+                    kit.choice("Replace all", run("replace.all"), "code-replace-all", false, n > 0),
+                    kit.space(4.0),
+                ])).spacing(5.0).align_children(Align.Center).height(32.0).shrink(0.0),
+        )
+    }
+    column_of(rows).align_children(Align.Stretch).background(kit.skin.raised).shrink(0.0)
+}
+/// The small window for a line number, a name or a new script.
+priv fn prompt_box(ui: &Studio, kit: &Kit, p: &Prompt): Element<Msg> {
+    let s = &kit.skin
+    let hint = match p.asks {
+        Asking.Line => "Line, or line:column",
+        Asking.Symbol => "Go to a function or type",
+        Asking.File => "Open a file of this project",
+        Asking.Rename => "New name",
+        Asking.Script => "Name of the new script",
+    }
+    let mut rows = List<Element<Msg>>.from([
+        text_input<Msg>(p.text.as_str(), hint)
+            .on_input(|typed: String| code(CodeEvent.Prompt(typed)))
+            .on_submit(|_typed: String| code(CodeEvent.Submit))
+            .named(hint)
+            .key("code-prompt")
+            .styled(Style.new().background(s.field).foreground(s.ink).font_size(13.0).rounded(5.0))
+            .height(32.0),
+    ])
+    // The list follows the choice, a screenful at a time.
+    let most = (((ui.code.tall - 80.0) / 27.0) as usize).max(3).min(11)
+    let first = (p.pick / most) * most
+    for i in first..(first + most).min(p.choices.len()) {
+        rows.push(choice_row(kit, &p.choices[i], CodeEvent.Pick(i), format("code-choice:{}", i).as_str(), i == p.pick))
+    }
+    if p.choices.is_empty() && (p.asks == Asking.File || p.asks == Asking.Symbol) {
+        rows.push(kit.caption("Nothing matches.").padding(7.0))
+    }
+    let wide = 460.0.min(ui.code.wide - 24.0).max(180.0)
+    let body = column_of(rows)
+        .spacing(1.0)
+        .padding(6.0)
+        .align_children(Align.Stretch)
+        .styled(Style.new().background(s.raised).rounded(7.0))
+    radish
+        .column([body])
+        .padding(1.0)
+        .align_children(Align.Stretch)
+        .styled(Style.new().background(s.control_line).rounded(8.0))
+        .width(wide)
+        .at(((ui.code.wide - wide) * 0.5).max(4.0), 10.0)
+}
+priv fn choice_row(kit: &Kit, c: &Choice, event: CodeEvent, key: str, on: bool): Element<Msg> {
+    let icon = if c.label.starts_with("Error:") {
+        "error"
+    } else if c.label.starts_with("Warning:") {
+        "warning"
+    } else {
+        "code"
+    }
+    let tint = match icon {
+        "error" => kit.skin.danger,
+        "warning" => kit.skin.warn,
+        _ => kit.skin.muted,
+    }
+    kit.line(icon, tint, c.label.as_str(), c.detail.as_str(), code(event), key, on)
+}
+priv fn results_list(kit: &Kit, found: &Results): Element<Msg> {
+    let mut rows = List<Element<Msg>>.new()
+    for (i, c) in found.rows.iter().enumerate() {
+        if i >= 300 {
+            break
+        }
+        let place = code_lsp.Place { path: c.path.clone(), from: c.at, to: c.at }
+        rows.push(choice_row(kit, c, CodeEvent.Goto(place), format("code-result:{}", i).as_str(), false))
+    }
+    column_of(List<Element<Msg>>.from([
+            row_of(List<Element<Msg>>.from([
+                    kit.space(6.0),
+                    kit.title(found.title.as_str()).grow(),
+                    kit.icon_button(
+                        "close",
+                        "Close this list",
+                        run("results.close"),
+                        "code-results-close",
+                        false,
+                        true,
+                        24.0,
+                    ),
+                    kit.space(4.0),
+                ])).align_children(Align.Center).height(28.0).shrink(0.0),
+            kit
+                .scroll(column_of(rows).spacing(1.0).align_children(Align.Stretch))
+                .key("code-results")
+                .height(10.0)
+                .grow(),
+        ])).align_children(Align.Stretch).height(170.0).shrink(0.0).background(kit.skin.surface)
+}
+priv fn conflict_bar(kit: &Kit, f: &CodeFile): Element<Msg> {
+    let s = &kit.skin
+    row_of(List<Element<Msg>>.from([
+            kit.space(6.0),
+            kit.icon("warning", 15.0, s.warn),
+            text<Msg>(format("{} was also changed by another program.", f.name).as_str())
+                .ellipsize()
+                .styled(Style.new().foreground(s.ink).font_size(12.5))
+                .grow(),
+            kit.choice("Load theirs", run("file.reload"), "code-load-theirs", false),
+            kit.choice("Keep mine", run("file.overwrite"), "code-keep-mine", false),
+            kit.space(4.0),
+        ])).spacing(6.0).align_children(Align.Center).height(34.0).shrink(0.0).background(blend(s.surface, s.warn, 0.14))
+}
+/// A button of the bottom bar: optional icon, then text.
+priv fn foot_item(kit: &Kit, icon: str, tint: u32, label: str, name: str, command: str, key: str): Element<Msg> {
+    let s = &kit.skin
+    let mut parts = List<Element<Msg>>.from([kit.space(4.0)])
+    if !icon.is_empty() {
+        parts.push(kit.icon(icon, 13.0, tint))
+    }
+    parts.push(text<Msg>(label).styled(Style.new().foreground(tint).font_size(12.0)))
+    parts.push(kit.space(4.0))
+    let mut wide = 18.0 + label.chars().count() as f64 * 8.6
+    if !icon.is_empty() {
+        wide += 20.0
+    }
+    radish.stack([
+            button("")
+                .on_press(run(command))
+                .named(name)
+                .tooltip(name)
+                .key(key)
+                .variant(ButtonVariant.Ghost)
+                .styled(Style.new().hovered(s.hover).pressed(s.raised).rounded(4.0))
+                .width(wide)
+                .height(22.0),
+            kit.face(parts, 4.0, 22.0),
+        ]).width(wide).height(22.0).shrink(0.0).pointer_children_only()
+}
+priv fn foot(ui: &Studio, kit: &Kit): Element<Msg> {
+    let s = &kit.skin
+    let desk = &ui.code
+    let mut parts = List<Element<Msg>>.from([kit.space(6.0)])
+    let Option.Some(f) = desk.file() else {
+        return row_of(parts).height(28.0).shrink(0.0)
+    }
+    if f.carrot() {
+        let (label, tint) = match desk.server.clone() {
+            Server.Ready => ("Carrot", s.accent),
+            Server.Starting => ("Carrot is reading the project…", s.warn),
+            Server.Failed(_) => ("No language server", s.danger),
+            Server.Off => ("Starting…", s.muted),
+        }
+        parts.push(
+            foot_item(kit, "command", tint, label, "Restart the language server", "server.restart", "code-server"),
+        )
+    }
+    if desk.said.1.is_empty() {
+        parts.push(radish.spacer<Msg>().grow())
+    } else {
+        parts.push(
+            text<Msg>(desk.said.1.as_str())
+                .key("code-said")
+                .ellipsize()
+                .styled(Style.new().foreground(if desk.said.0 { s.danger } else { s.muted }).font_size(12.0))
+                .grow(),
+        )
+    }
+    let mut picked: usize = 0
+    for c in f.text.carets.iter() {
+        if !c.empty() && c.start().line == c.end().line {
+            picked += f.text.slice(c.start(), c.end()).chars().count()
+        }
+    }
+    if f.text.carets.len() > 1 {
+        parts.push(kit.caption(format("{} carets", f.text.carets.len()).as_str()))
+    } else if picked > 0 {
+        parts.push(kit.caption(format("{} selected", picked).as_str()))
+    }
+    let (bad, warned) = f.trouble()
+    if bad > 0 {
+        parts.push(
+            foot_item(kit, "error", s.danger, format("{}", bad).as_str(), "Show errors", "problems", "code-errors"),
+        )
+    }
+    parts.push(
+        foot_item(
+            kit,
+            "warning",
+            if warned > 0 { s.warn } else { s.muted },
+            format("{}", warned).as_str(),
+            "Show problems",
+            "problems",
+            "code-problems",
+        ),
+    )
+    parts.push(kit.gap())
+    let zoom = format("{:.0} %", desk.zoom * 100.0)
+    parts.push(foot_item(kit, "", s.ink, zoom.as_str(), "Reset the text size (Ctrl+0)", "zoom.reset", "code-zoom"))
+    parts.push(kit.gap())
+    let at = f.text.caret().head
+    let col = display_col(f.text.line(at.line), at.col, f.text.tab) + 1
+    let place = format("{} : {}", at.line + 1, col)
+    parts.push(foot_item(kit, "", s.ink, place.as_str(), "Go to line (Ctrl+G)", "goto.line", "code-place"))
+    parts.push(kit.gap())
+    let mut tabs = false
+    for line in f.text.lines.iter() {
+        if line.starts_with("\t") {
+            tabs = true
+            break
+        }
+    }
+    parts.push(kit.caption(if tabs { "Tabs" } else { "Spaces" }).shrink(0.0))
+    parts.push(kit.space(8.0))
+    row_of(parts).spacing(3.0).align_children(Align.Center).height(28.0).shrink(0.0)
+}
+priv fn welcome(ui: &Studio, kit: &Kit): Element<Msg> {
+    let scripts = ui.code.package.is_some()
+    let hint = if scripts {
+        "Open a script from its object in the scene, or pick a file."
+    } else {
+        "This project has no scripts yet. Run: sprout script new scripts"
+    }
+    column_of(List<Element<Msg>>.from([
+            radish.spacer<Msg>().grow(),
+            kit.empty("script", "No file is open", hint),
+            row_of(List<Element<Msg>>.from([
+                    radish.spacer<Msg>().grow(),
+                    kit.labelled("open", "Open file", run("file.open"), "code-open", true),
+                    kit.labelled("plus", "New script", run("file.new"), "code-new", false, scripts),
+                    radish.spacer<Msg>().grow(),
+                ])).spacing(8.0),
+            radish.spacer<Msg>().grow(2.0),
+        ])).align_children(Align.Stretch).grow()
+}
+
+fn code_panel(ui: &Studio, kit: &Kit): Element<Msg> {
+    let desk = &ui.code
+    let mut middle = List<Element<Msg>>.new()
+    if let Option.Some(f) = desk.file() {
+        if f.conflict {
+            middle.push(conflict_bar(kit, f))
+        }
+        if let Option.Some(bar) = desk.find {
+            middle.push(find_bar(ui, kit, &bar))
+        }
+    }
+    let body = if desk.any() { page(ui) } else { welcome(ui, kit) }
+    let mut over = List<Element<Msg>>.from([body])
+    if let Option.Some(p) = desk.prompt {
+        over.push(prompt_box(ui, kit, &p))
+    }
+    middle.push(radish.stack_of(over).align_children(Align.Stretch).height(40.0).grow())
+    if let Option.Some(found) = desk.results {
+        middle.push(results_list(kit, &found))
+    }
+    let mut across = List<Element<Msg>>.new()
+    if desk.sidebar && desk.room >= 520.0 {
+        across.push(sidebar(ui, kit))
+    }
+    across.push(column_of(middle).align_children(Align.Stretch).width(100.0).grow())
+    column_of(List<Element<Msg>>.from([
+            head(ui, kit),
+            row_of(across).align_children(Align.Stretch).height(60.0).grow(),
+            foot(ui, kit),
+        ])).align_children(Align.Stretch)
+}

@@ -96,9 +96,10 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
 | Arrow keys | Nudge the selection |
 | F, Home, G | Frame selection, frame everything, toggle grid |
 | F5, F6, F7, F9 | Play or stop, pause, next frame, restart |
-| Ctrl+1, Ctrl+2, Ctrl+, | 2D scene, 3D scene, settings |
+| Ctrl+1, Ctrl+2, Ctrl+3, Ctrl+, | 2D scene, 3D scene, code, settings |
 
-Plain keys never act while you are typing in a field.
+Plain keys never act while you are typing in a field or in the code. The code
+has [its own shortcuts](#write-code).
 
 - **Assets** reads actual metadata in the project's `assets/` directory.
   Search by name, path or metadata, narrow by folder or kind, and sort by path,
@@ -118,6 +119,52 @@ Plain keys never act while you are typing in a field.
   running game reports about itself: frame rate, frame time, and mean and slowest
   simulation step. The last report and the exit code stay visible after the game
   ends. Errors from the game and from editing appear in **Console**.
+
+### Write code
+
+![The Code tab: open files and methods on the left, a Carrot script with completion, and a minimap](studio-code.png)
+
+**Code** sits beside the 2D and 3D scenes. An object that runs a script has a
+script icon at the end of its row in the **Scene** tree; click it, or **Open
+script** in the Inspector, to go to that script's source.
+
+The editor talks to Carrot's own language server, `carrot lsp`, which it starts
+when you open the first Carrot file and stops with the project. It provides
+completion with documentation, argument help, descriptions under the pointer,
+problems as you type, definitions, uses, renaming, quick fixes, inline hints and
+formatting. If `carrot` is not on your `PATH`, the bottom bar says **No language
+server**; colours, folding, the method list and completion of names in the file
+still work.
+
+- On the left are the open files and the methods of the current one, each with a
+  filter. Arrows in the margin mark functions that fill in an interface.
+- **File → New script…** writes a small script and adds it to the project's
+  `scripts()` list.
+- Unsaved files are marked with a dot. **Play** saves them first, so the game runs
+  what you see. Saving formats the file unless you turn that off. Closing Studio
+  asks about unsaved code; code has no recovery copy.
+- If another program changes a file you have open, Studio loads the new text. If
+  you also have changes, it asks which to keep and never overwrites silently.
+- **Settings → Code editor** has twelve colour themes, the text size and switches
+  for the minimap, guides, hints, suggestions and formatting.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+S, Ctrl+Shift+S | Save, save all |
+| Ctrl+O, Ctrl+N, Ctrl+W, Ctrl+Tab | Open file, new script, close, next file |
+| Ctrl+Space, Ctrl+., Ctrl+I | Complete, quick fix, describe |
+| F12 or Ctrl+click, Shift+F12, F2 | Definition, uses, rename |
+| Alt+Left, Alt+Right | Back, forward |
+| Ctrl+F, Ctrl+H, F3 | Find, replace, next match |
+| Ctrl+G, Ctrl+Shift+O | Go to line, go to function |
+| F8, Shift+F8 | Next and previous problem |
+| Ctrl+D, Alt+click, Ctrl+Alt+Up/Down | More carets |
+| Ctrl+/, Alt+Up/Down, Ctrl+Shift+K | Comment, move and delete lines |
+| Shift+Alt+F, Ctrl+Shift+[ | Format, fold |
+| Ctrl+wheel, Ctrl+0 | Text size, reset |
+
+A saved dock layout from an earlier version opens without the tab; press Ctrl+3
+to add it.
 
 ### Paint a tile level
 
@@ -159,6 +206,8 @@ carrot run editor/desktop --locked -- --project editor/demo --gpu-capture-3d stu
 carrot run editor/desktop --locked -- --project editor/demo --gpu-smoke
 # GPU captures take a size, a scale and a few actions, applied in order.
 carrot run editor/desktop --locked -- --project editor/demo --gpu-capture out.png --size 1440x900 --menu Settings --set theme=daylight
+# The code editor with the real language server: go to a place, type, and wait for the answer.
+carrot run editor/desktop --locked -- --project games/script-demo --gpu-capture code.png --open code --run code:at:26:1 --run "code:type:game.sh"
 # Write the app icon as PNG, ICO and SVG.
 carrot run editor/desktop --locked -- --export-icon editor/icon
 
@@ -197,9 +246,10 @@ The threshold tolerates different GPU rasterizers. These are not
 FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
 
-The desktop package has 81 native tests. On Windows run them with
+The desktop package has 113 native tests. On Windows run them with
 `carrot test editor/desktop --release`: a few unoptimised widget tests need more
-than the 1 MB default stack there. The [profiling guide](desktop/bench/README.md)
+than the 1 MB default stack there. Two tests talk to the real `carrot lsp` and
+run only with `SPROUT_LSP_TESTS=1`. The [profiling guide](desktop/bench/README.md)
 records real 10,000-entity interaction and idle receipts from an earlier
 layout. The current inspector and tree mount about four times as many widgets
 at that size. On a Ryzen 7 5800X3D and Radeon RX 7800 XT the median select, page, nudge
