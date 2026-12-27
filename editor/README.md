@@ -55,8 +55,13 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
 - The **Scene** tree shows parents and children with an icon for each kind of
   object. Filter it by name, fold branches, and duplicate, group, frame or
   delete from its toolbar. The layers button keeps adding to the selection.
-- **Add**, above each scene view beside the select, move and snap tools, places a
-  cube, sphere, cylinder, cone, plane, actor or empty group in front of the camera. Shapes carry an optional *appearance* (mesh, colour,
+- Right-click an object in the tree, or press the Menu key, for everything that can
+  be done with it: add a child, cut, copy, paste, duplicate, rename, change its type,
+  attach or open a script, group, move to the top level, frame, copy its path and
+  delete. A right click on the empty part adds and pastes at the top level.
+- **Add**, above each scene view beside the select, move and snap tools, opens a
+  window with every [kind of node](#nodes) and shape. Type to search, and press
+  Enter to add the marked one. Shapes carry an optional *appearance* (mesh, colour,
   rotation, scale) saved in the scene. Scenes without one still load.
 - **2D Scene** and **3D Scene** show the same objects. Click or drag a box to
   select; Shift extends and Ctrl/Command toggles. Drag an object, or one of the
@@ -90,7 +95,11 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
 | --- | --- |
 | Ctrl+S, Ctrl+Z, Ctrl+Y | Save, undo, redo |
 | Ctrl+P | Search commands |
+| Ctrl+Shift+A | Add a node |
 | Ctrl+D, Delete | Duplicate, delete |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste objects |
+| F2, Ctrl+G | Rename, group in a new parent |
+| Menu key, Shift+F10 | Menu of the selected object |
 | Ctrl+A, Esc | Select all, deselect |
 | Q, W, X | Select tool, move tool, snapping |
 | Arrow keys | Nudge the selection |
@@ -120,13 +129,77 @@ has [its own shortcuts](#write-code).
   simulation step. The last report and the exit code stay visible after the game
   ends. Errors from the game and from editing appear in **Console**.
 
+### Nodes
+
+![The window that adds a node: search, 2D nodes, shapes and 3D nodes](studio-create.png)
+
+![The menu of an object in the Scene tree](studio-object-menu.png)
+
+An object can be a node: something with a job and its own card of settings in the
+Inspector.
+
+| Where | Kinds |
+| --- | --- |
+| 2D | `Node2D`, `Camera2D`, `Sprite2D`, `AnimatedSprite2D`, `Label`, `PointLight2D`, `Particles2D` |
+| 3D | `Node3D`, `Camera3D`, `DirectionalLight3D`, `OmniLight3D`, `SpotLight3D`, `WorldEnvironment`, `Sprite3D`, `Particles3D` |
+| Both | `Area`, `Timer`, `AudioPlayer` |
+
+The scene views and the game window draw them with the same code. A marker stands
+for what the game does not show, such as a camera. The game opens in 2D or 3D after
+the scene's camera, and looks through it. An `Area` tells its own scripts and its
+parent's `entered` and `left`; a `Timer` sends its message.
+
+Pictures and sounds are files of the project; pick one in the node's card. While you
+edit, animations and particles stand still, and sounds are played only in the game.
+There are no physics bodies, interface controls or animation tracks. A child
+follows the position of its parent, but not its rotation or scale.
+
 ### Write code
 
-![The Code tab: open files and methods on the left, a Carrot script with completion, and a minimap](studio-code.png)
+![The Code tab: a tab for each open file and a Carrot script with completion](studio-code.png)
 
 **Code** sits beside the 2D and 3D scenes. An object that runs a script has a
-script icon at the end of its row in the **Scene** tree; click it, or **Open
-script** in the Inspector, to go to that script's source.
+script icon at the end of its row in the **Scene** tree; click it, or the script's
+name in the Inspector, to go to that script's source.
+
+The tab keeps to the code itself: a tab for each open file, and buttons for a new
+script, another file and the full editor. Close the last file to come back to the
+list of the project's scripts.
+
+![The code's own window, with files and methods on the left, menus, play controls and a minimap](studio-code-window.png)
+
+Press **F11**, or the button at the right of the file tabs, to open the full editor
+in a window of its own. It adds menus, the open files and methods, a minimap and
+the play controls. Both windows show the same project: scripts you open in the
+scene appear there, new scripts show up in the Inspector, and unsaved text, problems
+and the running game are the same in both. Close the window or press F11 again to
+put the code back into Studio, with every file still open. On Windows this window has
+Studio's own title bar with the menus in it; drag its empty parts to move it.
+
+To make a script, select an object and choose **New script** in the Inspector. Give
+it a name and pick one of 17 templates, such as **Player**, **Platformer**, **Camera
+follow**, **Health** or **Door**. The row above them narrows the list to one kind, and
+the line below tells which settings the marked one has. Studio writes the file, adds it to the project's list of scripts and gives
+it to the object. A project without scripts gets its `scripts` folder at the same
+time; Studio finds Sprout's script library beside itself or in an engine version of
+the Project Hub.
+
+![The New script window with templates in three columns and a row of kinds](studio-templates.png)
+
+To make a template of your own, open a script, right-click its text and choose **Save
+as template…** (also in the **File** menu of the code's own window). It appears under
+**Mine** in every project, where you can also open it to change it, or delete it. It is
+an ordinary Carrot file in the `script_templates` folder beside Studio's settings:
+
+```carrot
+//! template: Fire fly
+//! about: Glows at night
+//! values: speed: 2.0, bright: true
+```
+
+`values` are the first settings, and `ScriptName` in the code below stands for the name
+of the new script. Templates that a project keeps in its own `script_templates` folder
+are offered too, so a team can share them.
 
 The editor talks to Carrot's own language server, `carrot lsp`, which it starts
 when you open the first Carrot file and stops with the project. It provides
@@ -136,20 +209,20 @@ formatting. If `carrot` is not on your `PATH`, the bottom bar says **No language
 server**; colours, folding, the method list and completion of names in the file
 still work.
 
-- On the left are the open files and the methods of the current one, each with a
-  filter. Arrows in the margin mark functions that fill in an interface.
-- **File → New script…** writes a small script and adds it to the project's
-  `scripts()` list.
+- In the code's own window, the open files and the methods of the current one are
+  on the left, each with a filter.
+- Arrows in the margin mark functions that fill in an interface.
 - Unsaved files are marked with a dot. **Play** saves them first, so the game runs
   what you see. Saving formats the file unless you turn that off. Closing Studio
   asks about unsaved code; code has no recovery copy.
 - If another program changes a file you have open, Studio loads the new text. If
   you also have changes, it asks which to keep and never overwrites silently.
 - **Settings → Code editor** has twelve colour themes, the text size and switches
-  for the minimap, guides, hints, suggestions and formatting.
+  for the window's minimap, guides, hints, suggestions and formatting.
 
 | Shortcut | Action |
 | --- | --- |
+| F11 | Open the code in its own window, or put it back |
 | Ctrl+S, Ctrl+Shift+S | Save, save all |
 | Ctrl+O, Ctrl+N, Ctrl+W, Ctrl+Tab | Open file, new script, close, next file |
 | Ctrl+Space, Ctrl+., Ctrl+I | Complete, quick fix, describe |
@@ -208,6 +281,8 @@ carrot run editor/desktop --locked -- --project editor/demo --gpu-smoke
 carrot run editor/desktop --locked -- --project editor/demo --gpu-capture out.png --size 1440x900 --menu Settings --set theme=daylight
 # The code editor with the real language server: go to a place, type, and wait for the answer.
 carrot run editor/desktop --locked -- --project games/script-demo --gpu-capture code.png --open code --run code:at:26:1 --run "code:type:game.sh"
+# The same for the code's own window.
+carrot run editor/desktop --locked -- --project games/script-demo --gpu-capture window.png --size 1240x820 --run view.code_window --run code:at:26:1
 # Write the app icon as PNG, ICO and SVG.
 carrot run editor/desktop --locked -- --export-icon editor/icon
 
@@ -227,7 +302,7 @@ carrot run editor/desktop --locked -- --project games/script-demo --script-captu
 carrot run editor/desktop --locked -- --project games/script-demo --game-capture game.png --run stats
 carrot test editor/desktop --locked
 
-# Requires a real window system (or a CI display). Succeeds only after both tabs present.
+# Requires a real window system (or a CI display). Succeeds only after both tabs and the code's own window present.
 carrot run editor/desktop --locked -- --project editor/demo --window-smoke
 # Opens the game window from Studio, waits for its frames and closes it.
 carrot run editor/desktop --locked -- --project editor/demo --game-smoke
@@ -246,10 +321,11 @@ The threshold tolerates different GPU rasterizers. These are not
 FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
 
-The desktop package has 113 native tests. On Windows run them with
-`carrot test editor/desktop --release`: a few unoptimised widget tests need more
-than the 1 MB default stack there. Two tests talk to the real `carrot lsp` and
-run only with `SPROUT_LSP_TESTS=1`. The [profiling guide](desktop/bench/README.md)
+The desktop package has 149 native tests: `carrot test editor/desktop --locked`.
+Its debug builds are lightly optimised, because Studio's largest views need more
+than the 1 MB default stack of Windows without that. Two tests talk to the real
+`carrot lsp` and run only with `SPROUT_LSP_TESTS=1`. One builds every first version
+of a script and runs only with `SPROUT_SCRIPT_TESTS=1`. The [profiling guide](desktop/bench/README.md)
 records real 10,000-entity interaction and idle receipts from an earlier
 layout. The current inspector and tree mount about four times as many widgets
 at that size. On a Ryzen 7 5800X3D and Radeon RX 7800 XT the median select, page, nudge
@@ -263,10 +339,13 @@ packages do not depend on the editor.
 
 A project has scripts when it is a [script package](../packages/script/README.md)
 itself or contains one in a `scripts` folder. Studio builds and runs that code
-only when you press **Play** or **List scripts**, always in a child process.
+only when you press **Play** or the refresh button of the **Script** card, always in
+a child process.
 
-The inspector's **Script** card attaches a script to the selection and edits its
-settings. An empty setting uses the script's default, shown as the hint. What scripts
+The inspector's **Script** card attaches a script to the selection, changes or
+removes it, and edits its settings. Studio reads the names and simple settings from
+the source, so a new script can be used before the first build; the refresh button
+builds the scripts for the exact list. An empty setting uses the script's default, shown as the hint. What scripts
 log appears in the console. Saving a script source swaps the new code into the
 running game.
 

@@ -48,11 +48,15 @@ scripts.
 | --- | --- |
 | Time | `dt`, `time`, `frame` |
 | This entity | `me`, `name`, `position`, `set_position`, `shift`, `rotation`, `set_rotation`, `turn`, `scale`, `set_scale`, `set_color`, `set_visible`, `remove_me` |
-| Other entities | `find`, `tagged`, `nearest`, `exists`, `has_tag`, `name_of`, `position_of`, `distance_to`, `move_entity`, `spawn`, `remove` |
+| Other entities | `find`, `tagged`, `nearest`, `parent`, `children`, `exists`, `has_tag`, `name_of`, `position_of`, `distance_to`, `move_entity`, `spawn`, `remove` |
 | Controls | `stick`, `held`, `pressed`, `released` |
 | Messages and timers | `send`, `broadcast`, `after`, `every`, `cancel` |
 | Shared numbers (score, lives) | `value`, `set_value`, `add_value` |
 | Chance and output | `random`, `random_between`, `log`, `warn` |
+
+An `Area` node sends `entered` and `left` to its own script and to its parent's, with
+the other entity in `message.from`. It notices Actors or, once its tag is set,
+objects with that tag. A `Timer` node sends its message the same way.
 
 Each frame runs `start` for new scripts, then messages and timers, then
 `update`, then removals. Scripts run in entity order. The same seed, input and

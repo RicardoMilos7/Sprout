@@ -1,0 +1,230 @@
+//! The code editor's own native window. It has widgets, a size and a pointer of
+//! its own, but no state: both windows show and change the one `Studio`, so a
+//! script, its problems and the running game are the same in both at once.
+priv use gpu.{Device, FrameStatus, Surface, Texture}
+priv use radish
+priv use radish.{CursorIcon, Desktop, DesktopAction, Input, NativeSurface, Program, Renderer, Tree, WindowHitRegion}
+priv use window.WindowId
+
+priv use brand.app_icon
+priv use code_desk.CodeEvent
+priv use code_input.{CodePointer, code_caret, code_clipboard, code_input, code_measure, code_rest}
+priv use services.{route_access, route_text_or_widget}
+priv use studio.{Msg, Studio}
+priv use window_frame.{act_on, code_regions, own_title_bar}
+
+priv const WIDE: i32 = 1240
+priv const TALL: i32 = 820
+
+/// The widgets of the second window. While they are visited they stand in for
+/// Studio's own, so every handler of the code editor works on either.
+struct CodeScreen {
+    priv tree: Tree<Msg>,
+    pen: CodePointer,
+    priv dirty: bool,
+    /// The last message these widgets have seen.
+    priv seen: u64,
+    /// Whether Studio's own widgets are to be made again.
+    priv waits: bool,
+}
+CodeScreen {
+    fn new(app: &Program<Studio, Msg>, w: f64, h: f64): CodeScreen {
+        let mut tree = Tree<Msg>.new(w, h)
+        tree.use_text_face(radish.TextFace.Sans)
+        tree.now_ms = app.tree.now_ms
+        CodeScreen { tree, pen: CodePointer.new(), dirty: true, seen: 0, waits: false }
+    }
+    /// Let these widgets stand in for Studio's, until `leave`.
+    fn enter(&mut self, app: &mut Program<Studio, Msg>) {
+        self.waits = app.view_dirty
+        app.view_dirty = self.dirty || self.seen != app.model.turn
+        app.model.code_here = true
+        // One clock: timers started here are due by the same time as Studio's.
+        self.tree.now_ms = app.tree.now_ms
+        mem.swap(&mut app.tree, &mut self.tree)
+        if app.model.code_focus.is_some() {
+            app.send(Msg.CodeFocus)
+        }
+    }
+    fn leave(&mut self, app: &mut Program<Studio, Msg>) {
+        mem.swap(&mut app.tree, &mut self.tree)
+        app.model.code_here = false
+        self.seen = app.model.turn
+        self.dirty = app.view_dirty
+        app.view_dirty = self.waits
+    }
+}
+
+struct CodeWindow {
+    // Dropped in this order: what draws goes before the window it draws on.
+    priv surface: Surface,
+    priv target: Texture,
+    priv painter: Renderer,
+    priv screen: CodeScreen,
+    priv window: Desktop,
+    priv size: (i32, i32),
+    priv cursor: Option<CursorIcon>,
+    priv title: String,
+    priv retry: bool,
+    priv regions: List<WindowHitRegion>,
+}
+CodeWindow {
+    fn open(device: &mut Device, app: &mut Program<Studio, Msg>): Result<CodeWindow> {
+        let window = Desktop.open("Code - Sprout Studio", WIDE, TALL)?
+        app.model.code_bar = own_title_bar(&window)
+        let _ = window.set_minimum_size(560, 360)
+        let _ = window.set_icon(256, app_icon(256).as_bytes())
+        let m = window.metrics()?
+        let (w, h) = (m.width.max(1) as u32, m.height.max(1) as u32)
+        let surface = match window.native_surface()? {
+            NativeSurface.Window(raw) => {
+                // SAFETY: the window is a later field of the same struct, so it outlives the surface.
+                unsafe { device.surface(&raw, w, h) }?
+            }
+            NativeSurface.Metal(layer) => {
+                // SAFETY: the window that owns the layer is a later field, so it outlives the surface.
+                unsafe { device.metal_surface(layer, w, h) }?
+            }
+        }
+        app.model.code_w = m.logical_width()
+        app.model.code_h = m.logical_height()
+        let screen = CodeScreen.new(&*app, m.logical_width(), m.logical_height())
+        Result.Ok(CodeWindow {
+            surface,
+            target: device.render_target(w, h)?,
+            painter: Renderer.new(),
+            screen,
+            window,
+            size: (w as i32, h as i32),
+            cursor: Option.None,
+            title: String.new(),
+            retry: true,
+            regions: .new(),
+        })
+    }
+    fn id(&self): WindowId {
+        self.window.id()
+    }
+    /// Whether its latest picture reached the screen.
+    fn shown(&self): bool {
+        !self.retry
+    }
+    /// One event of this window.
+    fn take(&mut self, app: &mut Program<Studio, Msg>, action: DesktopAction) {
+        match action {
+            // Closing it loses nothing: the files stay open in Studio.
+            DesktopAction.Close => {
+                app.send(Msg.Exec("view.code_window".to_string()))
+                return
+            }
+            DesktopAction.Resize | DesktopAction.Redraw | DesktopAction.Moved => {
+                self.retry = true
+                return
+            }
+            _ => {}
+        }
+        self.screen.enter(app)
+        match action {
+            DesktopAction.Input(input) => {
+                if !code_input(&mut self.screen.pen, app, &input) {
+                    route_text_or_widget(app, &self.window, input)
+                }
+                code_clipboard(app, &self.window)
+            }
+            DesktopAction.Access(id, act) => route_access(app, id, act),
+            DesktopAction.Focused(false) => {
+                let _ = code_input(&mut self.screen.pen, app, &Input.Blur)
+                let _ = app.dispatch(Input.Blur)
+            }
+            // Another program may have changed an open file meanwhile.
+            DesktopAction.Focused(true) => app.send(Msg.Code(CodeEvent.CheckDisk)),
+            _ => {}
+        }
+        self.screen.leave(app)
+    }
+    /// Bring the window up to date with Studio and show it. Returns how long it
+    /// can wait for something to happen.
+    fn turn(&mut self, device: &mut Device, app: &mut Program<Studio, Msg>, delta: u64): Result<u64> {
+        if app.model.code_raise {
+            app.model.code_raise = false
+            if self.window.metrics().map(|m| m.width <= 0) orelse false {
+                let _ = self.window.restore_normal()
+            }
+            let _ = self.window.raise_window()
+        }
+        let m = self.window.metrics()?
+        if m.width <= 0 || m.height <= 0 {
+            return Result.Ok(120)
+        }
+        if self.size != (m.width, m.height) {
+            self.size = (m.width, m.height)
+            self.surface.resize(device, m.width as u32, m.height as u32)?
+            self.target = device.render_target(m.width as u32, m.height as u32)?
+            self.painter.release_gpu()
+            self.screen.dirty = true
+            self.retry = true
+        }
+        app.model.code_w = m.logical_width()
+        app.model.code_h = m.logical_height()
+        if let Option.Some(action) = app.model.code_action.take() {
+            let maximized = app.model.code_maximized
+            act_on(&self.window, app, action, maximized)
+        }
+        if app.model.code_maximized != m.state.maximized {
+            app.model.code_maximized = m.state.maximized
+            self.screen.dirty = true
+        }
+        let title = match app.model.code.file() {
+            Option.Some(f) => format(
+                "{}{} - {}",
+                f.name,
+                if f.text.dirty() { " (*)" } else { "" },
+                app.model.project_title,
+            ),
+            Option.None => format("Code - {}", app.model.project_title),
+        }
+        if title != self.title && self.window.set_title(title.as_str()).is_ok() {
+            self.title = title
+        }
+        self.screen.enter(app)
+        // Studio's clock has moved on by `delta` already.
+        app.tree.now_ms = app.tree.now_ms.saturating_sub(delta)
+        app.advance(delta)
+        code_rest(&mut self.screen.pen, app)
+        app.tree.set_scale(m.scale)
+        app.tree.resize(m.logical_width(), m.logical_height())
+        let mut fresh = app.frame()
+        // The text is laid out for the size its page has now.
+        if (fresh || self.retry) && code_measure(app) {
+            let _ = app.frame()
+            fresh = true
+        }
+        let icon = app.tree.cursor()
+        if self.cursor != Option.Some(icon) {
+            let _ = self.window.set_cursor(icon)
+            self.cursor = Option.Some(icon)
+        }
+        if fresh && app.model.code_bar {
+            let next = code_regions(&*app, m.scale)
+            if next != self.regions && self.window.set_hit_regions(next.as_slice()).is_ok() {
+                self.regions = next
+            }
+        }
+        if fresh {
+            let _ = radish.update_accessibility(&self.window, &app.tree, m.scale)
+            let _ = self.window.edit(app.tree.ime_rect().or(code_caret(&*app)))
+        }
+        let wait = app.next_delay_ms(250)
+        self.screen.leave(app)
+        if !fresh && !self.retry {
+            return Result.Ok(wait)
+        }
+        self.painter.theme = app.model.skin.theme()
+        self.painter.draw_gpu(&self.screen.tree, m.width, m.height, m.scale, device, &self.target)?
+        self.retry = match self.surface.try_present(device, &self.target)? {
+            FrameStatus.Presented => false,
+            _ => true,
+        }
+        Result.Ok(if self.retry { 60 } else { wait })
+    }
+}

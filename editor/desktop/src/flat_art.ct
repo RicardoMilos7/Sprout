@@ -1,0 +1,249 @@
+//! Draws what the 2D pane shows besides shapes: pictures at any angle, text,
+//! particles and glows. One buffer of corners and one draw per run of quads
+//! that share a picture.
+priv use gpu.{BindGroup, BlendMode, Buffer, BufferUsage, Device, GpuError, RenderConfig, RenderPipeline, Texture}
+priv use sprout_math.Vec3f
+
+priv use art.Picture
+priv use fixtures.{Card, Cast, turned}
+priv use shapes.turn_of
+priv use world_view.{Lens, add}
+
+priv const QUADS: usize = 8192
+priv const WORDS: usize = 72
+priv const MAX_BOUND: usize = 128
+
+priv struct Bound {
+    stamp: u64,
+    group: BindGroup,
+    // Keeps the pixels alive for as long as the group refers to them.
+    texture: Texture,
+}
+
+struct FlatArt {
+    priv pipeline: RenderPipeline,
+    priv corners: Buffer,
+    priv bound: Map<String, Bound>,
+    priv words: List<f32>,
+    // Which picture, and how many quads in a row use it.
+    priv runs: List<(String, u32)>,
+}
+
+/// Which part of the cast to draw.
+enum FlatPart : Copy, Clone, Eq {
+    /// Pictures on negative layers, behind the shapes.
+    Behind,
+    /// Everything else.
+    Front,
+}
+
+priv fn channels(color: u32): [f32; 3] {
+    let mut out: [f32; 3] = [0.0; 3]
+    for i in 0..3 as usize {
+        out[i] = ((color >> (24 - 8 * i as u32)) & 255) as f32 / 255.0
+    }
+    out
+}
+
+/// Texture rectangle of a frame: left, top, right, bottom.
+fn frame_uv(card: &Card): [f32; 4] {
+    let (columns, rows, frame) = card.sheet
+    let (x, y) = ((frame % columns) as f32, (frame / columns) as f32)
+    let (w, h) = (1.0 / columns as f32, 1.0 / rows as f32)
+    // Half a texel inside, or a neighbouring frame bleeds in.
+    let (tx, ty) = if columns * rows > 1 {
+        (0.01 / card.picture.width() as f32, 0.01 / card.picture.height() as f32)
+    } else {
+        (0.0, 0.0)
+    }
+    let (left, right) = (x * w + tx, (x + 1.0) * w - tx)
+    if card.flip {
+        [right, y * h + ty, left, (y + 1.0) * h - ty]
+    } else {
+        [left, y * h + ty, right, (y + 1.0) * h - ty]
+    }
+}
+
+/// The world corners of a card: top left, top right, bottom right, bottom left.
+fn card_corners(card: &Card): [Vec3f; 4] {
+    let turn = turn_of(card.turn)
+    let (x, y) = (card.w * 0.5, card.h * 0.5)
+    let mut out: [Vec3f; 4] = [card.at; 4]
+    let around = [(-x, y), (x, y), (x, -y), (-x, -y)]
+    for (i, corner) in around.iter().enumerate() {
+        out[i] = add(card.at, turned(turn, Vec3f.new(corner.0, corner.1, 0.0)))
+    }
+    out
+}
+
+FlatArt {
+    fn new(device: &Device): Result<FlatArt, GpuError> {
+        let shader = device.shader(embed("flat_art.wgsl"))?
+        let mut config = RenderConfig.new()
+        config.blend = BlendMode.Premultiplied
+        Result.Ok(
+            FlatArt {
+                pipeline: device.render_pipeline(&shader, &config)?,
+                corners: device.buffer((QUADS * WORDS * 4) as u64, BufferUsage.storage())?,
+                bound: .new(),
+                words: .new(),
+                runs: .new(),
+            },
+        )
+    }
+    priv fn bind(&mut self, device: &Device, picture: &Picture, sharp: bool): Result<String, GpuError> {
+        let key = format("{}{}", if sharp { "#" } else { "~" }, picture.key)
+        if let Option.Some(old) = self.bound.get(&key) {
+            if old.stamp == picture.stamp {
+                return Result.Ok(key)
+            }
+        }
+        if self.bound.len() >= MAX_BOUND && self.runs.is_empty() {
+            self.bound.clear()
+        }
+        let pixels = &picture.pixels
+        let image = pixels.get()
+        let texture = device.rgba_texture(image.width(), image.height(), image.as_bytes())?
+        let mut bindings = self.pipeline.bind_group_layout(0)?.bindings()?
+        bindings.buffer(0, &self.corners)?
+        bindings.texture(1, &texture.view()?)?
+        bindings.sampler(2, &device.sampler(!sharp)?)?
+        let group = bindings.finish()?
+        let _ = self.bound.insert(key.clone(), Bound { stamp: picture.stamp, group, texture })
+        Result.Ok(key)
+    }
+    /// Pane corners, in the order top left, top right, bottom right, bottom left.
+    priv fn quad(
+        &mut self,
+        picture: str,
+        at: [(f64, f64); 4],
+        uv: [f32; 4],
+        color: u32,
+        alpha: f32,
+        glow: bool,
+        w: f64,
+        h: f64,
+    ) {
+        if self.words.len() >= QUADS * WORDS {
+            return
+        }
+        let same = match self.runs.last() {
+            Option.Some(run) => run.0.as_str() == picture,
+            Option.None => false,
+        }
+        if same {
+            let last = self.runs.len() - 1
+            self.runs[last].1 += 1
+        } else {
+            self.runs.push((picture.to_string(), 1))
+        }
+        let tint = channels(color)
+        for i in [0 as usize, 1, 2, 0, 2, 3] {
+            let u = if i == 0 || i == 3 { uv[0] } else { uv[2] }
+            let v = if i < 2 { uv[1] } else { uv[3] }
+            self.words.push((at[i].0 / w * 2.0 - 1.0) as f32)
+            self.words.push((1.0 - at[i].1 / h * 2.0) as f32)
+            self.words.push(u)
+            self.words.push(v)
+            for c in tint {
+                self.words.push(c)
+            }
+            self.words.push(alpha)
+            self.words.push(if glow { 1.0 } else { 0.0 })
+            self.words.push(0.0)
+            self.words.push(0.0)
+            self.words.push(0.0)
+        }
+    }
+    /// Add one part of `cast` on top of what `target` shows.
+    fn paint(&mut self, device: &Device, target: &Texture, cast: &Cast, lens: &Lens, part: FlatPart): Result<
+        (),
+        GpuError,
+    > {
+        self.words.clear()
+        self.runs.clear()
+        let (w, h) = (target.width() as f64, target.height() as f64)
+        let mut cards = cast.cards()
+        cards.retain(|c: &Card| { (c.layer < 0) == (part == FlatPart.Behind) })
+        // Stable, so equal layers and depths keep the order of the scene.
+        cards.sort_by(
+            |a: &Card, b: &Card|: Ordering {
+                if a.layer != b.layer {
+                    a.layer.cmp(&b.layer)
+                } else if a.at.z < b.at.z {
+                    Ordering.Less
+                } else if a.at.z > b.at.z {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            },
+        )
+        for card in cards.iter() {
+            let key = self.bind(device, &card.picture, card.sharp)?
+            let mut at: [(f64, f64); 4] = [(0.0, 0.0); 4]
+            let mut seen = true
+            let corners = card_corners(&card)
+            for (i, corner) in corners.iter().enumerate() {
+                match lens.project(corner) {
+                    Option.Some(p) => at[i] = p,
+                    Option.None => seen = false,
+                }
+            }
+            if seen {
+                self.quad(key.as_str(), at, frame_uv(&card), card.color, 1.0, false, w, h)
+            }
+        }
+        if part == FlatPart.Front {
+            self.lights(device, cast, lens, w, h)?
+        }
+        self.submit(device, target)
+    }
+    priv fn lights(&mut self, device: &Device, cast: &Cast, lens: &Lens, w: f64, h: f64): Result<(), GpuError> {
+        let square = |x: f64, y: f64, r: f64|: [(f64, f64); 4] {
+            [(x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r)]
+        }
+        let all = [0.0 as f32, 0.0, 1.0, 1.0]
+        let sparks = cast.sparks()
+        let glows = cast.all.iter().any(|f| f.is("PointLight2D"))
+        if sparks.is_empty() && !glows {
+            return Result.Ok(())
+        }
+        let white = self.bind(device, &cast.art.dot(), false)?
+        for s in sparks.iter() {
+            if let Option.Some((x, y)) = lens.project(s.at) {
+                let r = s.size as f64 * lens.scale * 0.5
+                self.quad(white.as_str(), square(x, y, r), all, s.color, s.fade, false, w, h)
+            }
+        }
+        for f in cast.all.iter() {
+            if !f.is("PointLight2D") {
+                continue
+            }
+            if let Option.Some((x, y)) = lens.project(f.at) {
+                let r = (f.node.number("radius") * f.size.x.abs()) as f64 * lens.scale
+                let energy = f.node.number("energy")
+                self.quad(white.as_str(), square(x, y, r), all, f.color, energy, true, w, h)
+            }
+        }
+        Result.Ok(())
+    }
+    priv fn submit(&mut self, device: &Device, target: &Texture): Result<(), GpuError> {
+        if self.words.is_empty() {
+            return Result.Ok(())
+        }
+        let queue = device.queue()?
+        queue.write_f32(&self.corners, 0, self.words.as_slice())?
+        let mut pass = device.command_encoder()?.load_render(target)?
+        pass.set_pipeline(&self.pipeline)?
+        let mut first: u32 = 0
+        for (key, count) in self.runs.iter() {
+            if let Option.Some(bound) = self.bound.get(&key) {
+                pass.set_bind_group(0, &bound.group)?
+                pass.draw(count * 6, 1, first)?
+            }
+            first += count * 6
+        }
+        queue.submit(pass.end()?.finish()?)
+    }
+}

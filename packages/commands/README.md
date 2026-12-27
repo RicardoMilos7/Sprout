@@ -36,6 +36,12 @@ pair to `sprout_core.WorldId`; never save an ECS slot or a JSON number that
 would be rounded in JavaScript. Parents must exist in the same scene; cycles
 are rejected. Delete leaf entities only, or reparent/delete the children first.
 
+A node says what an entity is besides its shape: a camera, a light, a sprite, a
+timer. `NODE_KINDS` lists the kinds and `node_fields(kind)` their settings with
+limits and defaults, so an editor can build its forms from them. Only settings
+that differ from the default are stored. `NodeUse.number`, `whole`, `on` and
+`text` read a setting with the default filled in.
+
 `command_names()`, `command_schema(method)` and
 `Session.dispatch(method, params_json)` define the transport-neutral edit API.
 The schema comes from the actual typed records via `sprout_reflect`; fields,
@@ -53,6 +59,7 @@ Errors have `code`, `location`, `message` and `suggestion` fields.
 | remove_component | address fields: id, component, type_id |
 | set_visual | id, visual (null removes it) |
 | set_script | id, script {name, settings [{name, value as JSON text}]} (null detaches it) |
+| set_node | id, node {kind, settings [{name, value as text}]} (null removes it) |
 | set_property | address, path (RFC 6901), value_json (JSON text) |
 | undo / redo | empty object |
 

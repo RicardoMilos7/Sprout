@@ -23,13 +23,17 @@ priv use sprout_render3d.{
     ToneMapMode,
 }
 
+priv use deep_art.{CARD_MATERIALS, CAST_INSTANCES, DeepArt, bloom_of, weather}
+priv use fixtures.Cast
+priv use flat_art.{FlatArt, FlatPart}
 priv use gizmo.{gizmo, paint_gizmo, paint_marquee, stroke}
 priv use ground.{GroundColors, grid_plane, grid_step, ground_mesh}
+priv use node_marks.{Badges, mark_nodes}
 priv use pane.{Pane, overlay_scissor, uncovered, visible_pane}
-priv use shapes.{Body, SHAPES, bodies, shape_mesh}
+priv use shapes.{Body, Role, SHAPES, bodies, shape_mesh}
 priv use skin.{Skin, blend}
 priv use studio.{Msg, Studio, studio_theme}
-priv use world_view.{AXES, Lens, PICKED, Shot, ViewState, body_color, flat_plan}
+priv use world_view.{AXES, Lens, PICKED, Patch, Shot, ViewState, add, body_color, flat_plan}
 
 priv fn problem(why: str): GpuError {
     GpuError { operation: "Sprout Studio viewport".to_string(), message: why.to_string() }
@@ -84,6 +88,8 @@ struct Flat {
     target: Texture,
     blank: Texture,
     batch: QuadBatch,
+    // Made with the first picture; most scenes have none.
+    priv art: List<FlatArt>,
 }
 Flat {
     fn new(device: &Device, w: u32, h: u32): Result<Flat, GpuError> {
@@ -93,14 +99,22 @@ Flat {
                 target: device.render_target(w, h)?,
                 blank: device.rgba_texture(1, 1, white[0..4])?,
                 batch: QuadBatch.new(4096),
+                art: .new(),
             },
         )
+    }
+    priv fn fill(&mut self, patches: List<Patch>) {
+        self.batch.clear()
+        for p in patches {
+            self.batch.rect(p.x as f32, p.y as f32, p.w as f32, p.h as f32, p.r as f32, p.color)
+        }
     }
     fn paint(
         &mut self,
         device: &mut Device,
         shot: &Shot,
         all: [Body],
+        cast: &Cast,
         w: u32,
         h: u32,
         scale: f64,
@@ -109,11 +123,31 @@ Flat {
         if self.target.width() != w || self.target.height() != h {
             self.target = device.render_target(w, h)?
         }
-        self.batch.clear()
-        for p in flat_plan(shot, all, w as f64, h as f64, scale, finer as f64) {
-            self.batch.rect(p.x as f32, p.y as f32, p.w as f32, p.h as f32, p.r as f32, p.color)
+        let (width, height) = (w as f64, h as f64)
+        let fine = finer as f64
+        if cast.all.is_empty() {
+            self.fill(flat_plan(shot, all, width, height, scale, fine))
+            return device.draw_batch(&self.target, &self.batch, &self.blank, shot.skin.backdrop)
         }
-        device.draw_batch(&self.target, &self.batch, &self.blank, shot.skin.backdrop)
+        if self.art.is_empty() {
+            self.art.push(FlatArt.new(&*device)?)
+        }
+        let lens = shot.flat_lens(width, height)
+        // Grid, pictures behind, shapes, everything in front.
+        self.fill(flat_plan(shot, all[0..0], width, height, scale, fine))
+        device.draw_batch(&self.target, &self.batch, &self.blank, shot.skin.backdrop)?
+        {
+            let (art, target) = (&mut self.art, &self.target)
+            art[0].paint(&*device, target, cast, &lens, FlatPart.Behind)?
+        }
+        let mut plain = *shot
+        plain.grid = false
+        self.fill(flat_plan(&plain, all, width, height, scale, fine))
+        if self.batch.len() > 0 {
+            device.append_batch(&self.target, &self.batch, &self.blank)?
+        }
+        let (art, target) = (&mut self.art, &self.target)
+        art[0].paint(&*device, target, cast, &lens, FlatPart.Front)
     }
 }
 
@@ -121,7 +155,7 @@ Flat {
 /// the last slot, which only a scene with a thousand colours can reach.
 priv const COLORS: usize = 1024
 
-priv fn linear(color: u32): [f32; 3] {
+fn linear(color: u32): [f32; 3] {
     let mut out: [f32; 3] = [0.0; 3]
     for i in 0..3 as usize {
         let c = ((color >> (24 - 8 * i as u32)) & 255) as f32 / 255.0
@@ -197,11 +231,24 @@ priv fn ground_colors(skin: &Skin, floor: [f32; 3], daylight: bool, shadows: boo
     }
 }
 
+/// What stays in force between frames of a scene with its own light.
+priv struct Air : Copy, Clone {
+    shadow: bool,
+    sky: bool,
+    clear: Option<u32>,
+    glow: f32,
+}
+
 struct Spatial {
     renderer: ForwardRenderer,
     meshes: [(u32, Bounds3); 6],
     hulls: [(u32, Bounds3); 6],
     palette: Map<u32, u32>,
+    // The material later colours share once the palette is full.
+    last_color: u32,
+    art: DeepArt,
+    // Set while the scene brings its own light.
+    priv weather: Option<Air>,
     rim: u32,
     ground: [DrawInstance; 3],
     bodies: List<Body>,
@@ -209,15 +256,17 @@ struct Spatial {
     built: Option<(u64, u64, Vec3f)>,
     daylight: bool,
     shadows: bool,
+    // Keeps light brighter than the screen, which glow needs.
+    priv bright: bool,
     w: u32,
     h: u32,
 }
 Spatial {
-    fn new(device: &Device, shot: &Shot, w: u32, h: u32): Result<Spatial, GpuError> {
-        let mut config = Render3dConfig.portable(w, h)
+    fn new(device: &Device, shot: &Shot, w: u32, h: u32, bright: bool): Result<Spatial, GpuError> {
+        let mut config = if bright { Render3dConfig.hdr(w, h) } else { Render3dConfig.portable(w, h) }
         config.tonemap = ToneMapMode.Neutral
         // Every entity, the ground and an outline per selected entity.
-        let mut renderer = ForwardRenderer.new(device, config, 32800, COLORS + 2)?
+        let mut renderer = ForwardRenderer.new(device, config, 32800 + CAST_INSTANCES, COLORS + 2 + CARD_MATERIALS)?
         let nothing = Bounds3.new(Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(1.0, 1.0, 1.0)).unwrap()
         let mut meshes: [(u32, Bounds3); 6] = [(0, nothing); 6]
         let mut hulls = meshes
@@ -270,6 +319,9 @@ Spatial {
                 meshes,
                 hulls,
                 palette: .new(),
+                last_color: rim,
+                art: DeepArt.new(),
+                weather: Option.None,
                 rim,
                 ground: grids,
                 bodies: .new(),
@@ -277,10 +329,16 @@ Spatial {
                 built: Option.None,
                 daylight,
                 shadows,
+                bright,
                 w,
                 h,
             },
         )
+    }
+    /// Whether it can draw what `cast` asks for. A scene that starts to glow
+    /// needs a new one.
+    fn fits(&self, cast: &Cast): bool {
+        self.bright || !cast.glows()
     }
     priv fn material(&mut self, color: u32): Result<u32, GpuError> {
         if let Option.Some(id) = self.palette.get(&color) {
@@ -293,9 +351,47 @@ Spatial {
         if self.palette.len() < COLORS {
             let id = self.renderer.add_material(look)?
             let _ = self.palette.insert(color, id)
+            self.last_color = id
             return Result.Ok(id)
         }
-        Result.Ok(self.rim + 1 + COLORS as u32)
+        Result.Ok(self.last_color)
+    }
+    /// Light the scene with its own lights, or go back to the default ones.
+    priv fn relight(&mut self, device: &Device, cast: &Cast): Result<(), GpuError> {
+        let next = weather(cast.all.as_slice(), self.shadows)
+        let was = self.weather
+        let had_sky = was.map(|a| a.sky) orelse self.daylight
+        let own = next.is_some()
+        let mut sky = self.daylight
+        let mut glow: f32 = 0.0
+        if let Option.Some(w) = next.clone() {
+            sky = w.sky
+            glow = w.glow
+        }
+        if !own && was.is_none() {
+            return Result.Ok(())
+        }
+        if sky && !had_sky {
+            self.renderer.set_procedural_sky(device)?
+        } else if !sky && had_sky {
+            self.renderer.clear_sky_background()
+        }
+        if glow != (was.map(|a| a.glow) orelse 0.0) {
+            self.renderer.set_bloom(device, bloom_of(glow))?
+        }
+        match next {
+            Option.Some(w) => {
+                self.renderer.set_lights(&w.rig)?
+                self.renderer.set_exposure(-w.exposure.max(0.001).log2())?
+                self.weather = Option.Some(Air { shadow: w.shadow, sky, clear: w.clear, glow })
+            }
+            Option.None => {
+                self.renderer.set_lights(&mood(self.daylight, self.shadows)?.rig)?
+                self.renderer.set_exposure(0.0)?
+                self.weather = Option.None
+            }
+        }
+        Result.Ok(())
     }
     /// `version` identifies the bodies; unchanged ones are not looked at again.
     fn paint<F: FnOnce(): List<Body>>(
@@ -304,6 +400,7 @@ Spatial {
         shot: &Shot,
         version: (u64, u64, Vec3f),
         all: F,
+        cast: &Cast,
         w: u32,
         h: u32,
         scale: f64,
@@ -315,7 +412,20 @@ Spatial {
         }
         let mut orbit = shot.camera.spatial
         orbit.set_aspect(w as f32 / h as f32)
-        let cam = orbit.to_camera().map_err(|_| problem("invalid orbit camera"))?
+        let cam = match shot.eye {
+            Option.Some(eye) => Camera3d
+                .perspective(
+                    eye.at,
+                    add(eye.at, eye.forward),
+                    eye.up,
+                    eye.fov,
+                    w as f32 / h as f32,
+                    eye.near,
+                    eye.far,
+                )
+                .map_err(|_| problem("invalid scene camera"))?,
+            Option.None => orbit.to_camera().map_err(|_| problem("invalid orbit camera"))?,
+        }
         let fresh = match self.built {
             Option.Some(old) =>
                 old.0 == version.0
@@ -327,6 +437,8 @@ Spatial {
         }
         if !fresh {
             self.bodies = all()
+            self.bodies.retain(|b: &Body| { b.role == Role.Shape })
+            self.relight(device, cast)?
             self.instances.clear()
             for i in 0..self.bodies.len() {
                 let body = self.bodies[i]
@@ -366,21 +478,36 @@ Spatial {
             sheet.previous_world = grown
             self.instances.push(sheet)
         }
-        self.shade(device, &cam, orbit, solid)
+        if !cast.all.is_empty() {
+            let ahead = match shot.eye {
+                Option.Some(eye) => eye.forward,
+                Option.None => orbit.forward(),
+            }
+            self.art.show(&mut self.renderer, device, cast, ahead, &mut self.instances)?
+        }
+        let range = match shot.eye {
+            Option.Some(eye) => Option.Some((eye.near, eye.far.min(60.0).max(eye.near * 4.0))),
+            Option.None if orbit.preset.is_ortho() => Option.None,
+            Option.None => Option.Some((orbit.near, (orbit.distance * 2.6).max(18.0).min(orbit.far))),
+        }
+        self.shade(device, &cam, range, solid)
+        let backdrop = self.weather.and_then(|a| a.clear) orelse shot.skin.backdrop
         let q = RenderQueue.build(&cam, self.instances.as_slice())
-        let _ = self.renderer.draw(device, &cam, &q, shot.skin.backdrop)?
+        let _ = self.renderer.draw(device, &cam, &q, backdrop)?
         Result.Ok(())
     }
     /// Shadows are an aid, not content: a view that cannot fit its cascades
     /// is drawn without them instead of failing the frame.
-    priv fn shade(&mut self, device: &Device, cam: &Camera3d, orbit: EditorCamera3d, solid: usize) {
+    priv fn shade(&mut self, device: &Device, cam: &Camera3d, range: Option<(f32, f32)>, solid: usize) {
         if !self.shadows {
             return
         }
-        let far = (orbit.distance * 2.6).max(18.0).min(orbit.far)
-        let config = CascadeConfig { cascade_count: 3, near: orbit.near, far, split_lambda: 0.6, shadow_map_size: 2048 }
+        let wanted = self.weather.map(|a| a.shadow) orelse true
+        let (near, far) = range orelse (0.0, 0.0)
+        let config = CascadeConfig { cascade_count: 3, near, far, split_lambda: 0.6, shadow_map_size: 2048 }
         let cast = self.instances.as_slice()
-        if orbit.preset.is_ortho()
+        if !wanted
+            || far <= near
             || self.renderer.update_sun_shadows(device, cam, 0, cast[0..solid], config, 40.0, 0.0012).is_err() {
             self.renderer.clear_sun_shadows()
         }
@@ -451,6 +578,7 @@ struct EditorGpu {
     output: Texture,
     chrome: Renderer,
     batch: QuadBatch,
+    priv badges: List<Badges>,
     priv flat: List<Flat>,
     priv spatial: List<Spatial>,
     priv flat_stamp: Option<SceneStamp>,
@@ -469,6 +597,7 @@ EditorGpu {
                 output: device.render_target(w, h)?,
                 chrome,
                 batch: QuadBatch.new(),
+                badges: .new(),
                 flat: List<Flat>.with_capacity(1),
                 spatial: List<Spatial>.with_capacity(1),
                 flat_stamp: Option.None,
@@ -509,13 +638,18 @@ EditorGpu {
             let finer = oversample(model, p.source_w, p.source_h)
             let (sw, sh, density) = (p.source_w * finer, p.source_h * finer, scale * finer as f64)
             if spatial {
+                let fits = self.spatial.is_empty() || self.spatial[0].fits(&Cast.of(model))
+                if !fits {
+                    self.spatial.clear()
+                }
                 if self.spatial.is_empty() {
-                    self.spatial.push(Spatial.new(&*device, &shot, sw, sh)?)
+                    let glows = Cast.of(model).glows()
+                    self.spatial.push(Spatial.new(&*device, &shot, sw, sh, glows)?)
                     self.depth_stamp = Option.None
                 }
                 if !stamp.matches(self.depth_stamp, true) {
                     let version = (model.editor.version(), model.scene_epoch, model.drag)
-                    self.spatial[0].paint(&*device, &shot, version, || bodies(model), sw, sh, density)?
+                    self.spatial[0].paint(&*device, &shot, version, || bodies(model), &Cast.of(model), sw, sh, density)?
                     self.depth_stamp = Option.Some(stamp)
                     self.scene_passes = self.scene_passes.wrapping_add(1)
                 }
@@ -524,7 +658,7 @@ EditorGpu {
                     self.flat.push(Flat.new(&*device, sw, sh)?)
                 }
                 if !stamp.matches(self.flat_stamp, false) {
-                    self.flat[0].paint(device, &shot, bodies(model).as_slice(), sw, sh, density, finer)?
+                    self.flat[0].paint(device, &shot, bodies(model).as_slice(), &Cast.of(model), sw, sh, density, finer)?
                     self.flat_stamp = Option.Some(stamp)
                     self.scene_passes = self.scene_passes.wrapping_add(1)
                 }
@@ -543,22 +677,60 @@ EditorGpu {
                 let image = if spatial { self.spatial[0].renderer.output() } else { &self.flat[0].target }
                 device.append_batch(&self.output, &self.batch, image)?
             }
+            self.icons(device, model, p, spatial, parts, scale)?
         }
         Result.Ok(())
     }
 }
-/// Interactive guides on top of the cached scene image: moving the pointer
-/// over an arrow or stretching a selection box never redraws the scene.
-priv fn overlay(batch: &mut QuadBatch, model: &Studio, p: Pane, spatial: bool, scale: f64) {
+EditorGpu {
+    /// Icons of cameras, lights and the like, over their plates.
+    priv fn icons(
+        &mut self,
+        device: &mut Device,
+        model: &Studio,
+        p: Pane,
+        spatial: bool,
+        parts: [Scissor],
+        scale: f64,
+    ): Result<(), GpuError> {
+        if model.editor.scene().node_rows().is_empty() {
+            return Result.Ok(())
+        }
+        let side = (17.0 * scale).round().max(8.0) as u32
+        if self.badges.is_empty() || self.badges[0].side != side {
+            self.badges.clear()
+            self.badges.push(Badges.new(&*device, side)?)
+        }
+        let cast = Cast.of(model)
+        let (lens, left, top) = placed(model, p, spatial, 1.0)
+        let (badges, batch) = (&self.badges, &mut self.batch)
+        badges[0].begin(batch)
+        for piece in parts {
+            clip_piece(batch, piece)
+            badges[0].paint(batch, &cast, &lens, left, top)
+        }
+        if self.batch.len() > 0 {
+            device.append_batch(&self.output, &self.batch, &self.badges[0].texture)?
+        }
+        Result.Ok(())
+    }
+}
+/// The lens of an uncut pane in units of `scale` pixels, and its corner.
+priv fn placed(model: &Studio, p: Pane, spatial: bool, scale: f64): (Lens, f64, f64) {
     let left = p.left as f64 - p.u0 as f64 * p.source_w as f64
     let top = p.top as f64 - p.v0 as f64 * p.source_h as f64
     let mut view = model.camera
     view.spatial.set_aspect(p.source_w as f32 / p.source_h as f32)
-    let lens = Lens.of(
-        &view,
-        spatial,
-        Rect.new(0.0, 0.0, p.source_w as f64 / scale, p.source_h as f64 / scale),
-    )
+    let area = Rect.new(0.0, 0.0, p.source_w as f64 / scale, p.source_h as f64 / scale)
+    (Lens.of(&view, spatial, area), left, top)
+}
+/// Interactive guides on top of the cached scene image: moving the pointer
+/// over an arrow or stretching a selection box never redraws the scene.
+priv fn overlay(batch: &mut QuadBatch, model: &Studio, p: Pane, spatial: bool, scale: f64) {
+    let (lens, left, top) = placed(model, p, spatial, scale)
+    if !model.editor.scene().node_rows().is_empty() {
+        mark_nodes(batch, &Cast.of(model), &lens, left, top, scale, &model.skin)
+    }
     if let Option.Some(shown) = gizmo(model, spatial, &lens) {
         let hot = match model.hot {
             Option.Some((pane, grip)) if pane == spatial => Option.Some(grip),
@@ -572,7 +744,7 @@ priv fn overlay(batch: &mut QuadBatch, model: &Studio, p: Pane, spatial: bool, s
         }
     }
     if spatial {
-        orientation_badge(batch, p, view.spatial, scale as f32, &model.skin)
+        orientation_badge(batch, p, model.camera.spatial, scale as f32, &model.skin)
     }
 }
 fn prepare(batch: &mut QuadBatch, p: Pane, pieces: [Scissor]) {

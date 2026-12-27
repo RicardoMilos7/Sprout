@@ -1,0 +1,331 @@
+//! What the 3D pane shows besides shapes: the scene's own lights and sky,
+//! pictures, text and particles. `Spatial` owns the renderer they go into.
+priv use gpu.{Device, GpuError, Texture}
+priv use sprout_math.{Transform3, Vec3f}
+priv use sprout_render3d.{
+    AlphaMode,
+    BloomConfig,
+    Bounds3,
+    DirectionalLight,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    MapOptions,
+    MaterialMap,
+    MeshData,
+    MeshVertex,
+    PbrMaterial,
+    PointLight,
+    SkyEnvironment,
+    SpotLight,
+}
+
+priv use art.Picture
+priv use fixtures.{Cast, Fixture, looking}
+priv use flat_art.frame_uv
+priv use shapes.turn_of
+
+/// Materials kept for pictures. Past it the oldest is reused.
+const CARD_MATERIALS: usize = 192
+/// Instances a cast may add to a frame.
+const CAST_INSTANCES: usize = 7000
+
+/// Energy 1 of each light in the renderer's units, chosen so that a light at
+/// its default settings looks like the default studio light.
+priv const SUN: f32 = 3.0
+priv const BULB: f32 = 9.0
+
+/// How the picture is lit, and what is behind it.
+struct Weather : Clone {
+    rig: LightRig,
+    /// The first light is a sun whose shadows are wanted.
+    shadow: bool,
+    sky: bool,
+    /// Replaces the backdrop, 0xrrggbbaa.
+    clear: Option<u32>,
+    exposure: f32,
+    glow: f32,
+}
+
+priv fn linear3(color: u32): [f32; 3] {
+    editor_gpu.linear(color)
+}
+priv fn lighter(c: [f32; 3], amount: f32): [f32; 3] {
+    [c[0] + (1.0 - c[0]) * amount, c[1] + (1.0 - c[1]) * amount, c[2] + (1.0 - c[2]) * amount]
+}
+priv fn darker(c: [f32; 3], k: f32): [f32; 3] {
+    [c[0] * k, c[1] * k, c[2] * k]
+}
+
+/// The scene's own light. None when it has no light and no environment, which
+/// leaves the editor's default light on.
+fn weather(all: [Fixture], shadows: bool): Option<Weather> {
+    let mut rig = LightRig.new()
+    let mut found = false
+    let mut shadow = false
+    let mut sun = Vec3f.new(0.4, 0.8, 0.45)
+    // Shadows belong to light 0, so the sun that casts them goes first.
+    let caster = all.iter().position(|f: &Fixture| shadows && f.is("DirectionalLight3D") && f.node.on("shadow"))
+    for pass in [true, false] {
+        for (i, f) in all.iter().enumerate() {
+            let first = caster == Option.Some(i)
+            if !f.is("DirectionalLight3D") || first != pass {
+                continue
+            }
+            found = true
+            let way = f.forward()
+            if let Result.Ok(light) = DirectionalLight.new(
+                way,
+                linear3(f.color),
+                f.node.number("energy") * SUN,
+                first,
+            ) {
+                if rig.directional_count() == 0 {
+                    sun = Vec3f.new(-way.x, -way.y, -way.z)
+                }
+                if rig.add_directional(light).is_ok() && first {
+                    shadow = true
+                }
+            }
+        }
+    }
+    let mut sky: Option<Fixture> = Option.None
+    for f in all.iter() {
+        match f.kind() {
+            "OmniLight3D" => {
+                found = true
+                let power = f.node.number("energy") * BULB
+                if let Result.Ok(light) = PointLight.new(f.at, linear3(f.color), power, f.node.number("range")) {
+                    let _ = rig.add_point(light)
+                }
+            }
+            "SpotLight3D" => {
+                found = true
+                let outer = f.node.number("angle") * 0.017453292
+                let made = SpotLight.new(
+                    f.at,
+                    f.forward(),
+                    linear3(f.color),
+                    f.node.number("energy") * BULB,
+                    f.node.number("range"),
+                    outer * 0.75,
+                    outer,
+                )
+                if let Result.Ok(light) = made {
+                    let _ = rig.add_spot(light)
+                }
+            }
+            "WorldEnvironment" => {
+                found = true
+                if sky.is_none() {
+                    sky = Option.Some(f.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    if !found {
+        return Option.None
+    }
+    let mut out = Weather { rig, shadow, sky: false, clear: Option.None, exposure: 1.0, glow: 0.0 }
+    let mut air = SkyEnvironment {
+        zenith_color: [0.8, 0.86, 1.0],
+        horizon_color: [0.7, 0.72, 0.76],
+        ground_color: [0.34, 0.33, 0.32],
+        // Only enough that the dark side of an object is not black.
+        ambient_intensity: 0.18,
+        sun_direction: sun.normalized() orelse Vec3f.new(0.0, 1.0, 0.0),
+        sun_intensity: 0.0,
+    }
+    if let Option.Some(f) = sky {
+        let tint = linear3(f.color)
+        out.sky = f.node.text("background").as_str() == "sky"
+        out.exposure = f.node.number("exposure")
+        out.glow = f.node.number("glow")
+        air.ambient_intensity = f.node.number("ambient") * 0.7
+        air.zenith_color = darker(tint, if out.sky { 0.75 } else { 1.0 })
+        air.horizon_color = if out.sky { lighter(tint, 0.55) } else { tint }
+        air.ground_color = darker(lighter(tint, 0.3), 0.45)
+        if !out.sky {
+            out.clear = Option.Some(f.color | 0xff)
+        }
+    }
+    let _ = out.rig.set_sky(air)
+    Option.Some(out)
+}
+
+/// Unit card in the XY plane, facing +Z, showing one part of a picture.
+priv fn card_mesh(uv: [f32; 4]): Option<MeshData> {
+    let corner = |x: f32, y: f32, u: f32, v: f32|: MeshVertex {
+        MeshVertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], color: [1.0; 4], uv: [u, v] }
+    }
+    let (a, b) = (corner(-0.5, 0.5, uv[0], uv[1]), corner(0.5, 0.5, uv[2], uv[1]))
+    let (c, d) = (corner(0.5, -0.5, uv[2], uv[3]), corner(-0.5, -0.5, uv[0], uv[3]))
+    let corners = [a, d, c, a, c, b]
+    MeshData.from_vertices(corners[0..6]).ok()
+}
+
+priv struct Skinned {
+    key: String,
+    id: u32,
+    // The renderer refers to these pixels while the material is in use.
+    texture: Texture,
+}
+
+struct DeepArt {
+    priv skins: List<Skinned>,
+    priv next: usize,
+    priv cards: Map<String, (u32, Bounds3)>,
+}
+
+priv fn trouble(why: str): GpuError {
+    GpuError { operation: "Sprout Studio scene art".to_string(), message: why.to_string() }
+}
+
+DeepArt {
+    fn new(): DeepArt {
+        DeepArt { skins: .new(), next: 0, cards: .new() }
+    }
+    /// A material that shows `picture` as it is, whatever the light.
+    priv fn skin(
+        &mut self,
+        renderer: &mut ForwardRenderer,
+        device: &Device,
+        picture: &Picture,
+        sharp: bool,
+        color: u32,
+    ): Result<u32, GpuError> {
+        let key = format("{}|{}|{:08x}|{}", picture.key, picture.stamp, color, sharp)
+        for old in self.skins.iter() {
+            if old.key == key {
+                return Result.Ok(old.id)
+            }
+        }
+        let look = PbrMaterial
+            .new([0.0, 0.0, 0.0, 1.0], 0.0, 1.0, linear3(color), 0.5, AlphaMode.Blend, true)
+            .map_err(|_| trouble("invalid picture colour"))?
+        let image = picture.pixels.get()
+        let texture = device.rgba_texture(image.width(), image.height(), image.as_bytes())?
+        let mut options = if sharp { MapOptions.nearest() } else { MapOptions.linear() }
+        options.u = .ClampToEdge
+        options.v = .ClampToEdge
+        let full = self.skins.len() >= CARD_MATERIALS
+        let id = if full { self.skins[self.next].id } else { renderer.add_material(look)? }
+        if full {
+            renderer.set_material(id, look)?
+        }
+        renderer.set_base_color_map(device, id, &texture, options)?
+        renderer.set_material_map(device, id, MaterialMap.Emissive, &texture, options)?
+        let made = Skinned { key, id, texture }
+        if full {
+            self.skins[self.next] = made
+            self.next = (self.next + 1) % CARD_MATERIALS
+        } else {
+            self.skins.push(made)
+        }
+        Result.Ok(id)
+    }
+    priv fn card(&mut self, renderer: &mut ForwardRenderer, device: &Device, uv: [f32; 4]): Result<
+        (u32, Bounds3),
+        GpuError,
+    > {
+        let key = format("{},{},{},{}", uv[0], uv[1], uv[2], uv[3])
+        if let Option.Some(old) = self.cards.get(&key) {
+            return Result.Ok(*old)
+        }
+        let data = card_mesh(uv) orelse return Result.Err(trouble("invalid picture frame"))
+        let bounds = data.bounds()
+        let made = (renderer.add_mesh(data.upload(device).map_err(|_| trouble("picture frame upload"))?)?, bounds)
+        let _ = self.cards.insert(key, made)
+        Result.Ok(made)
+    }
+    /// Add the pictures and particles of `cast` for a camera looking `forward`.
+    fn show(
+        &mut self,
+        renderer: &mut ForwardRenderer,
+        device: &Device,
+        cast: &Cast,
+        forward: Vec3f,
+        out: &mut List<DrawInstance>,
+    ): Result<(), GpuError> {
+        let room = out.len() + CAST_INSTANCES
+        let facing = turn_of(looking(forward))
+        for card in cast.cards() {
+            if out.len() >= room {
+                return Result.Ok(())
+            }
+            let paint = self.skin(renderer, device, &card.picture, card.sharp, card.color)?
+            let (mesh, bounds) = self.card(renderer, device, frame_uv(&card))?
+            let turn = if card.billboard { facing } else { turn_of(card.turn) }
+            let world =
+                Transform3.trs(card.at, turn, Vec3f.new(card.w.max(0.0001), card.h.max(0.0001), 1.0)) orelse continue
+            // lint: expect(large_copy_in_loop, reason = "one DrawInstance per picture, stored directly in the reused list")
+            out.push(DrawInstance.new(mesh, paint, world, bounds, AlphaMode.Blend))
+        }
+        let sparks = cast.sparks()
+        if sparks.is_empty() {
+            return Result.Ok(())
+        }
+        let (mesh, bounds) = self.card(renderer, device, [0.0, 0.0, 1.0, 1.0])?
+        let dot = cast.art.dot()
+        for s in sparks.iter() {
+            let size = s.size * s.fade
+            if out.len() >= room || size <= 0.0001 {
+                continue
+            }
+            let paint = self.skin(renderer, device, &dot, false, s.color)?
+            let world = Transform3.trs(s.at, facing, Vec3f.new(size, size, 1.0)) orelse continue
+            // lint: expect(large_copy_in_loop, reason = "one DrawInstance per particle, stored directly in the reused list")
+            out.push(DrawInstance.new(mesh, paint, world, bounds, AlphaMode.Blend))
+        }
+        Result.Ok(())
+    }
+}
+
+/// Bloom for a glow from 0 to 1.
+fn bloom_of(glow: f32): Option<BloomConfig> {
+    if glow <= 0.0 {
+        return Option.None
+    }
+    let mut out = BloomConfig.default()
+    out.threshold = 0.8
+    out.intensity = glow.min(1.0)
+    Option.Some(out)
+}
+
+priv use sprout_commands.{NodeUse, Position}
+
+priv use fixtures.deep_eye
+
+test "the scene's lights replace the default ones, sun with shadows first" {
+    let one = |kind: str, x: f32|: Fixture {
+        Fixture {
+            node: NodeUse.new(kind),
+            at: Vec3f.new(x, 2.0, 0.0),
+            turn: Position { x: -90.0, y: 0.0, z: 0.0 },
+            size: Position { x: 1.0, y: 1.0, z: 1.0 },
+            color: 0xffffffff,
+            chosen: false,
+        }
+    }
+    let dull = [one("Camera3D", 0.0), one("Sprite3D", 0.0)].to_list()
+    assert(weather(dull.as_slice(), true).is_none())?
+    let mut plain = one("DirectionalLight3D", 0.0)
+    plain.node.set("shadow", "false")
+    plain.node.set("energy", "0.5")
+    let all = [plain, one("DirectionalLight3D", 0.0), one("OmniLight3D", 1.0), one("SpotLight3D", 2.0)].to_list()
+    let lit = weather(all.as_slice(), true).unwrap()
+    assert(lit.shadow && !lit.sky)?
+    assert_eq((lit.rig.directional_count(), lit.rig.point_count(), lit.rig.spot_count()), (2, 1, 1))?
+    let suns = lit.rig.directional_lights()
+    assert_eq(suns[0].illuminance_lux, SUN)?
+    assert((suns[0].direction.y + 1.0).abs() < 0.0001)?
+    let mut air = one("WorldEnvironment", 0.0)
+    let sky = [air.clone()].to_list()
+    assert(weather(sky.as_slice(), true).unwrap().sky)?
+    air.node.set("background", "color")
+    air.color = 0x102030ff
+    let plain = [air].to_list()
+    assert_eq(weather(plain.as_slice(), true).unwrap().clear, Option.Some(0x102030ff as u32))?
+    assert(deep_eye(dull.as_slice()).is_some())?
+}

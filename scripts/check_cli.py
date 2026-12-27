@@ -43,7 +43,7 @@ def main():
         assert set(methods) == {"create_entity", "delete_entity", "rename_entity",
                                 "reparent_entity", "set_position", "add_component",
                                 "remove_component", "set_property", "set_visual",
-                                "set_script", "undo", "redo"}
+                                "set_script", "set_node", "undo", "redo"}
         for method in methods:
             schema = json.loads(invoke("query", "schema", method))
             assert schema["shape"]["kind"] == "record", schema
