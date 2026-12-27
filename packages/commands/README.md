@@ -58,7 +58,9 @@ Errors have `code`, `location`, `message` and `suggestion` fields.
 | add_component | address {id,component,type_id}, value (registered Actor) |
 | remove_component | address fields: id, component, type_id |
 | set_visual | id, visual (null removes it) |
-| set_script | id, script {name, settings [{name, value as JSON text}]} (null detaches it) |
+| set_game_component | id, name, settings [{name, value as text}] (null takes the component away) |
+| set_resource | name, settings (null goes back to the defaults in the code) |
+| set_system | name, on |
 | set_node | id, node {kind, settings [{name, value as text}]} (null removes it) |
 | set_property | address, path (RFC 6901), value_json (JSON text) |
 | undo / redo | empty object |

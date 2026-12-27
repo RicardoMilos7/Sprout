@@ -1,4 +1,4 @@
-"""Edit a script package while the real CLI is running its scene.
+"""Edit a game package while the real CLI is running its scene.
 
 Usage: check_script.py PATH_TO_SPROUT [--cycles N]. Needs the pinned carrot on PATH.
 """
@@ -39,7 +39,7 @@ class Watcher:
     """The CLI playing a scene in real time, read line by line."""
 
     def __init__(self, binary, cwd, *args):
-        self.p = subprocess.Popen([str(binary), "script", "run", *args, "--watch", "--json"], cwd=cwd,
+        self.p = subprocess.Popen([str(binary), "game", "run", *args, "--watch", "--json"], cwd=cwd,
                                   stdout=subprocess.PIPE, text=True, encoding="utf-8")
         self.lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
@@ -79,29 +79,33 @@ def reload(state):
 
 
 def check_new_and_live(binary, cwd):
-    created = json.loads(run(binary, "script", "new", "my_scripts", "--engine", str(ROOT), "--json", cwd=cwd))
+    created = json.loads(run(binary, "game", "new", "my_game", "--engine", str(ROOT), "--json", cwd=cwd))
     assert created["ready"], created
-    game = cwd / "my_scripts"
-    assert (game / "src/lib.ct").read_text() == (DEMO / "src/lib.ct").read_text(), \
-        "the generated library glue and the demo's have drifted apart"
-    run(binary, "script", "new", "my_scripts", "--engine", str(ROOT), cwd=cwd, code=1)
-    run(binary, "script", "new", "../outside", "--engine", str(ROOT), cwd=cwd, code=1)
+    game = cwd / "my_game"
+    glue = (DEMO / "src/lib.ct").read_text()
+    run(binary, "game", "glue", str(DEMO), cwd=cwd)
+    assert (DEMO / "src/lib.ct").read_text() == glue, "the demo's generated library glue is out of date"
+    run(binary, "game", "new", "my_game", "--engine", str(ROOT), cwd=cwd, code=1)
+    run(binary, "game", "new", "../outside", "--engine", str(ROOT), cwd=cwd, code=1)
     subprocess.run(["carrot", "test", str(game)], check=True, capture_output=True, timeout=120)
     subprocess.run(["carrot", "fmt", "--check", str(game)], check=True, capture_output=True, timeout=60)
 
-    source = game / "src/scripts.ct"
+    source = game / "src/game.ct"
     original = source.read_text()
-    counting = original.replace("    speed: f32,\n}", "    speed: f32,\n    count: u32,\n}").replace(
+    counting = original.replace("component, system}", "component, system, Log}").replace(
+        "    speed: f32,\n}", "    speed: f32,\n    count: u32,\n}").replace(
         "Mover { speed: 3.0 }", "Mover { speed: 3.0, count: 0 }").replace(
-        "        game.shift(", "        self.count += 1\n        if self.count % 30 == 0 {\n"
-        "            game.log(format(\"one {} at {}\", self.count, self.speed).as_str())\n        }\n        game.shift(")
+        "&Mover)>", "&mut Mover)>").replace("time: Res<Time>)", "time: Res<Time>, log: Log)").replace(
+        "        at.position =", "        mover.count += 1\n        if mover.count % 30 == 0 {\n"
+        "            log.info(format(\"one {} at {}\", mover.count, mover.speed).as_str())\n        }\n"
+        "        at.position =")
     assert counting != original
     source.write_text(counting)
-    live = Watcher(binary, cwd, "my_scripts")
+    live = Watcher(binary, cwd, "my_game")
     try:
         live.until(logged("one 60 at 3"))
         # A broken edit is reported and the running game does not notice.
-        source.write_text(counting.replace("self.count += 1", "self.count += nonsense"))
+        source.write_text(counting.replace("mover.count += 1", "mover.count += nonsense"))
         refused, _ = live.until(reload("refused"))
         assert "nonsense" in refused["detail"], refused
         before, _ = live.until(logged("one "))
@@ -114,32 +118,43 @@ def check_new_and_live(binary, cwd):
         assert after["log"]["frame"] == count(after), "a frame was lost or repeated across the swap"
         builds = list((game / "target/sprout-live").iterdir())
         assert len(builds) == 1, f"replaced builds were not removed: {builds}"
-        print(f"script edit reached the running game in {swapped['detail']}")
+        print(f"edit reached the running game in {swapped['detail']}")
     finally:
         live.close()
 
 
 def check_demo(binary):
-    lines = [json.loads(x) for x in run(binary, "script", "run", str(DEMO), "--stick", "1,0", "--frames", "120",
+    lines = [json.loads(x) for x in run(binary, "game", "run", str(DEMO), "--stick", "1,0", "--frames", "120",
                                         "--json", cwd=ROOT).splitlines()]
     end = lines[-1]
     values = {v["name"]: v["value"] for v in end["end"]["values"]}
-    assert values == {"seeds": 2, "won": 1} and end["stopped_scripts"] == 0, end
-    known = json.loads(run(binary, "script", "list", str(DEMO), "--json", cwd=ROOT))
-    assert [k["name"] for k in known] == ["player", "seed", "beetle", "gate", "sprinkler", "drop"], known
+    assert values == {"Score.seeds": 2}, end
+    assert any("escaped after" in e.get("log", {}).get("text", "") for e in lines), lines
+    known = json.loads(run(binary, "game", "list", str(DEMO), "--json", cwd=ROOT))
+    parts = {k["name"] for k in known["components"]}
+    assert {"Transform", "Player", "Seed", "Beetle", "Gate", "Sprinkler", "Fading"} <= parts, known
+    order = [k["name"] for k in known["systems"]]
+    assert order.index("walk") < order.index("collect") < order.index("open_gate"), order
 
 
 def check_failures(binary, cwd):
     scene = json.loads((DEMO / "scene.sprout.json").read_text())
-    scene["scripts"][3]["script"] = {"name": "beetle", "settings": [{"name": "range", "value": "0"}]}
-    scene["scripts"][4]["script"]["name"] = "gaet"
+    scene["game_components"][3]["part"]["settings"] = [{"name": "range", "value": "far"}]
+    scene["game_components"][4]["part"]["name"] = "Gaet"
     bad = cwd / "bad.json"
     bad.write_text(json.dumps(scene))
-    out = run(binary, "script", "run", str(DEMO), "--scene", str(bad), "--frames", "3", cwd=cwd, code=1)
-    assert "Beetle (beetle): error: stopped: a beetle needs a range above 0" in out, out
-    assert 'no script called "gaet"; this game has: player' in out, out
-    run(binary, "script", "run", str(DEMO), "--stick", "2,0", cwd=cwd, code=2)
-    run(binary, "script", "list", str(ROOT / "packages/core"), cwd=cwd, code=1)
+    out = run(binary, "game", "run", str(DEMO), "--scene", str(bad), "--frames", "3", cwd=cwd)
+    assert 'Beetle: Beetle range cannot be "far"' in out, out
+    assert "Gate: there is no component Gaet; this game has: Beetle" in out, out
+    run(binary, "game", "run", str(DEMO), "--stick", "2,0", cwd=cwd, code=2)
+    run(binary, "game", "list", str(ROOT / "packages/core"), cwd=cwd, code=1)
+    # Mistakes in the annotations are found before the compiler runs.
+    broken = cwd / "broken"
+    (broken / "src").mkdir(parents=True)
+    (broken / "carrot.toml").write_text('[package]\nname = "broken"\n[lib]\nkind = "shared"\n')
+    (broken / "src/a.ct").write_text("#[component]\nstruct A {}\n#[resource]\nstruct A {}\n")
+    done = subprocess.run([str(binary), "game", "glue", str(broken)], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 1 and "src/a.ct:4: A is also defined in a.ct:2" in done.stdout + done.stderr, done
 
 
 def check_soak(cwd, cycles):
@@ -173,7 +188,7 @@ def main():
     parser.add_argument("--cycles", type=int, default=1000)
     args = parser.parse_args()
     binary = args.binary.resolve()
-    with tempfile.TemporaryDirectory(prefix="sprout-script-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="sprout-game-") as tmp:
         folders = [Path(tmp, name) for name in ("live", "bad", "soak")]
         for f in folders:
             f.mkdir()
@@ -184,7 +199,7 @@ def main():
                     pool.submit(check_soak, folders[2], args.cycles)]
             for job in jobs:
                 job.result()
-    print("Scripts: scaffold, live edit, refused build, kept state, failures and reload soak passed.")
+    print("Game code: scaffold, live edit, refused build, kept state, failures and reload soak passed.")
 
 
 if __name__ == "__main__":

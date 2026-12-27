@@ -2,6 +2,24 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## December 27 — Games as an entity component system
+
+Measured on Windows 11 x64. Linux and macOS have not run this yet.
+
+- **Code:** `sprout_game` replaces per-object scripts. `#[component]`, `#[system]`,
+  `#[resource]` and `#[event]` mark the parts of a game in any file, and Sprout writes
+  the code that joins them. Systems run on `sprout_ecs` tables, one after another, in an
+  order set by phase, file, `after` and `before`.
+- **Studio:** the World panel shows every system with what it changes, reads, hears and
+  sends, and each component, resource and event with who uses it. The Inspector edits the
+  fields of components, also in a game that is running, and creates new ones as Carrot
+  files from 20 templates.
+- **Evidence:** in the real window a component made while the sample game ran got its
+  file, was built in and showed its live values on the selected object. State survives
+  reloads; events still under way do not.
+- **Scenes:** `set_game_component`, `set_resource` and `set_system` replace `set_script`.
+  Older scenes load, with each script as the component of the same name.
+
 ## December 27 — A game window beside Studio
 
 Measured on Windows 11 x64 at 2560×1440, 165 Hz. Linux and macOS have not run this
@@ -15,10 +33,12 @@ yet, and no physical controller was connected: controllers are covered by event 
   messages no longer appear in the status bar.
 - **Evidence:** the real window kept 165 fps with the sample game, took key messages to
   a win, and survived resizing, fullscreen and minimizing. `--play-smoke`,
-  `--script-capture`, `--game-capture` and `--game-smoke` pass, and
+  `--play-capture`, `--game-capture` and `--game-smoke` pass, and
   `sprout-preview-probe --games` covers printing, crashing and hanging games.
 
 ## December 27 — Game scripts that reload while playing
+
+The script API of this entry has been replaced by the components and systems above.
 
 Measured on Windows 11 x64 with Carrot `ac1c0f333a45`. Linux and macOS have not
 run this yet.
@@ -34,7 +54,7 @@ run this yet.
 - **Studio:** Play runs the project's scripts in the isolated child and shows the
   live objects in both scene panes, with keyboard controls, script logs and shared
   values. The inspector attaches scripts and edits their settings.
-  `--script-capture` wins the sample game with key events and checks that the edit
+  `--play-capture` wins the sample game with key events and checks that the edit
   scene is unchanged. Nobody has yet played it by hand in a window.
 - **Soak:** 1,000 swaps left private memory about 70 KiB above the first reading,
   flat over the last 400.

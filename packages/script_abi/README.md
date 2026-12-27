@@ -3,7 +3,7 @@
 Versioned C script ABI, field-named state serialization/migration, safe Carrot authoring facade, static shipping host, and transactional frame-boundary hot-reload coordinator for Sprout (M4, issues #35 and #36).
 
 This is the low-level layer and has no scene or CLI support. To write game code,
-use [`sprout_script`](../script/README.md).
+use [`sprout_game`](../game/README.md).
 
 ## Modules
 

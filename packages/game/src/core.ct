@@ -1,0 +1,248 @@
+//! What a running game holds, and how a system gets the parts it asks for.
+priv use std.mem
+
+priv use sprout_core.{RuntimeHandle, WorldId}
+priv use sprout_ecs.World
+
+priv use commands.Order
+priv use vector.Entity
+priv use wire.{LogLevel, LogLine, MAX_LOGS_PER_FRAME, MAX_LOG_BYTES}
+
+/// The namespace of the one world a game has.
+const WORLD: u64 = 1
+
+struct Core {
+    world: World,
+    /// Changes to entities, made when the current system has ended.
+    queue: List<any Order>,
+    next_id: u64,
+    frame: u64,
+    /// The system that is running.
+    system: String,
+    logs: List<LogLine>,
+    lost_logs: u32,
+    /// How far each reader of events has read, by its place in the game.
+    read: Map<u64, u64>,
+}
+
+Core {
+    fn handle(&self, entity: Entity): Option<RuntimeHandle> {
+        self.world.find(WorldId.new(WORLD, entity.id)?)
+    }
+    fn entity(&self, h: RuntimeHandle): Entity {
+        match self.world.persistent_id(h) {
+            Option.Some(id) => Entity { id: id.object() },
+            Option.None => Entity { id: 0 },
+        }
+    }
+    fn write(&mut self, level: LogLevel, text: str) {
+        if self.logs.len() >= MAX_LOGS_PER_FRAME {
+            self.lost_logs += 1
+            return
+        }
+        let mut end = text.len().min(MAX_LOG_BYTES)
+        while !text.is_char_boundary(end) {
+            end -= 1
+        }
+        self.logs.push(
+            LogLine { level, frame: self.frame, system: self.system.clone(), text: text[0..end].to_string() },
+        )
+    }
+    /// Make the queued changes, with those they queue themselves.
+    fn settle(&mut self) {
+        let mut rounds = 0
+        while !self.queue.is_empty() && rounds < 100 {
+            for order in mem.replace(&mut self.queue, List<any Order>.new()).into_iter() {
+                let mut now = order
+                now.run(self)
+            }
+            rounds += 1
+        }
+    }
+}
+
+/// Owns the game at an address of its own, which systems reach through cells.
+struct Home {
+    priv at: CPtr<Core>,
+}
+Home {
+    fn new(core: Core): Home {
+        unsafe {
+            // SAFETY: the allocation has Core's size and alignment, is initialised
+            // before use, and is owned by this Home until `drop` frees it once.
+            let at = __alloc(Core.size(), Core.align()) as CPtr<Core>
+            __write(at, core)
+            Home { at }
+        }
+    }
+    /// The way in for a parameter; `&mut self` keeps other users out for as long
+    /// as one system runs.
+    fn cell(&mut self, seat: u64): Cell {
+        // SAFETY: `at` is live and initialised as long as `self`, borrowed for the run.
+        unsafe { Cell.new(self.at, seat) }
+    }
+    fn get(&self): &Core {
+        unsafe {
+            // SAFETY: live as long as `self`; `get_mut` and `cell` need `&mut self`.
+            &*self.at
+        }
+    }
+    fn get_mut(&mut self): &mut Core {
+        unsafe {
+            // SAFETY: live as long as `self`, borrowed exclusively. Cells handed to
+            // systems are gone once they return.
+            &mut *self.at
+        }
+    }
+}
+Home : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: `at` was allocated by `new` with this layout and is read out and
+            // freed only here.
+            mem.drop(__read(self.at))
+            __dealloc(self.at as CPtr<u8>, Core.size(), Core.align())
+        }
+    }
+}
+
+/// One system parameter's way into the game. Only the engine makes one.
+struct Cell {
+    priv at: CPtr<Core>,
+    /// Tells this parameter of this system from every other.
+    priv seat: u64,
+}
+
+Cell {
+    /// The caller keeps the game at `at` alive and lets one system run at a time.
+    unsafe fn new(at: CPtr<Core>, seat: u64): Cell {
+        Cell { at, seat }
+    }
+    fn core(&self): &mut Core {
+        unsafe {
+            // SAFETY: `App` runs one system at a time on one thread while it holds the
+            // game exclusively, and `Access` made sure at the start that no two
+            // parameters of a system reach the same data when one changes it. The
+            // raw pointer keeps every parameter from leaving its thread.
+            &mut *self.at
+        }
+    }
+    fn share(&self): Cell {
+        self.beside(0)
+    }
+    /// The way in for the parameter `n` places further.
+    fn beside(&self, n: u64): Cell {
+        // SAFETY: the same live world as this cell, on the same thread.
+        unsafe { Cell { at: self.at, seat: self.seat + n } }
+    }
+    fn seat(&self): u64 {
+        self.seat
+    }
+}
+
+/// Something a system can ask for by naming its type as a parameter.
+interface SystemParam {
+    /// Say what is read and what is changed.
+    fn access(out: &mut Access)
+    fn fetch(cell: &Cell): Self
+}
+
+priv struct Claim {
+    // What kind of thing, then its full type name.
+    what: String,
+    short: String,
+    change: bool,
+    query: usize,
+}
+/// Everything one system reads and changes.
+struct Access {
+    priv claims: List<Claim>,
+    /// Components a system names in `With` and `Without`.
+    priv named: List<String>,
+    priv need: List<List<String>>,
+    priv ban: List<List<String>>,
+    priv open: bool,
+}
+
+Access {
+    fn new(): Access {
+        Access { claims: .new(), named: .new(), need: .new(), ban: .new(), open: false }
+    }
+    fn begin_query(&mut self) {
+        self.need.push(.new())
+        self.ban.push(.new())
+        self.open = true
+    }
+    fn end_query(&mut self) {
+        self.open = false
+    }
+    priv fn claim<T>(&mut self, kind: str, change: bool) {
+        self.claims.push(
+            Claim {
+                what: format("{} {}", kind, T.path),
+                short: T.name.to_string(),
+                change,
+                query: if self.open { self.need.len() } else { 0 },
+            },
+        )
+    }
+    fn component<T>(&mut self, change: bool, always: bool) {
+        self.claim<T>("component", change)
+        if always {
+            self.must_have<T>()
+        }
+    }
+    fn must_have<T>(&mut self) {
+        let last = self.need.len() - 1
+        self.need[last].push(T.path.to_string())
+        self.named.push(format("component {}", T.path))
+    }
+    fn must_lack<T>(&mut self) {
+        let last = self.ban.len() - 1
+        self.ban[last].push(T.path.to_string())
+        self.named.push(format("component {}", T.path))
+    }
+    fn resource<T>(&mut self, change: bool) {
+        self.claim<T>("resource", change)
+    }
+    fn events<T>(&mut self, change: bool) {
+        self.claim<T>("events", change)
+    }
+    /// The kind and full type name of everything asked for.
+    fn wanted(&self): List<String> {
+        let mut out = self.named.clone()
+        for c in self.claims.iter() {
+            out.push(c.what.clone())
+        }
+        out
+    }
+    /// The first thing asked for twice while one side changes it.
+    fn clash(&self): Option<String> {
+        for i in 0..self.claims.len() {
+            for j in 0..i {
+                let (a, b) = (&self.claims[i], &self.claims[j])
+                if a.what != b.what || !(a.change || b.change) {
+                    continue
+                }
+                let apart =
+                    a.query > 0
+                    && b.query > 0
+                    && a.query != b.query
+                    && (self.differ(a.query - 1, b.query - 1) || self.differ(b.query - 1, a.query - 1))
+                if !apart {
+                    return Option.Some(a.short.clone())
+                }
+            }
+        }
+        Option.None
+    }
+    // No entity is in both queries: one needs what the other refuses.
+    priv fn differ(&self, a: usize, b: usize): bool {
+        for name in self.need[a].iter() {
+            if self.ban[b].contains(&name) {
+                return true
+            }
+        }
+        false
+    }
+}

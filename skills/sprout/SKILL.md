@@ -154,23 +154,26 @@ Authoring documents accept up to **16,384 entities** and **8 MiB** of JSON.
 These are shared scene limits, not limits on a smaller transport page or the
 runtime ECS. Each individual command JSON is bounded to 4 KiB.
 
-## Game scripts
+## Game code
 
-`sprout script new NAME --engine ROOT --json` creates a script package with
-`src/scripts.ct` and a `scene.sprout.json` that uses it. Edit `scripts.ct`, then:
+`sprout game new NAME --engine ROOT --json` creates a game package and a
+`scene.sprout.json` that uses it. Write `#[component]`, `#[resource]` and `#[event]`
+structs and `#[system]` functions in any file of `src/`; `src/lib.ct` is generated from
+them, so never edit it. Then:
 
 ```sh
-sprout script list NAME --json   # scripts with their settings
-sprout script run NAME --frames 120 --stick 1,0 --json
+sprout game list NAME --json   # components, resources, events and systems
+sprout game run NAME --frames 120 --stick 1,0 --json
 carrot test NAME
 ```
 
 `run --json` prints one object per line: `log`, `reload`, and a final `end` with
-every body and shared value. Exit 1 means a build failed or a script stopped with
-an error. Attach a script to an entity with
-`sprout edit set_script '{"id":"0000000000000001","script":{"name":"mover","settings":[{"name":"speed","value":"5"}]}}'`;
-each setting's `value` is JSON text, and `"script":null` detaches it. The API is in
-[sprout_script](../../packages/script/README.md).
+every body and resource. Exit 1 means the build failed or the game could not run.
+Give an entity a component with
+`sprout edit set_game_component '{"id":"0000000000000001","name":"Mover","settings":[{"name":"speed","value":"5"}]}'`;
+`"settings":null` takes it away. `set_resource` and `set_system` do the same for the start
+values of resources and for turning systems off. The API is in
+[sprout_game](../../packages/game/README.md).
 
 ## Remote JSON-RPC 2.0 & MCP (`sprout remote`)
 

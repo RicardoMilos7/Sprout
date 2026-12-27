@@ -1,6 +1,6 @@
 //! Versioned typed edit scene and inverse-command journal. Edits validate before
 //! mutation; undo/redo store only changed records, not entire scene copies.
-priv use std.serialize.{default, deny_unknown_fields}
+priv use std.serialize.{default, deny_unknown_fields, skip_serializing}
 
 priv use json
 priv use sprout_core.WorldId
@@ -21,8 +21,17 @@ priv use builtin.{
     property_address,
 }
 priv use component_edit.PropertyChange
+priv use gameplay.{
+    OldScript,
+    PartUse,
+    SetGameComponent,
+    SetResource,
+    SetSystem,
+    StoredPart,
+    validate_part,
+    validate_system,
+}
 priv use nodes.{NodeUse, SetNode, StoredNode, validate_node}
-priv use scripting.{ScriptUse, SetScript, StoredScript, validate_script}
 priv use visual.{SetVisual, StoredVisual, Visual, validate_visual}
 
 /// Limits apply to hostile edit-scene input, not runtime ECS capacities.
@@ -96,6 +105,10 @@ struct SetPosition : Clone, Serialize, Deserialize, Debug {
     position: Position,
 }
 
+const MAX_GAME_COMPONENTS: usize = 64
+const MAX_RESOURCES: usize = 256
+const MAX_SYSTEMS_OFF: usize = 1024
+
 enum Command : Clone, Debug {
     Create(Entity),
     Delete(Id),
@@ -106,7 +119,9 @@ enum Command : Clone, Debug {
     RemoveComponent(ComponentAddress),
     SetProperty(SetProperty),
     SetVisual(SetVisual),
-    SetScript(SetScript),
+    SetGameComponent(SetGameComponent),
+    SetResource(SetResource),
+    SetSystem(SetSystem),
     SetNode(SetNode),
     // Journal only, not decoded from transport commands. Always checks address
     // and current value before restoring the selected property.
@@ -122,8 +137,14 @@ priv struct Snapshot : Clone, Serialize, Deserialize {
     // Optional presentation records, ordered by owner like components. Absent
     // in files written before primitives could be authored.
     #[default] visuals: List<StoredVisual>,
-    // Which gameplay script each entity runs, in the same order.
-    #[default] scripts: List<StoredScript>,
+    // Components of the game's own code, ordered by owner and name.
+    #[default] game_components: List<StoredPart>,
+    // Resources that do not start with their defaults, ordered by name.
+    #[default] resources: List<PartUse>,
+    // Systems that are off, in order.
+    #[default] systems_off: List<String>,
+    // Only read: older scenes had one script on an entity.
+    #[default, skip_serializing] scripts: List<OldScript>,
     // Cameras, lights, sprites and the like, in the same order.
     #[default] nodes: List<StoredNode>,
 }
@@ -349,13 +370,13 @@ Snapshot {
                         ),
                     )
                 }
-                if self.script_location(r.id.as_str()).1 {
+                if !self.parts_of(r.id.as_str()).is_empty() {
                     return Result.Err(
                         make_error(
-                            "has_script",
+                            "has_game_component",
                             "/id",
-                            "entity still has a script",
-                            "set its script to null first",
+                            "entity still has a component of the game",
+                            "set its game components to null first",
                         ),
                     )
                 }
@@ -436,17 +457,70 @@ Snapshot {
                 }
                 Result.Ok(Command.SetVisual(SetVisual { id: request.id, visual: before }))
             }
-            Command.SetScript(request) => {
+            Command.SetGameComponent(request) => {
                 let _ = self.index(request.id.as_str())?
-                if let Option.Some(next) = request.script.clone() {
-                    validate_script(&next)?
+                let next = PartUse { name: request.name.clone(), settings: request.settings.clone() orelse .new() }
+                validate_part(&next)?
+                let (i, found) = self.part_location(request.id.as_str(), request.name.as_str())
+                if !found
+                    && request.settings.is_some()
+                    && self.parts_of(request.id.as_str()).len() >= MAX_GAME_COMPONENTS {
+                    return Result.Err(
+                        make_error(
+                            "component_limit",
+                            "/id",
+                            "entity has too many components",
+                            "use at most 64 components of the game per entity",
+                        ),
+                    )
                 }
-                let (i, found) = self.script_location(request.id.as_str())
-                let before = if found { Option.Some(self.scripts.remove(i).script) } else { Option.None }
-                if let Option.Some(script) = request.script {
-                    self.scripts.insert(i, StoredScript { entity: request.id.clone(), script })
+                let before = if found { Option.Some(self.game_components.remove(i).part.settings) } else { Option.None }
+                if request.settings.is_some() {
+                    self.game_components.insert(i, StoredPart { entity: request.id.clone(), part: next })
                 }
-                Result.Ok(Command.SetScript(SetScript { id: request.id, script: before }))
+                Result.Ok(
+                    Command.SetGameComponent(
+                        SetGameComponent { id: request.id, name: request.name, settings: before },
+                    ),
+                )
+            }
+            Command.SetResource(request) => {
+                let next = PartUse { name: request.name.clone(), settings: request.settings.clone() orelse .new() }
+                validate_part(&next)?
+                let at = self.resources.iter().position(|r| r.name >= request.name) orelse self.resources.len()
+                let found = at < self.resources.len() && self.resources[at].name == request.name
+                if !found && self.resources.len() >= MAX_RESOURCES {
+                    return Result.Err(
+                        make_error("resource_limit", "/name", "too many resources", "set at most 256 resources"),
+                    )
+                }
+                let before = if found { Option.Some(self.resources.remove(at).settings) } else { Option.None }
+                if request.settings.is_some() {
+                    self.resources.insert(at, next)
+                }
+                Result.Ok(Command.SetResource(SetResource { name: request.name, settings: before }))
+            }
+            Command.SetSystem(request) => {
+                validate_system(request.name.as_str())?
+                let at = self.systems_off.iter().position(|n| *n >= request.name) orelse self.systems_off.len()
+                let off = at < self.systems_off.len() && self.systems_off[at] == request.name
+                if off {
+                    let _ = self.systems_off.remove(at)
+                }
+                if !request.on {
+                    if self.systems_off.len() >= MAX_SYSTEMS_OFF {
+                        return Result.Err(
+                            make_error(
+                                "system_limit",
+                                "/name",
+                                "too many systems are off",
+                                "remove them from the code",
+                            ),
+                        )
+                    }
+                    self.systems_off.insert(at, request.name.clone())
+                }
+                Result.Ok(Command.SetSystem(SetSystem { name: request.name, on: !off }))
             }
             Command.SetNode(request) => {
                 let _ = self.index(request.id.as_str())?
@@ -494,6 +568,9 @@ Session {
                 entities: .new(),
                 components: .new(),
                 visuals: .new(),
+                game_components: .new(),
+                resources: .new(),
+                systems_off: .new(),
                 scripts: .new(),
                 nodes: .new(),
             },
@@ -627,20 +704,55 @@ Session {
             let _ = scene.index(owner.as_str())?
             validate_visual(&scene.visuals[i].visual)?
         }
-        if scene.scripts.len() > scene.entities.len() {
+        for old in std.mem.replace(&mut scene.scripts, List<OldScript>.new()).into_iter() {
+            let (i, found) = scene.part_location(old.entity.as_str(), old.script.name.as_str())
+            if !found {
+                scene.game_components.insert(i, StoredPart { entity: old.entity, part: old.script })
+            }
+        }
+        if scene.game_components.len() > scene.entities.len() * MAX_GAME_COMPONENTS {
             return Result.Err(
-                make_error("scene_limit", "/scripts", "too many script records", "use at most one script per entity"),
+                make_error("scene_limit", "/game_components", "too many components", "use at most 64 per entity"),
             )
         }
-        for i in 0..scene.scripts.len() {
-            let owner = scene.scripts[i].entity.clone()
-            if i > 0 && scene.scripts[i - 1].entity.as_str() >= owner.as_str() {
+        for i in 0..scene.game_components.len() {
+            let row = scene.game_components[i].clone()
+            if i > 0 {
+                let last = &scene.game_components[i - 1]
+                if last.entity > row.entity || last.entity == row.entity && last.part.name >= row.part.name {
+                    return Result.Err(
+                        make_error(
+                            "scene_order",
+                            "/game_components",
+                            "duplicate or out-of-order component",
+                            "sort by owner ID, then name",
+                        ),
+                    )
+                }
+            }
+            let _ = scene.index(row.entity.as_str())?
+            validate_part(&row.part)?
+        }
+        if scene.resources.len() > MAX_RESOURCES || scene.systems_off.len() > MAX_SYSTEMS_OFF {
+            return Result.Err(
+                make_error("scene_limit", "/resources", "too many resources or systems", "use at most 256 resources"),
+            )
+        }
+        for i in 0..scene.resources.len() {
+            validate_part(&scene.resources[i])?
+            if i > 0 && scene.resources[i - 1].name >= scene.resources[i].name {
                 return Result.Err(
-                    make_error("scene_order", "/scripts", "duplicate or out-of-order owner", "sort unique owner IDs"),
+                    make_error("scene_order", "/resources", "duplicate or out-of-order resource", "sort by name"),
                 )
             }
-            let _ = scene.index(owner.as_str())?
-            validate_script(&scene.scripts[i].script)?
+        }
+        for i in 0..scene.systems_off.len() {
+            validate_system(scene.systems_off[i].as_str())?
+            if i > 0 && scene.systems_off[i - 1] >= scene.systems_off[i] {
+                return Result.Err(
+                    make_error("scene_order", "/systems_off", "duplicate or out-of-order system", "sort by name"),
+                )
+            }
         }
         if scene.nodes.len() > scene.entities.len() {
             return Result.Err(
@@ -800,7 +912,9 @@ fn command_schema(name: str): Result<ComponentSchema, CommandError> {
         "remove_component" => component_schema<ComponentAddress>(),
         "set_property" => component_schema<SetProperty>(),
         "set_visual" => component_schema<SetVisual>(),
-        "set_script" => component_schema<SetScript>(),
+        "set_game_component" => component_schema<SetGameComponent>(),
+        "set_resource" => component_schema<SetResource>(),
+        "set_system" => component_schema<SetSystem>(),
         "set_node" => component_schema<SetNode>(),
         "undo" | "redo" => component_schema<History>(),
         _ => return Result.Err(unknown(name)),
@@ -829,7 +943,9 @@ fn decode_command(name: str, text: str): Result<Command, CommandError> {
         "remove_component" => Result.Ok(Command.RemoveComponent(decode<ComponentAddress>(text)?)),
         "set_property" => Result.Ok(Command.SetProperty(decode<SetProperty>(text)?)),
         "set_visual" => Result.Ok(Command.SetVisual(decode<SetVisual>(text)?)),
-        "set_script" => Result.Ok(Command.SetScript(decode<SetScript>(text)?)),
+        "set_game_component" => Result.Ok(Command.SetGameComponent(decode<SetGameComponent>(text)?)),
+        "set_resource" => Result.Ok(Command.SetResource(decode<SetResource>(text)?)),
+        "set_system" => Result.Ok(Command.SetSystem(decode<SetSystem>(text)?)),
         "set_node" => Result.Ok(Command.SetNode(decode<SetNode>(text)?)),
         _ => Result.Err(unknown(name)),
     }
@@ -839,7 +955,7 @@ fn decode_command(name: str, text: str): Result<Command, CommandError> {
 priv struct History : Deserialize {}
 
 /// Discover every edit/journal operation implemented by the shared command layer.
-fn command_names(): [str; 13] {
+fn command_names(): [str; 15] {
     [
         "create_entity",
         "delete_entity",
@@ -850,7 +966,9 @@ fn command_names(): [str; 13] {
         "remove_component",
         "set_property",
         "set_visual",
-        "set_script",
+        "set_game_component",
+        "set_resource",
+        "set_system",
         "set_node",
         "undo",
         "redo",
@@ -913,18 +1031,32 @@ Snapshot {
         (lo, lo < self.visuals.len() && self.visuals[lo].entity.as_str() == id)
     }
 
-    priv fn script_location(&self, id: str): (usize, bool) {
+    // Where the component `name` of entity `id` is or belongs.
+    priv fn part_location(&self, id: str, name: str): (usize, bool) {
         let mut lo: usize = 0
-        let mut hi = self.scripts.len()
+        let mut hi = self.game_components.len()
         while lo < hi {
             let mid = lo + (hi - lo) / 2
-            if self.scripts[mid].entity.as_str() < id {
+            let row = &self.game_components[mid]
+            if row.entity.as_str() < id || row.entity.as_str() == id && row.part.name.as_str() < name {
                 lo = mid + 1
             } else {
                 hi = mid
             }
         }
-        (lo, lo < self.scripts.len() && self.scripts[lo].entity.as_str() == id)
+        let found =
+            lo < self.game_components.len()
+            && self.game_components[lo].entity.as_str() == id
+            && self.game_components[lo].part.name.as_str() == name
+        (lo, found)
+    }
+    priv fn parts_of(&self, id: str): [StoredPart] {
+        let (from, _) = self.part_location(id, "")
+        let mut to = from
+        while to < self.game_components.len() && self.game_components[to].entity.as_str() == id {
+            to += 1
+        }
+        self.game_components[from..to]
     }
 
     priv fn node_location(&self, id: str): (usize, bool) {
@@ -1010,11 +1142,35 @@ Session {
     fn visual_rows(&self): [StoredVisual] {
         self.scene.visuals.as_slice()
     }
-    /// The script attached to a live entity, if it has one.
-    fn script_for_entity(&self, id: str): Result<Option<ScriptUse>, CommandError> {
+    /// The components of the game's code on a live entity, in name order.
+    fn game_components(&self, id: str): Result<List<PartUse>, CommandError> {
         let _ = self.scene.index(id)?
-        let (i, found) = self.scene.script_location(id)
-        Result.Ok(if found { Option.Some(self.scene.scripts[i].script.clone()) } else { Option.None })
+        let mut out = List<PartUse>.new()
+        for row in self.scene.parts_of(id) {
+            out.push(row.part.clone())
+        }
+        Result.Ok(out)
+    }
+    fn game_component(&self, id: str, name: str): Result<Option<PartUse>, CommandError> {
+        let _ = self.scene.index(id)?
+        let (i, found) = self.scene.part_location(id, name)
+        Result.Ok(if found { Option.Some(self.scene.game_components[i].part.clone()) } else { Option.None })
+    }
+    /// Resources that do not start with their defaults, in name order.
+    fn resources(&self): [PartUse] {
+        self.scene.resources.as_slice()
+    }
+    fn resource(&self, name: str): Option<PartUse> {
+        for r in self.scene.resources.iter() {
+            if r.name.as_str() == name {
+                return Option.Some(r.clone())
+            }
+        }
+        Option.None
+    }
+    /// Systems that do not run in this scene, in name order.
+    fn systems_off(&self): [String] {
+        self.scene.systems_off.as_slice()
     }
     /// What a live entity is besides its shape, if it was given a kind.
     fn node_for_entity(&self, id: str): Result<Option<NodeUse>, CommandError> {
@@ -1026,8 +1182,8 @@ Session {
     fn node_rows(&self): [StoredNode] {
         self.scene.nodes.as_slice()
     }
-    /// Borrow every script in owner order.
-    fn script_rows(&self): [StoredScript] {
-        self.scene.scripts.as_slice()
+    /// Borrow every component of the game's code, by owner and name.
+    fn game_component_rows(&self): [StoredPart] {
+        self.scene.game_components.as_slice()
     }
 }

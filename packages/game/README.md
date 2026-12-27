@@ -1,0 +1,125 @@
+# `sprout_game`
+
+Write a game as an entity component system. Mark structs and functions in ordinary
+Carrot files; Sprout finds them, writes the code that joins them and runs it.
+
+```carrot
+priv use sprout_game.{Input, Query, Res, Time, Transform, component, system}
+
+/// Moves with the controls.
+#[component]
+struct Player {
+    /// Units a second.
+    speed: f32,
+}
+Player : Default {
+    fn default(): Player {
+        Player { speed: 4.0 }
+    }
+}
+
+#[system]
+fn walk(players: Query<(&mut Transform, &Player)>, input: Res<Input>, time: Res<Time>) {
+    for (at, player) in players.iter() {
+        at.position = at.position + input.value.stick().scaled(player.speed * time.value.delta)
+    }
+}
+```
+
+Nothing has to be registered. Give `Player` to an object in [Studio](../../editor/README.md#make-a-game),
+or start with `sprout game new NAME --engine ROOT` and the [CLI](../../cli/README.md#write-and-run-a-game).
+
+| Idea | How to write it |
+| --- | --- |
+| Entity | An object of the scene, or `commands.spawn("Name")`. `Entity` is its identity |
+| Component | `#[component] struct`: data an entity can have |
+| System | `#[system] fn`: runs every frame over what its parameters ask for |
+| Resource | `#[resource] struct`: one value for the whole game |
+| Event | `#[event] struct`: something that happened, for any system to hear |
+
+Every component, resource and event needs a default for its fields. `u32`, `f32`,
+`bool`, `String`, `Vec3`, `Entity`, `Option` of these and enums without data can be
+edited in Studio.
+
+## What a system can ask for
+
+A system takes up to eight of these, in any order.
+
+| Parameter | What it gives |
+| --- | --- |
+| `Query<(&mut A, &B)>` | Every entity that has both, to change `A` and read `B`. Up to six parts |
+| `Query<(Entity, &A, Option<&B>)>` | Also who it is, and `B` if there is one |
+| `Query<&A, With<B>>`, `Query<&A, (With<B>, Without<C>)>` | Only entities with or without other components |
+| `Res<T>`, `ResMut<T>` | A resource to read or change, as `.value` |
+| `EventReader<T>`, `EventWriter<T>` | `read()` the events since the last run; `send(event)` |
+| `Commands` | Make and remove entities and components |
+| `Family` | `parent(entity)` and `children(entity)` |
+| `Log` | `info` and `warn` lines for the console |
+
+`query.iter()` goes through the matches, `get(entity)` looks one up, `single()`
+is for exactly one, and `count()`, `is_empty()` and `has(entity)` do what they say.
+Two queries of one system may not change the same component of the same entity: tell
+them apart with `Without<…>`. Sprout refuses the system otherwise and says why.
+
+```carrot
+#[system]
+fn shoot(players: Query<&Transform, With<Player>>, input: Res<Input>, commands: Commands) {
+    for at in players.iter() {
+        if input.value.pressed("use") {
+            let _ = commands
+                .spawn("Shot")
+                .at(at.position)
+                .with(Look.new("sphere", 0xffcc33))
+                .with(Shot { speed: 12.0 })
+        }
+    }
+}
+```
+
+`commands.entity(e).with(x)` adds or replaces a component, `.without<T>()` removes it,
+`.under(parent)` moves the entity and `commands.despawn(e)` removes it with everything
+below it. What a system asks for is done before the next system runs.
+
+## When systems run
+
+`#[system(Phase.Startup)]` runs once before the first frame. Every frame runs
+`Phase.First`, `Phase.Update` (the usual one) and `Phase.Last`. In a phase, systems run
+in the order of their files and lines; `after("walk")` and `before("walk")` change
+that: `#[system, after("walk")]`. Systems run one after another, on one thread.
+
+## Already there
+
+| | |
+| --- | --- |
+| Components | `Transform`, `Look`, `Name`, `Tags`, `Camera`, `Timer`, `Area` |
+| Resources | `Time` (`delta`, `elapsed`, `frame`), `Input` (`stick`, `held`, `pressed`, `released`), `Random` (`next`, `between`) |
+| Events | `Entered` and `Left` from an `Area`, `Rang` from a `Timer` |
+
+## While it plays
+
+Sprout rebuilds the code when a file changes and carries every entity, component and
+resource over by the names of their fields. A new field starts with its default, and a
+build that fails leaves the old code running. Events still under way are lost.
+
+Sprout owns `src/lib.ct`: it is written again from the annotations. Write in the other
+files. `sprout game glue DIRECTORY` writes it without Studio.
+
+## Test
+
+A `Stage` runs without a window. The generated `app()` holds everything the project
+has marked:
+
+```carrot
+priv use sprout_game.{Controls, Part, Placement, Setup, Stage, Vec3}
+
+priv use lib.app
+
+test "the player follows the stick" {
+    let hero = Placement.new("Hero", Vec3.zero()).with(Part.new("Player").with("speed", "2"))
+    let mut stage = Stage.new(app(), [hero].to_list(), Setup.new()).unwrap()
+    let _ = stage.tick(0.5, Controls.axes(1.0, 0.0)).unwrap()
+    assert_eq(stage.view().bodies[0].now.position.x, 1.0 as f32)?
+}
+```
+
+See the [sample game](../../games/script-demo/README.md) for all of it together.

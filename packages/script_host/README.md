@@ -1,22 +1,28 @@
 # `sprout_script_host`
 
-Builds a script package, loads it, plays a scene with it, and swaps in new code
-when the sources change. Game code uses [`sprout_script`](../script) instead.
+Finds what a game package is made of, writes the code that joins it, builds it, plays
+a scene with it, and swaps in new code when the sources change. Game code uses
+[`sprout_game`](../game) instead.
 
-| Type | Purpose |
+| Item | Purpose |
 | --- | --- |
-| `ScriptProject` | A script package on disk: detects source changes, runs `carrot build` |
+| `scan` | The components, systems, resources and events of one file, with their fields, defaults and uses, and what is wrong with them |
+| `write_glue`, `GameCode` | The same for a whole package, and its `src/lib.ct` |
+| `ScriptProject` | A game package on disk: detects source changes, runs `carrot build` |
 | `ScriptLibrary` | One loaded build |
 | `Play` | A scene running on a library, with `swap` |
 | `LiveScripts` | `Play` that watches, rebuilds on another thread and swaps between frames |
 
-A swap saves the old stage, starts the new library from that state, and only
-then unloads the old one. If the build fails, or the new library refuses the
-state, the old scripts keep running and the reason is reported.
+Sprout writes the glue from the annotations in the source text, so Studio can show a
+component before the first build. `lib.ct` is only replaced when its text changes.
+
+A swap saves the old game, starts the new library from that state, and only then
+unloads the old one. If the build fails, or the new library refuses the state, the old
+code keeps running and the reason is reported.
 
 Loading is for desktop development on Windows, Linux and macOS. `carrot` must be
-on `PATH`. Loaded scripts are native code with the host's full rights: only run
-scripts you trust.
+on `PATH`. A loaded game is native code with the host's full rights: only run
+games you trust.
 
 ## Checks
 

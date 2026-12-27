@@ -34,25 +34,27 @@ stderr remains visible. The runtime doesn't require CLI code.
 The scaffold's `scene.json` is separate from the headless runnable core
 example; it is not a rendered game yet.
 
-## Write and run game scripts
+## Write and run a game
 
 ```sh
-sprout script new my_scripts --engine path/to/Sprout
-sprout script list my_scripts
-sprout script run my_scripts --stick 1,0 --frames 120
-sprout script run my_scripts --watch
+sprout game new my_game --engine path/to/Sprout
+sprout game list my_game
+sprout game run my_game --stick 1,0 --frames 120
+sprout game run my_game --watch
 ```
 
-`new` creates a [script package](../packages/script/README.md) with a scene.
-`list` builds it and prints each script with its default settings. `run` plays
+`new` creates a [game package](../packages/game/README.md) with a scene.
+`list` builds it and prints its components, resources, events and systems. `run` plays
 `scene.sprout.json`, or `--scene FILE`, without a window: `--stick X,Y` and repeatable
 `--hold ACTION` set the controls and `--seed` the random sequence. `--watch`
-plays in real time and swaps in the scripts when their sources change. The exit
-status is 1 if an error stopped a script. With `--json` every log line, reload
+plays in real time and swaps in the code when it changes. `glue` only writes the
+`src/lib.ct` that joins the marked items; the other commands do it by themselves. The exit
+status is 1 if the game could not run. With `--json` every log line, reload
 and the final state is one JSON object per line.
 
-Attach scripts to entities with the `set_script` scene command. `run` executes
-the package's native code, so only run packages you trust.
+Give entities components with the `set_game_component` scene command, set what a
+resource starts with with `set_resource`, and switch systems with `set_system`. `run`
+executes the package's native code, so only run packages you trust.
 
 ## Import a shipping asset pack
 

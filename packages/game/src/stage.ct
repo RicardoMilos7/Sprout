@@ -1,0 +1,755 @@
+//! Runs a game frame by frame and moves its state between two builds of it.
+priv use json
+priv use sprout_core.{RuntimeHandle, WorldId}
+priv use sprout_ecs.World
+
+priv use app.App
+priv use core.{Core, Home, WORLD}
+priv use notes.Phase
+priv use params.Mail
+priv use parts.{Area, Entered, Input, Left, Look, Name, Random, Rang, Tags, Time, Timer, Transform}
+priv use vector.{Controls, Entity, Vec3}
+priv use wire.{
+    Body,
+    Catalog,
+    EventInfo,
+    FIRST_SPAWNED_ID,
+    Frame,
+    Insight,
+    LogLevel,
+    LogLine,
+    MAX_ENTITIES,
+    Moved,
+    Part,
+    Placement,
+    Poke,
+    Setup,
+    StageError,
+    SystemInfo,
+    Tally,
+    View,
+    refuse,
+}
+
+priv const SAVE_VERSION: u32 = 1
+/// A longer step hides collisions and makes speeds unusable.
+priv const MAX_STEP: f32 = 1.0
+
+priv struct SavedEntity : Clone, Serialize, Deserialize {
+    id: u64,
+    parent: u64,
+    parts: List<Part>,
+}
+priv struct Saved : Clone, Serialize, Deserialize {
+    version: u32,
+    frame: u64,
+    next_id: u64,
+    entities: List<SavedEntity>,
+    resources: List<Part>,
+    // What a new component or resource of the saving build looked like. A field
+    // that still has that value takes the new build's.
+    blank_components: List<Part>,
+    blank_resources: List<Part>,
+    off: List<String>,
+}
+
+/// A running game.
+struct Stage {
+    priv home: Home,
+    priv app: App,
+    // In id order, as reported last.
+    priv shown: List<Body>,
+    priv tallies: List<Tally>,
+    // What the scene or a saved game gives to components this build lacks. Kept
+    // so that adding them back restores them.
+    priv orphans: List<(u64, Part)>,
+    priv off: List<String>,
+    // Microseconds by system.
+    priv micros: List<f32>,
+}
+
+priv fn within(at: &Transform, round: bool, p: Vec3): bool {
+    let d = p - at.position
+    let (x, y, z) = (d.x / at.scale.x * 2.0, d.y / at.scale.y * 2.0, d.z / at.scale.z * 2.0)
+    if round {
+        x * x + y * y + z * z <= 1.0
+    } else {
+        x.abs() <= 1.0 && y.abs() <= 1.0 && z.abs() <= 1.0
+    }
+}
+
+priv fn part_named(parts: &List<Part>, name: str): Option<usize> {
+    parts.iter().position(|p| p.name.as_str() == name)
+}
+priv fn field(part: &Part, name: str): Option<String> {
+    for p in part.fields.iter() {
+        if p.name.as_str() == name {
+            return Option.Some(p.value.clone())
+        }
+    }
+    Option.None
+}
+
+Stage {
+    priv fn empty(app: App): Result<Stage> {
+        let mut app = app
+        app.check()?
+        let core = Core {
+            world: World.new(WORLD, MAX_ENTITIES as u32).unwrap(),
+            queue: .new(),
+            next_id: FIRST_SPAWNED_ID,
+            frame: 0,
+            system: String.new(),
+            logs: .new(),
+            lost_logs: 0,
+            read: .new(),
+        }
+        let mut home = Home.new(core)
+        for shelf in app.shelves.iter() {
+            let _ = shelf.give(home.get_mut(), &shelf.blank())
+        }
+        for post in app.posts.iter() {
+            post.open(home.get_mut())
+        }
+        let mut micros = List<f32>.new()
+        for _ in 0..app.systems.len() {
+            micros.push(0.0)
+        }
+        Result.Ok(
+            Stage {
+                home,
+                app,
+                shown: .new(),
+                tallies: .new(),
+                orphans: .new(),
+                off: .new(),
+                micros,
+            },
+        )
+    }
+    /// Set a scene up. Startup systems run in the first frame.
+    fn new(app: App, scene: List<Placement>, setup: Setup): Result<Stage> {
+        let mut stage = Stage.empty(app)?
+        if let Option.Some(random) = stage.home.get_mut().world.resource_mut<Random>() {
+            random.state = setup.seed
+        }
+        stage.off = setup.off
+        for part in setup.resources.iter() {
+            match stage.app.shelf(part.name.as_str()) {
+                Option.Some(i) => {
+                    let shelf = &stage.app.shelves[i]
+                    for why in shelf.give(stage.home.get_mut(), &part).iter() {
+                        stage.complain(why.as_str())
+                    }
+                }
+                Option.None => stage.complain(format("there is no resource {}", part.name).as_str()),
+            }
+        }
+        // Parents may come later in the list, so they are joined in a second round.
+        let mut families = List<(u64, u64)>.new()
+        for item in scene.into_iter() {
+            let parent = item.parent
+            let id = stage.place(item)?
+            if parent != 0 {
+                families.push((id, parent))
+            }
+        }
+        for (child, parent) in families.into_iter() {
+            stage.hang(child, parent)
+        }
+        stage.shown = stage.bodies()
+        stage.tallies = stage.numbers()
+        Result.Ok(stage)
+    }
+    priv fn complain(&mut self, text: str) {
+        let core = self.home.get_mut()
+        core.system.clear()
+        core.write(LogLevel.Warning, text)
+    }
+    priv fn hang(&mut self, child: u64, parent: u64) {
+        let core = self.home.get_mut()
+        if let (Option.Some(c), Option.Some(p)) = (
+            core.handle(Entity { id: child }),
+            core.handle(Entity { id: parent }),
+        ) {
+            let _ = core.world.reparent(c, Option.Some(p))
+        }
+    }
+    priv fn born(&mut self, id: u64): Result<RuntimeHandle> {
+        let core = self.home.get_mut()
+        if core.world.len() >= MAX_ENTITIES {
+            return refuse(StageError.Full(MAX_ENTITIES))
+        }
+        let wid = WorldId.new(WORLD, id) orelse return refuse(StageError.Taken(id))
+        match core.world.spawn(wid) {
+            Option.Some(h) => {
+                if id >= core.next_id {
+                    core.next_id = id + 1
+                }
+                Result.Ok(h)
+            }
+            Option.None => refuse(StageError.Taken(id)),
+        }
+    }
+    priv fn place(&mut self, what: Placement): Result<u64> {
+        if !what.position.is_finite() || !what.rotation.is_finite() || !what.scale.is_finite() {
+            return refuse(StageError.NotFinite(what.name.clone()))
+        }
+        let id = if what.id == 0 { self.home.get().next_id } else { what.id }
+        let h = self.born(id)?
+        let world = &mut self.home.get_mut().world
+        let _ = world.add(h, Name { text: what.name.clone() })
+        let _ = world.add(h, Transform { position: what.position, rotation: what.rotation, scale: what.scale })
+        let _ = world.add(h, Look { mesh: what.mesh.clone(), color: what.color & 0xffffff, visible: true })
+        if !what.tags.is_empty() {
+            let _ = world.add(h, Tags { list: what.tags.clone() })
+        }
+        for part in what.components.iter() {
+            self.give(id, h, &part, what.name.as_str())
+        }
+        Result.Ok(id)
+    }
+    priv fn give(&mut self, id: u64, h: RuntimeHandle, part: &Part, whose: str) {
+        match self.app.kind(part.name.as_str()) {
+            Option.Some(i) => {
+                let kind = &self.app.kinds[i]
+                for why in kind.give(self.home.get_mut(), h, part).iter() {
+                    self.complain(format("{}: {}", whose, why).as_str())
+                }
+            }
+            Option.None => {
+                let known = self.app.kind_names[self.app.own.0..self.app.kind_names.len()].to_list().join(", ")
+                let text = format("{}: there is no component {}; this game has: {}", whose, part.name, known)
+                self.complain(text.as_str())
+                self.orphans.push((id, (*part).clone()))
+            }
+        }
+    }
+
+    /// Simulate one frame of `seconds`: timers and areas first, then the systems
+    /// phase by phase. What a system asks `Commands` for is done before the next
+    /// one runs.
+    fn tick(&mut self, seconds: f32, input: Controls): Result<Frame> {
+        if !(seconds > 0.0 && seconds <= MAX_STEP) {
+            return refuse(StageError.Step(seconds))
+        }
+        let first = self.home.get().frame == 0
+        {
+            let core = self.home.get_mut()
+            core.frame += 1
+            let frame = core.frame
+            if let Option.Some(time) = core.world.resource_mut<Time>() {
+                time.delta = seconds
+                time.elapsed += seconds as f64
+                time.frame = frame
+            }
+            if let Option.Some(now) = core.world.resource_mut<Input>() {
+                now.turn(input)
+            }
+        }
+        for post in self.app.posts.iter() {
+            post.age(self.home.get_mut())
+        }
+        self.ring(seconds as f64)
+        self.sense()
+        for i in 0..self.app.systems.len() {
+            let name = self.app.systems[i].note.name.clone()
+            self.micros[i] = 0.0
+            if (self.app.systems[i].note.phase == Phase.Startup && !first) || self.off.contains(&name) {
+                continue
+            }
+            self.home.get_mut().system = name
+            let since = time.Instant.now()
+            // Each system has numbers of its own for its parameters.
+            let cell = self.home.cell((i as u64 + 1) * 16)
+            (self.app.systems[i].run)(&cell)
+            self.home.get_mut().settle()
+            self.micros[i] = since.elapsed().as_nanos() as f32 / 1000.0
+        }
+        self.home.get_mut().system.clear()
+        self.follow()
+        Result.Ok(self.report())
+    }
+
+    /// Put a system out of the running, or back in.
+    fn switch(&mut self, system: str, on: bool): Result<()> {
+        if !self.app.systems.iter().any(|s| s.note.name.as_str() == system) {
+            return refuse(StageError.Unknown(format("system {}", system)))
+        }
+        self.off.retain(|n: &String| { n.as_str() != system })
+        if !on {
+            self.off.push(system.to_string())
+        }
+        Result.Ok(())
+    }
+    /// Change one field of a component or resource right now, or give or take a
+    /// whole component.
+    fn poke(&mut self, what: &Poke): Result<()> {
+        let done = if what.entity == 0 {
+            let Option.Some(i) = self.app.shelf(what.part.as_str()) else {
+                return refuse(StageError.Unknown(format("resource {}", what.part)))
+            }
+            let shelf = &self.app.shelves[i]
+            shelf.set(self.home.get_mut(), what.field.as_str(), what.value.as_str())
+        } else {
+            let Option.Some(i) = self.app.kind(what.part.as_str()) else {
+                return refuse(StageError.Unknown(format("component {}", what.part)))
+            }
+            let Option.Some(h) = self.home.get().handle(Entity { id: what.entity }) else {
+                return refuse(StageError.Unknown(format("entity {:016x}", what.entity)))
+            }
+            let kind = &self.app.kinds[i]
+            if what.field.is_empty() {
+                if what.value.as_str() == "false" {
+                    kind.take(self.home.get_mut(), h)
+                } else if kind.read(self.home.get_mut(), h).is_none() {
+                    let _ = kind.give(self.home.get_mut(), h, &Part.new(what.part.as_str()))
+                }
+                return Result.Ok(())
+            }
+            kind.set(self.home.get_mut(), h, what.field.as_str(), what.value.as_str())
+        }
+        match done {
+            Result.Ok(_) => Result.Ok(()),
+            Result.Err(why) => refuse(StageError.Field(format("{} {}", what.part, why))),
+        }
+    }
+    /// Look inside, with the components of one entity or none for 0.
+    fn inspect(&mut self, entity: u64): Insight {
+        let mut out = Insight {
+            frame: self.home.get().frame,
+            object: entity,
+            systems: .new(),
+            resources: .new(),
+            events: .new(),
+            components: .new(),
+            counts: .new(),
+        }
+        for i in 0..self.app.systems.len() {
+            let name = self.app.systems[i].note.name.clone()
+            let on = !self.off.contains(&name)
+            out.systems.push(SystemInfo { name, on, micros: self.micros[i] })
+        }
+        for shelf in self.app.shelves.iter() {
+            out.resources.push(shelf.read(self.home.get_mut()))
+        }
+        for i in 0..self.app.posts.len() {
+            let post = &self.app.posts[i]
+            let sent = post.sent(self.home.get_mut())
+            out.events.push(EventInfo { name: self.app.post_names[i].clone(), sent })
+        }
+        if let Option.Some(h) = self.home.get().handle(Entity { id: entity }) {
+            out.components = self.parts_of(h)
+        }
+        for i in 0..self.app.kinds.len() {
+            let mut n: usize = 0
+            if let Option.Some(key) = self.app.kinds[i].key(self.home.get()) {
+                let world = &self.home.get().world
+                for t in 0..world.archetype_count() {
+                    if world.table_has(t, key) {
+                        n += world.table_len(t)
+                    }
+                }
+            }
+            out.counts.push(Tally { name: self.app.kind_names[i].clone(), value: n as f64 })
+        }
+        out
+    }
+    priv fn parts_of(&mut self, h: RuntimeHandle): List<Part> {
+        let mut parts = List<Part>.new()
+        for kind in self.app.kinds.iter() {
+            if let Option.Some(part) = kind.read(self.home.get_mut(), h) {
+                parts.push(part)
+            }
+        }
+        parts
+    }
+    fn catalog(&self): Catalog {
+        self.app.catalog()
+    }
+    fn frame(&self): u64 {
+        self.home.get().frame
+    }
+    fn view(&self): View {
+        View { frame: self.home.get().frame, bodies: self.shown.clone(), values: self.tallies.clone() }
+    }
+    /// A number of a resource, such as `Score.points`; 0 when there is none.
+    fn value(&self, name: str): f64 {
+        for t in self.tallies.iter() {
+            if t.name.as_str() == name {
+                return t.value
+            }
+        }
+        0.0
+    }
+
+    /// Everything needed to continue later, or in another build of the game.
+    fn save(&mut self): Result<String> {
+        let blanks = self.app.catalog()
+        let mut entities = List<SavedEntity>.new()
+        for id in self.ids().iter() {
+            let core = self.home.get()
+            let Option.Some(h) = core.handle(Entity { id }) else {
+                continue
+            }
+            let parent = match core.world.parent(h) {
+                Option.Some(p) => core.entity(p).id,
+                Option.None => 0,
+            }
+            let mut parts = self.parts_of(h)
+            for (owner, part) in self.orphans.iter() {
+                if owner == id {
+                    parts.push(part.clone())
+                }
+            }
+            entities.push(SavedEntity { id, parent, parts })
+        }
+        let mut resources = List<Part>.new()
+        for shelf in self.app.shelves.iter() {
+            resources.push(shelf.read(self.home.get_mut()))
+        }
+        let core = self.home.get()
+        Result.Ok(
+            json.to_string(
+                &Saved {
+                    version: SAVE_VERSION,
+                    frame: core.frame,
+                    next_id: core.next_id,
+                    entities,
+                    resources,
+                    blank_components: blanks.components,
+                    blank_resources: blanks.resources,
+                    off: self.off.clone(),
+                },
+            )?,
+        )
+    }
+    /// Continue a saved game in this build. A field keeps its value unless it
+    /// still had its default; then it takes the new default, so editing one in
+    /// code shows at once. What no longer fits is reported in the log. Events on
+    /// their way are lost.
+    fn restore(app: App, text: str): Result<Stage> {
+        let saved = json.from_str<Saved>(text).map_err(|e| StageError.Save(format("{}", e)))?
+        if saved.version != SAVE_VERSION {
+            return refuse(StageError.Save(format("unsupported version {}", saved.version)))
+        }
+        let mut stage = Stage.empty(app)?
+        let now = stage.app.catalog()
+        stage.home.get_mut().frame = saved.frame
+        stage.off = saved.off.clone()
+        for old in saved.resources.iter() {
+            if let Option.Some(i) = stage.app.shelf(old.name.as_str()) {
+                let part = stage.carry(&old, &saved.blank_resources, &now.resources, old.name.as_str())
+                let shelf = &stage.app.shelves[i]
+                let _ = shelf.give(stage.home.get_mut(), &part)
+            }
+        }
+        for e in saved.entities.iter() {
+            let h = stage.born(e.id)?
+            let mut whose = "an entity".to_string()
+            if let Option.Some(i) = part_named(&e.parts, "Name") {
+                whose = field(&e.parts[i], "text") orelse whose
+            }
+            for old in e.parts.iter() {
+                let part = stage.carry(&old, &saved.blank_components, &now.components, whose.as_str())
+                stage.give(e.id, h, &part, whose.as_str())
+            }
+        }
+        for e in saved.entities.iter() {
+            if e.parent != 0 {
+                stage.hang(e.id, e.parent)
+            }
+        }
+        let core = stage.home.get_mut()
+        core.next_id = core.next_id.max(saved.next_id)
+        stage.shown = stage.bodies()
+        stage.tallies = stage.numbers()
+        Result.Ok(stage)
+    }
+    // The fields of `old` that differ from what they started with and that the
+    // new build still has.
+    priv fn carry(&mut self, old: &Part, before: &List<Part>, now: &List<Part>, whose: str): Part {
+        let Option.Some(n) = part_named(now, old.name.as_str()) else {
+            return (*old).clone()
+        }
+        let was = part_named(before, old.name.as_str())
+        let mut out = Part.new(old.name.as_str())
+        for p in old.fields.iter() {
+            let start = match was {
+                Option.Some(i) => field(&before[i], p.name.as_str()),
+                Option.None => Option.None,
+            }
+            if start == Option.Some(p.value.clone()) {
+                continue
+            }
+            if field(&now[n], p.name.as_str()).is_none() {
+                self.complain(format("{}: {} no longer has {}", whose, old.name, p.name).as_str())
+                continue
+            }
+            out.fields.push(p.clone())
+        }
+        out
+    }
+
+    priv fn ids(&self): List<u64> {
+        let mut ids = List<u64>.new()
+        for id in self.home.get().world.live_ids().iter() {
+            ids.push(id.object())
+        }
+        ids.sort()
+        ids
+    }
+    priv fn bodies(&self): List<Body> {
+        let core = self.home.get()
+        let mut out = List<Body>.with_capacity(core.world.len())
+        for id in self.ids().iter() {
+            let Option.Some(h) = core.handle(Entity { id }) else {
+                continue
+            }
+            let at = core.world.snapshot<Transform>(h) orelse Transform.default()
+            let look = core.world.snapshot<Look>(h) orelse Look.new("", 0xffffff)
+            let name = core.world.snapshot<Name>(h) orelse Name { text: String.new() }
+            let now = Moved {
+                id,
+                position: at.position,
+                rotation: at.rotation,
+                scale: at.scale,
+                color: look.color & 0xffffff,
+                visible: look.visible,
+            }
+            out.push(Body { name: name.text, mesh: look.mesh, now })
+        }
+        out
+    }
+    // The numbers of the game's own resources.
+    priv fn numbers(&mut self): List<Tally> {
+        let mut out = List<Tally>.new()
+        for i in self.app.own.1..self.app.shelves.len() {
+            let shelf = &self.app.shelves[i]
+            let part = shelf.read(self.home.get_mut())
+            for p in part.fields.iter() {
+                if let Result.Ok(value) = f64.parse(p.value.as_str()) {
+                    out.push(Tally { name: format("{}.{}", part.name, p.name), value })
+                }
+            }
+        }
+        out
+    }
+
+    // Send `Rang` for timers whose time is up.
+    priv fn ring(&mut self, seconds: f64) {
+        let mut rung = List<Rang>.new()
+        for id in self.with<Timer>().iter() {
+            let core = self.home.get_mut()
+            let Option.Some(h) = core.handle(Entity { id }) else {
+                continue
+            }
+            if let Option.Some(t) = core.world.component_mut<Timer>(h) {
+                if !t.running {
+                    continue
+                }
+                t.passed += seconds
+                if t.passed + 0.000001 >= t.seconds {
+                    rung.push(Rang { timer: Entity { id }, message: t.message.clone() })
+                    if t.repeat {
+                        // A period shorter than a frame rings once per frame.
+                        t.passed = (t.passed - t.seconds).clamp(0.0, t.seconds)
+                    } else {
+                        t.running = false
+                    }
+                }
+            }
+        }
+        if let Option.Some(mail) = self.home.get_mut().world.resource_mut<Mail<Rang>>() {
+            mail.items.append(rung)
+        }
+    }
+    // The entities with a component, in id order.
+    priv fn with<T>(&self): List<u64> {
+        let world = &self.home.get().world
+        let mut out = List<u64>.new()
+        if let Option.Some(key) = world.component_key<T>() {
+            for t in 0..world.archetype_count() {
+                if world.table_has(t, key) {
+                    for row in 0..world.table_len(t) {
+                        out.push(world.row_id(t, row).object())
+                    }
+                }
+            }
+        }
+        out.sort()
+        out
+    }
+    // Notice who came into or left each area since the last frame.
+    priv fn sense(&mut self) {
+        let areas = self.with<Area>()
+        if areas.is_empty() {
+            return
+        }
+        let mut came = List<Entered>.new()
+        let mut went = List<Left>.new()
+        for id in areas.iter() {
+            let core = self.home.get()
+            let Option.Some(h) = core.handle(Entity { id }) else {
+                continue
+            }
+            let (Option.Some(area), Option.Some(at)) = (
+                core.world.snapshot<Area>(h),
+                core.world.snapshot<Transform>(h),
+            ) else {
+                continue
+            }
+            let mut inside = List<u64>.new()
+            for who in self.noticed(area.only.as_str()).iter() {
+                if who == id {
+                    continue
+                }
+                if let Option.Some(w) = core.handle(Entity { id: who }) {
+                    if let Option.Some(there) = core.world.snapshot<Transform>(w) {
+                        if within(&at, area.round, there.position) {
+                            inside.push(who)
+                        }
+                    }
+                }
+            }
+            for who in inside.iter() {
+                if !area.inside.contains(&who) {
+                    came.push(Entered { area: Entity { id }, who: Entity { id: who } })
+                }
+            }
+            for who in area.inside.iter() {
+                if !inside.contains(&who) {
+                    went.push(Left { area: Entity { id }, who: Entity { id: who } })
+                }
+            }
+            if let Option.Some(a) = self.home.get_mut().world.component_mut<Area>(h) {
+                a.inside = inside
+            }
+        }
+        let world = &mut self.home.get_mut().world
+        if let Option.Some(mail) = world.resource_mut<Mail<Entered>>() {
+            mail.items.append(came)
+        }
+        if let Option.Some(mail) = world.resource_mut<Mail<Left>>() {
+            mail.items.append(went)
+        }
+    }
+    // The entities an area looks for: by component, by tag, or everything with a
+    // component of the game.
+    priv fn noticed(&self, only: str): List<u64> {
+        let world = &self.home.get().world
+        let mut keys = List<usize>.new()
+        for i in 0..self.app.kinds.len() {
+            let fits = if only.is_empty() { i >= self.app.own.0 } else { self.app.kind_names[i].as_str() == only }
+            if fits {
+                if let Option.Some(key) = self.app.kinds[i].key(self.home.get()) {
+                    keys.push(key)
+                }
+            }
+        }
+        let mut out = List<u64>.new()
+        for t in 0..world.archetype_count() {
+            if keys.iter().any(|k| world.table_has(t, k)) {
+                for row in 0..world.table_len(t) {
+                    out.push(world.row_id(t, row).object())
+                }
+            }
+        }
+        if !only.is_empty() {
+            for id in self.with<Tags>().iter() {
+                if let Option.Some(h) = self.home.get().handle(Entity { id }) {
+                    let tags = world.snapshot<Tags>(h) orelse Tags { list: .new() }
+                    if tags.has(only) && !out.contains(&id) {
+                        out.push(id)
+                    }
+                }
+            }
+        }
+        out.sort()
+        out
+    }
+
+    // Entities move along with the one above them.
+    priv fn follow(&mut self) {
+        let mut queue = List<(RuntimeHandle, Vec3)>.new()
+        for old in self.shown.iter() {
+            let core = self.home.get_mut()
+            let Option.Some(h) = core.handle(Entity { id: old.now.id }) else {
+                continue
+            }
+            let Option.Some(at) = core.world.component_mut<Transform>(h) else {
+                continue
+            }
+            if !at.position.is_finite() || !at.rotation.is_finite() || !at.scale.is_finite() {
+                at.position = old.now.position
+                at.rotation = old.now.rotation
+                at.scale = old.now.scale
+                let text = format("{} got a place that is not a finite number and stayed where it was", old.name)
+                core.write(LogLevel.Error, text.as_str())
+                continue
+            }
+            let by = at.position - old.now.position
+            if by != Vec3.zero() {
+                if let Option.Some(child) = core.world.first_child(h) {
+                    queue.push((child, by))
+                }
+            }
+        }
+        while let Option.Some((h, by)) = queue.pop() {
+            let world = &mut self.home.get_mut().world
+            if let Option.Some(at) = world.component_mut<Transform>(h) {
+                at.position = at.position + by
+            }
+            if let Option.Some(child) = world.first_child(h) {
+                queue.push((child, by))
+            }
+            if let Option.Some(next) = world.next_sibling(h) {
+                queue.push((next, by))
+            }
+        }
+    }
+
+    // Compare with what was reported before.
+    priv fn report(&mut self): Frame {
+        let now = self.bodies()
+        let values = self.numbers()
+        let core = self.home.get_mut()
+        let mut frame = Frame {
+            frame: core.frame,
+            entities: now.len() as u32,
+            spawned: .new(),
+            moved: .new(),
+            removed: .new(),
+            values: .new(),
+            logs: std.mem.replace(&mut core.logs, List<LogLine>.new()),
+            lost_logs: std.mem.replace(&mut core.lost_logs, 0),
+        }
+        let mut i: usize = 0
+        for body in now.iter() {
+            while i < self.shown.len() && self.shown[i].now.id < body.now.id {
+                frame.removed.push(self.shown[i].now.id)
+                i += 1
+            }
+            if i < self.shown.len() && self.shown[i].now.id == body.now.id {
+                if self.shown[i].mesh != body.mesh || self.shown[i].name != body.name {
+                    frame.spawned.push(body.clone())
+                } else if self.shown[i].now != body.now {
+                    frame.moved.push(body.now)
+                }
+                i += 1
+            } else {
+                frame.spawned.push(body.clone())
+            }
+        }
+        while i < self.shown.len() {
+            frame.removed.push(self.shown[i].now.id)
+            i += 1
+        }
+        if values != self.tallies {
+            frame.values = values.clone()
+        }
+        self.shown = now
+        self.tallies = values
+        frame
+    }
+}

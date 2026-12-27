@@ -45,25 +45,42 @@ explains native setup and the replay/offscreen acceptance checks.
 
 [![Actual software GPU victory frame](games/fern-terrace/docs/won.png)](games/fern-terrace/README.md)
 
-## Write game scripts
+## Make a game
 
-Scripts are Carrot structs attached to scene entities. Edit one while the game
-runs and the new code takes over with the game's state intact.
+Write components, systems, resources and events in Carrot and mark them with an
+annotation; Sprout glues them together. Studio shows how they fit, sets their values and
+makes new ones, and edited code takes over while the game runs.
+
+```carrot
+#[component]
+struct Player {
+    speed: f32,
+}
+
+#[system]
+fn walk(players: Query<(&mut Transform, &Player)>, input: Res<Input>, time: Res<Time>) {
+    for (at, player) in players.iter() {
+        at.position = at.position + input.value.stick().scaled(player.speed * time.value.delta)
+    }
+}
+```
 
 ```sh
-sprout script new my_scripts --engine path/to/Sprout
-sprout script run my_scripts --watch
+sprout game new my_game --engine path/to/Sprout
+sprout game run my_game --watch
 ```
 
 Or open the folder in Studio and press **Play**.
 
-[Script API](packages/script/README.md) · [Sample game](games/script-demo/README.md)
+[![The World panel of Sprout Studio](editor/studio-world.png)](editor/README.md#make-a-game)
+
+[Game API](packages/game/README.md) · [Studio guide](editor/README.md#make-a-game) · [Sample game](games/script-demo/README.md)
 
 ## Available packages
 
 - **Foundation & Runtime:** `sprout_core`, `sprout_math`, `sprout_jobs`, `sprout_ecs`, `sprout_schedule`, `sprout_app`, `sprout_reflect`, `sprout_commands`, `sprout_scene`, `sprout_input`, `sprout_window`
 - **Rendering & Media:** `sprout_render`, `sprout_render2d`, `sprout_render3d`, `sprout_render_advanced`, `sprout_shader_graph`, `sprout_vfx`, `sprout_audio`, `sprout_acoustics`, `sprout_ui`, `sprout_accessibility`
 - **Physics, Animation, AI & World:** `sprout_physics` (native Jolt 2D and 3D), `sprout_physics3d` (portable preview), `sprout_animation`, `sprout_ragdoll`, `sprout_nav`, `sprout_ai`, `sprout_vehicles`, `sprout_characters`, `sprout_world_sim`
-- **Assets, Streaming & Networking:** `sprout_assets`, `sprout_asset_import`, `sprout_asset_io`, `sprout_asset_watch`, `sprout_asset_stream`, `sprout_streaming`, `sprout_net`, `sprout_script`, `sprout_script_host`, `sprout_script_abi`
+- **Assets, Streaming & Networking:** `sprout_assets`, `sprout_asset_import`, `sprout_asset_io`, `sprout_asset_watch`, `sprout_asset_stream`, `sprout_streaming`, `sprout_net`, `sprout_game`, `sprout_script_host`, `sprout_script_abi`
 - **Authoring, Editor, CLI & Live Ops:** `sprout_editor`, `sprout_editor3d`, `sprout_editor_play`, `sprout_editor_desktop`, `sprout_level2d`, `sprout_remote`, `sprout_sequencer`, `sprout_procgen`, `sprout_devtools`, `sprout_diagnostics`, `sprout_l10n`, `sprout_patching`, `sprout_build_cache`, `sprout_playtest`, `sprout_templates`, `cli` (`sprout`)
 - **Samples & E2E Verification:** `games/pong`, `games/pong-desktop`, `games/platformer`, `games/platformer-desktop`, `games/sprites-demo`, `games/mesh-demo`, `games/physics3d-demo`, `games/script-demo`, `games/animation-bench`, `games/agent-e2e` (headless agent & newcomer E2E verifier)

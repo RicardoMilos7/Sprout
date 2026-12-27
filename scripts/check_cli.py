@@ -43,7 +43,7 @@ def main():
         assert set(methods) == {"create_entity", "delete_entity", "rename_entity",
                                 "reparent_entity", "set_position", "add_component",
                                 "remove_component", "set_property", "set_visual",
-                                "set_script", "set_node", "undo", "redo"}
+                                "set_game_component", "set_resource", "set_system", "set_node", "undo", "redo"}
         for method in methods:
             schema = json.loads(invoke("query", "schema", method))
             assert schema["shape"]["kind"] == "record", schema
@@ -139,7 +139,7 @@ def main():
                        check=True, cwd=ROOT, env=env)
         subprocess.run([sys.executable, ROOT / "cli/tests/check_import.py", binary],
                        check=True, cwd=ROOT, env=env)
-        # Edit scripts while a scene runs, and swap them 1,000 times.
+        # Edit a game while it runs, and swap them 1,000 times.
         subprocess.run([sys.executable, ROOT / "cli/tests/check_script.py", binary],
                        check=True, cwd=ROOT, env=env)
     print("Sprout CLI: schema, scene round-trip, batch replay, rejected inputs, scaffold, build/run/test and failure exit passed.")
