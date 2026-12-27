@@ -1,0 +1,422 @@
+//! A playing scene that keeps its own time: it builds in the background, steps
+//! at 60 Hz however often it is asked, and starts again when broken code is
+//! fixed. Nothing here draws; the game window and tests drive the same object.
+priv use sprout_commands.{MAX_SCENE_BYTES, Session}
+priv use sprout_script.{Input, LogLevel, Moved, Placement, Vec3}
+priv use sprout_script_host.{LiveNews, LiveScripts, ScriptProject, Starting, placements}
+
+priv use protocol.PreviewRuntime
+priv use scripted.StageNews
+
+priv const STEP_NS: f64 = 1000000000.0 / 60.0
+priv const STEP: f32 = 1.0 / 60.0
+/// Real time caught up with in one update, so a stall is dropped, not replayed.
+priv const MOST_NS: u64 = 100000000
+/// How often a failed game looks for changed sources.
+priv const WATCH_MS: u64 = 200
+const SLOWEST: f32 = 0.0625
+const FASTEST: f32 = 16.0
+
+enum GamePhase : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    Building,
+    Running,
+    Paused,
+    /// Waiting for a restart or for the sources to change.
+    Failed,
+}
+
+/// Measured time spent simulating.
+struct StepTimes : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    calls: u64,
+    total_ns: u64,
+    last_ns: u64,
+    max_ns: u64,
+}
+
+struct GameRun {
+    priv snapshot: String,
+    priv start: List<Placement>,
+    priv project: Option<ScriptProject>,
+    // At most one of these three holds the game.
+    priv starting: List<Starting>,
+    priv live: List<LiveScripts>,
+    priv plain: List<PreviewRuntime>,
+    // What the stick moves in a scene without scripts.
+    priv subject: Option<u64>,
+    priv phase: GamePhase,
+    // Paused while there was nothing to pause yet.
+    priv held: bool,
+    priv debt_ns: f64,
+    priv speed: f32,
+    priv frame: u64,
+    priv objects: u32,
+    priv runs: u32,
+    priv times: StepTimes,
+    priv news: StageNews,
+    priv problem: String,
+    priv stale: String,
+    priv broken_stamp: u64,
+    priv looked: time.Instant,
+}
+
+GameRun {
+    /// Prepare `snapshot`, with the script package in `scripts` if there is one.
+    /// Returns at once; a script build goes on in the background.
+    fn new(snapshot: str, scripts: Option<String>): Result<GameRun, String> {
+        if snapshot.len() > MAX_SCENE_BYTES {
+            return Result.Err("The scene is too large.".to_string())
+        }
+        let scene = Session.from_snapshot(snapshot).map_err(|e| e.message)?
+        let start = placements(&scene).map_err(|e| e.message)?
+        let mut run = GameRun {
+            snapshot: snapshot.to_string(),
+            start,
+            project: Option.None,
+            starting: .new(),
+            live: .new(),
+            plain: .new(),
+            subject: Option.None,
+            phase: GamePhase.Building,
+            held: false,
+            debt_ns: 0.0,
+            speed: 1.0,
+            frame: 0,
+            objects: 0,
+            runs: 0,
+            times: StepTimes { calls: 0, total_ns: 0, last_ns: 0, max_ns: 0 },
+            news: StageNews.empty(),
+            problem: String.new(),
+            stale: String.new(),
+            broken_stamp: 0,
+            looked: time.Instant.now(),
+        }
+        if let Option.Some(folder) = scripts {
+            run.project = Option.Some(ScriptProject.open(folder.as_str()).map_err(|e| format("{}", e))?)
+        }
+        run.begin()
+        Result.Ok(run)
+    }
+    fn phase(&self): GamePhase {
+        self.phase
+    }
+    /// The objects the scene starts with.
+    fn cast(&self): [Placement] {
+        self.start.as_slice()
+    }
+    /// Counts starts and restarts; when it changes, show `cast` again.
+    fn runs(&self): u32 {
+        self.runs
+    }
+    fn frame(&self): u64 {
+        self.frame
+    }
+    fn objects(&self): u32 {
+        self.objects
+    }
+    fn times(&self): StepTimes {
+        self.times
+    }
+    fn speed(&self): f32 {
+        self.speed
+    }
+    /// Why the game is not running.
+    fn problem(&self): str {
+        self.problem.as_str()
+    }
+    /// The compiler's words about newer code that the running game did not take.
+    fn stale(&self): str {
+        self.stale.as_str()
+    }
+    fn scripted(&self): bool {
+        self.project.is_some()
+    }
+    fn building_ms(&self): u64 {
+        for build in self.starting.iter() {
+            return build.elapsed_ms()
+        }
+        0
+    }
+    fn take_news(&mut self): StageNews {
+        mem.replace(&mut self.news, StageNews.empty())
+    }
+
+    fn set_speed(&mut self, speed: f32) {
+        if speed.is_finite() {
+            self.speed = speed.clamp(SLOWEST, FASTEST)
+        }
+    }
+    fn pause(&mut self) {
+        self.held = true
+        if self.phase == GamePhase.Running {
+            self.phase = GamePhase.Paused
+            self.debt_ns = 0.0
+        }
+    }
+    fn resume(&mut self) {
+        self.held = false
+        if self.phase == GamePhase.Paused {
+            self.phase = GamePhase.Running
+        }
+    }
+    fn paused(&self): bool {
+        self.held
+    }
+    /// Start over: the same scene and code, or a new build after a failure.
+    fn restart(&mut self) {
+        if self.phase == GamePhase.Building {
+            return
+        }
+        if self.phase == GamePhase.Failed || self.live.is_empty() {
+            self.begin()
+            return
+        }
+        let scene = self.start.clone()
+        match self.live[0].restart(scene) {
+            Result.Ok(()) => self.started(),
+            Result.Err(e) => self.fail(format("{}", e)),
+        }
+    }
+    /// Advance a paused game by whole frames.
+    fn step(&mut self, frames: u32, input: Input) {
+        if self.phase == GamePhase.Paused {
+            self.advance(frames.min(240), input)
+        }
+    }
+    /// Let `elapsed_ns` of real time pass. Returns the frames simulated.
+    fn update(&mut self, elapsed_ns: u64, input: Input): u32 {
+        match self.phase {
+            GamePhase.Building => {
+                self.receive()
+                return 0
+            }
+            GamePhase.Failed => {
+                self.look_again()
+                return 0
+            }
+            _ => self.hear_builds(),
+        }
+        if self.phase != GamePhase.Running {
+            return 0
+        }
+        self.debt_ns += elapsed_ns.min(MOST_NS) as f64 * self.speed as f64
+        // The nudge keeps rounding from losing a frame that is due.
+        let due = (self.debt_ns / STEP_NS + 0.000001).floor() as u32
+        if due > 0 {
+            self.debt_ns = (self.debt_ns - due as f64 * STEP_NS).max(0.0)
+            self.advance(due, input)
+        }
+        due
+    }
+
+    priv fn begin(&mut self) {
+        self.live.clear()
+        self.plain.clear()
+        self.starting.clear()
+        self.problem.clear()
+        self.stale.clear()
+        match self.project.clone() {
+            Option.Some(project) => {
+                self.phase = GamePhase.Building
+                self.news.tell(LogLevel.Info, 0, "Building the scripts.")
+                self.starting.push(Starting.new(project))
+            }
+            Option.None => match PreviewRuntime.new(self.snapshot.as_str()) {
+                Result.Ok(runtime) => {
+                    self.subject = runtime.subject_id()
+                    self.plain.push(runtime)
+                    self.started()
+                }
+                Result.Err(e) => self.fail(format("{}", e)),
+            }
+        }
+    }
+    priv fn started(&mut self) {
+        self.runs += 1
+        self.frame = 0
+        self.debt_ns = 0.0
+        self.objects = self.start.len() as u32
+        self.phase = if self.held { GamePhase.Paused } else { GamePhase.Running }
+        // Changes to the objects of the previous run mean nothing now.
+        self.news.spawned.clear()
+        self.news.moved.clear()
+        self.news.removed.clear()
+        self.news.values.clear()
+    }
+    priv fn fail(&mut self, why: String) {
+        // Read first: code saved from here on is a reason to try again.
+        if let Option.Some(project) = self.project.clone() {
+            self.broken_stamp = project.stamp()
+        }
+        self.live.clear()
+        self.plain.clear()
+        self.phase = GamePhase.Failed
+        self.news.tell(LogLevel.Error, self.frame, why.as_str())
+        self.problem = why
+        self.looked = time.Instant.now()
+    }
+    priv fn receive(&mut self) {
+        if self.starting.is_empty() || !self.starting[0].ready() {
+            return
+        }
+        let build = self.starting.remove(0)
+        let (stamp, took) = (build.stamp(), build.elapsed_ms())
+        match build.finish(self.start.clone()) {
+            Result.Ok(live) => {
+                self.live.push(live)
+                self.news.tell(LogLevel.Info, 0, format("The scripts are built, in {} ms.", took).as_str())
+                self.started()
+            }
+            Result.Err(e) => {
+                self.fail(format("{}", e))
+                // An edit made while the build ran is already newer.
+                self.broken_stamp = stamp
+            }
+        }
+    }
+    priv fn look_again(&mut self) {
+        if self.looked.elapsed().as_millis() < WATCH_MS {
+            return
+        }
+        self.looked = time.Instant.now()
+        let project = self.project.clone() orelse return
+        if project.stamp() != self.broken_stamp {
+            self.begin()
+        }
+    }
+    priv fn hear_builds(&mut self) {
+        if self.live.is_empty() {
+            return
+        }
+        match self.live[0].poll() {
+            Option.Some(LiveNews.Rebuilding) => self.news.tell(
+                LogLevel.Info,
+                self.frame,
+                "Scripts changed; building.",
+            ),
+            Option.Some(LiveNews.Swapped(ms)) => {
+                self.stale.clear()
+                let text = format("New scripts are running after {} ms.", ms)
+                self.news.tell(LogLevel.Info, self.frame, text.as_str())
+            }
+            Option.Some(LiveNews.Refused(why)) => {
+                let text = format("Kept the running scripts. {}", why)
+                self.news.tell(LogLevel.Error, self.frame, text.as_str())
+                self.stale = why
+            }
+            Option.None => {}
+        }
+    }
+    priv fn advance(&mut self, frames: u32, input: Input) {
+        let began = time.Instant.now()
+        for _ in 0..frames {
+            if !self.live.is_empty() {
+                match self.live[0].tick(STEP, input.clone()) {
+                    Result.Ok(frame) => {
+                        self.frame = frame.frame
+                        self.objects = (self.objects + frame.spawned.len() as u32).saturating_sub(
+                            frame.removed.len() as u32,
+                        )
+                        self.news.add(frame)
+                    }
+                    Result.Err(e) => {
+                        self.fail(format("{}", e))
+                        return
+                    }
+                }
+            }
+        }
+        if !self.plain.is_empty() {
+            self.advance_plain(frames, &input)
+        }
+        let spent = began.elapsed().as_nanos()
+        self.times.calls += 1
+        self.times.total_ns = self.times.total_ns.saturating_add(spent)
+        self.times.last_ns = spent
+        self.times.max_ns = self.times.max_ns.max(spent)
+    }
+    /// A scene without scripts: the stick moves its first enabled actor.
+    priv fn advance_plain(&mut self, frames: u32, input: &Input) {
+        let (done, frame, at) = {
+            let game = &mut self.plain[0]
+            let done = game.set_input(input.x, input.y).is_ok() && game.advance(frames).is_ok()
+            (done, game.frames(), game.position())
+        }
+        self.frame = frame
+        if !done {
+            self.fail("The scene could not advance.".to_string())
+            return
+        }
+        if let (Option.Some(id), Option.Some(p)) = (self.subject, at) {
+            for item in self.start.iter() {
+                if item.id == id {
+                    self.news.moved.push(
+                        Moved {
+                            id,
+                            position: Vec3.new(p.x, p.y, p.z),
+                            rotation: item.rotation,
+                            scale: item.scale,
+                            color: item.color,
+                            visible: true,
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv const FERN: str = r#"{"version":1,"world":"0000000000000001","entities":[{"id":"0000000000000001","name":"Fern","parent":null,"position":{"x":3,"y":4,"z":0}}]}"#
+
+test "a game keeps 60 Hz whatever the frame rate, and speed scales it" {
+    for step in [4166667, 16666667, 33333334] {
+        let mut run = GameRun.new(FERN, Option.None).unwrap()
+        assert_eq(run.phase(), GamePhase.Running)?
+        let mut passed: u64 = 0
+        while passed < 1000000000 {
+            let _ = run.update(step as u64, Input.axes(1.0, 0.0))
+            passed += step as u64
+        }
+        assert(run.frame() >= 59 && run.frame() <= 62)?
+        // Two units a second to the right.
+        let moved = run.take_news().moved
+        assert((moved[moved.len() - 1].position.x - 5.0).abs() < 0.1)?
+    }
+    let mut run = GameRun.new(FERN, Option.None).unwrap()
+    run.set_speed(0.5)
+    for _ in 0..60 {
+        let _ = run.update(16666667, Input.none())
+    }
+    assert_eq(run.frame(), 30 as u64)?
+    run.set_speed(1000.0)
+    assert_eq(run.speed(), FASTEST)?
+    // A long stall is not replayed.
+    run.set_speed(1.0)
+    assert(run.update(5000000000, Input.none()) <= 6)?
+}
+
+test "pause holds the game, steps are exact, restart starts the scene again" {
+    let mut run = GameRun.new(FERN, Option.None).unwrap()
+    run.step(1, Input.none())
+    assert_eq(run.frame(), 0 as u64)?
+    run.pause()
+    assert_eq(run.update(50000000, Input.none()), 0 as u32)?
+    run.step(3, Input.axes(1.0, 0.0))
+    assert_eq(run.frame(), 3 as u64)?
+    assert_eq(run.times().calls, 1 as u64)?
+    let before = run.runs()
+    run.restart()
+    assert_eq(run.runs(), before + 1)?
+    assert_eq(run.frame(), 0 as u64)?
+    assert(run.take_news().moved.is_empty())?
+    // Still paused: a restart is not a resume.
+    assert_eq(run.phase(), GamePhase.Paused)?
+    run.resume()
+    assert_eq(run.phase(), GamePhase.Running)?
+}
+
+test "a project that cannot be played says why" {
+    assert(GameRun.new("not a scene", Option.None).is_err())?
+    fs.create_dir_all("plain").unwrap()
+    let why = GameRun.new(FERN, Option.Some("plain".to_string())).unwrap_err()
+    assert(why.contains("carrot.toml"))?
+}

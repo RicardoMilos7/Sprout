@@ -1,4 +1,25 @@
-# Isolated editor preview child
+# Playing from the editor
+
+## Game window
+
+`GameHost` starts the current executable again with `GAME_WINDOW_ARG` and one
+`GameLaunch`; the child calls `GameLink.open()` and shows the game in its own window.
+Neither side waits for the other. The editor sends `GameOrder`s (`pause`, `resume`,
+`step`, `restart`, `focus`, `stop`) and the game sends a `GameReport` about ten times
+a second. `poll()` never blocks and tells whether the game is building, running,
+paused, failed, silent or gone; `last_words()` is what it printed when it crashed. A
+game that does not leave within a second of `stop()` is ended.
+
+`GameRun` is the game without a window: it builds the scripts in the background,
+keeps a fixed 60 Hz step, and handles speed, pause, restart and live edits. After a
+build fails it tries again when a source changes. Lines that a script prints arrive as
+log lines.
+
+    sprout-preview-probe --games
+
+plays against real processes that print, crash and hang.
+
+## Preview child
 
 The editor links `sprout_editor_play`; shipped games do not. This package
 uses only the trusted current executable, private pipes, native threads and
@@ -84,8 +105,9 @@ the game plays.
 child process. Both run the project's code with the user's rights, so call them
 only when the user asks.
 
-Scripts should use `game.log`, not `println`: standard output carries the
-protocol, so printed text is not shown and could corrupt a reply.
+In this protocol scripts should use `game.log`, not `println`: standard output
+carries the replies, and printed text could corrupt one. The game window has no such
+limit.
 
     sprout-preview-probe --scripts games/script-demo
 

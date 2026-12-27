@@ -95,7 +95,7 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
 | Q, W, X | Select tool, move tool, snapping |
 | Arrow keys | Nudge the selection |
 | F, Home, G | Frame selection, frame everything, toggle grid |
-| F5, F6, F7 | Play or stop, pause, step |
+| F5, F6, F7, F9 | Play or stop, pause, next frame, restart |
 | Ctrl+1, Ctrl+2, Ctrl+, | 2D scene, 3D scene, settings |
 
 Plain keys never act while you are typing in a field.
@@ -114,12 +114,10 @@ Plain keys never act while you are typing in a field.
   GLB shows a bounded wireframe projection of real mesh triangles and count.
   Preview reads one selected local asset, never runs project code or follows a
   dependency graph, and refuses stale identities. See [asset browsing](desktop/ASSETS.md).
-- **Profiler** separates the last authoring command's wall time from live
-  measurements received from the isolated preview child: fixed steps, counted
-  commands and dropped events, and last/mean/max nanoseconds per advance. Its
-  last report and the OS exit code/signal remain visible after Stop. These
-  are not GPU frame times. Typed preview failures and editing errors also
-  appear in **Console**.
+- **Profiler** separates the last authoring command's wall time from what the
+  running game reports about itself: frame rate, frame time, and mean and slowest
+  simulation step. The last report and the exit code stay visible after the game
+  ends. Errors from the game and from editing appear in **Console**.
 
 ### Paint a tile level
 
@@ -172,14 +170,18 @@ carrot run editor/desktop --locked -- --project editor/demo --tile-capture studi
 carrot run editor/desktop --locked -- --project editor/demo --compact-capture studio-compact.png
 carrot run editor/desktop --locked -- --project editor/demo --asset-capture studio-assets.png
 
-# Spawn and control the actual isolated preview, then verify the edit scene stayed unchanged.
+# Play, pause, step, restart and stop a real game process, then verify the edit scene stayed unchanged.
 carrot run editor/desktop --locked -- --project editor/demo --play-smoke
-# List, play and win the sample script game with key events, saving a picture of it running.
+# List the scripts, play the sample game to a win and save a picture of Studio beside it.
 carrot run editor/desktop --locked -- --project games/script-demo --script-capture play.png
+# Draw the game window itself on the GPU, without opening it.
+carrot run editor/desktop --locked -- --project games/script-demo --game-capture game.png --run stats
 carrot test editor/desktop --locked
 
 # Requires a real window system (or a CI display). Succeeds only after both tabs present.
 carrot run editor/desktop --locked -- --project editor/demo --window-smoke
+# Opens the game window from Studio, waits for its frames and closes it.
+carrot run editor/desktop --locked -- --project editor/demo --game-smoke
 ```
 
 The GPU smoke test verifies the visible colors of all three starter objects
@@ -195,7 +197,7 @@ The threshold tolerates different GPU rasterizers. These are not
 FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
 
-The desktop package has 79 native tests. On Windows run them with
+The desktop package has 81 native tests. On Windows run them with
 `carrot test editor/desktop --release`: a few unoptimised widget tests need more
 than the 1 MB default stack there. The [profiling guide](desktop/bench/README.md)
 records real 10,000-entity interaction and idle receipts from an earlier
@@ -214,20 +216,42 @@ itself or contains one in a `scripts` folder. Studio builds and runs that code
 only when you press **Play** or **List scripts**, always in a child process.
 
 The inspector's **Script** card attaches a script to the selection and edits its
-settings. An empty setting uses the script's default, shown as the hint. While the
-game plays, both scene panes show where its objects are, log lines go to the
-console, and shared values such as a score appear in the status bar. Saving a
-script source swaps the new code into the running game. Stopping shows the edit
-scene again, unchanged.
+settings. An empty setting uses the script's default, shown as the hint. What scripts
+log appears in the console. Saving a script source swaps the new code into the
+running game.
 
-While playing, the arrows and WASD move the stick, Space is `jump`, Enter is
-`use`, Shift is `run`, and letters and digits are actions with their own names.
-Ctrl shortcuts, function keys and Escape stay with Studio.
+### The game window
 
-**Play** launches an isolated copy of the current executable and passes it the
-canonical scene over private pipes. A project without scripts gets a fixed-step
-sample simulation that moves the first enabled Actor. **Pause**, **Step**,
-**Resume** and **Stop** operate on that child, not on the edit scene.
+![The game window with its toolbar, a running game and the full statistics panel](studio-game.png)
+
+**Play** opens the game in a window and a process of its own, with its own frame
+loop. The scene in Studio stays as it is and can be edited meanwhile; the game
+keeps the copy it started with. The label beside Studio's play controls and the
+game window's own title and toolbar say whether it is building, running, paused or
+failed. A script that does not compile, crashes or never returns is reported in
+the console, and cannot take Studio down.
+
+| Control | Key | What it does |
+| --- | --- | --- |
+| Stop | F5 or F8 | Closes the window |
+| Pause, next frame | F6, F7 | Hold F7 to run on slowly |
+| Restart | F9 | Starts the scene again |
+| Speed | | 0.1× to 8× |
+| 2D, 3D | | Which view shows the game |
+| Camera | F4 | Drag and scroll the picture to look around; F4 gives the camera back |
+| Input | | Keyboard and controllers together, the keyboard only or one controller, and what is pressed now |
+| Statistics | F3 | Frame rate and time; press again for the slowest frame, simulation time, a graph, objects, memory and shared values |
+| Picture and window | | Frame rate limit, aspect ratio, window size, grid, objects without a look, smooth edges, shadows, on top |
+| Fullscreen | F11 | |
+
+The arrows, WASD and a controller's left stick move the stick. Space and A are
+`jump`, Enter and X are `use`, Shift, RB and RT are `run`, Escape and B are
+`cancel`. Letters and digits are actions with their own names, and so are the
+controller's buttons: `pad_a`, `pad_b`, `pad_x`, `pad_y`, `pad_lb`, `pad_rb`,
+`pad_lt`, `pad_rt`, `pad_select`, `pad_start`, `pad_l3`, `pad_r3`.
+
+A project without scripts gets a sample simulation that moves the first enabled
+Actor.
 
 Native host services route text caret positioning to IME, user-initiated
 clipboard copy/paste, system cursor changes and AccessKit actions when the

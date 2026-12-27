@@ -58,9 +58,9 @@ Each frame runs `start` for new scripts, then messages and timers, then
 `update`, then removals. Scripts run in entity order. The same seed, input and
 frame times give the same result.
 
-`stick` follows the arrows and WASD in Studio. There, Space is `jump`, Enter is
-`use`, Shift is `run`, and letters and digits are actions with their own names.
-Use `game.log` rather than `println`, which Studio cannot show.
+`stick` follows the arrows, WASD and a controller's left stick in Studio's
+[game window](../../editor/README.md#the-game-window), which also lists the names of
+the keys and buttons. Prefer `game.log` to `println`: it says which entity spoke.
 
 ## Testing without an engine
 

@@ -1,0 +1,779 @@
+//! The game in a window and a process of its own. It keeps its own time, so a
+//! busy editor never slows it down, and a crash or an endless loop in a script
+//! never reaches the editor.
+priv use gpu.{Device, GpuError, QuadBatch, Texture}
+priv use images
+priv use images.{ColorType, Image}
+priv use metrics
+priv use radish.{DesktopAction, Input, Program, Rect, Renderer, Scissor, WindowInput}
+priv use sprout_editor_play.{GameLaunch, GameLink, GameOrder, GamePhase, GameReport, GameRun}
+priv use sprout_level2d.{Pixel, View2D}
+priv use sprout_math.Vec3f
+priv use sprout_script.{LogLine, Tally}
+priv use sprout_script.Input as GameInput
+priv use sprout_window.{DesktopWindows, FrameOutcome}
+priv use window.{CursorIcon, FullscreenMode, KeyCode, KeyState, PhysicalSize, WindowConfig, WindowEvent}
+
+priv use brand.app_icon
+priv use editor_gpu.{Flat, Spatial, covered, prepare, slot}
+priv use game_input.{Controls, Source}
+priv use game_scene.GameScene
+priv use game_stats.Meter
+priv use game_view.{BAR, Figures, GameMsg, GameView, Pace}
+priv use pane.{overlay_scissor, uncovered}
+priv use world_view.{ViewState, extent}
+
+priv const VIEW_W: f64 = 1280.0
+priv const VIEW_H: f64 = 720.0
+/// Time between reports to the editor, and between figures on screen.
+priv const REPORT_MS: u64 = 100
+priv const FIGURES_MS: u64 = 250
+
+/// The game with everything about it that is not a window: also what a quiet
+/// game and the tests run.
+struct Session {
+    run: GameRun,
+    scene: GameScene,
+    controls: Controls,
+    meter: Meter,
+    priv runs: u32,
+    // Waiting for the next report.
+    priv logs: List<LogLine>,
+    priv lost_logs: u32,
+    priv values: List<Tally>,
+    priv told: time.Instant,
+    priv told_phase: Option<GamePhase>,
+}
+
+Session {
+    fn new(run: GameRun): Session {
+        let scene = GameScene.new(run.cast())
+        Session {
+            runs: run.runs(),
+            run,
+            scene,
+            controls: Controls.new(),
+            meter: Meter.new(),
+            logs: .new(),
+            lost_logs: 0,
+            values: .new(),
+            told: time.Instant.now(),
+            told_phase: Option.None,
+        }
+    }
+    /// Pass real time and take in what the scripts did.
+    fn advance(&mut self, elapsed_ns: u64, input: GameInput) {
+        let _ = self.run.update(elapsed_ns, input)
+        self.collect()
+    }
+    fn step(&mut self, input: GameInput) {
+        self.run.step(1, input)
+        self.collect()
+    }
+    fn restart(&mut self) {
+        self.run.restart()
+        self.collect()
+    }
+    fn toggle_pause(&mut self) {
+        if self.run.paused() {
+            self.run.resume()
+        } else {
+            self.run.pause()
+        }
+    }
+    priv fn collect(&mut self) {
+        if self.runs != self.run.runs() {
+            self.runs = self.run.runs()
+            self.scene.reset(self.run.cast())
+        }
+        let news = self.run.take_news()
+        self.scene.absorb(&news)
+        if !news.values.is_empty() {
+            self.values = news.values
+        }
+        self.lost_logs += news.lost_logs
+        self.logs.extend(news.logs)
+    }
+    /// Tell the editor how it goes. False once the editor is gone.
+    fn report(&mut self, link: &GameLink, now: bool): bool {
+        let phase = self.run.phase()
+        if !now && self.told_phase == Option.Some(phase) && self.told.elapsed().as_millis() < REPORT_MS {
+            return true
+        }
+        self.told = time.Instant.now()
+        self.told_phase = Option.Some(phase)
+        link.report(
+            &GameReport {
+                phase,
+                frame: self.run.frame(),
+                objects: self.run.objects(),
+                speed: self.run.speed(),
+                fps: self.meter.fps(),
+                frame_ms: self.meter.mean_ms(),
+                times: self.run.times(),
+                problem: self.run.problem().to_string(),
+                values: mem.replace(&mut self.values, List<Tally>.new()),
+                logs: mem.replace(&mut self.logs, List<LogLine>.new()),
+                lost_logs: mem.replace(&mut self.lost_logs, 0),
+            },
+        )
+    }
+    /// Carry out an order from the editor. False means leave.
+    priv fn obey(&mut self, order: &GameOrder): bool {
+        match order.op.as_str() {
+            "pause" => self.run.pause(),
+            "resume" => self.run.resume(),
+            "step" => {
+                let input = self.controls.input()
+                self.step(input)
+            }
+            "restart" => self.restart(),
+            "stop" => return false,
+            _ => {}
+        }
+        true
+    }
+}
+
+/// Draws the toolbar and the game's picture into one texture.
+struct GamePainter {
+    chrome: Renderer,
+    priv batch: QuadBatch,
+    priv flat: List<Flat>,
+    priv spatial: List<Spatial>,
+    // Light and shadows the 3D renderer was made for.
+    priv lit: (bool, bool),
+    // Restarts give a scene whose version may repeat.
+    priv last: (u64, u32),
+}
+
+GamePainter {
+    fn new(view: &GameView): GamePainter {
+        let mut chrome = Renderer.new()
+        chrome.theme = view.skin.theme()
+        GamePainter {
+            chrome,
+            batch: QuadBatch.new(),
+            flat: .new(),
+            spatial: .new(),
+            lit: (view.daylight, view.shadows),
+            last: (0, 0),
+        }
+    }
+    fn paint(
+        &mut self,
+        device: &mut Device,
+        output: &Texture,
+        app: &Program<GameView, GameMsg>,
+        scene: &GameScene,
+        runs: u32,
+        scale: f64,
+    ): Result<(), GpuError> {
+        let (w, h) = (output.width(), output.height())
+        self.chrome.draw_gpu(&app.tree, w as i32, h as i32, scale, device, output)?
+        let view = &app.model
+        if !view.showing() {
+            return Result.Ok(())
+        }
+        let p = slot(app, "game-world", scale, w, h) orelse return Result.Ok(())
+        let finer: u32 = if view.smooth && p.source_w <= 4096 && p.source_h <= 4096 { 2 } else { 1 }
+        let (sw, sh, density) = (p.source_w * finer, p.source_h * finer, scale * finer as f64)
+        let mut shot = view.shot()
+        shot.camera.spatial.set_aspect(sw as f32 / sh as f32)
+        if view.spatial {
+            if self.lit != (view.daylight, view.shadows) {
+                self.lit = (view.daylight, view.shadows)
+                self.spatial.clear()
+            }
+            if self.spatial.is_empty() {
+                self.spatial.push(Spatial.new(&*device, &shot, sw, sh)?)
+            }
+            let version = (
+                scene.version() * 2 + if view.markers { 1 } else { 0 },
+                runs as u64,
+                Vec3f.new(0.0, 0.0, 0.0),
+            )
+            self.spatial[0].paint(&*device, &shot, version, || scene.bodies(view.markers), sw, sh, density)?
+        } else {
+            if self.flat.is_empty() {
+                self.flat.push(Flat.new(&*device, sw, sh)?)
+            }
+            self.flat[0].paint(device, &shot, scene.bodies(view.markers).as_slice(), sw, sh, density)?
+        }
+        // The statistics and any menu stay on top of the picture.
+        let mut covers = covered(&self.chrome, &app.tree, scale, w as i32, h as i32)
+        if let Option.Some(i) = app.tree.find_key("game-stats") {
+            if let Option.Some(c) = overlay_scissor(app.tree.nodes[i].bounds, 0.0, scale, w as i32, h as i32) {
+                covers.push(c)
+            }
+        }
+        let pieces = uncovered(Scissor.new(p.left, p.top, p.right, p.bottom), covers.as_slice())
+        if pieces.is_empty() {
+            return Result.Ok(())
+        }
+        prepare(&mut self.batch, p, pieces.as_slice())
+        let image = if view.spatial { self.spatial[0].renderer.output() } else { &self.flat[0].target }
+        device.append_batch(output, &self.batch, image)
+    }
+}
+
+/// Point both cameras at the whole scene as it starts, unless the user has
+/// taken the camera.
+fn aim(view: &mut GameView, run: &GameRun) {
+    if view.free {
+        return
+    }
+    let all = GameScene.new(run.cast()).bodies(true)
+    let stage = view.stage()
+    let mut camera = ViewState.new()
+    camera.spatial.set_aspect((stage.width / stage.height) as f32)
+    if let Option.Some((lo, hi)) = extent(all.as_slice(), false) {
+        let _ = camera.frame(lo, hi)
+    }
+    view.camera = camera
+}
+
+/// Looking around with the mouse: drag to pan or orbit, scroll to zoom. The
+/// scripts do not read the mouse, so it is free for this.
+struct Hand {
+    priv last: Option<(f64, f64)>,
+    priv pan: bool,
+}
+Hand {
+    fn new(): Hand {
+        Hand { last: Option.None, pan: false }
+    }
+    fn holding(&self): bool {
+        self.last.is_some()
+    }
+    /// True when the picture took the event.
+    fn take(&mut self, view: &mut GameView, input: &Input): bool {
+        let stage = view.stage()
+        let inside = |x: f64, y: f64|: bool { view.showing() && view.menu.is_empty() && stage.contains(x, y) }
+        match *input {
+            Input.Down(x, y) | Input.ShiftDown(x, y) | Input.ContextMenu(x, y) if inside(x, y) => {
+                self.last = Option.Some((x, y))
+                self.pan = !view.spatial
+                true
+            }
+            Input.PointerDown(_, x, y, _) if inside(x, y) => {
+                self.last = Option.Some((x, y))
+                self.pan = true
+                true
+            }
+            Input.Move(x, y) | Input.Drag(x, y) => {
+                let (lx, ly) = self.last orelse return false
+                self.last = Option.Some((x, y))
+                self.turn(view, stage, x - lx, y - ly)
+                true
+            }
+            Input.Up(_, _) | Input.PointerUp(_, _, _, _) => self.last.take().is_some(),
+            Input.Blur => {
+                self.last = Option.None
+                false
+            }
+            Input.Scroll(x, y, _, dy) if inside(x, y) => {
+                if dy != 0.0 && dy.is_finite() {
+                    view.free = true
+                    if view.spatial {
+                        let c = view.camera.spatial
+                        let reach = if c.preset.is_ortho() { c.ortho_half_height } else { c.distance }
+                        view.camera.spatial.zoom((-dy / 120.0).clamp(-4.0, 4.0) as f32 * reach * 0.1)
+                    } else {
+                        let unit = 512.0 / stage.width.min(stage.height)
+                        let at = Pixel.at(
+                            ((x - stage.x - stage.width * 0.5) * unit).round() as i32,
+                            ((y - stage.y - stage.height * 0.5) * unit).round() as i32,
+                        )
+                        view.camera.zoom(if dy < 0.0 { 1 } else { -1 }, at)
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    priv fn turn(&mut self, view: &mut GameView, stage: Rect, dx: f64, dy: f64) {
+        if dx == 0.0 && dy == 0.0 {
+            return
+        }
+        view.free = true
+        if !view.spatial {
+            let plane = view.camera.plane
+            let unit = 512.0 / stage.width.min(stage.height) * plane.zoom_den as f64 / plane.zoom_num as f64
+            let (x, y) = (plane.pan.x as f64 - dx * unit, plane.pan.y as f64 - dy * unit)
+            let next = View2D {
+                pan: Pixel.at(x.clamp(-1.0e9, 1.0e9).round() as i32, y.clamp(-1.0e9, 1.0e9).round() as i32),
+                zoom_num: plane.zoom_num,
+                zoom_den: plane.zoom_den,
+            }
+            if next.valid() {
+                view.camera.plane = next
+            }
+        } else if self.pan {
+            let c = view.camera.spatial
+            let per = 2.0 * c.distance as f64 * (c.fov_y as f64 * 0.5).tan() / stage.height
+            view.camera.spatial.pan((-dx * per) as f32, (dy * per) as f32)
+        } else {
+            view.camera.spatial.orbit((-dx * 0.005) as f32, (-dy * 0.005) as f32)
+        }
+    }
+}
+
+/// The window's own keys; everything else goes to the game.
+fn window_key(code: KeyCode): Option<GameMsg> {
+    match code {
+        KeyCode.F3 => Option.Some(GameMsg.Stats),
+        KeyCode.F4 => Option.Some(GameMsg.ResetCamera),
+        KeyCode.F5 | KeyCode.F8 => Option.Some(GameMsg.Stop),
+        KeyCode.F6 => Option.Some(GameMsg.Pause),
+        KeyCode.F7 => Option.Some(GameMsg.Step),
+        KeyCode.F9 => Option.Some(GameMsg.Restart),
+        KeyCode.F11 => Option.Some(GameMsg.Fullscreen),
+        _ => Option.None,
+    }
+}
+
+/// Copy what the toolbar shows from the game. Returns whether it changed.
+fn refresh(view: &mut GameView, game: &Session): bool {
+    let run = &game.run
+    let phase = run.phase()
+    let changed =
+        view.phase != phase
+        || view.building_ms != run.building_ms()
+        || (phase == GamePhase.Paused && view.frame != run.frame())
+        || view.stale.as_str() != run.stale()
+    view.phase = phase
+    view.building_ms = run.building_ms()
+    view.frame = run.frame()
+    view.objects = run.objects()
+    view.speed = run.speed()
+    if view.stale.len() != run.stale().len() || changed {
+        view.stale = run.stale().to_string()
+    }
+    if view.problem.len() != run.problem().len() || changed {
+        view.problem = run.problem().to_string()
+    }
+    changed
+}
+fn figures(view: &mut GameView, game: &Session, calls: &mut (u64, u64)) {
+    let times = game.run.times()
+    let (frames, spent) = (times.calls - calls.0, times.total_ns - calls.1)
+    *calls = (times.calls, times.total_ns)
+    view.figures = Figures {
+        fps: game.meter.fps(),
+        mean_ms: game.meter.mean_ms(),
+        worst_ms: game.meter.worst_ms(),
+        step_ms: if frames > 0 { (spent as f64 / frames as f64 / 1000000.0) as f32 } else { 0.0 },
+        history: game.meter.history(),
+        memory_mb: metrics.process_metrics().resident_memory_bytes as f64 / 1048576.0,
+    }
+    view.values = game.scene.values.clone()
+}
+/// The controls in words, for the input menu.
+priv fn spoken(input: &GameInput): String {
+    let mut out = input.held.join(", ")
+    if input.x != 0.0 || input.y != 0.0 {
+        out = format("{}{}stick {:.2}, {:.2}", out, if out.is_empty() { "" } else { " · " }, input.x, input.y)
+    }
+    out
+}
+
+/// Run as the game process the editor started. Returns the exit code.
+fn game_window(): i32 {
+    let (link, launch) = match GameLink.open() {
+        Result.Ok(ready) => ready,
+        Result.Err(e) => {
+            eprintln("Game window: {e}")
+            return 2
+        }
+    }
+    let run = match GameRun.new(launch.scene.as_str(), launch.scripts.clone()) {
+        Result.Ok(run) => run,
+        Result.Err(why) => {
+            eprintln(why.as_str())
+            return 1
+        }
+    }
+    let game = Session.new(run)
+    if launch.quiet {
+        play_quietly(game, &link)
+        return 0
+    }
+    match play(game, &link, &launch) {
+        Result.Ok(()) => 0,
+        Result.Err(e) => {
+            eprintln("Game window: {e}")
+            1
+        }
+    }
+}
+
+/// The same game without a window or a GPU, steered by the editor's orders.
+priv fn play_quietly(game: Session, link: &GameLink) {
+    let mut game = game
+    let mut then = time.Instant.now()
+    let mut input = GameInput.none()
+    loop {
+        let mut told = false
+        while let Option.Some(order) = link.next() {
+            told = true
+            if order.op.as_str() == "hold" {
+                input = GameInput { x: order.x.clamp(-1.0, 1.0), y: order.y.clamp(-1.0, 1.0), held: order.held }
+                continue
+            }
+            let stay = game.obey(&order)
+            if !stay {
+                let _ = game.report(link, true)
+                return
+            }
+        }
+        let now = time.Instant.now()
+        let passed = now.duration_since(then).as_nanos()
+        then = now
+        game.advance(passed, input.clone())
+        if !game.report(link, told) {
+            return
+        }
+        time.sleep(time.Duration.from_millis(4))
+    }
+}
+
+/// Draw the game window into a picture, without a window: play for a moment
+/// with the right arrow held, then check that the picture shows it.
+fn capture_game(launch: &GameLaunch, path: str, w: u32, h: u32, scale: f64, script: List<GameMsg>): Result<()> {
+    let mut device = Device.open()?
+    let run = match GameRun.new(launch.scene.as_str(), launch.scripts.clone()) {
+        Result.Ok(run) => run,
+        Result.Err(why) => panic("{why}"),
+    }
+    let mut game = Session.new(run)
+    let mut view = GameView.new(launch, w as f64, h as f64)
+    view.markers = !game.scene.has_looks()
+    let mut app = Program<GameView, GameMsg>.new(view, w as f64, h as f64)
+    app.tree.use_text_face(radish.TextFace.Sans)
+    app.tree.set_scale(scale)
+    let output = device.render_target((w as f64 * scale) as u32, (h as f64 * scale) as u32)?
+    let mut painter = GamePainter.new(&app.model)
+    let show = |device: &mut Device, game: &Session, app: &mut Program<
+        GameView,
+        GameMsg,
+    >, painter: &mut GamePainter|: Result<List<u8>, GpuError> {
+        let _ = refresh(&mut app.model, game)
+        aim(&mut app.model, &game.run)
+        app.view_dirty = true
+        let _ = app.frame()
+        painter.paint(&mut *device, &output, &*app, &game.scene, game.run.runs(), scale)?
+        device.read_rgba(&output)
+    }
+    let start = time.Instant.now()
+    while game.run.phase() == GamePhase.Building && start.elapsed().as_millis() < 180000 {
+        game.advance(0, GameInput.none())
+        time.sleep(time.Duration.from_millis(5))
+    }
+    let first = show(&mut device, &game, &mut app, &mut painter)?
+    game.controls.key(KeyCode.ArrowRight, true)
+    for i in 0..60 {
+        let input = game.controls.input()
+        game.advance(16666667, input)
+        // Steady numbers, so that pictures can be compared.
+        game.meter.add(if i % 17 == 9 { 21.0 } else { 16.7 })
+    }
+    app.model.controls = spoken(&game.controls.input())
+    let mut calls: (u64, u64) = (0, 0)
+    figures(&mut app.model, &game, &mut calls)
+    for step in script {
+        app.send(step.clone())
+        for wish in mem.replace(&mut app.model.wishes, List<GameMsg>.new()).into_iter() {
+            match wish {
+                GameMsg.Pause => game.toggle_pause(),
+                GameMsg.Speed(speed) => game.run.set_speed(speed),
+                _ => {}
+            }
+        }
+    }
+    let second = show(&mut device, &game, &mut app, &mut painter)?
+    // Only the middle of the picture counts: no toolbar and no statistics.
+    let (across, down) = (output.width() as usize, output.height() as usize)
+    let mut changed: usize = 0
+    for y in (down / 4)..(down * 3 / 4) {
+        for x in (across / 10)..(across * 3 / 4) {
+            let at = (y * across + x) * 4
+            if first[at] != second[at] || first[at + 1] != second[at + 1] || first[at + 2] != second[at + 2] {
+                changed += 1
+            }
+        }
+    }
+    let picture = Image.from_raw(output.width(), output.height(), ColorType.Rgba8, second)?
+    images.save(&picture, path)?
+    if launch.scripts.is_some() && game.run.phase() != GamePhase.Failed && changed < 50 {
+        panic("the picture of the game did not change while it played")
+    }
+    println("Game window: {:?}, {} objects, {} pixels moved.", game.run.phase(), game.run.objects(), changed)
+    Result.Ok(())
+}
+
+priv fn window_title(view: &GameView): String {
+    let state = match view.phase {
+        GamePhase.Building => "building",
+        GamePhase.Running => "running",
+        GamePhase.Paused => "paused",
+        GamePhase.Failed => "failed",
+    }
+    format("{} ({})", view.title, state)
+}
+
+priv fn play(game: Session, link: &GameLink, launch: &GameLaunch): Result<()> {
+    let mut game = game
+    let mut desktop = DesktopWindows.open()?
+    let id = desktop.create(
+        WindowConfig
+            .new(format("{} (building)", launch.title).as_str(), VIEW_W, VIEW_H + BAR)
+            .with_min_size(480.0, 320.0),
+    )?
+    let _ = desktop.native().set_icon(id, 256, app_icon(256).as_bytes())
+    let _ = desktop.native().focus_window(id)
+    let first = desktop.metrics(id)?
+    let mut scale = first.scale
+    let mut size = (first.size.width, first.size.height)
+    let mut view = GameView.new(launch, size.0 as f64 / scale, size.1 as f64 / scale)
+    view.markers = !game.scene.has_looks()
+    let (w, h) = (view.w, view.h)
+    let mut app = Program<GameView, GameMsg>.new(view, w, h)
+    app.tree.use_text_face(radish.TextFace.Sans)
+    app.tree.set_scale(scale)
+    let mut painter = GamePainter.new(&app.model)
+    let mut pointer = WindowInput.new(scale)
+    let mut hand = Hand.new()
+    let mut calls: (u64, u64) = (0, 0)
+    let mut title = String.new()
+    let mut cursor: Option<CursorIcon> = Option.None
+    let mut runs: Option<u32> = Option.None
+    let mut then = time.Instant.now()
+    let mut shown: Option<time.Instant> = Option.None
+    let mut figured = time.Instant.now()
+    let mut idle = 0
+    loop {
+        if idle > 0 {
+            let _ = desktop.wait(idle)
+        }
+        while let Option.Some(order) = link.next() {
+            if order.op.as_str() == "focus" {
+                let _ = desktop.native().focus_window(id)
+            }
+            let stay = game.obey(&order)
+            if !stay {
+                let _ = game.report(link, true)
+                desktop.close(id)?
+                return Result.Ok(())
+            }
+        }
+        for packet in desktop.poll()?.iter() {
+            if packet.window_id != id {
+                continue
+            }
+            match packet.event {
+                WindowEvent.CloseRequested | WindowEvent.Destroyed => app.send(GameMsg.Stop),
+                WindowEvent.Gamepad(event) => {
+                    if game.controls.gamepad(&event) {
+                        let mut pads = List<(Source, String)>.new()
+                        for pad in game.controls.pads.iter() {
+                            pads.push((Source.Pad(pad.id), pad.name.clone()))
+                        }
+                        app.model.pads = pads
+                        app.view_dirty = true
+                    }
+                }
+                WindowEvent.Keyboard(key) => {
+                    let down = key.state == KeyState.Pressed
+                    if down {
+                        if let Option.Some(message) = window_key(key.code) {
+                            // Holding Next frame runs on slowly; nothing else repeats.
+                            if !key.repeat || key.code == KeyCode.F7 {
+                                app.send(message)
+                            }
+                            continue
+                        }
+                        if !app.model.menu.is_empty() {
+                            if let Option.Some(DesktopAction.Input(input)) = pointer.translate(&packet.event) {
+                                let _ = app.dispatch(input)
+                            }
+                            continue
+                        }
+                    }
+                    if !key.repeat {
+                        game.controls.key(key.code, down)
+                    }
+                }
+                WindowEvent.Focused(false) => {
+                    game.controls.release()
+                    let _ = hand.take(&mut app.model, &Input.Blur)
+                    let _ = app.dispatch(Input.Blur)
+                }
+                _ => {
+                    if let Option.Some(DesktopAction.Input(input)) = pointer.translate(&packet.event) {
+                        if hand.take(&mut app.model, &input) {
+                            app.view_dirty = true
+                        } else {
+                            let _ = app.dispatch(input)
+                        }
+                    }
+                }
+            }
+        }
+        for wish in mem.replace(&mut app.model.wishes, List<GameMsg>.new()).into_iter() {
+            match wish {
+                GameMsg.Stop => {
+                    let _ = game.report(link, true)
+                    if desktop.exists(id) {
+                        desktop.close(id)?
+                    }
+                    return Result.Ok(())
+                }
+                GameMsg.Pause => game.toggle_pause(),
+                GameMsg.Step => {
+                    let input = game.controls.input()
+                    game.step(input)
+                }
+                GameMsg.Restart => game.restart(),
+                GameMsg.Speed(speed) => game.run.set_speed(speed),
+                GameMsg.Listen(source) => game.controls.source = source,
+                GameMsg.Pace(pace) => {
+                    // A display that cannot tear keeps its own pace.
+                    if desktop.set_display_sync(id, pace == Pace.Display)? {
+                        app.model.pace = pace
+                    }
+                    game.meter.clear()
+                }
+                GameMsg.Size(w, h) => {
+                    let wanted = PhysicalSize.new(
+                        (w as f64 * scale).round() as u32,
+                        ((h as f64 + BAR) * scale).round() as u32,
+                    )
+                    let _ = desktop.resize(id, wanted)
+                }
+                GameMsg.Fullscreen => {
+                    let on = !app.model.fullscreen
+                    let mode = if on { FullscreenMode.Borderless } else { FullscreenMode.None }
+                    if desktop.native().set_fullscreen(id, mode).is_ok() {
+                        app.model.fullscreen = on
+                    }
+                }
+                GameMsg.OnTop => {
+                    let on = !app.model.on_top
+                    if desktop.native().set_always_on_top(id, on).is_ok() {
+                        app.model.on_top = on
+                    }
+                }
+                _ => {}
+            }
+            app.view_dirty = true
+        }
+
+        let now = time.Instant.now()
+        let passed = now.duration_since(then).as_nanos()
+        then = now
+        let input = game.controls.input()
+        let told = spoken(&input)
+        if app.model.controls != told {
+            app.model.controls = told
+            app.view_dirty = app.view_dirty || app.model.menu.as_str() == "input"
+        }
+        let before = game.scene.version()
+        game.advance(passed, input)
+        if !game.report(link, false) {
+            desktop.close(id)?
+            return Result.Ok(())
+        }
+
+        let m = desktop.metrics(id)?
+        if m.scale != scale || (m.size.width, m.size.height) != size {
+            scale = m.scale
+            size = (m.size.width, m.size.height)
+            let _ = pointer.set_scale(scale)
+            app.tree.set_scale(scale)
+            app.model.w = (size.0 as f64 / scale).max(1.0)
+            app.model.h = (size.1 as f64 / scale).max(1.0)
+            app.tree.resize(app.model.w, app.model.h)
+            app.view_dirty = true
+            runs = Option.None
+        }
+        if refresh(&mut app.model, &game) {
+            app.view_dirty = true
+        }
+        if figured.elapsed().as_millis() >= FIGURES_MS {
+            figured = time.Instant.now()
+            figures(&mut app.model, &game, &mut calls)
+            app.view_dirty = true
+        }
+        if runs != Option.Some(game.run.runs()) || app.view_dirty {
+            runs = Option.Some(game.run.runs())
+            aim(&mut app.model, &game.run)
+        }
+        let called = window_title(&app.model)
+        if called != title {
+            let _ = desktop.native().set_title(id, called.as_str())
+            title = called
+        }
+        app.advance((passed / 1000000) as u64)
+        let redrawn = app.frame()
+        let icon = if hand.holding() { CursorIcon.Grabbing } else { app.tree.cursor() }
+        if cursor != Option.Some(icon) {
+            let _ = desktop.native().set_cursor(id, icon)
+            cursor = Option.Some(icon)
+        }
+        // A paused picture is only drawn again when something in it changed.
+        let still = game.run.phase() != GamePhase.Running && !redrawn && before == game.scene.version()
+        if still && shown.is_some() && !hand.holding() {
+            idle = 8
+            continue
+        }
+        let runs_now = game.run.runs()
+        let (brush, page, scene) = (&mut painter, &app, &game.scene)
+        let outcome = desktop.draw(id, |device: &mut Device, output: &Texture|: Result<(), GpuError> {
+            brush.paint(&mut *device, output, page, scene, runs_now, scale)
+        })?
+        match outcome {
+            FrameOutcome.Presented => {
+                idle = 0
+                if let Option.Some(at) = shown {
+                    let due = match app.model.pace {
+                        Pace.Cap(rate) => 1000000000 / rate as u64,
+                        _ => 0,
+                    }
+                    rest_until(at, due)
+                    if game.run.phase() == GamePhase.Running {
+                        game.meter.add((at.elapsed().as_nanos() as f64 / 1000000.0) as f32)
+                    }
+                }
+                shown = Option.Some(time.Instant.now())
+            }
+            FrameOutcome.NeedsRecovery => {
+                desktop.recover(id)?
+                idle = 60
+            }
+            _ => {
+                // Minimized or covered: the game goes on, the picture waits.
+                shown = Option.None
+                idle = 15
+            }
+        }
+    }
+}
+
+/// Wait until `due_ns` after `start`. Sleeping is coarse, so the last stretch
+/// only gives up the time slice.
+priv fn rest_until(start: time.Instant, due_ns: u64) {
+    loop {
+        let gone = start.elapsed().as_nanos()
+        if gone >= due_ns {
+            return
+        }
+        let left = due_ns - gone
+        if left > 2000000 {
+            time.sleep(time.Duration.from_nanos(left - 1500000))
+        } else {
+            thread.yield_now()
+        }
+    }
+}

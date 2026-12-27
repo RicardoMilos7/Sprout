@@ -2,6 +2,22 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## December 27 — A game window beside Studio
+
+Measured on Windows 11 x64 at 2560×1440, 165 Hz. Linux and macOS have not run this
+yet, and no physical controller was connected: controllers are covered by event tests.
+
+- **Play** opens the game in its own process and window, with stop, pause, next frame,
+  restart, speed, 2D/3D, free camera, input device, statistics, frame rate limit,
+  aspect, size, fullscreen and on top. See [the game window](../editor/README.md#the-game-window).
+- **State:** Studio and the window say whether the game is starting, building, running,
+  paused, failed or not responding. The edit scene stays visible and editable, and
+  messages no longer appear in the status bar.
+- **Evidence:** the real window kept 165 fps with the sample game, took key messages to
+  a win, and survived resizing, fullscreen and minimizing. `--play-smoke`,
+  `--script-capture`, `--game-capture` and `--game-smoke` pass, and
+  `sprout-preview-probe --games` covers printing, crashing and hanging games.
+
 ## December 27 — Game scripts that reload while playing
 
 Measured on Windows 11 x64 with Carrot `ac1c0f333a45`. Linux and macOS have not

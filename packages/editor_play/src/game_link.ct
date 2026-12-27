@@ -1,0 +1,393 @@
+//! Between the editor and a game window in its own process. Unlike the preview
+//! protocol, neither side waits for the other: orders and reports are one JSON
+//! line each, and the game goes on at its own pace.
+priv use std.channel.{Channel, TryRecv, TrySend}
+priv use std.serialize.default
+
+priv use json
+priv use sprout_script.{LogLevel, LogLine, Tally}
+
+priv use game_run.{GamePhase, StepTimes}
+priv use host.ChildExit
+priv use protocol.PlayError
+
+/// The one argument that makes the editor's executable a game window.
+const GAME_WINDOW_ARG: str = "--sprout-game-window"
+/// How long a game may take to leave before it is ended.
+priv const LEAVE_MS: u64 = 1000
+/// A game that says nothing for this long is stuck, probably in a script.
+priv const SILENT_MS: u64 = 2500
+/// Starting a window and a GPU device takes longer than a frame.
+priv const OPENING_MS: u64 = 20000
+priv const MAX_LINES: usize = 1000
+priv const MAX_CRASH: usize = 20
+
+struct GameLaunch : Clone, Serialize, Deserialize {
+    title: String,
+    scene: String,
+    scripts: Option<String>,
+    /// Begin with the 3D view.
+    spatial: bool,
+    /// Play without a window, for tests.
+    quiet: bool,
+    theme: String,
+    accent: String,
+    light: String,
+    no_shadows: bool,
+    no_smoothing: bool,
+}
+
+/// `pause`, `resume`, `step`, `restart`, `focus`, `stop`, or `hold`, which sets
+/// the controls of a quiet game.
+struct GameOrder : Clone, Serialize, Deserialize {
+    op: String,
+    #[default] x: f32,
+    #[default] y: f32,
+    #[default] held: List<String>,
+}
+
+GameOrder {
+    fn new(op: str): GameOrder {
+        GameOrder { op: op.to_string(), x: 0.0, y: 0.0, held: .new() }
+    }
+}
+
+struct GameReport : Clone, Debug, Serialize, Deserialize {
+    phase: GamePhase,
+    frame: u64,
+    objects: u32,
+    speed: f32,
+    /// Frames shown per second and the mean time between them.
+    fps: f32,
+    frame_ms: f32,
+    times: StepTimes,
+    problem: String,
+    /// Every shared value when one of them changed, otherwise empty.
+    values: List<Tally>,
+    logs: List<LogLine>,
+    lost_logs: u32,
+}
+
+/// The game's end of the link.
+struct GameLink {
+    priv orders: Channel<GameOrder>,
+}
+
+GameLink {
+    /// Read what to play from standard input, then listen for orders.
+    fn open(): Result<(GameLink, GameLaunch), PlayError> {
+        let mut input = io.stdin()
+        let line = input.read_line().map_err(|_| PlayError.Transport)? orelse return Result.Err(PlayError.Transport)
+        let launch = json.from_str<GameLaunch>(line.as_str()).map_err(|_| PlayError.Protocol)?
+        let orders = Channel<GameOrder>.bounded(64)
+        let out = orders.clone()
+        // Ends with the process; a blocked read cannot be interrupted.
+        let _ = thread.spawn(|| listen(out))
+        Result.Ok((GameLink { orders }, launch))
+    }
+    fn next(&self): Option<GameOrder> {
+        match self.orders.try_recv() {
+            TryRecv.Value(order) => Option.Some(order),
+            _ => Option.None,
+        }
+    }
+    /// False once the editor is gone.
+    fn report(&self, report: &GameReport): bool {
+        let line = json.to_string(report) orelse return false
+        let mut out = io.stdout()
+        // One write: a script may be printing from another thread.
+        out.write_all(format("{}{}\n", MARK, line).as_bytes()).is_ok() && out.flush().is_ok()
+    }
+}
+
+/// Tells reports apart from what a script prints.
+priv const MARK: str = "\u{1}game "
+
+priv fn listen(out: Channel<GameOrder>) {
+    let mut input = io.stdin()
+    loop {
+        // The editor closed the pipe or ended: so does the game.
+        let line = (input.read_line() orelse Option.None) orelse "{{\"op\":\"stop\"}}".to_string()
+        let order = json.from_str<GameOrder>(line.as_str()) orelse GameOrder.new("stop")
+        let last = order.op.as_str() == "stop"
+        if out.send(order).is_err() || last {
+            return
+        }
+    }
+}
+
+priv struct Inbox {
+    latest: Option<GameReport>,
+    values: List<Tally>,
+    logs: List<LogLine>,
+    lost_logs: u32,
+    crash: List<String>,
+    heard: time.Instant,
+}
+
+priv fn said(text: str): LogLine {
+    LogLine {
+        level: LogLevel.Info,
+        frame: 0,
+        entity: String.new(),
+        script: String.new(),
+        text: text.to_string(),
+    }
+}
+
+Inbox {
+    fn new(): Inbox {
+        Inbox {
+            latest: Option.None,
+            values: .new(),
+            logs: .new(),
+            lost_logs: 0,
+            crash: .new(),
+            heard: time.Instant.now(),
+        }
+    }
+    priv fn write(&mut self, line: LogLine) {
+        if self.logs.len() < MAX_LINES {
+            self.logs.push(line)
+        } else {
+            self.lost_logs += 1
+        }
+    }
+    /// One line of the game's standard output.
+    fn take(&mut self, line: str) {
+        let body =
+            line.strip_prefix(MARK)
+            orelse {
+                if !line.is_empty() {
+                    self.write(said(line))
+                }
+                return
+            }
+        let mut report = json.from_str<GameReport>(body) orelse return
+        self.heard = time.Instant.now()
+        self.lost_logs += report.lost_logs
+        for entry in mem.replace(&mut report.logs, List<LogLine>.new()).into_iter() {
+            self.write(entry)
+        }
+        if !report.values.is_empty() {
+            self.values = mem.replace(&mut report.values, List<Tally>.new())
+        }
+        self.latest = Option.Some(report)
+    }
+}
+
+/// What the editor knows about its game right now.
+struct GameStatus : Clone, Debug {
+    pid: i32,
+    phase: GamePhase,
+    /// Told to stop, but still there.
+    stopping: bool,
+    /// Nothing heard for a while: a script may be in an endless loop.
+    silent: bool,
+    ended: bool,
+    report: Option<GameReport>,
+}
+
+/// The editor's end: owns the game process.
+struct GameHost {
+    priv child: process.Child,
+    priv orders: Channel<String>,
+    priv inbox: Shared<Mutex<Inbox>>,
+    priv workers: List<thread.Thread<()>>,
+    priv leaving: Option<time.Instant>,
+    priv killed: bool,
+    priv exit: Option<ChildExit>,
+}
+
+GameHost {
+    /// Open the game in a new process of `executable`, which must be this very
+    /// program. Pass scripts only when the user asked to play: they are run.
+    fn start(executable: str, launch: &GameLaunch): Result<GameHost, PlayError> {
+        let current = env.current_exe().map_err(|_| PlayError.InvalidExecutable)?
+        if executable != current.as_str() {
+            return Result.Err(PlayError.InvalidExecutable)
+        }
+        let first = json.to_string(launch).map_err(|_| PlayError.Protocol)?
+        let mut command = process.Command.new(current.as_str())
+        command.arg(GAME_WINDOW_ARG)
+        command.stdin(process.Stdio.Piped)
+        command.stdout(process.Stdio.Piped)
+        command.stderr(process.Stdio.Piped)
+        let mut child = command.spawn().map_err(|_| PlayError.Launch)?
+        let pipes = (child.stdin(), child.stdout(), child.stderr())
+        let (input, output, errors) = match pipes {
+            (Option.Some(a), Option.Some(b), Option.Some(c)) => (a, b, c),
+            _ => {
+                let _ = child.kill()
+                let _ = child.wait()
+                return Result.Err(PlayError.Launch)
+            }
+        }
+        let orders = Channel<String>.bounded(64)
+        let _ = orders.send(first)
+        let inbox = Shared.new(Mutex.new(Inbox.new()))
+        let mut workers = List<thread.Thread<()>>.new()
+        let queue = orders.clone()
+        workers.push(
+            thread.spawn(|| {
+                while let Option.Some(line) = queue.recv() {
+                    if input.write(format("{}\n", line).as_str()).is_err() {
+                        break
+                    }
+                }
+            }),
+        )
+        let mail = inbox.clone()
+        workers.push(
+            thread.spawn(|| {
+                while let Option.Some(line) = output.read_line() orelse Option.None {
+                    mail.get().lock(|m: &mut Inbox| m.take(line.as_str()))
+                }
+            }),
+        )
+        let mail = inbox.clone()
+        workers.push(
+            thread.spawn(|| {
+                while let Option.Some(line) = errors.read_line() orelse Option.None {
+                    mail.get().lock(|m: &mut Inbox| {
+                            if m.crash.len() == MAX_CRASH {
+                                let _ = m.crash.remove(0)
+                            }
+                            m.crash.push(line.clone())
+                        })
+                }
+            }),
+        )
+        Result.Ok(
+            GameHost { child, orders, inbox, workers, leaving: Option.None, killed: false, exit: Option.None },
+        )
+    }
+    /// Give an order. False if the game cannot take it, being gone or stuck.
+    fn order(&mut self, order: &GameOrder): bool {
+        let line = json.to_string(order) orelse return false
+        if self.exit.is_some() {
+            return false
+        }
+        match self.orders.try_send(line) {
+            TrySend.Sent => true,
+            _ => false,
+        }
+    }
+    /// Ask the game to leave. `poll` ends it if it does not.
+    fn stop(&mut self) {
+        if self.leaving.is_none() {
+            let _ = self.order(&GameOrder.new("stop"))
+            self.leaving = Option.Some(time.Instant.now())
+        }
+    }
+    /// Never waits. Call it regularly until the status says `ended`.
+    fn poll(&mut self): GameStatus {
+        if self.exit.is_none() {
+            match self.child.try_wait() {
+                Result.Ok(Option.Some(status)) => {
+                    self.exit = Option.Some(
+                        ChildExit {
+                            code: status.code(),
+                            signal: status.signal(),
+                            success: status.success(),
+                            termination_requested: self.killed,
+                        },
+                    )
+                    // Its pipes are closed, so the readers finish what is left.
+                    self.orders.close()
+                    for mut worker in mem.replace(&mut self.workers, List<thread.Thread<()>>.new()).into_iter() {
+                        let _ = worker.join_timeout(time.Duration.from_millis(500))
+                    }
+                }
+                Result.Ok(Option.None) => {
+                    if let Option.Some(since) = self.leaving {
+                        if since.elapsed().as_millis() >= LEAVE_MS && !self.killed {
+                            self.killed = true
+                            let _ = self.child.kill()
+                        }
+                    }
+                }
+                Result.Err(_) => {
+                    self.killed = true
+                    let _ = self.child.kill()
+                }
+            }
+        }
+        let pid = self.child.id()
+        let (report, quiet_ms) = self.inbox
+            .get()
+            .lock(|m: &mut Inbox| { (m.latest.clone(), m.heard.elapsed().as_millis() as u64) })
+        let limit = if report.is_some() { SILENT_MS } else { OPENING_MS }
+        GameStatus {
+            pid,
+            phase: report.clone().map(|r: GameReport| r.phase) orelse GamePhase.Building,
+            stopping: self.leaving.is_some(),
+            silent: self.exit.is_none() && quiet_ms > limit,
+            ended: self.exit.is_some(),
+            report,
+        }
+    }
+    /// Lines written since the last call and how many more were dropped.
+    fn take_logs(&mut self): (List<LogLine>, u32) {
+        self.inbox
+            .get()
+            .lock(|m: &mut Inbox| { (mem.replace(&mut m.logs, List<LogLine>.new()), mem.replace(&mut m.lost_logs, 0)) })
+    }
+    /// The game's shared values, such as a score.
+    fn values(&self): List<Tally> {
+        self.inbox.get().lock(|m: &mut Inbox| m.values.clone())
+    }
+    fn child_exit(&self): Option<ChildExit> {
+        self.exit
+    }
+    /// What the process printed about its own end.
+    fn last_words(&self): String {
+        let said = self.inbox.get().lock(|m: &mut Inbox| m.crash.join("\n"))
+        // Addresses in a backtrace help nobody here.
+        let own = said.split("stack backtrace:").next() orelse ""
+        own.trim().to_string()
+    }
+}
+
+GameHost : Drop {
+    fn drop(&mut self) {
+        self.orders.close()
+        if self.exit.is_none() && self.child.kill().is_ok() {
+            let _ = self.child.wait()
+        }
+        for mut worker in mem.replace(&mut self.workers, List<thread.Thread<()>>.new()).into_iter() {
+            let _ = worker.join_timeout(time.Duration.from_millis(500))
+        }
+    }
+}
+
+test "reports replace each other, while lines and values are kept" {
+    let mut inbox = Inbox.new()
+    let mut report = GameReport {
+        phase: GamePhase.Running,
+        frame: 1,
+        objects: 2,
+        speed: 1.0,
+        fps: 60.0,
+        frame_ms: 16.6,
+        times: StepTimes { calls: 1, total_ns: 5, last_ns: 5, max_ns: 5 },
+        problem: String.new(),
+        values: [Tally { name: "seeds".to_string(), value: 1.0 }].to_list(),
+        logs: [said("one")].to_list(),
+        lost_logs: 0,
+    }
+    inbox.take(format("{}{}", MARK, json.to_string(&report).unwrap()).as_str())
+    report.frame = 2
+    report.values.clear()
+    inbox.take(format("{}{}", MARK, json.to_string(&report).unwrap()).as_str())
+    inbox.take("printed by a script")
+    inbox.take(format("{}broken", MARK).as_str())
+    assert_eq(inbox.latest.clone().unwrap().frame, 2 as u64)?
+    assert_eq(inbox.values.len(), 1 as usize)?
+    assert_eq(inbox.logs.len(), 3 as usize)?
+    assert_eq(inbox.logs[2].text.as_str(), "printed by a script")?
+    for _ in 0..MAX_LINES {
+        inbox.take("noise")
+    }
+    assert_eq(inbox.lost_logs, 3 as u32)?
+}

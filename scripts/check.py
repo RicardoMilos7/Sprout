@@ -140,6 +140,7 @@ def main():
         shutil.copyfile(ROOT / "target/carrot" / args.profile / "bin" / ("sprout-preview-probe" + binary.suffix), binary)
         binary.chmod(0o755)
         run(binary)
+        run(binary, "--games")
         run(binary, "--scripts", ROOT / "games/script-demo")
         run(sys.executable, ROOT / "packages/editor_play/check_child.py", binary)
     if args.profile == "release" and not args.sanitize:
