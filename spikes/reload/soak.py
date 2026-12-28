@@ -106,6 +106,47 @@ class Peer:
         self.stderr.close()
 
 
+def median_delta(values: list[int]) -> float:
+    n = max(1, len(values) // 4)
+    return statistics.median(values[-n:]) - statistics.median(values[:n])
+
+
+def darwin_control(args, temp: Path, artifacts: dict[int, Path]) -> list[dict]:
+    """The memory of a bare C program that swaps the same images the same number of times.
+
+    dyld keeps a little for every path it ever loaded. Without this the soak could
+    not tell that apart from a leak in the Carrot host.
+    """
+    program = temp / "control"
+    subprocess.run(["cc", "-O1", "-Wall", "-Werror", "-o", str(program), str(ROOT / "control.c")],
+                   check=True, timeout=120)
+    staged = temp / "control games"
+    staged.mkdir()
+    active = staged / f"generation-0{EXT}"
+    shutil.copyfile(artifacts[1], active)
+    p = Peer(program, active, temp / "control.stderr")
+    samples = []
+    try:
+        require(p.recv() == "READY", "control: initial image failed")
+        for generation in range(1, args.warmup + args.cycles + 1):
+            candidate = staged / f"generation-{generation}{EXT}"
+            shutil.copyfile(artifacts[2 if generation % 2 else 1], candidate)
+            require(p.send(candidate) == "SWAPPED", "control: swap failed")
+            if sys.platform == "darwin":
+                require(p.send(f"!dyld {active}") == "UNMAPPED", f"control: dyld retained {active}")
+                require(p.send(f"!dyld {candidate}") == "MAPPED", f"control: dyld lost {candidate}")
+            active.unlink()
+            active = candidate
+            require(p.send("!tick").startswith("TICK "), "control: tick failed")
+            measured = generation - args.warmup
+            if measured >= 0 and (measured % 10 == 0 or measured == args.cycles):
+                samples.append({"cycle": measured, **usage(p.p.pid)})
+        require(p.send("!quit") == "BYE" and p.p.wait(timeout=10) == 0, "control: unclean shutdown")
+    finally:
+        p.close()
+    return samples
+
+
 def run(args, temp: Path) -> dict:
     suffix = "release" if args.release else "debug"
     staged = temp / "staged games"
@@ -194,10 +235,8 @@ def run(args, temp: Path) -> dict:
     stats = {}
     for key in keys:
         values = [s[key] for s in samples]
-        n = max(1, len(values) // 4)
-        delta = statistics.median(values[-n:]) - statistics.median(values[:n])
         stats[key] = {"start": values[0], "end": values[-1], "min": min(values), "max": max(values),
-                      "first_to_last_quarter_median_delta": delta}
+                      "first_to_last_quarter_median_delta": median_delta(values)}
     ordered = sorted(periods)
     report = {
         "profile": suffix, "target": platform.platform(), "arch": platform.machine(),
@@ -213,6 +252,10 @@ def run(args, temp: Path) -> dict:
                          "worst": max(ordered) / 1000},
         "memory_kib": stats, "memory_samples": samples,
     }
+    if sys.platform == "darwin":
+        control = darwin_control(args, temp, artifacts)
+        report["control_memory_samples"] = control
+        report["control_median_delta_kib"] = {k: median_delta([s[k] for s in control]) for k in keys}
     return report
 
 
@@ -234,12 +277,14 @@ def main():
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({k: v for k, v in report.items() if k != "memory_samples"}, indent=2))
+    print(json.dumps({k: v for k, v in report.items() if not k.endswith("memory_samples")}, indent=2))
     if args.cycles >= 1000:
         # Resident accounting is page-granular. Report the full curve; an increasing median
         # by more than 32 KiB across a thousand warmed reloads fails the soak on each metric.
+        # On macOS that is beyond what a C program gains from the same loads and unloads.
+        control = report.get("control_median_delta_kib", {})
         for key, stats in report["memory_kib"].items():
-            require(stats["first_to_last_quarter_median_delta"] <= 32,
+            require(stats["first_to_last_quarter_median_delta"] - control.get(key, 0) <= 32,
                     f"{key} shows growth; preserve the report and investigate")
 
 

@@ -77,7 +77,10 @@ are genuine reloads of independently copied binaries, not 1,000 compilations or 
   retired DLL after each swap must succeed (a mapped Windows image normally prevents deletion).
 - **macOS:** samples current RSS via `ps`. Since unlink alone proves nothing on Darwin, the
   paused host enumerates dyld's image list after each switch: the old path must be absent and
-  the new one present.
+  the new one present. dyld may keep something for every path it ever loaded, so the same number
+  of swaps is then made by [`control.c`](control.c), a bare C program, with the same images. The
+  limit below is for the growth of the Carrot host beyond that of the control. Both curves are
+  in the report.
 
 The Darwin image-name observer compares the borrowed NUL-terminated bytes from
 dyld in place; it does not allocate a `String` per loaded image. Run

@@ -31,6 +31,11 @@ def uint(value, label, floor=0):
     return value
 
 
+def median_delta(values):
+    n = max(1, len(values) // 4)
+    return statistics.median(values[-n:]) - statistics.median(values[:n])
+
+
 def finite(value):
     return type(value) in (float, int) and math.isfinite(value)
 
@@ -75,16 +80,27 @@ def validate(report, platform, profile, pin=PIN):
             row["cycle"] == cycle for cycle, row in zip(expected, samples)), "missing or misordered raw sample")
     keys = {"rss_kib"} if platform == "macos-arm64" else {"rss_kib", "private_kib"}
     require(all(set(s) == keys | {"cycle"} for s in samples), "wrong platform memory counters")
+    # Only macOS carries a control: a C program that made the same loads and unloads.
+    control = report.get("control_memory_samples")
+    base = dict.fromkeys(keys, 0)
+    if platform == "macos-arm64":
+        require(isinstance(control, list) and len(control) == len(expected) and all(
+            type(row) is dict and set(row) == keys | {"cycle"} and row["cycle"] == cycle
+            for cycle, row in zip(expected, control)), "missing or misordered control sample")
+        base = {k: median_delta([uint(s[k], "control " + k, 1) for s in control]) for k in keys}
+        require(report.get("control_median_delta_kib") == base, "control summary disagrees with raw samples")
+    else:
+        require(control is None, "inapplicable control samples")
     actual = report.get("memory_kib")
     require(type(actual) is dict and set(actual) == keys, "missing platform memory summary")
     for key in sorted(keys):
         values = [uint(s[key], key, 1) for s in samples]
-        n = max(1, len(values) // 4)
-        delta = statistics.median(values[-n:]) - statistics.median(values[:n])
+        delta = median_delta(values)
         summary = {"start": values[0], "end": values[-1], "min": min(values), "max": max(values),
                    "first_to_last_quarter_median_delta": delta}
         require(actual[key] == summary, f"{key} summary disagrees with raw samples")
-        require(delta <= 32, f"{key} grew by {delta} KiB; the soak allows at most 32 KiB")
+        require(delta - base[key] <= 32, f"{key} grew by {delta} KiB, {base[key]} KiB of it the system "
+                "loader's; the soak allows at most 32 KiB beyond that")
     return measured, vals[0], vals[1]
 
 

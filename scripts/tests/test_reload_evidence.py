@@ -1,5 +1,6 @@
 import copy
 import json
+import statistics
 import sys
 import tempfile
 import unittest
@@ -76,6 +77,37 @@ class Gate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"windows-x64-msvc"):
                 audit(d, pin=FIXTURE_PIN)
 
+    def check_control(self, r):
+        def gate(report):
+            validate(report, "macos-arm64", "release", pin=FIXTURE_PIN)
+
+        def grow(rows, by):
+            for row in rows[-40:]:
+                row["rss_kib"] += by
+
+        def summarise(report):
+            values = [row["rss_kib"] for row in report["memory_samples"]]
+            n = len(values) // 4
+            report["memory_kib"]["rss_kib"] = {
+                "start": values[0], "end": values[-1], "min": min(values), "max": max(values),
+                "first_to_last_quarter_median_delta":
+                    statistics.median(values[-n:]) - statistics.median(values[:n])}
+
+        # Growth of the host alone is a leak; the same growth in the C control is the loader's.
+        grow(r["memory_samples"], 64)
+        summarise(r)
+        with self.assertRaisesRegex(ValueError, "grew by"):
+            gate(r)
+        grow(r["control_memory_samples"], 64)
+        with self.assertRaisesRegex(ValueError, "control summary"):
+            gate(r)
+        r["control_median_delta_kib"]["rss_kib"] = 64
+        gate(r)
+        with self.assertRaisesRegex(ValueError, "control sample"):
+            gate({**r, "control_memory_samples": r["control_memory_samples"][1:]})
+        with self.assertRaisesRegex(ValueError, "inapplicable control"):
+            validate({**self.report, "control_memory_samples": []}, "linux-x64", "debug", pin=FIXTURE_PIN)
+
     def test_six_fixture_reports_require_one_actual_run_identity(self):
         # Synthetic OS headers exercise validator branches, not host evidence.
         with tempfile.TemporaryDirectory() as t:
@@ -98,9 +130,12 @@ class Gate(unittest.TestCase):
                         del r["memory_kib"]["private_kib"]
                         for row in r["memory_samples"]:
                             del row["private_kib"]
+                        flat = [{"cycle": row["cycle"], "rss_kib": 1000} for row in r["memory_samples"]]
+                        r.update(control_memory_samples=flat, control_median_delta_kib={"rss_kib": 0})
                     (d/f"reload-{profile}.json").write_text(json.dumps(r))
             self.assertEqual(len(audit(root, pin=FIXTURE_PIN)),6)
             bad = root/"reload-macos-arm64"/"reload-release.json"
+            self.check_control(json.loads(bad.read_text()))
             r=json.loads(bad.read_text());r["ci"]["attempt"]="2";bad.write_text(json.dumps(r))
             with self.assertRaisesRegex(ValueError,"different runs"):
                 audit(root, pin=FIXTURE_PIN)
