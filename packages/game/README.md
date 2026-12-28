@@ -57,6 +57,7 @@ An annotated system takes as many of these as it needs, in any order. The compil
 | `Commands` | Make and remove entities and components |
 | `Transforms` | Read a current `local(entity)` or `world(entity)` pose, including edits by earlier systems |
 | `Family` | `parent(entity)` and `children(entity)` |
+| `PhysicsQueries` | `cast(…)` a ray or a ball through the [physics world](#physics) |
 | `Log` | `info` and `warn` lines for the console |
 
 `query.iter()` goes through the matches, `get(entity)` looks one up, and `count()`,
@@ -190,9 +191,9 @@ that: `#[system, after("walk")]`. Systems run one after another, on one thread.
 
 | | |
 | --- | --- |
-| Components | `Transform`, `Look`, `Name`, `Tags`, `Camera`, `Timer`, `Area`, and [every kind of node](#nodes-from-code) |
-| Resources | `Time` (`delta`, `elapsed`, `frame`), [`SoundLevels`](#sound-from-code), `Input` (`stick`, `held`, `pressed`, `released`), `Random` (`next`, `between`) |
-| Events | `Entered` and `Left` from an `Area`, `Rang` from a `Timer`, `AnimationEnded` from an `AnimatedSprite2D` |
+| Components | `Transform`, `Look`, `Name`, `Tags`, `Camera`, `Timer`, `Area`, [bodies and joints](#physics), and [every kind of node](#nodes-from-code) |
+| Resources | `Time` (`delta`, `elapsed`, `frame`), [`SoundLevels`](#sound-from-code), `Input` (`stick`, `held`, `pressed`, `released`), [`Physics`](#physics), `Random` (`next`, `between`) |
+| Events | `Entered` and `Left` from an `Area`, `Rang` from a `Timer`, `AnimationEnded` from an `AnimatedSprite2D`, [`ContactStarted` and `ContactEnded`](#physics) |
 
 A game cannot give a component, resource or event of its own one of these names.
 Sprout names the file and line when it does.
@@ -285,6 +286,69 @@ sounds are heard at once, and up to 64 cues can start in a frame. Without a soun
 the game goes on and the console says that it is silent. If the device is unplugged,
 looping sounds start again with the next one. Tests and `sprout game run` play nothing:
 look at `sounds`, `nodes` and `levels` of the `Frame`.
+
+## Physics
+
+What is solid, what falls and what is pushed is said by components. No system has to
+look for collisions.
+
+| Component | What it is |
+| --- | --- |
+| `RigidBody` | A body. `motion` is `Static`, `Kinematic` (goes where its `velocity` takes it, and carries who stands on it) or `Dynamic` (falls and is pushed) |
+| `Collider` | Its shape: `Box`, `Sphere` (a circle in 2D) or `Capsule`. A `sensor` only notices |
+| `PhysicsJoint` | Ties its body to `other`: `Fixed`, `Hinge` or `Distance` |
+| `CharacterController` | A capsule that walks, climbs steps and slopes and jumps. Its `Transform` is at its feet |
+
+`plane` is `XY` for 2D and `XYZ` for 3D; the two never touch. The resource `Physics` holds
+`gravity` and `enabled_layers`. A collider has a `layer` from 0 to 31 and a `mask` of the
+layers it touches.
+
+```carrot
+#[system]
+fn steer(players: Query<(&mut CharacterController, &Player)>, input: Res<Input>) {
+    for (body, player) in players.iter() {
+        body.wish = Vec3.new(input.value.stick().x * player.speed, 0.0)
+        if input.value.pressed("jump") && body.grounded {
+            body.jump = player.spring
+        }
+    }
+}
+
+#[system]
+fn hurt(started: EventReader<ContactStarted>, spikes: Query<&Spike>, log: Log) {
+    for hit in started.read() {
+        if spikes.has(hit.a) || spikes.has(hit.b) {
+            log.info("ouch")
+        }
+    }
+}
+
+#[system]
+fn look_down(eyes: Query<&Transform, With<Eye>>, physics: PhysicsQueries, log: Log) {
+    for at in eyes.iter() {
+        let ray = PhysicsCast.ray(PhysicsPlane.XYZ, at.position, Vec3.new(0.0, -10.0, 0.0))
+        if let Result.Ok(Option.Some(hit)) = physics.cast(ray) {
+            log.info(format("the ground is at {}", hit.point.y).as_str())
+        }
+    }
+}
+```
+
+- Physics runs in fixed steps after the systems of `Phase.Fixed`. Writing a `Transform`
+  puts the body there, and writing `velocity` pushes it.
+- `ContactStarted` and `ContactEnded` name both entities, `a` and `b`, in no useful order.
+- A ray is `PhysicsCast.ray(plane, from, way)`, where `way` is as long as the ray. With a
+  `radius` it is a ball that is swept along. `exclude` leaves one entity out.
+- The anchors of a joint are places on its two bodies, in metres from their middles. A
+  hinge is at the angle 0 when both bodies are turned alike.
+- Bodies keep their speed, sleep, contacts and joints when newer code is swapped in.
+
+The game's `carrot.toml` needs `sprout_game_physics` beside `sprout_game`; Studio adds it
+with the first body. It links the native Jolt library, which has to be
+[built once](../physics/README.md); a game without bodies stays portable. The generated `app()` installs it, so a `Stage` in a test has it too.
+
+[Cliff hop](../../games/hop-demo/README.md) is a 2D platformer and
+[the room](../../games/room-demo/README.md) a 3D one, both without a line about collision.
 
 ## While it plays
 

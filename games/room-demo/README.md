@@ -1,0 +1,24 @@
+# The room
+
+A 3D room of things to walk on, push and kick, made of
+[physics components](../../packages/game/README.md#physics) and without a line about
+collision. Open this folder in Sprout Studio, press **Play**, walk with the arrow keys,
+jump with Space and kick with Enter. Push a crate onto the plate: the door opens while
+something lies on it.
+
+| Object | Components | What [room.ct](src/room.ct) does with it |
+| --- | --- | --- |
+| Walker | `CharacterController` | Says where it wants to go; stairs and the ramp need nothing more |
+| Crates, ball | `RigidBody` (dynamic), `Collider` | A ray from the chest finds the one that is kicked |
+| Plate sensor | `RigidBody` (static), `Collider` with `sensor` | Counts crates with `ContactStarted` and `ContactEnded` |
+| Door | `RigidBody` (kinematic), `Collider` | Gives it a velocity |
+| Pendulum | `RigidBody` (dynamic), `Collider`, `PhysicsJoint` | Nothing |
+| Way out | `Area` | Hears `Entered` |
+
+**Picture and window → Colliders** in the game window shows what is solid. This plays the
+scene to its end without a window, and swaps in a second build of the code while the ball
+falls and the pendulum swings:
+
+```sh
+carrot run packages/script_host --example play_physics --locked -- games/room-demo
+```

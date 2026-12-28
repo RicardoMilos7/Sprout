@@ -177,6 +177,11 @@ def main():
         run(binary, "--games")
         run(binary, "--scripts", ROOT / "games/script-demo")
         run(sys.executable, ROOT / "packages/editor_play/check_child.py", binary)
+    # Two games whose walls, slopes, crates and joints are physics components,
+    # played to their end with newer code swapped in while bodies are in the air.
+    for game in ("hop-demo", "room-demo"):
+        run(exe, "run", "packages/script_host", "--example", "play_physics", "--locked", *release,
+            "--", ROOT / "games" / game)
     if args.profile == "release" and not args.sanitize:
         run(exe, "test", "games/math-demo", "--lib", "--locked", "--release", "--max-heap-allocs", "0")
 

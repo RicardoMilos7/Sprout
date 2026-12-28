@@ -163,7 +163,7 @@ a change there goes to the game and not to the scene.
 
 Pictures and sounds are files of the project; pick one in the node's card. While you
 edit, animations and particles stand still, and sounds are played only in the game.
-There are no physics bodies or animation tracks. A child
+There are no animation tracks. Physics bodies are [components](#physics), not nodes. A child
 follows the position of its parent, but not its rotation or scale.
 
 ### Scenes and prefabs
@@ -246,6 +246,22 @@ file, opens it and gives the component to the selected objects. **World** does t
 for systems, resources and events. A project without game code gets a `game` folder at
 the same time; Studio finds Sprout's library beside itself or in an engine version of
 the Project Hub.
+
+#### Physics
+
+![A 2D game with its colliders drawn: green ground, a purple character and a blue area](studio-physics.png)
+
+**Add component** also has `RigidBody`, `Collider`, `PhysicsJoint` and
+`CharacterController`. A body brings its collider along. In a 2D scene it moves in the
+plane of the screen; the choice `plane` in its card says which. The card shows only the
+sizes that the chosen shape has. The first of them adds the physics engine to the game's
+`carrot.toml`. Gravity and the layers that can touch are the resource `Physics` in
+**World**.
+
+Both scene views draw colliders as lines: green stands still, orange moves, blue only
+notices, purple is a character and pink is a joint. In the game window, **Picture and
+window → Colliders** does the same for the running game. The
+[game API](../packages/game/README.md#physics) says what the code can do with them.
 
 ![The window for new game code, with templates in three columns and a row of kinds](studio-templates.png)
 
@@ -505,7 +521,7 @@ the console, and cannot take Studio down.
 | Camera | F4 | Enable **Picture and window → Navigate camera** to drag or scroll the camera instead of sending pointer input to the game; F4 gives control back |
 | Input | | Choose active devices, see pressed controls, and [edit project bindings](../docs/game-input.md) |
 | Statistics | F3 | Frame rate and time; press again for the slowest frame, simulation time, a graph, objects, memory and resources |
-| Picture and window | | Frame rate limit, aspect ratio, window size, grid, objects without a look, smooth edges, shadows, on top |
+| Picture and window | | Frame rate limit, aspect ratio, window size, grid, colliders, objects without a look, smooth edges, shadows, on top |
 | Fullscreen | F11 | |
 
 The arrows, WASD and a controller's left stick move the stick. Space and A are
