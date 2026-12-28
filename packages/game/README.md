@@ -47,9 +47,11 @@ An annotated system takes as many of these as it needs, in any order. The compil
 
 | Parameter | What it gives |
 | --- | --- |
-| `Query<(&mut A, &B)>` | Every entity that has both, to change `A` and read `B`. Up to six parts |
+| `Query<(&mut A, &B)>` | Every entity that has both, to change `A` and read `B`. Up to eight parts; a part can be a tuple of its own |
 | `Query<(Entity, &A, Option<&B>)>` | Also who it is, and `B` if there is one |
 | `Query<&A, With<B>>`, `Query<&A, (With<B>, Without<C>)>` | Only entities with or without other components |
+| `Query<&A, Or<(With<B>, With<C>)>>` | Entities that pass at least one of the filters |
+| `Index<A>` | `of(&value)` the entities whose `A` has that value, and their `count(&value)` |
 | `Res<T>`, `ResMut<T>` | A resource to read or change, as `.value` |
 | `EventReader<T>`, `EventWriter<T>` | `read()` the events since the last run; `send(event)` |
 | `Commands` | Make and remove entities and components |
@@ -57,8 +59,41 @@ An annotated system takes as many of these as it needs, in any order. The compil
 | `Family` | `parent(entity)` and `children(entity)` |
 | `Log` | `info` and `warn` lines for the console |
 
-`query.iter()` goes through the matches, `get(entity)` looks one up, `single()`
-is for exactly one, and `count()`, `is_empty()` and `has(entity)` do what they say.
+`query.iter()` goes through the matches, `get(entity)` looks one up, and `count()`,
+`is_empty()` and `has(entity)` do what they say. There is also:
+
+| Call | What it gives |
+| --- | --- |
+| `single()` | The only match, or an error: `NotSingle.None`, or `NotSingle.Several(n)` |
+| `get_all(entities)` | Several matches at once, in the order asked for. The error names the entity that is missing or was asked for twice |
+| `sorted(key)` | All matches, the smallest key first, such as `\|a: &(Entity, &Card)\|: i32 { a.1.layer }` |
+| `sorted_by(compare)` | All matches in the order `compare` gives, for keys such as `f32` with `total_cmp` |
+| `pairs(act)` | Calls `act(one, other)` once for every two different entities. Both can be changed |
+
+```carrot
+#[system]
+fn collide(balls: Query<(&mut Ball, &Transform)>) {
+    balls.pairs(|one: (&mut Ball, &Transform), other: (&mut Ball, &Transform)| {
+        if one.1.position.distance(other.1.position) < 1.0 {
+            one.0.hits += 1
+            other.0.hits += 1
+        }
+    })
+}
+
+#[system]
+fn cheer(teams: Index<Team>, goals: EventReader<Goal>, log: Log) {
+    for goal in goals.read() {
+        log.info(format("{} players cheer", teams.count(&Team { side: goal.side })).as_str())
+    }
+}
+```
+
+The engine keeps an `Index` up to date. It compares all fields of the component and
+holds what every entity had when the system began, so it finds an entity under its
+new value from the next system on. `pairs` does what two nested loops would: a
+thousand entities make half a million pairs.
+
 Two queries of one system may not change the same component of the same entity: tell
 them apart with `Without<…>`. Sprout refuses the system otherwise and says why.
 

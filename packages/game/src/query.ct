@@ -4,7 +4,6 @@ priv use std.reflect.TypeKind
 priv use core.{Access, Cell, Core, SystemParam}
 priv use vector.Entity
 
-const LANES: usize = 6
 priv const NONE: usize = usize.MAX
 
 /// Only entities that also have `T`.
@@ -15,12 +14,29 @@ struct Without<T> {}
 struct Added<T> {}
 /// Only entities whose T was inserted or whose value actually changed.
 struct Changed<T> {}
+/// Entities that at least one filter of the tuple `T` lets through:
+/// `Or<(With<Player>, Changed<Health>)>`. A tuple inside it needs all its parts.
+struct Or<T> {}
 /// No further condition.
 struct All {}
 
+/// Why there is no single match.
+error enum NotSingle : Copy, Clone, Eq, Debug {
+    None "no entity matches the query",
+    Several(usize) "{0} entities match the query, not one",
+}
+/// Why some entities could not be looked up together.
+error enum NotAll : Copy, Clone, Eq, Debug {
+    /// This one is gone or not among those asked for.
+    Missing(Entity) "entity {0:?} is not in the query",
+    /// Two changes of one entity could be made at once.
+    Repeated(Entity) "entity {0:?} was asked for twice",
+}
+
 /// The entities that have the components `Q`: `&T` to read one, `&mut T` to
 /// change it, `Option<&T>` when it may be missing, `Entity` for the entity itself,
-/// or a tuple of up to six of them. `F` narrows it down with `With` and `Without`.
+/// or a tuple of up to eight of them. For more, put tuples into the tuple. `F`
+/// narrows it down with `With`, `Without`, `Added`, `Changed` and `Or`.
 ///
 /// ```carrot,ignore
 /// #[system]
@@ -31,25 +47,63 @@ struct All {}
 /// }
 /// ```
 struct Query<Q, F = All> {
-    // One lane per component, so that two components of an entity are borrowed
-    // from two places.
-    priv lane0: Lane,
-    priv lane1: Lane,
-    priv lane2: Lane,
-    priv lane3: Lane,
-    priv lane4: Lane,
-    priv lane5: Lane,
-    priv need: List<usize>,
-    priv ban: List<usize>,
-    priv windows: List<(usize, bool)>,
+    priv lanes: Lanes,
+    priv cell: Cell,
+    priv search: Search,
+    // Whether the filters have to look at every row.
+    priv by_row: bool,
     priv seen: u64,
-    // False when some component does not exist in this world yet.
-    priv possible: bool,
 }
 
-priv struct Lane {
+// Where one part comes from. Each part has a lane of its own, so that two
+// components of an entity are borrowed from two places.
+struct Lane {
     cell: Cell,
     key: usize,
+    // Of a tuple inside the query.
+    parts: Option<Heap<Lanes>>,
+}
+struct Lanes {
+    a: Lane,
+    b: Lane,
+    c: Lane,
+    d: Lane,
+    e: Lane,
+    f: Lane,
+    g: Lane,
+    h: Lane,
+}
+Lane {
+    fn new(cell: &Cell, key: usize): Lane {
+        Lane { cell: cell.share(), key, parts: Option.None }
+    }
+}
+Lanes {
+    // A single part is the first lane.
+    fn new(cell: &Cell): Lanes {
+        Lanes {
+            a: Lane.new(cell, NONE),
+            b: Lane.new(cell, NONE),
+            c: Lane.new(cell, NONE),
+            d: Lane.new(cell, NONE),
+            e: Lane.new(cell, NONE),
+            f: Lane.new(cell, NONE),
+            g: Lane.new(cell, NONE),
+            h: Lane.new(cell, NONE),
+        }
+    }
+    fn put(&mut self, n: usize, lane: Lane) {
+        match n {
+            0 => self.a = lane,
+            1 => self.b = lane,
+            2 => self.c = lane,
+            3 => self.d = lane,
+            4 => self.e = lane,
+            5 => self.f = lane,
+            6 => self.g = lane,
+            _ => self.h = lane,
+        }
+    }
 }
 
 /// A loop over a query.
@@ -65,39 +119,72 @@ struct Search {
     need: List<usize>,
     ban: List<usize>,
     windows: List<(usize, bool)>,
+    // False when some component does not exist in this world yet.
     possible: bool,
+    // For each `Or`, its choices.
+    choices: List<List<Search>>,
+}
+Search {
+    fn new(): Search {
+        Search { need: .new(), ban: .new(), windows: .new(), possible: true, choices: .new() }
+    }
+    fn fits(&self, core: &Core, table: usize): bool {
+        self.possible && core.world.table_fits(table, self.need.as_slice(), self.ban.as_slice())
+    }
+    // Whether the rest of the filters can let any row of a table through.
+    fn hopeful(&self, core: &Core, table: usize, seen: u64): bool {
+        self.windows.iter().all(|w| core.changes.stirred(w.0, seen))
+            && self.choices.iter().all(|arms| arms.iter().any(|a| a.fits(core, table) && a.hopeful(core, table, seen)))
+    }
+    // Whether filters have to look at every row of a table that fits.
+    fn by_row(&self): bool {
+        !self.windows.is_empty() || !self.choices.is_empty()
+    }
+    fn eligible(&self, core: &Core, table: usize, row: usize, seen: u64): bool {
+        let id = core.world.row_id(table, row).object()
+        for (slot, added) in self.windows.iter() {
+            if !core.changes.matches(slot, id, seen, added) {
+                return false
+            }
+        }
+        self.choices.is_empty() || self.chosen(core, table, row, seen)
+    }
+    priv fn chosen(&self, core: &Core, table: usize, row: usize, seen: u64): bool {
+        self.choices.iter().all(|arms| arms.iter().any(|a| a.fits(core, table) && a.eligible(core, table, row, seen)))
+    }
 }
 
 priv struct Piece<T> {}
 priv interface Fetch<T> {
     fn claim(out: &mut Access)
-    fn seek(core: &Core, out: &mut Search): usize
+    fn seek(cell: &Cell, out: &mut Search): Lanes
+    /// The part of one row.
     fn at(lane: &Lane, table: usize, row: usize): T
+    /// The same for a whole query, whose lanes are not inside another one.
+    fn top(lanes: &Lanes, table: usize, row: usize): T {
+        Self.at(&lanes.a, table, row)
+    }
 }
-priv fn seek_part<T>(core: &Core, out: &mut Search): usize {
-    match core.world.component_key<T>() {
+// The lanes of one component.
+priv fn seek_part<T>(cell: &Cell, always: bool, out: &mut Search): Lanes {
+    let mut lanes = Lanes.new(cell)
+    match cell.core().world.component_key<T>() {
         Option.Some(key) => {
-            out.need.push(key)
-            key
+            if always {
+                out.need.push(key)
+            }
+            lanes.a.key = key
         }
-        Option.None => {
-            out.possible = false
-            NONE
-        }
+        Option.None => out.possible = out.possible && !always,
     }
-}
-priv fn cell_of<T>(lane: &Lane, table: usize, row: usize): &mut T {
-    match lane.cell.core().world.row_mut<T>(lane.key, table, row) {
-        Option.Some(v) => v,
-        Option.None => panic("a query left its tables"),
-    }
+    lanes
 }
 Piece<&T> : Fetch<&T> {
     fn claim(out: &mut Access) {
         out.component<T>(false, true)
     }
-    fn seek(core: &Core, out: &mut Search): usize {
-        seek_part<T>(core, out)
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_part<T>(cell, true, out)
     }
     fn at(lane: &Lane, table: usize, row: usize): &T {
         lane.cell.core().world.row_ref<T>(lane.key, table, row).unwrap()
@@ -107,70 +194,258 @@ Piece<&mut T> : Fetch<&mut T> {
     fn claim(out: &mut Access) {
         out.component<T>(true, true)
     }
-    fn seek(core: &Core, out: &mut Search): usize {
-        seek_part<T>(core, out)
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_part<T>(cell, true, out)
     }
     fn at(lane: &Lane, table: usize, row: usize): &mut T {
-        cell_of<T>(lane, table, row)
+        let key = lane.key
+        match lane.cell.core().world.row_mut<T>(key, table, row) {
+            Option.Some(v) => v,
+            Option.None => panic("a query left its tables"),
+        }
     }
 }
 Piece<Option<&T>> : Fetch<Option<&T>> {
     fn claim(out: &mut Access) {
         out.component<T>(false, false)
     }
-    fn seek(core: &Core, _out: &mut Search): usize {
-        core.world.component_key<T>() orelse NONE
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_part<T>(cell, false, out)
     }
     fn at(lane: &Lane, table: usize, row: usize): Option<&T> {
-        if lane.key == NONE {
+        let key = lane.key
+        if key == NONE {
             return Option.None
         }
-        lane.cell.core().world.row_ref<T>(lane.key, table, row)
+        lane.cell.core().world.row_ref<T>(key, table, row)
     }
 }
 Piece<Option<&mut T>> : Fetch<Option<&mut T>> {
     fn claim(out: &mut Access) {
         out.component<T>(true, false)
     }
-    fn seek(core: &Core, _out: &mut Search): usize {
-        core.world.component_key<T>() orelse NONE
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_part<T>(cell, false, out)
     }
     fn at(lane: &Lane, table: usize, row: usize): Option<&mut T> {
-        if lane.key == NONE {
+        let key = lane.key
+        if key == NONE {
             return Option.None
         }
-        lane.cell.core().world.row_mut<T>(lane.key, table, row)
+        lane.cell.core().world.row_mut<T>(key, table, row)
     }
 }
 Piece<Entity> : Fetch<Entity> {
     fn claim(_out: &mut Access) {}
-    fn seek(_core: &Core, _out: &mut Search): usize {
-        NONE
+    fn seek(cell: &Cell, _out: &mut Search): Lanes {
+        Lanes.new(cell)
     }
     fn at(lane: &Lane, table: usize, row: usize): Entity {
         Entity { id: lane.cell.core().world.row_id(table, row).object() }
     }
 }
 
-// The three operations for a type found by reflection.
+Piece<(A, B)> : Fetch<(A, B)> {
+    fn claim(out: &mut Access) {
+        claim_each<(A, B)>(out)
+    }
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_each<(A, B)>(cell, out)
+    }
+    fn at(lane: &Lane, table: usize, row: usize): (A, B) {
+        match lane.parts {
+            Option.Some(inner) => Self.top(&*inner, table, row),
+            Option.None => panic("a tuple without lanes"),
+        }
+    }
+    fn top(lanes: &Lanes, table: usize, row: usize): (A, B) {
+        let a: A = part_in<Piece<A>, A>(&lanes.a, table, row)
+        let b: B = part_in<Piece<B>, B>(&lanes.b, table, row)
+        (a, b)
+    }
+}
+Piece<(A, B, C)> : Fetch<(A, B, C)> {
+    fn claim(out: &mut Access) {
+        claim_each<(A, B, C)>(out)
+    }
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_each<(A, B, C)>(cell, out)
+    }
+    fn at(lane: &Lane, table: usize, row: usize): (A, B, C) {
+        match lane.parts {
+            Option.Some(inner) => Self.top(&*inner, table, row),
+            Option.None => panic("a tuple without lanes"),
+        }
+    }
+    fn top(lanes: &Lanes, table: usize, row: usize): (A, B, C) {
+        let a: A = part_in<Piece<A>, A>(&lanes.a, table, row)
+        let b: B = part_in<Piece<B>, B>(&lanes.b, table, row)
+        let c: C = part_in<Piece<C>, C>(&lanes.c, table, row)
+        (a, b, c)
+    }
+}
+Piece<(A, B, C, D)> : Fetch<(A, B, C, D)> {
+    fn claim(out: &mut Access) {
+        claim_each<(A, B, C, D)>(out)
+    }
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_each<(A, B, C, D)>(cell, out)
+    }
+    fn at(lane: &Lane, table: usize, row: usize): (A, B, C, D) {
+        match lane.parts {
+            Option.Some(inner) => Self.top(&*inner, table, row),
+            Option.None => panic("a tuple without lanes"),
+        }
+    }
+    fn top(lanes: &Lanes, table: usize, row: usize): (A, B, C, D) {
+        let a: A = part_in<Piece<A>, A>(&lanes.a, table, row)
+        let b: B = part_in<Piece<B>, B>(&lanes.b, table, row)
+        let c: C = part_in<Piece<C>, C>(&lanes.c, table, row)
+        let d: D = part_in<Piece<D>, D>(&lanes.d, table, row)
+        (a, b, c, d)
+    }
+}
+Piece<(A, B, C, D, E)> : Fetch<(A, B, C, D, E)> {
+    fn claim(out: &mut Access) {
+        claim_each<(A, B, C, D, E)>(out)
+    }
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_each<(A, B, C, D, E)>(cell, out)
+    }
+    fn at(lane: &Lane, table: usize, row: usize): (A, B, C, D, E) {
+        match lane.parts {
+            Option.Some(inner) => Self.top(&*inner, table, row),
+            Option.None => panic("a tuple without lanes"),
+        }
+    }
+    fn top(lanes: &Lanes, table: usize, row: usize): (A, B, C, D, E) {
+        let a: A = part_in<Piece<A>, A>(&lanes.a, table, row)
+        let b: B = part_in<Piece<B>, B>(&lanes.b, table, row)
+        let c: C = part_in<Piece<C>, C>(&lanes.c, table, row)
+        let d: D = part_in<Piece<D>, D>(&lanes.d, table, row)
+        let e: E = part_in<Piece<E>, E>(&lanes.e, table, row)
+        (a, b, c, d, e)
+    }
+}
+Piece<(A, B, C, D, E, F)> : Fetch<(A, B, C, D, E, F)> {
+    fn claim(out: &mut Access) {
+        claim_each<(A, B, C, D, E, F)>(out)
+    }
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_each<(A, B, C, D, E, F)>(cell, out)
+    }
+    fn at(lane: &Lane, table: usize, row: usize): (A, B, C, D, E, F) {
+        match lane.parts {
+            Option.Some(inner) => Self.top(&*inner, table, row),
+            Option.None => panic("a tuple without lanes"),
+        }
+    }
+    fn top(lanes: &Lanes, table: usize, row: usize): (A, B, C, D, E, F) {
+        let a: A = part_in<Piece<A>, A>(&lanes.a, table, row)
+        let b: B = part_in<Piece<B>, B>(&lanes.b, table, row)
+        let c: C = part_in<Piece<C>, C>(&lanes.c, table, row)
+        let d: D = part_in<Piece<D>, D>(&lanes.d, table, row)
+        let e: E = part_in<Piece<E>, E>(&lanes.e, table, row)
+        let f: F = part_in<Piece<F>, F>(&lanes.f, table, row)
+        (a, b, c, d, e, f)
+    }
+}
+Piece<(A, B, C, D, E, F, G)> : Fetch<(A, B, C, D, E, F, G)> {
+    fn claim(out: &mut Access) {
+        claim_each<(A, B, C, D, E, F, G)>(out)
+    }
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_each<(A, B, C, D, E, F, G)>(cell, out)
+    }
+    fn at(lane: &Lane, table: usize, row: usize): (A, B, C, D, E, F, G) {
+        match lane.parts {
+            Option.Some(inner) => Self.top(&*inner, table, row),
+            Option.None => panic("a tuple without lanes"),
+        }
+    }
+    fn top(lanes: &Lanes, table: usize, row: usize): (A, B, C, D, E, F, G) {
+        let a: A = part_in<Piece<A>, A>(&lanes.a, table, row)
+        let b: B = part_in<Piece<B>, B>(&lanes.b, table, row)
+        let c: C = part_in<Piece<C>, C>(&lanes.c, table, row)
+        let d: D = part_in<Piece<D>, D>(&lanes.d, table, row)
+        let e: E = part_in<Piece<E>, E>(&lanes.e, table, row)
+        let f: F = part_in<Piece<F>, F>(&lanes.f, table, row)
+        let g: G = part_in<Piece<G>, G>(&lanes.g, table, row)
+        (a, b, c, d, e, f, g)
+    }
+}
+Piece<(A, B, C, D, E, F, G, H)> : Fetch<(A, B, C, D, E, F, G, H)> {
+    fn claim(out: &mut Access) {
+        claim_each<(A, B, C, D, E, F, G, H)>(out)
+    }
+    fn seek(cell: &Cell, out: &mut Search): Lanes {
+        seek_each<(A, B, C, D, E, F, G, H)>(cell, out)
+    }
+    fn at(lane: &Lane, table: usize, row: usize): (A, B, C, D, E, F, G, H) {
+        match lane.parts {
+            Option.Some(inner) => Self.top(&*inner, table, row),
+            Option.None => panic("a tuple without lanes"),
+        }
+    }
+    fn top(lanes: &Lanes, table: usize, row: usize): (A, B, C, D, E, F, G, H) {
+        let a: A = part_in<Piece<A>, A>(&lanes.a, table, row)
+        let b: B = part_in<Piece<B>, B>(&lanes.b, table, row)
+        let c: C = part_in<Piece<C>, C>(&lanes.c, table, row)
+        let d: D = part_in<Piece<D>, D>(&lanes.d, table, row)
+        let e: E = part_in<Piece<E>, E>(&lanes.e, table, row)
+        let f: F = part_in<Piece<F>, F>(&lanes.f, table, row)
+        let g: G = part_in<Piece<G>, G>(&lanes.g, table, row)
+        let h: H = part_in<Piece<H>, H>(&lanes.h, table, row)
+        (a, b, c, d, e, f, g, h)
+    }
+}
+
+// The operations for a type found by reflection.
 priv fn claim_in<P, T>(out: &mut Access) {
     if implements<P, Fetch<T>>() {
         P.claim(out)
     } else {
-        const assert(false, "a query is made of &Component, &mut Component, Option of those, and Entity")
+        const assert(
+            false,
+            "a query is made of &Component, &mut Component, Option of those, and Entity, or a tuple of up to eight of them; put more into tuples of their own",
+        )
     }
 }
-priv fn seek_in<P, T>(core: &Core, out: &mut Search): usize {
+priv fn seek_in<P, T>(cell: &Cell, out: &mut Search): Lanes {
     if implements<P, Fetch<T>>() {
-        P.seek(core, out)
+        P.seek(cell, out)
     } else {
-        NONE
+        Lanes.new(cell)
     }
 }
-priv fn item<T>(lane: &Lane, table: usize, row: usize): T {
-    item_in<Piece<T>, T>(lane, table, row)
+priv fn claim_each<Q>(out: &mut Access) {
+    for f in Q.fields {
+        claim_in<Piece<f.Type>, f.Type>(out)
+    }
 }
-priv fn item_in<P, T>(lane: &Lane, table: usize, row: usize): T {
+priv fn seek_each<Q>(cell: &Cell, out: &mut Search): Lanes {
+    let mut lanes = Lanes.new(cell)
+    for f in Q.fields {
+        let inner = seek_in<Piece<f.Type>, f.Type>(cell, out)
+        if f.Type.kind == TypeKind.Tuple {
+            lanes.put(f.index, Lane { cell: cell.share(), key: NONE, parts: Option.Some(Heap.new(inner)) })
+        } else {
+            lanes.put(f.index, inner.a)
+        }
+    }
+    lanes
+}
+priv fn item<T>(lanes: &Lanes, table: usize, row: usize): T {
+    item_in<Piece<T>, T>(lanes, table, row)
+}
+priv fn item_in<P, T>(lanes: &Lanes, table: usize, row: usize): T {
+    if implements<P, Fetch<T>>() {
+        P.top(lanes, table, row)
+    } else {
+        panic("unreachable")
+    }
+}
+priv fn part_in<P, T>(lane: &Lane, table: usize, row: usize): T {
     if implements<P, Fetch<T>>() {
         P.at(lane, table, row)
     } else {
@@ -178,6 +453,12 @@ priv fn item_in<P, T>(lane: &Lane, table: usize, row: usize): T {
     }
 }
 
+priv fn need_part<T>(core: &Core, out: &mut Search) {
+    match core.world.component_key<T>() {
+        Option.Some(key) => out.need.push(key),
+        Option.None => out.possible = false,
+    }
+}
 priv interface Rule {
     fn claim(out: &mut Access)
     fn seek(core: &Core, out: &mut Search)
@@ -188,7 +469,7 @@ Added<T> : Rule {
         out.presence<T>(false)
     }
     fn seek(core: &Core, out: &mut Search) {
-        let _ = seek_part<T>(core, out)
+        need_part<T>(core, out)
         out.windows.push((core.changes.find(T.path.as_str(), false).unwrap(), true))
     }
 }
@@ -198,7 +479,7 @@ Changed<T> : Rule {
         out.track<T>(false, true, false)
     }
     fn seek(core: &Core, out: &mut Search) {
-        let _ = seek_part<T>(core, out)
+        need_part<T>(core, out)
         out.windows.push((core.changes.find(T.path.as_str(), false).unwrap(), false))
     }
 }
@@ -207,7 +488,7 @@ With<T> : Rule {
         out.must_have<T>()
     }
     fn seek(core: &Core, out: &mut Search) {
-        let _ = seek_part<T>(core, out)
+        need_part<T>(core, out)
     }
 }
 Without<T> : Rule {
@@ -224,15 +505,44 @@ All : Rule {
     fn claim(_out: &mut Access) {}
     fn seek(_core: &Core, _out: &mut Search) {}
 }
+Or<T> : Rule {
+    fn claim(out: &mut Access) {
+        const assert(T.kind == TypeKind.Tuple, "Or takes a tuple of filters: Or<(With<A>, With<B>)>")
+        // Nothing is certain about an entity that one of several filters let through.
+        out.perhaps(true)
+        claim_rule<T>(out)
+        out.perhaps(false)
+    }
+    fn seek(core: &Core, out: &mut Search) {
+        let mut arms = List<Search>.new()
+        for f in T.fields {
+            let mut arm = Search.new()
+            seek_rule<f.Type>(core, &mut arm)
+            arms.push(arm)
+        }
+        out.choices.push(arms)
+    }
+}
 priv fn claim_rule<F>(out: &mut Access) {
-    if implements<F, Rule>() {
+    if F.kind == TypeKind.Tuple {
+        for f in F.fields {
+            claim_rule<f.Type>(out)
+        }
+    } else if implements<F, Rule>() {
         F.claim(out)
     } else {
-        const assert(false, "the query filters are With<T>, Without<T>, Added<T>, Changed<T>, or a tuple of them")
+        const assert(
+            false,
+            "the query filters are With<T>, Without<T>, Added<T>, Changed<T>, Or<(..)>, or a tuple of them",
+        )
     }
 }
 priv fn seek_rule<F>(core: &Core, out: &mut Search) {
-    if implements<F, Rule>() {
+    if F.kind == TypeKind.Tuple {
+        for f in F.fields {
+            seek_rule<f.Type>(core, out)
+        }
+    } else if implements<F, Rule>() {
         F.seek(core, out)
     }
 }
@@ -240,53 +550,21 @@ priv fn seek_rule<F>(core: &Core, out: &mut Search) {
 Query<Q, F> : SystemParam {
     fn access(out: &mut Access) {
         out.begin_query()
-        if Q.kind == TypeKind.Tuple {
-            const assert(Q.fields.len() <= LANES, "a query has at most six parts")
-            for f in Q.fields {
-                claim_in<Piece<f.Type>, f.Type>(out)
-            }
-        } else {
-            claim_in<Piece<Q>, Q>(out)
-        }
-        if F.kind == TypeKind.Tuple {
-            for f in F.fields {
-                claim_rule<f.Type>(out)
-            }
-        } else {
-            claim_rule<F>(out)
-        }
+        claim_in<Piece<Q>, Q>(out)
+        claim_rule<F>(out)
         out.end_query()
     }
     fn fetch(cell: &Cell): Query<Q, F> {
+        let mut search = Search.new()
+        let lanes = seek_in<Piece<Q>, Q>(cell, &mut search)
         let core = &*cell.core()
-        let mut found = Search { need: .new(), ban: .new(), windows: .new(), possible: true }
-        let mut keys = [NONE; 6]
-        if Q.kind == TypeKind.Tuple {
-            for f in Q.fields {
-                keys[f.index] = seek_in<Piece<f.Type>, f.Type>(core, &mut found)
-            }
-        } else {
-            keys[0] = seek_in<Piece<Q>, Q>(core, &mut found)
-        }
-        if F.kind == TypeKind.Tuple {
-            for f in F.fields {
-                seek_rule<f.Type>(core, &mut found)
-            }
-        } else {
-            seek_rule<F>(core, &mut found)
-        }
+        seek_rule<F>(core, &mut search)
         Query<Q, F> {
-            lane0: Lane { cell: cell.share(), key: keys[0] },
-            lane1: Lane { cell: cell.share(), key: keys[1] },
-            lane2: Lane { cell: cell.share(), key: keys[2] },
-            lane3: Lane { cell: cell.share(), key: keys[3] },
-            lane4: Lane { cell: cell.share(), key: keys[4] },
-            lane5: Lane { cell: cell.share(), key: keys[5] },
-            need: found.need,
-            ban: found.ban,
-            windows: found.windows,
+            lanes,
+            cell: cell.share(),
+            by_row: search.by_row(),
+            search,
             seen: core.books[cell.owner()].seen,
-            possible: found.possible,
         }
     }
 }
@@ -295,55 +573,37 @@ Query<Q, F> {
     /// Go through the entities. Finish one loop over a query before starting
     /// another one over the same query if it changes components.
     fn iter(&self): Rows<&Query<Q, F>> {
-        let end = if self.possible { self.lane0.cell.core().world.archetype_count() } else { 0 }
+        let end = if self.search.possible { self.cell.core().world.archetype_count() } else { 0 }
         Rows<&Query<Q, F>> { source: self, table: 0, row: 0, end }
     }
-    priv fn eligible(&self, table: usize, row: usize): bool {
-        if self.windows.is_empty() {
-            return true
-        }
-        let c = self.lane0.cell.core()
-        let id = c.world.row_id(table, row).object()
-        for (slot, added) in self.windows.iter() {
-            if !c.changes.matches(slot, id, self.seen, added) {
-                return false
-            }
-        }
-        true
+    priv fn open(&self, core: &Core, table: usize): bool {
+        self.search.fits(core, table) && (!self.by_row || self.search.hopeful(core, table, self.seen))
     }
-    priv fn at(&self, entity: Entity): Rows<&Query<Q, F>> {
-        let world = &self.lane0.cell.core().world
-        let mut rows = Rows<&Query<Q, F>> { source: self, table: 0, row: 0, end: 0 }
-        if !self.possible {
-            return rows
+    // The place of an entity, if it is among those asked for.
+    priv fn place(&self, entity: Entity): Option<(usize, usize)> {
+        let core = &*self.cell.core()
+        let (table, row) = core.world.place_of(core.handle(entity)?)?
+        if self.search.fits(core, table) && (!self.by_row || self.search.eligible(core, table, row, self.seen)) {
+            Option.Some((table, row))
+        } else {
+            Option.None
         }
-        let Option.Some(h) = self.lane0.cell.core().handle(entity) else {
-            return rows
-        }
-        if let Option.Some((table, row)) = world.place_of(h) {
-            if world.table_fits(table, self.need.as_slice(), self.ban.as_slice()) && self.eligible(table, row) {
-                rows.table = table
-                rows.row = row
-                rows.end = table + 1
-            }
-        }
-        rows
     }
     /// How many entities there are.
     fn count(&self): usize {
-        let world = &self.lane0.cell.core().world
+        let core = &*self.cell.core()
         let mut n: usize = 0
-        if self.possible {
-            for t in 0..world.archetype_count() {
-                if world.table_fits(t, self.need.as_slice(), self.ban.as_slice()) {
-                    if self.windows.is_empty() {
-                        n += world.table_len(t)
-                    } else {
-                        for row in 0..world.table_len(t) {
-                            if self.eligible(t, row) {
+        if self.search.possible {
+            for t in 0..core.world.archetype_count() {
+                if self.open(core, t) {
+                    if self.by_row {
+                        for row in 0..core.world.table_len(t) {
+                            if self.search.eligible(core, t, row, self.seen) {
                                 n += 1
                             }
                         }
+                    } else {
+                        n += core.world.table_len(t)
                     }
                 }
             }
@@ -354,18 +614,17 @@ Query<Q, F> {
         self.count() == 0
     }
     fn has(&self, entity: Entity): bool {
-        self.at(entity).end > 0
+        self.place(entity).is_some()
     }
     // Move on to the next row and return the current one.
     priv fn step(&self, table: &mut usize, row: &mut usize, end: usize): Option<(usize, usize)> {
-        let world = &self.lane0.cell.core().world
+        let core = &*self.cell.core()
         while *table < end {
             let here = *table
-            if *row < world.table_len(here)
-                && (*row > 0 || world.table_fits(here, self.need.as_slice(), self.ban.as_slice())) {
+            if *row < core.world.table_len(here) && (*row > 0 || self.open(core, here)) {
                 let at = *row
                 *row += 1
-                if self.eligible(here, at) {
+                if !self.by_row || self.search.eligible(core, here, at, self.seen) {
                     return Option.Some((here, at))
                 }
                 continue
@@ -375,212 +634,103 @@ Query<Q, F> {
         }
         Option.None
     }
-}
-
-// SAFETY of every loop below: `step` gives each row once, the parts of one item
-// are different components (`Access` refuses a query that names one twice), and
-// entities and components are only added or removed after the system has ended.
-
-unsafe Rows<&Query<(A, B), Only>> : Iterator<(A, B)> {
-    fn next(&mut self): Option<(A, B)> {
-        let (table, row) = self.source.step(&mut self.table, &mut self.row, self.end)?
-        let q = self.source
-        Option.Some((item<A>(&q.lane0, table, row), item<B>(&q.lane1, table, row)))
+    // Every match with its entity, by entity: an order that does not depend on
+    // which components came and went.
+    priv fn places(&self): List<(u64, usize, usize)> {
+        let world = &self.cell.core().world
+        let end = if self.search.possible { world.archetype_count() } else { 0 }
+        let (mut table, mut row) = (0 as usize, 0 as usize)
+        let mut out = List<(u64, usize, usize)>.new()
+        while let Option.Some((t, r)) = self.step(&mut table, &mut row, end) {
+            out.push((world.row_id(t, r).object(), t, r))
+        }
+        out.sort_by(|a: &(u64, usize, usize), b: &(u64, usize, usize)|: Ordering { a.0.cmp(&b.0) })
+        out
     }
-}
-Query<(A, B), Only> {
+
+    // SAFETY of everything below: `step` and `places` give each row once, the
+    // parts of one item are different components (`Access` refuses a query that
+    // names one twice), and entities and components are only added or removed
+    // after the system has ended.
+
     /// The components of one entity, if it is among those asked for.
-    fn get(&self, entity: Entity): Option<(A, B)> {
-        let mut rows = self.at(entity)
-        rows.next()
+    fn get(&self, entity: Entity): Option<Q> {
+        let (table, row) = self.place(entity)?
+        Option.Some(item<Q>(&self.lanes, table, row))
     }
-    /// The components of the only entity there is, or None for none or several.
-    fn single(&self): Option<(A, B)> {
-        if self.count() != 1 {
-            return Option.None
+    /// The components of several entities, in the same order. An entity cannot be
+    /// asked for twice, as both could be changed.
+    fn get_all(&self, entities: [Entity]): Result<List<Q>, NotAll> {
+        let mut seen = Set<u64>.new()
+        let mut places = List<(u64, usize, usize)>.with_capacity(entities.len())
+        for entity in entities {
+            if !seen.insert(entity.id) {
+                return Result.Err(NotAll.Repeated(entity))
+            }
+            let (table, row) = self.place(entity).ok_or(NotAll.Missing(entity))?
+            places.push((entity.id, table, row))
+        }
+        Result.Ok(self.pick(places).collect())
+    }
+    priv fn pick(&self, places: List<(u64, usize, usize)>): Picks<&Query<Q, F>> {
+        Picks<&Query<Q, F>> { source: self, places, next: 0 }
+    }
+    /// The components of the only entity there is, or why there is not just one.
+    fn single(&self): Result<Q, NotSingle> {
+        let n = self.count()
+        if n > 1 {
+            return Result.Err(NotSingle.Several(n))
         }
         let mut rows = self.iter()
-        rows.next()
+        rows.next().ok_or(NotSingle.None)
+    }
+    /// All of them, the smallest key first. Equal keys are ordered by entity.
+    fn sorted<K: Ord, F: Fn(&Q): K>(&self, key: F): List<Q> {
+        let mut out: List<Q> = self.pick(self.places()).collect()
+        out.sort_by(|a: &Q, b: &Q|: Ordering { key(a).cmp(&key(b)) })
+        out
+    }
+    /// All of them in the order `compare` gives, for keys such as `f32`.
+    fn sorted_by<F: Fn(&Q, &Q): Ordering>(&self, compare: F): List<Q> {
+        let mut out: List<Q> = self.pick(self.places()).collect()
+        out.sort_by(|a: &Q, b: &Q|: Ordering { compare(a, b) })
+        out
+    }
+    /// Call `act` once for every two different entities. Both can be changed; what
+    /// `act` is given cannot be kept.
+    fn pairs<F: FnMut(Q, Q)>(&self, act: F) {
+        let mut act = act
+        let all = self.places()
+        // The second one of a pair is borrowed from lanes of its own.
+        let mut again = Search.new()
+        let twin = seek_in<Piece<Q>, Q>(&self.cell, &mut again)
+        for i in 0..all.len() {
+            for j in i + 1..all.len() {
+                act(item<Q>(&self.lanes, all[i].1, all[i].2), item<Q>(&twin, all[j].1, all[j].2))
+            }
+        }
     }
 }
 
-unsafe Rows<&Query<(A, B, C), Only>> : Iterator<(A, B, C)> {
-    fn next(&mut self): Option<(A, B, C)> {
-        let (table, row) = self.source.step(&mut self.table, &mut self.row, self.end)?
-        let q = self.source
-        Option.Some((item<A>(&q.lane0, table, row), item<B>(&q.lane1, table, row), item<C>(&q.lane2, table, row)))
-    }
+// The rows at some places, each a different one.
+priv struct Picks<S> {
+    source: S,
+    places: List<(u64, usize, usize)>,
+    next: usize,
 }
-Query<(A, B, C), Only> {
-    /// The components of one entity, if it is among those asked for.
-    fn get(&self, entity: Entity): Option<(A, B, C)> {
-        let mut rows = self.at(entity)
-        rows.next()
-    }
-    /// The components of the only entity there is, or None for none or several.
-    fn single(&self): Option<(A, B, C)> {
-        if self.count() != 1 {
+unsafe Picks<&Query<Q, Only>> : Iterator<Q> {
+    fn next(&mut self): Option<Q> {
+        if self.next == self.places.len() {
             return Option.None
         }
-        let mut rows = self.iter()
-        rows.next()
+        let (_, table, row) = self.places[self.next]
+        self.next += 1
+        Option.Some(item<Q>(&self.source.lanes, table, row))
     }
 }
-
-unsafe Rows<&Query<(A, B, C, D), Only>> : Iterator<(A, B, C, D)> {
-    fn next(&mut self): Option<(A, B, C, D)> {
+unsafe Rows<&Query<Q, Only>> : Iterator<Q> {
+    fn next(&mut self): Option<Q> {
         let (table, row) = self.source.step(&mut self.table, &mut self.row, self.end)?
-        let q = self.source
-        Option.Some(
-            (
-                item<A>(&q.lane0, table, row),
-                item<B>(&q.lane1, table, row),
-                item<C>(&q.lane2, table, row),
-                item<D>(&q.lane3, table, row),
-            ),
-        )
-    }
-}
-Query<(A, B, C, D), Only> {
-    /// The components of one entity, if it is among those asked for.
-    fn get(&self, entity: Entity): Option<(A, B, C, D)> {
-        let mut rows = self.at(entity)
-        rows.next()
-    }
-    /// The components of the only entity there is, or None for none or several.
-    fn single(&self): Option<(A, B, C, D)> {
-        if self.count() != 1 {
-            return Option.None
-        }
-        let mut rows = self.iter()
-        rows.next()
-    }
-}
-
-unsafe Rows<&Query<(A, B, C, D, E), Only>> : Iterator<(A, B, C, D, E)> {
-    fn next(&mut self): Option<(A, B, C, D, E)> {
-        let (table, row) = self.source.step(&mut self.table, &mut self.row, self.end)?
-        let q = self.source
-        Option.Some(
-            (
-                item<A>(&q.lane0, table, row),
-                item<B>(&q.lane1, table, row),
-                item<C>(&q.lane2, table, row),
-                item<D>(&q.lane3, table, row),
-                item<E>(&q.lane4, table, row),
-            ),
-        )
-    }
-}
-Query<(A, B, C, D, E), Only> {
-    /// The components of one entity, if it is among those asked for.
-    fn get(&self, entity: Entity): Option<(A, B, C, D, E)> {
-        let mut rows = self.at(entity)
-        rows.next()
-    }
-    /// The components of the only entity there is, or None for none or several.
-    fn single(&self): Option<(A, B, C, D, E)> {
-        if self.count() != 1 {
-            return Option.None
-        }
-        let mut rows = self.iter()
-        rows.next()
-    }
-}
-
-unsafe Rows<&Query<(A, B, C, D, E, F), Only>> : Iterator<(A, B, C, D, E, F)> {
-    fn next(&mut self): Option<(A, B, C, D, E, F)> {
-        let (table, row) = self.source.step(&mut self.table, &mut self.row, self.end)?
-        let q = self.source
-        Option.Some(
-            (
-                item<A>(&q.lane0, table, row),
-                item<B>(&q.lane1, table, row),
-                item<C>(&q.lane2, table, row),
-                item<D>(&q.lane3, table, row),
-                item<E>(&q.lane4, table, row),
-                item<F>(&q.lane5, table, row),
-            ),
-        )
-    }
-}
-Query<(A, B, C, D, E, F), Only> {
-    /// The components of one entity, if it is among those asked for.
-    fn get(&self, entity: Entity): Option<(A, B, C, D, E, F)> {
-        let mut rows = self.at(entity)
-        rows.next()
-    }
-    /// The components of the only entity there is, or None for none or several.
-    fn single(&self): Option<(A, B, C, D, E, F)> {
-        if self.count() != 1 {
-            return Option.None
-        }
-        let mut rows = self.iter()
-        rows.next()
-    }
-}
-
-unsafe Rows<&Query<&T, Only>> : Iterator<&T> {
-    fn next(&mut self): Option<&T> {
-        let (table, row) = self.source.step(&mut self.table, &mut self.row, self.end)?
-        Option.Some(item<&T>(&self.source.lane0, table, row))
-    }
-}
-Query<&T, Only> {
-    /// The component of one entity, if it is among those asked for.
-    fn get(&self, entity: Entity): Option<&T> {
-        let mut rows = self.at(entity)
-        rows.next()
-    }
-    /// The component of the only entity there is, or None for none or several.
-    fn single(&self): Option<&T> {
-        if self.count() != 1 {
-            return Option.None
-        }
-        let mut rows = self.iter()
-        rows.next()
-    }
-}
-
-unsafe Rows<&Query<&mut T, Only>> : Iterator<&mut T> {
-    fn next(&mut self): Option<&mut T> {
-        let (table, row) = self.source.step(&mut self.table, &mut self.row, self.end)?
-        Option.Some(item<&mut T>(&self.source.lane0, table, row))
-    }
-}
-Query<&mut T, Only> {
-    /// The component of one entity, if it is among those asked for.
-    fn get(&self, entity: Entity): Option<&mut T> {
-        let mut rows = self.at(entity)
-        rows.next()
-    }
-    /// The component of the only entity there is, or None for none or several.
-    fn single(&self): Option<&mut T> {
-        if self.count() != 1 {
-            return Option.None
-        }
-        let mut rows = self.iter()
-        rows.next()
-    }
-}
-unsafe Rows<&Query<Entity, Only>> : Iterator<Entity> {
-    fn next(&mut self): Option<Entity> {
-        let (table, row) = self.source.step(&mut self.table, &mut self.row, self.end)?
-        Option.Some(item<Entity>(&self.source.lane0, table, row))
-    }
-}
-Query<Entity, Only> {
-    /// The component of one entity, if it is among those asked for.
-    fn get(&self, entity: Entity): Option<Entity> {
-        let mut rows = self.at(entity)
-        rows.next()
-    }
-    /// The component of the only entity there is, or None for none or several.
-    fn single(&self): Option<Entity> {
-        if self.count() != 1 {
-            return Option.None
-        }
-        let mut rows = self.iter()
-        rows.next()
+        Option.Some(item<Q>(&self.source.lanes, table, row))
     }
 }

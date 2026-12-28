@@ -64,6 +64,10 @@ interface Probe {
     fn resource(&self): bool
     fn values(&self): bool
     fn removed(&self): bool
+    /// Whether entities are looked up by their value.
+    fn sorted(&self): bool {
+        false
+    }
     fn arm(&self, world: &mut World, slot: usize)
     fn snapshot(&self, world: &World, id: u64): Option<String>
     fn duplicate(&self): any Probe
@@ -135,6 +139,36 @@ Presence<T> : Probe {
     }
 }
 
+/// The same as a lens on the values of a component, and also asks for an index.
+struct ByValue<T> {}
+ByValue<T> : Probe {
+    fn name(&self): String {
+        T.path.to_string()
+    }
+    fn resource(&self): bool {
+        false
+    }
+    fn values(&self): bool {
+        true
+    }
+    fn removed(&self): bool {
+        false
+    }
+    fn sorted(&self): bool {
+        true
+    }
+    fn arm(&self, world: &mut World, slot: usize) {
+        world.tap_component<T>(slot)
+    }
+    fn snapshot(&self, world: &World, id: u64): Option<String> {
+        let h = world.find(WorldId.new(WORLD, id)?)?
+        Option.Some(image(world.component_ref<T>(h)?))
+    }
+    fn duplicate(&self): any Probe {
+        ByValue<T> {}
+    }
+}
+
 struct RowStamp : Clone, Serialize, Deserialize {
     entity: u64,
     added: u64,
@@ -169,7 +203,35 @@ priv struct History {
     removals: bool,
     lens: any Probe,
     rows: Map<u64, RowStamp>,
+    // The latest stamp of any row, so that nothing new is found out at once.
+    newest: u64,
     lost: List<Lost>,
+    // The entities that have each value, when a system looks them up by it.
+    indexed: bool,
+    by_value: Map<String, Set<u64>>,
+}
+History {
+    fn file(&mut self, value: &String, id: u64) {
+        if self.indexed {
+            let _ = self.by_value.get_or_insert((*value).clone(), Set<u64>.new()).insert(id)
+        }
+    }
+    fn unfile(&mut self, id: u64) {
+        if !self.indexed {
+            return
+        }
+        let Option.Some(row) = self.rows.get(&id) else {
+            return
+        }
+        let mut last = false
+        if let Option.Some(set) = self.by_value.get_mut(&row.image) {
+            let _ = set.remove(&id)
+            last = set.is_empty()
+        }
+        if last {
+            let _ = self.by_value.remove(&row.image)
+        }
+    }
 }
 /// Lifetime operation counts (not wall timings). A mutable loan is only a
 /// candidate; repeated views of one row within a call need one final snapshot.
@@ -202,6 +264,7 @@ Changes {
                     self.types[i].values = true
                 }
                 self.types[i].removals = self.types[i].removals || p.removed()
+                self.types[i].indexed = self.types[i].indexed || p.sorted()
             } else {
                 p.arm(world, self.types.len())
                 self.types.push(
@@ -212,7 +275,10 @@ Changes {
                         removals: p.removed(),
                         lens: p.duplicate(),
                         rows: .new(),
+                        newest: 0,
                         lost: .new(),
+                        indexed: p.sorted(),
+                        by_value: .new(),
                     },
                 )
             }
@@ -257,6 +323,7 @@ Changes {
                 bus.structural(e.kind, self.types[at].path.as_str(), e.entity)
             }
             if e.kind == ChangeKind.Removed {
+                self.types[at].unfile(e.entity)
                 let _ = self.types[at].rows.remove(&e.entity)
                 if self.types[at].removals {
                     let when = self.next()
@@ -284,6 +351,9 @@ Changes {
             }
             if e.kind == ChangeKind.Added || !self.types[at].rows.contains_key(&e.entity) {
                 let now = self.next()
+                self.types[at].newest = now
+                self.types[at].unfile(e.entity)
+                self.types[at].file(&img, e.entity)
                 self
                     .types[at]
                     .rows
@@ -293,11 +363,18 @@ Changes {
                     )
             } else if self.types[at].rows.get(&e.entity).unwrap().image != img {
                 let now = self.next()
+                self.types[at].newest = now
+                self.types[at].unfile(e.entity)
+                self.types[at].file(&img, e.entity)
                 let row = self.types[at].rows.get_mut(&e.entity).unwrap()
                 row.changed = now
                 row.image = img
             }
         }
+    }
+    /// Whether anything of this type was added or changed after `since`.
+    fn stirred(&self, slot: usize, since: u64): bool {
+        self.types[slot].newest > since
     }
     fn matches(&self, slot: usize, id: u64, since: u64, added: bool): bool {
         if let Option.Some(row) = self.types[slot].rows.get(&id) {
@@ -403,6 +480,7 @@ Changes {
             for (id, _) in h.rows.iter() {
                 ids.push(*id)
             }
+            h.newest = 0
             for id in ids.iter() {
                 let row = h.rows.get_mut(&id).unwrap()
                 row.added = new
@@ -417,6 +495,7 @@ Changes {
                 if row.changed == new {
                     self.serial = new
                 }
+                h.newest = h.newest.max(row.changed)
             }
         }
         for b in books.iter_mut() {
@@ -428,6 +507,55 @@ Changes {
             }
         }
         Result.Ok(())
+    }
+}
+
+/// Finds entities by the value of a component. The engine keeps it up to date:
+/// it holds what every entity had when this system began.
+///
+/// ```carrot,ignore
+/// #[system]
+/// fn cheer(teams: Index<Team>, scored: EventReader<Goal>, log: Log) {
+///     for goal in scored.read() {
+///         log.info(format("{} players cheer", teams.count(&Team { side: goal.side })).as_str())
+///     }
+/// }
+/// ```
+struct Index<T> {
+    priv cell: Cell,
+}
+Index<T> : SystemParam {
+    fn access(out: &mut Access) {
+        out.by_value<T>()
+    }
+    fn fetch(cell: &Cell): Index<T> {
+        Index<T> { cell: cell.share() }
+    }
+}
+Index<T> {
+    /// The entities whose `T` equals `value` in every field, in entity order.
+    fn of(&self, value: &T): List<Entity> {
+        let mut out = List<Entity>.new()
+        if let Option.Some(all) = self.having(value) {
+            for id in all.iter() {
+                out.push(Entity { id: *id })
+            }
+        }
+        out.sort_by(|a: &Entity, b: &Entity|: Ordering { a.id.cmp(&b.id) })
+        out
+    }
+    /// How many entities have a `T` equal to `value`.
+    fn count(&self, value: &T): usize {
+        match self.having(value) {
+            Option.Some(all) => all.len(),
+            Option.None => 0,
+        }
+    }
+    priv fn having(&self, value: &T): Option<&Set<u64>> {
+        let changes = &self.cell.core().changes
+        let slot = changes.find(T.path.as_str(), false)?
+        let wanted = image(value)
+        changes.types[slot].by_value.get(&wanted)
     }
 }
 
