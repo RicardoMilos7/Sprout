@@ -279,8 +279,10 @@ def main():
         args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({k: v for k, v in report.items() if not k.endswith("memory_samples")}, indent=2))
     if args.cycles >= 1000:
-        # Resident accounting is page-granular. Report the full curve; an increasing median
-        # by more than 32 KiB across a thousand warmed reloads fails the soak on each metric.
+        # Resident accounting is page-granular and system allocators settle over the first
+        # thousand or so swaps. Report the full curve; an increasing median by more than 32 KiB
+        # between the first and the last quarter fails the soak on each metric. The hosted gate
+        # makes 10,000 swaps after 1,000 of warmup, where even 5 bytes a swap would exceed it.
         # On macOS that is beyond what a C program gains from the same loads and unloads.
         control = report.get("control_median_delta_kib", {})
         for key, stats in report["memory_kib"].items():

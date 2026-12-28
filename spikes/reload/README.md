@@ -131,6 +131,15 @@ the growth. Repeated ticks without a swap stayed flat. Do not put heap-owning at
 in unloadable module statics. Future threaded scripts must own their jobs and state in an
 explicit instance with a quiesce/drop lifecycle, rather than assuming process-exit rules apply.
 
+## Why the hosted gate makes 10,000 swaps
+
+With 1,000 swaps after 64 of warmup, the same code passed one run and failed the next: a hosted
+Windows run ended 36 KiB up in resident and 8 KiB up in private memory, and a macOS run 112 KiB up
+against 16 KiB for the C control. The curves were flattening, not climbing. On a Windows machine
+10,000 swaps moved private memory from 1,628 KiB at swap 990 to 1,628 KiB at the end. The hosted
+gate therefore makes 10,000 swaps after 1,000 of warmup with the limit still at 32 KiB, which
+finds a leak a tenth as large and does not count settling allocators.
+
 ## The three-OS gate
 
 A green Linux soak, a cross-compiled object, or an artifact uploaded from a cancelled job is **not** the three-native-OS result required before M4. For one successful [M0 Actions run](https://github.com/RicardoMilos7/Sprout/actions/workflows/spikes.yml), download and unzip its three `reload-*` artifacts preserving their directory names:
