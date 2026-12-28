@@ -1,6 +1,8 @@
 //! Durable per-system change windows. ECS taps report mutable *loans*. We compare
 //! the final value before publishing a modification, so simply taking &mut never
 //! wakes a Changed<T> query. No dense entity sweep is performed.
+priv use std.serialize.skip
+
 priv use json
 priv use sprout_core.WorldId
 priv use sprout_ecs.{ChangeKind, Edit, World}
@@ -14,6 +16,19 @@ priv use vector.Entity
 /// a stable, lossless encoding of the part of the value that counts as a change.
 interface ChangeKey {
     fn change_key(&self): String
+}
+
+// JSON numbers cannot distinguish every floating value (especially NaN
+// payloads). Scalar fields use IEEE bits, including the sign of zero.
+f32 : ChangeKey {
+    fn change_key(&self): String {
+        format("{:08x}", self.to_bits())
+    }
+}
+f64 : ChangeKey {
+    fn change_key(&self): String {
+        format("{:016x}", self.to_bits())
+    }
 }
 
 priv fn image<T>(v: &T): String {
@@ -91,11 +106,41 @@ Lens<T> : Probe {
     }
 }
 
+/// A pure structural subscription must not instantiate payload comparison.
+/// Even components containing opaque handles may be added/removed/watched.
+struct Presence<T> {
+    lost: bool,
+}
+Presence<T> : Probe {
+    fn name(&self): String {
+        T.path.to_string()
+    }
+    fn resource(&self): bool {
+        false
+    }
+    fn values(&self): bool {
+        false
+    }
+    fn removed(&self): bool {
+        self.lost
+    }
+    fn arm(&self, world: &mut World, slot: usize) {
+        world.tap_component<T>(slot, false)
+    }
+    fn snapshot(&self, _world: &World, _id: u64): Option<String> {
+        Option.None
+    }
+    fn duplicate(&self): any Probe {
+        Presence<T> { lost: self.lost }
+    }
+}
+
 struct RowStamp : Clone, Serialize, Deserialize {
     entity: u64,
     added: u64,
     changed: u64,
     image: String,
+    #[skip] sampled: u64,
 }
 struct Lost : Copy, Clone, Serialize, Deserialize {
     entity: u64,
@@ -126,15 +171,23 @@ priv struct History {
     rows: Map<u64, RowStamp>,
     lost: List<Lost>,
 }
+/// Lifetime operation counts (not wall timings). A mutable loan is only a
+/// candidate; repeated views of one row within a call need one final snapshot.
+struct ChangeStats : Copy, Clone, Default, Debug {
+    candidates: u64,
+    samples: u64,
+}
 struct Changes {
     serial: u64,
     priv types: List<History>,
+    priv wave: u64,
+    stats: ChangeStats,
     priv batch: List<Edit>,
     priv consumed: Map<u64, u64>,
 }
 Changes {
     fn new(): Changes {
-        Changes { serial: 0, types: .new(), batch: .new(), consumed: .new() }
+        Changes { serial: 0, wave: 0, stats: ChangeStats.default(), types: .new(), batch: .new(), consumed: .new() }
     }
     fn find(&self, name: str, resource: bool): Option<usize> {
         self.types.iter().position(|v| v.res == resource && v.path.as_str() == name)
@@ -143,7 +196,11 @@ Changes {
         for p in specs.iter() {
             let path = p.name()
             if let Option.Some(i) = self.find(path.as_str(), p.resource()) {
-                self.types[i].values = self.types[i].values || p.values()
+                if p.values() && !self.types[i].values {
+                    p.arm(world, i)
+                    self.types[i].lens = p.duplicate()
+                    self.types[i].values = true
+                }
                 self.types[i].removals = self.types[i].removals || p.removed()
             } else {
                 p.arm(world, self.types.len())
@@ -172,6 +229,20 @@ Changes {
         if !world.has_edits() {
             return
         }
+        self.wave = self.wave.wrapping_add(1)
+        if self.wave == 0 { // impossible in practice; never collide with an old sample
+            for h in self.types.iter_mut() {
+                let mut ids = List<u64>.new()
+                for (id, _) in h.rows.iter() {
+                    ids.push(*id)
+                }
+                for id in ids.iter() {
+                    h.rows.get_mut(&id).unwrap().sampled = 0
+                }
+            }
+            self.wave = 1
+        }
+        let wave = self.wave
         world.drain_edits(&mut self.batch)
         for i in 0..self.batch.len() {
             let e = self.batch[i]
@@ -196,7 +267,17 @@ Changes {
             if e.kind == ChangeKind.Modified && !self.types[at].values {
                 continue
             }
+            if e.kind == ChangeKind.Modified {
+                self.stats.candidates = self.stats.candidates.saturating_add(1)
+                if let Option.Some(r) = self.types[at].rows.get_mut(&e.entity) {
+                    if r.sampled == wave {
+                        continue
+                    }
+                    r.sampled = wave
+                }
+            }
             let img = if self.types[at].values {
+                self.stats.samples = self.stats.samples.saturating_add(1)
                 self.types[at].lens.snapshot(&*world, e.entity) orelse continue
             } else {
                 String.new()
@@ -206,7 +287,10 @@ Changes {
                 self
                     .types[at]
                     .rows
-                    .insert(e.entity, RowStamp { entity: e.entity, added: now, changed: now, image: img })
+                    .insert(
+                        e.entity,
+                        RowStamp { entity: e.entity, added: now, changed: now, image: img, sampled: wave },
+                    )
             } else if self.types[at].rows.get(&e.entity).unwrap().image != img {
                 let now = self.next()
                 let row = self.types[at].rows.get_mut(&e.entity).unwrap()
@@ -355,7 +439,7 @@ struct Removed<T> {
 }
 Removed<T> : SystemParam {
     fn access(out: &mut Access) {
-        out.track<T>(false, false, true)
+        out.presence<T>(true)
     }
     fn fetch(cell: &Cell): Removed<T> {
         Removed<T> { cell: cell.reader() }

@@ -550,3 +550,12 @@ their ancestor routes. An over-limit game reports a visible diagnostic even
 when its ordinary log is full, drops the remaining chain, and can continue.
 Pending structural notifications (for instance an editor removal made between
 frames) survive a hot reload without replaying the reconstructed world.
+
+For instrumentation, `stage.change_stats()` reports mutable candidates and
+actual value snapshots. In the repeated-borrow regression, 1,024 mutable
+lookups of one unchanged tracked row cause **one** final value comparison and
+zero `Changed<T>` matches. These are operation counts, not frame-rate claims.
+
+An observer may take `Exclusive` as its **only** non-trigger parameter; it
+cannot also borrow an overlapping query or resource. The trigger payload
+belongs to the dispatcher, not the ECS world.

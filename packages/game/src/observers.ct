@@ -13,14 +13,16 @@ priv use wire.LogLevel
 /// chains are dropped with a visible error; later frames keep working.
 const MAX_OBSERVER_EVENTS: usize = 1024
 const MAX_OBSERVER_CALLS: usize = 4096
+/// Sum of entity IDs retained in queued ancestor routes.
+const MAX_ROUTE_CELLS: usize = 16_384
 
-enum TriggerKind : Copy, Clone, Eq, Debug {
+enum TriggerKind : Copy, Clone, Eq, Debug, Serialize, Deserialize {
     Add,
     Remove,
     Despawn,
     Event,
 }
-struct Trigger : Clone, Eq, Debug {
+struct Trigger : Clone, Eq, Debug, Serialize, Deserialize {
     kind: TriggerKind,
     path: String,
 }
@@ -34,6 +36,13 @@ struct Parcel<T> {
     value: T,
 }
 Parcel<T> : Payload {}
+/// Only pending structural notifications can outlive a system/host boundary.
+/// Targeted payloads are fully drained at the dispatch boundary and never
+/// persisted as live pointers or arbitrary objects.
+struct Notice : Clone, Serialize, Deserialize {
+    trigger: Trigger,
+    entity: Entity,
+}
 struct Signal {
     trigger: Trigger,
     route: List<Entity>,
@@ -47,6 +56,8 @@ struct Bus {
     current: Entity,
     stopped: bool,
     overflow: bool,
+    queued_commands: usize,
+    route_cells: usize,
 }
 Bus {
     fn new(): Bus {
@@ -58,6 +69,8 @@ Bus {
             current: Entity { id: 0 },
             stopped: false,
             overflow: false,
+            queued_commands: 0,
+            route_cells: 0,
         }
     }
     fn subscribe(&mut self, trigger: &Trigger) {
@@ -69,7 +82,7 @@ Bus {
         self.wanted.iter().any(|t| t.kind == kind && t.path.as_str() == path)
     }
     fn reserve(&mut self): bool {
-        if self.pending.len() >= MAX_OBSERVER_EVENTS {
+        if self.pending.len() >= MAX_OBSERVER_EVENTS || self.route_cells >= MAX_ROUTE_CELLS {
             self.overflow = true
             return false
         }
@@ -86,12 +99,42 @@ Bus {
             _ => return,
         }
         if self.desires(kind, name) && self.reserve() {
+            self.route_cells += 1
             self.pending.push_back(
                 Signal { trigger: Trigger.new(kind, name), route: [Entity { id }].to_list(), payload: Option.None },
             )
         }
     }
+    fn saved(&self): List<Notice> {
+        let mut out = List<Notice>.new()
+        for s in self.pending.iter() {
+            if s.trigger.kind != TriggerKind.Event && s.route.len() == 1 {
+                out.push(Notice { trigger: s.trigger.clone(), entity: s.route[0] })
+            }
+        }
+        out
+    }
+    fn restore(&mut self, notices: &List<Notice>): Result<(), String> {
+        self.clear()
+        if notices.len() > MAX_OBSERVER_EVENTS {
+            return Result.Err("too many pending observer signals".to_string())
+        }
+        for n in notices.iter() {
+            if n.trigger.kind == TriggerKind.Event || n.entity.id == 0 {
+                return Result.Err("invalid saved observer signal".to_string())
+            }
+            if self.desires(n.trigger.kind, n.trigger.path.as_str()) {
+                self.route_cells += 1
+                self.pending.push_back(
+                    Signal { trigger: n.trigger.clone(), route: [n.entity].to_list(), payload: Option.None },
+                )
+            }
+        }
+        Result.Ok(())
+    }
     fn clear(&mut self) {
+        self.queued_commands = 0
+        self.route_cells = 0
         self.pending.clear()
         self.active.clear()
         self.overflow = false
@@ -169,6 +212,7 @@ priv struct SendTo<T> {
 }
 SendTo<T> : Order {
     fn run(&mut self, core: &mut Core) {
+        core.bus.queued_commands = core.bus.queued_commands.saturating_sub(1)
         let value = self.value.take().unwrap()
         if !core.bus.desires(TriggerKind.Event, T.path.as_str()) || !core.bus.reserve() {
             return
@@ -180,10 +224,15 @@ SendTo<T> : Order {
         let mut route = [self.target].to_list()
         if self.bubble {
             while let Option.Some(p) = core.world.parent(h) {
+                if route.len() >= MAX_ROUTE_CELLS.saturating_sub(core.bus.route_cells) {
+                    core.bus.overflow = true
+                    return
+                }
                 route.push(core.entity(p))
                 h = p
             }
         }
+        core.bus.route_cells += route.len()
         let payload: any Payload = Parcel<T> { value }
         core.bus.pending.push_back(
             Signal { trigger: Trigger.new(TriggerKind.Event, T.path.as_str()), route, payload: Option.Some(payload) },
@@ -192,5 +241,14 @@ SendTo<T> : Order {
 }
 /// Sends in command order: a just-spawned target is a valid destination.
 fn queue<T>(cell: &Cell, target: Entity, value: T, bubble: bool) {
-    cell.core().queue.push(SendTo<T> { target, value: Option.Some(value), bubble })
+    let core = cell.core()
+    if !core.bus.desires(TriggerKind.Event, T.path.as_str()) {
+        return
+    }
+    if core.bus.queued_commands >= MAX_OBSERVER_EVENTS {
+        core.bus.overflow = true
+        return
+    }
+    core.bus.queued_commands += 1
+    core.queue.push(SendTo<T> { target, value: Option.Some(value), bubble })
 }
