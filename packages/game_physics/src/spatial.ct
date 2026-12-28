@@ -1,0 +1,326 @@
+//! Space keeps real, generation-checked native handles on this side of the game ABI.
+//! Each entity has its own persistent body. Cold shape changes replace it;
+//! moving or sleeping an entity never reconstructs its collider or its peers.
+priv use sprout_game.{
+    BodyMode,
+    CharacterObject,
+    ColliderShape,
+    ContactEnded,
+    ContactStarted,
+    Entity,
+    JointMode,
+    Physics,
+    PhysicsCast,
+    PhysicsHit,
+    PhysicsJoint,
+    PhysicsObject,
+    PhysicsPlane,
+    PhysicsPose,
+    PhysicsStep,
+    Vec3,
+}
+priv use sprout_physics.{
+    BodyDesc3D,
+    BodyHandle3D,
+    BodyShape3D,
+    BodyState3D,
+    ContactEvent3D,
+    ContactPhase,
+    JointDesc3D,
+    JointHandle3D,
+    JointKind3D,
+    World3D,
+    WorldConfig3D,
+}
+
+priv use common.{fault, near}
+priv struct BodyRow : Copy, Clone {
+    handle: BodyHandle3D,
+    last: PhysicsObject,
+}
+priv struct JointRow : Copy, Clone {
+    handle: JointHandle3D,
+    a: BodyHandle3D,
+    b: BodyHandle3D,
+    spec: PhysicsJoint,
+}
+struct Space {
+    world: World3D,
+    priv rows: Map<u64, BodyRow>,
+    priv joints: Map<u64, JointRow>,
+    owners: Map<u64, Entity>,
+    last_settings: Physics,
+    read_handles: List<BodyHandle3D>,
+    read_states: List<BodyState3D>,
+    read_contacts: List<ContactEvent3D>,
+    // Character controllers are owned by the same native world as rigid bodies.
+}
+Space {
+    fn new(settings: Physics): Result<Space, String> {
+        let mut cfg = WorldConfig3D.standard()
+        cfg.gravity = common.p(settings.gravity)
+        Result.Ok(
+            Space {
+                world: World3D.new(cfg).map_err(fault)?,
+                rows: .new(),
+                joints: .new(),
+                owners: .new(),
+                last_settings: settings,
+                read_handles: .new(),
+                read_states: .new(),
+                read_contacts: .new(),
+            },
+        )
+    }
+    priv fn spawn(&mut self, o: PhysicsObject, settings: Physics): Result<BodyHandle3D, String> {
+        let h = common.extents(&o)
+        let r = common.radius(&o)
+        let height = common.half(&o)
+        let shape = match o.collider.shape {
+            ColliderShape.Box => BodyShape3D.Box(common.p(h)),
+            ColliderShape.Sphere => BodyShape3D.Sphere(r),
+            ColliderShape.Capsule => BodyShape3D.Capsule { radius: r, half_cylinder: height },
+        }
+        let mut desc = BodyDesc3D.dynamic(common.p(o.pose.position), shape)
+        desc.rotation = common.orientation(o.pose.rotation)
+        desc.motion = common.physics_mode(o.body.motion)
+        desc.gravity_scale = o.body.gravity_scale
+        desc.friction = o.body.friction
+        desc.restitution = o.body.restitution
+        desc.ccd = o.body.continuous
+        desc.lock_rotation = o.body.lock_rotation
+        desc.sensor = o.collider.sensor
+        let body = self.world.spawn(desc).map_err(fault)?
+        self.world
+            .set_filter(body, common.member(&o, settings.enabled_layers), o.collider.mask & settings.enabled_layers)
+            .map_err(fault)?
+        if o.body.motion != BodyMode.Static {
+            self.world.set_velocity(body, common.p(o.body.velocity), common.p(o.body.angular_velocity)).map_err(fault)?
+            if o.body.sleeping {
+                self.world.set_awake(body, false).map_err(fault)?
+            }
+        }
+        self.rows.insert(o.entity.id, BodyRow { handle: body, last: o })
+        self.owners.insert(body.key(), o.entity)
+        Result.Ok(body)
+    }
+    priv fn sync(&mut self, o: PhysicsObject, settings: Physics): Result<(), String> {
+        let entry = match self.rows.get(&o.entity.id) {
+            Option.Some(v) => *v,
+            Option.None => {
+                let _ = self.spawn(o, settings)?
+                return Result.Ok(())
+            }
+        }
+        let old = entry.last
+        let body = entry.handle
+        if !near(o.pose.position, old.pose.position) || !near(o.pose.rotation, old.pose.rotation) {
+            self.world
+                .teleport(body, common.p(o.pose.position), common.orientation(o.pose.rotation), false)
+                .map_err(fault)?
+        }
+        if o.body.motion != BodyMode.Static
+            && (o.body.velocity != old.body.velocity || o.body.angular_velocity != old.body.angular_velocity) {
+            self.world.set_velocity(body, common.p(o.body.velocity), common.p(o.body.angular_velocity)).map_err(fault)?
+        }
+        if o.body.motion != BodyMode.Static && o.body.sleeping != old.body.sleeping {
+            self.world.set_awake(body, !o.body.sleeping).map_err(fault)?
+        }
+        if o.collider.layer != old.collider.layer
+            || o.collider.mask != old.collider.mask
+            || settings.enabled_layers != self.last_settings.enabled_layers {
+            self.world
+                .set_filter(body, common.member(&o, settings.enabled_layers), o.collider.mask & settings.enabled_layers)
+                .map_err(fault)?
+        }
+        if o.collider.sensor != old.collider.sensor {
+            self.world.set_trigger(body, o.collider.sensor).map_err(fault)?
+        }
+        self.rows.get_mut(&o.entity.id).unwrap().last = o
+        Result.Ok(())
+    }
+    priv fn sync_joints(&mut self, objects: [PhysicsObject]): Result<(), String> {
+        let mut obsolete = List<u64>.new()
+        for (id, old) in self.joints.iter() {
+            let a = self.rows.get(id)
+            let b = self.rows.get(&old.spec.other.id)
+            if a.is_none() || b.is_none() || a.unwrap().handle != old.a || b.unwrap().handle != old.b {
+                // Jolt retires all constraints of removed bodies before slot reuse.
+                obsolete.push(*id)
+                continue
+            }
+            if a.unwrap().last.joint != Option.Some(old.spec) {
+                self.world.remove_joint(old.handle).map_err(fault)?
+                obsolete.push(*id)
+            }
+        }
+        for id in obsolete.into_iter() {
+            let _ = self.joints.remove(&id)
+        }
+        for o in objects {
+            if o.body.plane != PhysicsPlane.XYZ || self.joints.contains_key(&o.entity.id) {
+                continue
+            }
+            let spec = o.joint orelse continue
+            let a = self.rows.get(&o.entity.id).unwrap().handle
+            let linked =
+                self.rows.get(&spec.other.id)
+                orelse return Result.Err(
+                    format("joint on {} needs a live body in the same physics space: {}", o.entity.id, spec.other.id),
+                )
+            let b = linked.handle
+            let desc = JointDesc3D {
+                a,
+                b,
+                anchor_a: common.p(spec.anchor_a),
+                anchor_b: common.p(spec.anchor_b),
+                kind: match spec.mode {
+                    JointMode.Fixed => JointKind3D.Fixed,
+                    JointMode.Distance => JointKind3D.Distance { min: spec.min_distance, max: spec.max_distance },
+                    JointMode.Hinge => JointKind3D.Hinge {
+                        axis: common.p(spec.axis),
+                        min_radians: spec.min_angle,
+                        max_radians: spec.max_angle,
+                    },
+                },
+            }
+            let handle = self.world.create_joint(desc).map_err(fault)?
+            self.joints.insert(o.entity.id, JointRow { handle, a, b, spec })
+        }
+        Result.Ok(())
+    }
+    fn turn(
+        &mut self,
+        settings: Physics,
+        objects: [PhysicsObject],
+        characters: [CharacterObject],
+        seconds: f32,
+        out: &mut PhysicsStep,
+    ): Result<(), String> {
+        if settings.gravity != self.last_settings.gravity {
+            self.world.set_gravity(common.p(settings.gravity)).map_err(fault)?
+        }
+        let mut wanted = Map<u64, PhysicsObject>.new()
+        for o in objects {
+            if o.body.plane == PhysicsPlane.XYZ {
+                wanted.insert(o.entity.id, o)
+            }
+        }
+        let mut retired = List<(u64, u64)>.new()
+        for (id, entry) in self.rows.iter() {
+            if let Option.Some(o) = wanted.get(id) {
+                if common.same_shape(&entry.last, o) {
+                    continue
+                }
+            }
+            retired.push((*id, entry.handle.key()))
+        }
+        retired.sort()
+        for (id, _) in retired.iter() {
+            let entry = self.rows.remove(&id).unwrap()
+            self.world.remove(entry.handle).map_err(fault)?
+        }
+        for o in objects {
+            if o.body.plane == PhysicsPlane.XYZ {
+                self.sync(o, settings)?
+            }
+        }
+        self.sync_joints(objects)?
+        for c in characters {
+            if c.controller.plane == PhysicsPlane.XYZ {
+                return Result.Err("character provider is not installed yet".to_string())
+            }
+        }
+        let report = self.world.step_seconds(seconds).map_err(fault)?
+        if !report.complete() {
+            return Result.Err(
+                format(
+                    "incomplete XYZ Jolt step: {} dropped contacts, update flags {}",
+                    report.overflow,
+                    report.update_errors,
+                ),
+            )
+        }
+        self.read_handles.clear()
+        self.read_states.clear()
+        for o in objects {
+            if o.body.plane == PhysicsPlane.XYZ {
+                self.read_handles.push(self.rows.get(&o.entity.id).unwrap().handle)
+            }
+        }
+        self.read_states.resize(self.read_handles.len(), BodyState3D.empty())
+        self.world.read_bodies(self.read_handles.as_slice(), &mut self.read_states).map_err(fault)?
+        let mut i: usize = 0
+        for o in objects {
+            if o.body.plane != PhysicsPlane.XYZ {
+                continue
+            }
+            let state = self.read_states[i]
+            i += 1
+            let mut pose = o.pose
+            pose.position = common.vec(state.position)
+            pose.rotation = common.angles(state.rotation)
+            let velocity = common.vec(state.linear_velocity)
+            let spin = common.vec(state.angular_velocity)
+            let sleeping = o.body.motion != BodyMode.Static && !state.is_active()
+            let rec = PhysicsPose { entity: o.entity, pose, velocity, spin, sleeping, grounded: false }
+            out.poses.push(rec)
+            let last = &mut self.rows.get_mut(&o.entity.id).unwrap().last
+            last.pose = pose
+            last.body.velocity = velocity
+            last.body.angular_velocity = spin
+            last.body.sleeping = sleeping
+        }
+        self.read_contacts.resize(report.contacts as usize, ContactEvent3D.empty())
+        let count = self.world.read_contacts(0, &mut self.read_contacts).map_err(fault)?
+        if count != self.read_contacts.len() {
+            return Result.Err("short Jolt contact read".to_string())
+        }
+        for e in self.read_contacts.iter() {
+            let a = *self.owners.get(&e.a.key()).unwrap()
+            let b = *self.owners.get(&e.b.key()).unwrap()
+            if e.phase() == ContactPhase.Begin {
+                out.started.push(
+                    ContactStarted {
+                        a,
+                        b,
+                        point: common.vec(e.point),
+                        normal: common.vec(e.normal),
+                        sensor: e.is_sensor(),
+                    },
+                )
+            }
+            if e.phase() == ContactPhase.End {
+                out.ended.push(ContactEnded { a, b, sensor: e.is_sensor() })
+            }
+        }
+        for (_, key) in retired.into_iter() {
+            let _ = self.owners.remove(&key)
+        }
+        self.last_settings = settings
+        Result.Ok(())
+    }
+    fn cast(&self, q: PhysicsCast): Result<Option<PhysicsHit>, String> {
+        let skip = self.rows.get(&q.exclude.id).map(|who| who.handle)
+        let hit = self.world
+            .cast_sphere_filtered(common.p(q.origin), common.p(q.delta), q.radius, u32.MAX, q.layers, q.sensors, skip)
+            .map_err(fault)?
+        match hit {
+            Option.Some(h) => {
+                let entity = *self.owners.get(&h.body.key()).unwrap()
+                Result.Ok(
+                    Option.Some(
+                        PhysicsHit {
+                            entity,
+                            fraction: h.fraction,
+                            point: common.vec(h.point),
+                            normal: common.vec(h.normal),
+                            sensor: h.is_sensor(),
+                        },
+                    ),
+                )
+            }
+            Option.None => Result.Ok(Option.None),
+        }
+    }
+}
