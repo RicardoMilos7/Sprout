@@ -1,0 +1,653 @@
+//! A small DAP client. Locations and values come from the debugger's actual
+//! responses, not from ECS inspection or source-text guesses.
+priv use std.channel.TryRecv
+
+priv use json
+
+priv use dap.DapTransport
+
+priv const LIMIT: usize = 128
+struct StopFrame : Clone {
+    id: usize,
+    name: String,
+    source: Option<DebugSource>,
+    line: usize,
+    column: usize,
+}
+struct DebugSource : Clone {
+    path: String,
+}
+struct Scope : Clone {
+    name: String,
+    reference: usize,
+    expensive: bool,
+}
+struct DebugVariable : Clone {
+    name: String,
+    value: String,
+    reference: usize,
+}
+priv struct Verified {
+    id: usize,
+    verified: bool,
+    line: usize,
+}
+priv struct ResponseData {
+    threads: List<usize>,
+    change: Option<Verified>,
+    frames: List<StopFrame>,
+    scopes: List<Scope>,
+    variables: List<DebugVariable>,
+    breakpoints: List<Verified>,
+    thread: usize,
+}
+priv struct Message {
+    kind: String,
+    command: String,
+    event: String,
+    message: String,
+    success: bool,
+    request_seq: usize,
+    body: Option<ResponseData>,
+}
+struct StopPoint : Clone {
+    handle: usize,
+    file: String,
+    line: usize,
+    verified: bool,
+    /// The backend may move a blank/comment line to executable code.
+    resolved: usize,
+}
+struct DebugValue : Clone {
+    group: String,
+    name: String,
+    value: String,
+    reference: usize,
+}
+priv struct Ticket {
+    id: usize,
+    cmd: String,
+    name: String,
+    epoch: usize,
+    lines: List<usize>,
+}
+priv fn quote(s: str): String {
+    json.to_string(&s.to_string()) orelse "\"\"".to_string()
+}
+priv fn bounded(s: str, max: usize): String {
+    if s.len() <= max {
+        return s.to_string()
+    }
+    let mut end = max
+    while !s.is_char_boundary(end) {
+        end -= 1
+    }
+    format("{}…", s[0..end])
+}
+// DAP permits arbitrary extra properties at every level. Decode only the
+// bounded projection we need from the wire tree; a new adapter capability
+// or a vendor-specific variable property cannot invalidate a whole response.
+priv fn prop(v: &json.Value, key: str): Option<&json.Value> {
+    if let json.Value.Object(fields) = *v {
+        for i in 0..fields.len() {
+            if fields[i].0.as_str() == key {
+                return Option.Some(&fields[i].1)
+            }
+        }
+    }
+    Option.None
+}
+priv fn txt(v: &json.Value, key: str, limit: usize = 2048): String {
+    let item = prop(v, key) orelse return String.new()
+    bounded(item.as_str() orelse "", limit)
+}
+priv fn num(v: &json.Value, key: str): usize {
+    let item = prop(v, key) orelse return 0
+    let n = item.as_number().map(|n| n.as_u64() orelse 0) orelse 0
+    if n > usize.MAX as u64 {
+        0
+    } else {
+        n as usize
+    }
+}
+priv fn yes(v: &json.Value, key: str): bool {
+    let item = prop(v, key) orelse return false
+    item.as_bool() orelse false
+}
+priv fn entries(v: &json.Value, key: str, limit: usize): List<&json.Value> {
+    let mut out = List<&json.Value>.new()
+    if let Option.Some(kind) = prop(v, key) {
+        if let json.Value.Array(list) = *kind {
+            for i in 0..list.len().min(limit) {
+                out.push(&list[i])
+            }
+        }
+    }
+    out
+}
+priv fn verified(v: &json.Value): Verified {
+    Verified { verified: yes(v, "verified"), line: num(v, "line"), id: num(v, "id") }
+}
+priv fn decode(text: str): Option<Message> {
+    let doc = json.Document.parse_with_limits(text, json.Limits.new(2 * 1024 * 1024, 64, 200000)).ok()?
+    let root = doc.root()
+    let mut body: Option<ResponseData> = Option.None
+    if let Option.Some(b) = prop(root, "body") {
+        let mut data = ResponseData {
+            frames: .new(),
+            scopes: .new(),
+            variables: .new(),
+            breakpoints: .new(),
+            thread: num(b, "threadId"),
+            threads: .new(),
+            change: Option.None,
+        }
+        for v in entries(b, "stackFrames", 32) {
+            let mut source: Option<DebugSource> = Option.None
+            if let Option.Some(s) = prop(v, "source") {
+                source = Option.Some(DebugSource { path: txt(s, "path", 8192) })
+            }
+            data.frames.push(
+                StopFrame {
+                    id: num(v, "id"),
+                    name: txt(v, "name", 256),
+                    source,
+                    line: num(v, "line"),
+                    column: num(v, "column"),
+                },
+            )
+        }
+        for v in entries(b, "scopes", 16) {
+            data.scopes.push(
+                Scope {
+                    name: txt(v, "name", 128),
+                    reference: num(v, "variablesReference"),
+                    expensive: yes(v, "expensive"),
+                },
+            )
+        }
+        for v in entries(b, "variables", 32) {
+            data.variables.push(
+                DebugVariable {
+                    name: txt(v, "name", 128),
+                    value: txt(v, "value"),
+                    reference: num(v, "variablesReference"),
+                },
+            )
+        }
+        for v in entries(b, "breakpoints", 128) {
+            data.breakpoints.push(verified(v))
+        }
+        if let Option.Some(v) = prop(b, "breakpoint") {
+            data.change = Option.Some(verified(v))
+        }
+        for v in entries(b, "threads", 32) {
+            data.threads.push(num(v, "id"))
+        }
+        body = Option.Some(data)
+    }
+    Option.Some(
+        Message {
+            kind: txt(root, "type", 32),
+            command: txt(root, "command", 64),
+            event: txt(root, "event", 64),
+            message: txt(root, "message"),
+            success: yes(root, "success"),
+            request_seq: num(root, "request_seq"),
+            body,
+        },
+    )
+}
+/// UI-neutral debugger state. Outbound responses are matched by request_seq;
+/// obsolete scopes/variables from a previous stop are discarded.
+struct DebugSession {
+    points: List<StopPoint>,
+    state: String,
+    paused: bool,
+    ready: bool,
+    attach_pending: bool,
+    frames: List<StopFrame>,
+    scopes: List<Scope>,
+    values: List<DebugValue>,
+    location: Option<StopFrame>,
+    priv active_frame: usize,
+    priv thread: usize,
+    priv pid: i32,
+    priv root: String,
+    priv epoch: usize,
+    priv seq: usize,
+    priv query: List<Ticket>,
+    priv send: List<String>,
+    priv pipes: List<DapTransport>,
+}
+DebugSession {
+    fn new(): DebugSession {
+        DebugSession {
+            points: .new(),
+            state: "Debugger is off.".to_string(),
+            paused: false,
+            ready: false,
+            attach_pending: false,
+            frames: .new(),
+            scopes: .new(),
+            values: .new(),
+            location: Option.None,
+            active_frame: 0,
+            thread: 0,
+            pid: 0,
+            root: String.new(),
+            epoch: 0,
+            seq: 0,
+            query: .new(),
+            send: .new(),
+            pipes: .new(),
+        }
+    }
+    fn active(&self): bool {
+        !self.pipes.is_empty()
+    }
+    fn stop(&mut self, reason: str) {
+        if self.active() {
+            self.send.clear()
+            self.request("disconnect", r#"{"terminateDebuggee":false}"#, "", .new())
+            self.flush()
+        }
+        self.pipes.clear()
+        self.query.clear()
+        self.send.clear()
+        self.clear_stop()
+        self.ready = false
+        self.attach_pending = false
+        for p in self.points.iter_mut() {
+            p.verified = false
+            p.resolved = 0
+        }
+        self.state = reason.to_string()
+    }
+    priv fn clear_stop(&mut self) {
+        self.epoch += 1
+        self.paused = false
+        self.thread = 0
+        self.active_frame = 0
+        self.frames.clear()
+        self.scopes.clear()
+        self.values.clear()
+        self.location = Option.None
+    }
+    /// The caller obtains pid from the GameHost object it started.
+    fn attach(&mut self, program: str, game_root: str, pid: i32): Result<(), String> {
+        self.stop("Starting Carrot debugger…")
+        if pid <= 0 {
+            return Result.Err("No live game process to debug.".to_string())
+        }
+        let transport = DapTransport.start(program, game_root)?
+        self.pipes.push(transport)
+        self.pid = pid
+        self.root = game_root.to_string()
+        self.attach_pending = true
+        self.request(
+            "initialize",
+            r#"{"adapterID":"carrot","clientID":"sprout","linesStartAt1":true,"columnsStartAt1":true,"pathFormat":"path","supportsVariablePaging":true}"#,
+            "",
+            .new(),
+        )
+        self.flush()
+        Result.Ok(())
+    }
+    priv fn request(&mut self, cmd: str, args: str, name: str, lines: List<usize>) {
+        if self.query.len() >= 256 || self.send.len() >= 128 {
+            self.state = "Debugger request queue is full.".to_string()
+            return
+        }
+        self.seq += 1
+        let text = format(
+            // The pinned Carrot adapter echoes the client's id as request_seq.
+            // Send it alongside the standard DAP seq so both correlate correctly.
+            "{{\"seq\":{},\"id\":{},\"type\":\"request\",\"command\":{},\"arguments\":{}}}",
+            self.seq,
+            self.seq,
+            quote(cmd),
+            args,
+        )
+        self.send.push(text)
+        self.query.push(Ticket { id: self.seq, cmd: cmd.to_string(), name: name.to_string(), epoch: self.epoch, lines })
+    }
+    priv fn flush(&mut self) {
+        if !self.active() {
+            return
+        }
+        let mut failed = false
+        for text in std.mem.take(&mut self.send).into_iter() {
+            if !self.pipes[0].send(text) {
+                failed = true
+                break
+            }
+        }
+        if failed {
+            self.pipes.clear()
+            self.query.clear()
+            self.clear_stop()
+            self.ready = false
+            self.attach_pending = false
+            self.state = "The debugger stopped accepting requests.".to_string()
+        }
+    }
+    /// Toggle a source line. A second click clears it at the backend, including
+    /// the last point in a file (DAP uses whole-file replacement).
+    fn toggle(&mut self, file: str, line: usize) {
+        if file.is_empty() || line == 0 {
+            return
+        }
+        let mut seen = false
+        for i in 0..self.points.len() {
+            if self.points[i].file.as_str() == file && self.points[i].line == line {
+                let _ = self.points.remove(i)
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            if self.points.len() >= LIMIT {
+                self.state = "At most 128 breakpoints can be active.".to_string()
+                return
+            }
+            self.points.push(StopPoint { handle: 0, file: file.to_string(), line, verified: false, resolved: 0 })
+        }
+        if self.ready {
+            self.send_points(file)
+            self.flush()
+        }
+    }
+    priv fn send_points(&mut self, file: str) {
+        let mut lines = List<usize>.new()
+        let mut entries = List<String>.new()
+        for p in self.points.iter_mut() {
+            if p.file.as_str() != file {
+                continue
+            }
+            p.verified = false
+            p.resolved = 0
+            lines.push(p.line)
+            entries.push(format("{{\"line\":{}}}", p.line))
+        }
+        let args = format(
+            "{{\"source\":{{\"path\":{}}},\"breakpoints\":[{}],\"sourceModified\":false}}",
+            quote(file),
+            entries.join(","),
+        )
+        self.request("setBreakpoints", args.as_str(), file, lines)
+    }
+    priv fn configured(&mut self) {
+        self.ready = true
+        let mut files = List<String>.new()
+        for p in self.points.iter() {
+            if !files.contains(&p.file) {
+                files.push(p.file.clone())
+            }
+        }
+        for f in files.iter() {
+            self.send_points(f.as_str())
+        }
+        self.request("configurationDone", r#"{}"#, "", .new())
+    }
+    fn resume(&mut self) {
+        if !self.paused || self.thread == 0 {
+            return
+        }
+        let msg = format("{{\"threadId\":{}}}", self.thread)
+        self.request("continue", msg.as_str(), "", .new())
+        self.flush()
+    }
+    fn choose_frame(&mut self, id: usize) {
+        if !self.paused {
+            return
+        }
+        let frame = self.frames.iter().find(|f| f.id == id) orelse return
+        self.location = Option.Some((*frame).clone())
+        self.active_frame = id
+        self.epoch += 1
+        self.scopes.clear()
+        self.values.clear()
+        self.request("scopes", format("{{\"frameId\":{}}}", id).as_str(), "", .new())
+        self.flush()
+    }
+    fn expand(&mut self, name: str, reference: usize) {
+        if !self.paused || reference == 0 {
+            return
+        }
+        self.request(
+            "variables",
+            format("{{\"variablesReference\":{},\"start\":0,\"count\":32}}", reference).as_str(),
+            name,
+            .new(),
+        )
+        self.flush()
+    }
+    /// Poll a bounded number of asynchronous replies/events per frame.
+    fn poll(&mut self) {
+        for _ in 0..32 {
+            if !self.active() {
+                return
+            }
+            match self.pipes[0].poll() {
+                TryRecv.Empty => break,
+                TryRecv.Closed => {
+                    self.stop(
+                        "Carrot debugger exited. Install lldb-dap or set CARROT_DAP_BACKEND; this OS may also deny process attachment.",
+                    )
+                    return
+                }
+                TryRecv.Value(text) => self.receive(text.as_str()),
+            }
+        }
+        self.flush()
+    }
+    priv fn receive(&mut self, text: str) {
+        let Option.Some(w) = decode(text) else {
+            self.state = "Invalid DAP message.".to_string()
+            return
+        }
+        if w.kind.as_str() == "event" {
+            match w.event.as_str() {
+                "initialized" => self.configured(),
+                "breakpoint" => {
+                    if let Option.Some(b) = w.body {
+                        if let Option.Some(change) = b.change {
+                            if change.id != 0 {
+                                for p in self.points.iter_mut() {
+                                    if p.handle == change.id {
+                                        p.verified = change.verified
+                                        p.resolved = change.line
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "continued" => {
+                    self.clear_stop()
+                    self.state = "Attached; game is running.".to_string()
+                }
+                "terminated" | "exited" => self.stop("The debug session ended."),
+                "stopped" => {
+                    self.clear_stop()
+                    self.paused = true
+                    self.attach_pending = false
+                    self.state = "Game paused in Carrot debugger.".to_string()
+                    if let Option.Some(b) = w.body {
+                        self.thread = b.thread
+                    }
+                    if self.thread != 0 {
+                        let msg = format("{{\"threadId\":{},\"startFrame\":0,\"levels\":32}}", self.thread)
+                        self.request(
+                            "stackTrace",
+                            msg.as_str(),
+                            "",
+                            .new(),
+                        )
+                    } else {
+                        self.request("threads", r#"{}"#, "", .new())
+                    }
+                }
+                _ => {}
+            }
+            return
+        }
+        if w.kind.as_str() != "response" {
+            return
+        }
+        let mut found: Option<usize> = Option.None
+        for i in 0..self.query.len() {
+            if self.query[i].id == w.request_seq {
+                found = Option.Some(i)
+                break
+            }
+        }
+        let i = found orelse return
+        let ticket = self.query.remove(i)
+        if ticket.cmd != w.command {
+            return
+        }
+        if !w.success {
+            let why = if w.message.is_empty() { "request failed".to_string() } else { w.message }
+            let why = format("Debugger {}: {}", w.command, why)
+            if w.command.as_str() == "attach" || w.command.as_str() == "initialize" {
+                self.stop(why.as_str())
+            } else {
+                self.state = why
+            }
+            return
+        }
+        match w.command.as_str() {
+            "initialize" => {
+                let msg = format("{{\"pid\":{},\"cwd\":{}}}", self.pid, quote(self.root.as_str()))
+                self.request("attach", msg.as_str(), "", .new())
+            }
+            "attach" => {
+                self.attach_pending = false
+                if !self.paused {
+                    self.state = "Attached; game is running.".to_string()
+                }
+            }
+            "continue" => {
+                self.clear_stop()
+                self.state = "Attached; game is running.".to_string()
+            }
+            "setBreakpoints" => {
+                let body = w.body orelse return
+                if self.query.iter().any(|q| q.cmd == ticket.cmd && q.name == ticket.name && q.id > ticket.id) {
+                    return
+                }
+                for (n, line) in ticket.lines.iter().enumerate() {
+                    if n >= body.breakpoints.len() {
+                        break
+                    }
+                    let b = &body.breakpoints[n]
+                    for point in self.points.iter_mut() {
+                        if point.file == ticket.name && point.line == line {
+                            point.handle = b.id
+                            point.verified = b.verified
+                            point.resolved = b.line
+                        }
+                    }
+                }
+            }
+            "threads" if self.paused && ticket.epoch == self.epoch => {
+                if let Option.Some(b) = w.body {
+                    if let Option.Some(t) = b.threads.first() {
+                        self.thread = *t
+                        let args = format("{{\"threadId\":{},\"startFrame\":0,\"levels\":32}}", self.thread)
+                        self.request("stackTrace", args.as_str(), "", .new())
+                    }
+                }
+            }
+            "stackTrace" if self.paused && ticket.epoch == self.epoch => {
+                let body = w.body orelse return
+                for f in body.frames.into_iter().take(32) {
+                    self.frames.push(f)
+                }
+                let mut id = self.frames.first().map(|f| f.id)
+                let prefix = format("{}/src/", self.root.replace("\\", "/"))
+                for f in self.frames.iter() {
+                    if let Option.Some(src) = f.source {
+                        if src.path.replace("\\", "/").starts_with(prefix.as_str()) {
+                            id = Option.Some(f.id)
+                            break
+                        }
+                    }
+                }
+                if let Option.Some(pick) = id {
+                    self.choose_frame(pick)
+                }
+            }
+            "scopes" if self.paused && ticket.epoch == self.epoch => {
+                let body = w.body orelse return
+                for s in body.scopes.into_iter().take(16) {
+                    if !s.expensive {
+                        self.expand(s.name.as_str(), s.reference)
+                    }
+                    self.scopes.push(s)
+                }
+            }
+            "variables" if self.paused && ticket.epoch == self.epoch => {
+                let body = w.body orelse return
+                self.values.retain(|v| v.group != ticket.name)
+                for v in body.variables.into_iter().take(32) {
+                    if self.values.len() >= LIMIT {
+                        break
+                    }
+                    self.values.push(
+                        DebugValue {
+                            group: bounded(ticket.name.as_str(), 128),
+                            name: bounded(v.name.as_str(), 128),
+                            value: bounded(v.value.as_str(), 2048),
+                            reference: v.reference,
+                        },
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+test "DAP client preserves request identity, clears last file breakpoint, and ignores stale variable replies" {
+    let mut d = DebugSession.new()
+    d.root = "/fixture".to_string()
+    d.pid = 42
+    d.request("initialize", r#"{}"#, "", .new())
+    assert(d.send[0].contains(r#""seq":1,"id":1"#))?
+    d.receive(r#"{"type":"response","command":"initialize","request_seq":1,"success":true,"body":{}}"#)
+    assert(d.send[1].contains(r#""pid":42"#))?
+    d.toggle("/fixture/src/seed.ct", 4)
+    d.receive(r#"{"type":"event","event":"initialized"}"#)
+    assert(d.send[2].contains(r#""line":4"#))?
+    d.receive(
+        r#"{"type":"response","command":"setBreakpoints","request_seq":3,"success":true,"body":{"breakpoints":[{"verified":true,"line":5}]}}"#,
+    )
+    assert(d.points[0].verified)?
+    assert_eq(d.points[0].resolved, 5 as usize)?
+    d.toggle("/fixture/src/seed.ct", 4)
+    assert(d.send.last().unwrap().contains(r#""breakpoints":[]"#))?
+    d.receive(r#"{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":7}}"#)
+    if !d.paused {
+        panic(d.state.as_str())
+    }
+    d.receive(
+        r#"{"type":"response","command":"stackTrace","request_seq":6,"success":true,"body":{"stackFrames":[{"id":2,"name":"generated"},{"id":3,"name":"seed.grow","source":{"path":"/fixture/src/seed.ct"},"line":5,"column":3}]}}"#,
+    )
+    assert_eq(d.location.clone().unwrap().id, 3 as usize)?
+    d.receive(
+        r#"{"type":"response","command":"scopes","request_seq":7,"success":true,"body":{"scopes":[{"name":"Locals","variablesReference":17,"expensive":false}]}}"#,
+    )
+    d.receive(
+        r#"{"type":"response","command":"variables","request_seq":8,"success":true,"body":{"variables":[{"name":"sap","value":"42","variablesReference":0}]}}"#,
+    )
+    assert_eq(d.values[0].value.as_str(), "42")?
+    d.expand("stale", 17)
+    d.receive(r#"{"type":"event","event":"continued"}"#)
+    d.receive(
+        r#"{"type":"response","command":"variables","request_seq":9,"success":true,"body":{"variables":[{"name":"sap","value":"wrong","variablesReference":0}]}}"#,
+    )
+    assert(d.values.is_empty())?
+}
