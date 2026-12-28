@@ -1,5 +1,7 @@
 //! Whole-object edits behind the Studio's toolbar, tree and inspector. Each
 //! call is one validated batch, so it is one undo step or no change at all.
+priv use std.serialize.deny_unknown_fields
+priv use json
 priv use sprout_commands.{
     ACTOR_COMPONENT,
     Actor,
@@ -153,6 +155,44 @@ fn delete_selected(editor: &mut EditorModel): Result<usize, CommandError> {
     Result.Ok(doomed.len())
 }
 
+/// Parse only the two spellings accepted for a game `Entity` selector:
+/// a numeric ID or a JSON object with that ID. Do not treat arbitrary
+/// numbers in a string, comment, or another component as a reference.
+#[deny_unknown_fields]
+priv struct WireEntity : Deserialize { id: u64 }
+fn relation_endpoint(value: str): Option<u64> {
+    let v = value.trim()
+    if let Result.Ok(n) = u64.parse(v) { return Option.Some(n) }
+    json.from_str_strict_integers<WireEntity>(v).ok().map(|e| e.id)
+}
+/// All declared incoming relations targeting this object's persistent ID.
+fn incoming_relations(editor: &EditorModel, target: str, kinds: [String]): List<(String, String)> {
+    let mut out = List<(String, String)>.new()
+    let id = editor.scene().world_id(target).map(|w| w.object()) orelse return out
+    for row in editor.scene().game_component_rows() {
+        if kinds.contains(&row.part.name) {
+            if let Option.Some(value) = row.part.get("target") {
+                if relation_endpoint(value.as_str()) == Option.Some(id) {
+                    out.push((row.entity.clone(), row.part.name.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+/// Connect the named component on an explicit source to a live target,
+/// without changing selection. Clearing an edge clears just its target;
+/// other component data remains available. The edit is one undo step.
+fn set_relation_target(editor: &mut EditorModel, name: str, source: str, target: Option<String>): Result<(), CommandError> {
+    let mut part = editor.scene().game_component(source, name)? orelse PartUse.new(name)
+    let id = match target {
+        Option.Some(to) => editor.scene().world_id(to.as_str())?.object(),
+        Option.None => 0,
+    }
+    part.set("target", Option.Some(format("{{\"id\":{}}}", id).as_str()))
+    editor.apply_batch([give(source, part)].to_list())
+}
+
 /// One object as it was when it was copied. Later edits never change it.
 struct CopiedObject : Clone {
     entity: Entity,
@@ -160,20 +200,32 @@ struct CopiedObject : Clone {
     visual: Option<Visual>,
     /// Its game components.
     parts: List<PartUse>,
+    /// Members that the originating game actually declared as relations.
+    relations: List<String>,
     node: Option<NodeUse>,
 }
 
 /// The selection with its descendants, parents before children.
 fn copy_selected(editor: &EditorModel): Result<List<CopiedObject>, CommandError> {
+    copy_game_objects(editor, List<String>.new().as_slice())
+}
+/// Copy a selection with knowledge of its game's declared link components.
+fn copy_game_objects(editor: &EditorModel, kinds: [String]): Result<List<CopiedObject>, CommandError> {
     let mut out = List<CopiedObject>.new()
     for entity in subtree(editor).into_iter() {
         let id = entity.id.clone()
         let scene = editor.scene()
+        let parts = scene.game_components(id.as_str())?
+        let mut relations = List<String>.new()
+        for p in parts.iter() {
+            if kinds.contains(&p.name) { relations.push(p.name.clone()) }
+        }
         out.push(
             CopiedObject {
                 actor: scene.actor_for_entity(id.as_str())?,
                 visual: scene.visual_for_entity(id.as_str())?,
-                parts: scene.game_components(id.as_str())?,
+                parts,
+                relations,
                 node: scene.node_for_entity(id.as_str())?,
                 entity,
             },
@@ -248,7 +300,16 @@ fn paste_objects(editor: &mut EditorModel, source: [CopiedObject], into: PasteIn
             commands.push(Command.SetVisual(SetVisual { id: id.clone(), visual: item.visual.clone() }))
         }
         for part in item.parts.iter() {
-            commands.push(give(id.as_str(), part.clone()))
+            let mut fresh = part.clone()
+            if item.relations.contains(&part.name) {
+                if let Option.Some(v) = part.get("target") {
+                    let before = relation_endpoint(v.as_str()) orelse return Result.Err(fail("invalid_relation", "/part/target", "The relation target is not an entity ID."))
+                    if let Option.Some(to) = renamed.get(&format("{:016x}", before)) {
+                        fresh.set("target", Option.Some(format("{{\"id\":{}}}", u64.parse_radix(to.as_str(), 16).unwrap()).as_str()))
+                    }
+                }
+            }
+            commands.push(give(id.as_str(), fresh))
         }
         if item.node.is_some() {
             commands.push(Command.SetNode(SetNode { id, node: item.node.clone() }))
@@ -265,7 +326,11 @@ fn paste_objects(editor: &mut EditorModel, source: [CopiedObject], into: PasteIn
 /// Copy the selection with its descendants and select the copies, moved by
 /// `offset` so they do not hide the originals.
 fn duplicate_selected(editor: &mut EditorModel, offset: Position): Result<usize, CommandError> {
-    let source = copy_selected(&*editor)?
+    duplicate_game_objects(editor, offset, List<String>.new().as_slice())
+}
+/// Duplicate and remap links using the source project's relationship schema.
+fn duplicate_game_objects(editor: &mut EditorModel, offset: Position, kinds: [String]): Result<usize, CommandError> {
+    let source = copy_game_objects(&*editor, kinds)?
     paste_objects(editor, source.as_slice(), PasteInto.Beside, offset)
 }
 
@@ -750,4 +815,32 @@ test "a new parent takes the topmost selected objects and one undo puts them bac
     editor.dispatch("undo", r#"{}"#).unwrap()
     editor.dispatch("undo", r#"{}"#).unwrap()
     assert_eq(editor.snapshot().unwrap(), before)?
+}
+test "relations copy only declared endpoints, with forward, external and opaque values preserved" {
+    let mut m = starter_scene().unwrap()
+    let (a,b,c) = ("0000000000000001", "0000000000000002", "0000000000000003")
+    let kinds = ["Tracks".to_string()].to_list()
+    set_relation_target(&mut m, "Tracks", b, Option.Some(c.to_string())).unwrap()
+    set_relation_target(&mut m, "Tracks", c, Option.Some(a.to_string())).unwrap()
+    set_relation_target(&mut m, "Opaque", b, Option.Some(c.to_string())).unwrap()
+    assert_eq(incoming_relations(&m, c, kinds.as_slice()).len(), 1 as usize)?
+    m.select(b, false).unwrap()
+    m.select(c, true).unwrap()
+    let version = m.version()
+    assert(set_relation_target(&mut m, "Tracks", b, Option.Some("00000000000000ff".to_string())).is_err())?
+    assert_eq(m.version(), version)?
+    duplicate_game_objects(&mut m, Position.origin(), kinds.as_slice()).unwrap()
+    let copy_b = "0000000000000004"
+    let copy_c = "0000000000000005"
+    let at = |id: str, name: str|: u64 {
+        relation_endpoint(m.scene().game_component(id,name).unwrap().unwrap().get("target").unwrap().as_str()).unwrap()
+    }
+    assert_eq((at(copy_b,"Tracks"),at(copy_c,"Tracks"),at(copy_b,"Opaque")), (5 as u64,1 as u64,3 as u64))?
+    assert_eq(incoming_relations(&m,copy_c,kinds.as_slice())[0].0.as_str(),copy_b)?
+    let before = m.snapshot().unwrap()
+    set_relation_target(&mut m, "Tracks",copy_b,Option.None).unwrap()
+    assert(incoming_relations(&m,copy_c,kinds.as_slice()).is_empty())?
+    m.dispatch("undo", r#"{}"#).unwrap()
+    assert_eq(m.snapshot().unwrap(),before)?
+    assert(relation_endpoint("abc34").is_none() && relation_endpoint(r#"{"id":1,"noise":2}"#).is_none())?
 }
