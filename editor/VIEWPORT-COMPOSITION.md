@@ -66,7 +66,10 @@ to an unchanged tab reuses the result. Across launches the pinned Carrot GPU
 package does not expose a serializable native pipeline cache; process-local
 WebGPU handles cannot safely be written to disk and reopened. Drivers may
 cache their own machine-specific binaries, but Studio does not promise a
-faster second launch. The forward shader module is created once per renderer;
+faster second launch. On Direct3D 12 it cannot be: the time goes to turning HLSL
+into bytecode with Microsoft's FXC before the driver sees anything, and
+`wgpu-native` 29 implements pipeline caches for Vulkan only. The work itself
+has to be small instead. The forward shader module is created once per renderer;
 other stages reuse it. Studio does not allocate or render motion vectors it
 never consumes.
 
@@ -77,7 +80,8 @@ Build a release editor and run from the repository root:
 ```sh
 carrot build editor/desktop --locked --release -o sprout-editor
 ./sprout-editor --project editor/demo --profile-3d-startup
-python3 benches/studio_first3d.py ./sprout-editor --project editor/demo --pairs 3
+python3 benches/studio_first3d.py ./sprout-editor --project editor/demo --pairs 3 --budget-ms 5000
+carrot run packages/render3d --example pipeline_cost --release --locked
 ./sprout-editor --project editor/demo --window-smoke
 ```
 
@@ -101,6 +105,29 @@ time to a real frame, and the same-process warm tab. Use paired fresh processes
 for cold/warm launch comparisons, not only a same-process tab switch. The
 Python runner controls Mesa's cache directory only; it does not purge a
 Windows/Metal/system cache.
+
+The budget is **5 s** to the first real 3D frame on a hardware GPU, in every
+launch. `--budget-ms` makes the runner fail above it. `pipeline_cost` times each
+shader entry on its own, to find which one grew.
+
+### What the Windows profile found
+
+On an RX 7800 XT with Direct3D 12, a release build took **14.9 s**. Creating
+pipelines took 14.6 s of that, on one CPU core inside `d3dcompiler_47.dll`; the
+WGSL module took 3 ms, the first draw 0.33 s and the GPU wait 3 ms. The cause was
+the material map sampling: twenty texel fetches with their wrapping and
+sRGB decoding, written out separately and inlined for each of five maps. It is
+now one fetch in a loop, with the same filtering.
+
+| | Before | After |
+| --- | --- | --- |
+| First 3D frame, quiet machine | 14.9 s | **2.6 s** first, **2.5 s** second launch (medians of 3) |
+| First launch of a new build | not measured | 3.4 s |
+| `--window-smoke`, quiet or tests running | 14.5 s | 2.5 to 3.5 s |
+| Other work on the machine | 35.5 s, and one run over 40 s | 3.4 to 4.9 s with 14 of 16 threads busy |
+
+The second launch is no faster because FXC runs again each time. The driver's
+own cache was not purged. [Raw samples and limits](../benches/baselines/studio-first-3d-windows-dx12.json).
 
 ### What the Linux profile found
 

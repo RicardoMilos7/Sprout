@@ -55,6 +55,8 @@ def main():
     parser.add_argument("--pairs", type=int, default=3)
     parser.add_argument("--mesa-stats", action="store_true",
                         help="include Mesa’s own disk shader cache hits/misses, if the driver reports them")
+    parser.add_argument("--budget-ms", type=int,
+                        help="fail if a launch's median time to a real 3D frame is longer")
     args = parser.parse_args()
     if not 1 <= args.pairs <= 30:
         parser.error("--pairs must be between 1 and 30")
@@ -72,6 +74,11 @@ def main():
     }
     print(json.dumps({"scope": "offscreen GPU; first/second process share one private Mesa cache per pair",
                       "rows": rows, "median_us": medians}, indent=2))
+    if args.budget_ms is not None:
+        for launch, row in medians.items():
+            if row["first_real_frame_us"] > args.budget_ms * 1000:
+                raise SystemExit(f"{launch} launch: first 3D frame took {row['first_real_frame_us'] / 1000:.0f} ms, "
+                                 f"over the {args.budget_ms} ms budget")
 
 
 if __name__ == "__main__":
