@@ -71,8 +71,17 @@ South button activates a focused button. Left/Right changes a focused
 slider. Supply useful accessible names on controls and images; leave a
 button's explicit name empty to use its visible caption. Hidden or clipped
 controls are not focus stops. The game-window host uses the same clipped
-geometry for rendering and hit testing. Physical controller, touch hardware
-and screen-reader qualification are separate from synthetic input tests.
+geometry for rendering and hit testing. Tests send the window events of a
+mouse, a finger, a keyboard and a controller through the sample's menus. They
+do not replace a try with real touch and controller hardware.
+
+Names and roles are ready for a screen reader, but the game window does not
+hand them to the system yet: Radish offers that only for windows it runs
+itself ([carrot#2158](https://github.com/RicardoMilos7/carrot/issues/2158)).
+
+`sprout-editor --project games/hud-demo --game-capture game.png --run hud:start`
+draws the game after pressing the control with the key `start`. Repeat `--run`
+for more presses.
 
 To test the game logic, run `carrot test games/hud-demo --locked --offline`.
 To test the portable layout rules, run
