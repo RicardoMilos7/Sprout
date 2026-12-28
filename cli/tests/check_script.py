@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "spikes/reload"))
-from measure import usage  # noqa: E402
+from measure import assert_live_image, usage  # noqa: E402
 
 DEMO = ROOT / "games/script-demo"
 EXT = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
@@ -163,7 +163,9 @@ def check_failures(binary, cwd):
 def check_soak(cwd, cycles, release=False):
     if cycles < 10 or cycles % 10:
         raise ValueError("cycles must be a positive multiple of ten")
-    soak, first, second = cwd / "soak.exe", cwd / f"a{EXT}", cwd / f"b{EXT}"
+    images = cwd / "images"
+    images.mkdir()
+    soak, first, second = cwd / "soak.exe", images / f"a{EXT}", images / f"b{EXT}"
     builds = [["packages/script_host", "--example", "reload_soak", "-o", str(soak)],
               [str(DEMO), "-o", str(first)], [str(DEMO), "-o", str(second)]]
     for args in builds:
@@ -183,6 +185,8 @@ def check_soak(cwd, cycles, release=False):
             assert line is not None, f"the host stopped after {len(sizes)} tenths, status {p.wait(10)}"
             assert int(line.strip()) == cycles * i // 10, line
             sizes.append(usage(p.pid))
+            expected = first if int(line.strip()) % 2 == 0 else second
+            assert_live_image(p.pid, images, expected)
             p.stdin.write("\n")
             p.stdin.flush()
         assert p.wait(timeout=30) == 0

@@ -55,3 +55,9 @@ The post-warmup drift was +720 KiB and the fixed budget passed; the series
 still trends upward, so this is not a proof of flat memory or absence of a
 leak. Repeat the optimized/nightly test and investigate the remaining drift
 before declaring that acceptance criterion met.
+
+The Linux gate now verifies the real process's `/proc/PID/maps` at every
+sample: the retired library must be unmapped and exactly the expected image
+must remain. A repeat 1,000-swap run passed all 10 mapping checks and drifted
++148 KiB (6,352 to 6,500 private KiB). This rules out accumulated *library
+image mappings* in that test, not all forms of retained heap memory.
