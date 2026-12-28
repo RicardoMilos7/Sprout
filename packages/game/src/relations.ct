@@ -1,0 +1,244 @@
+//! Typed, directed links between game entities. The component is the one
+//! source of truth; adjacency is a per-stage index, never serialized twice.
+priv use sprout_core.{RuntimeHandle, WorldId}
+priv use sprout_ecs.World
+
+priv use core.{Access, Cell, Core, SystemParam, WORLD}
+priv use vector.Entity
+
+/// What happens to the *other* end if one end is despawned.
+enum OnDespawn : Copy, Clone, Eq, Debug {
+    /// Keep the other entity alive and remove this edge.
+    Unlink,
+    /// Despawn the other entity, its hierarchy, and applicable cascade links.
+    Cascade,
+}
+/// Sprout's game glue implements this for a #[relation] component with a
+/// `target: Entity` field. Source code may also implement it explicitly.
+interface Relation {
+    fn endpoint(&self): Entity
+}
+/// One outgoing edge per owner and relation type; many owners may target
+/// the same entity. Additional component fields remain regular game data.
+struct Lane {
+    path: String,
+    name: String,
+    on_target: OnDespawn,
+    on_source: OnDespawn,
+    dirty: bool,
+    scan: Fn(&World): List<(u64, u64)>,
+    drop_edge: Fn(&mut World, RuntimeHandle),
+    priv forward: Map<u64, u64>,
+    priv backward: Map<u64, List<u64>>,
+}
+priv fn gather<T: Relation>(world: &World): List<(u64, u64)> {
+    let mut out = List<(u64, u64)>.new()
+    let key = world.component_key<T>() orelse return out
+    // Registration in sprout_game creates dense components. Visit only
+    // archetypes containing this type, without cloning component payloads.
+    for table in 0..world.archetype_count() {
+        if !world.table_has(table, key) {
+            continue
+        }
+        for row in 0..world.table_len(table) {
+            let from = world.row_id(table, row)
+            let h = world.find(from).unwrap()
+            let mut to: u64 = 0
+            let _ = world.inspect(h, |v: &T| { to = v.endpoint().id })
+            if to != 0 {
+                out.push((from.object(), to))
+            }
+        }
+    }
+    out
+}
+fn lane<T: Relation>(name: str, on_target: OnDespawn, on_source: OnDespawn): Lane {
+    Lane {
+        path: T.path.to_string(),
+        name: name.to_string(),
+        on_target,
+        on_source,
+        dirty: true,
+        scan: |w: &World| gather<T>(w),
+        drop_edge: |w: &mut World, h: RuntimeHandle| {
+            let _ = w.remove<T>(h)
+        },
+        forward: .new(),
+        backward: .new(),
+    }
+}
+Lane {
+    fn refresh(&mut self, world: &mut World) {
+        if !self.dirty {
+            return
+        }
+        self.forward.clear()
+        self.backward.clear()
+        let mut edges = (self.scan)(&*world)
+        // Canonical source order does not depend on dense row migrations.
+        edges.sort_by(|a: &(u64, u64), b: &(u64, u64)|: Ordering { a.0.cmp(&b.0) })
+        for (src, to) in edges {
+            if world.find(WorldId.new(WORLD, to).unwrap()).is_none() {
+                if let Option.Some(h) = world.find(WorldId.new(WORLD, src).unwrap()) {
+                    (self.drop_edge)(world, h)
+                }
+                continue
+            }
+            let _ = self.forward.insert(src, to)
+            self.backward.get_or_insert(to, List<u64>.new()).push(src)
+        }
+        self.dirty = false
+    }
+}
+Core {
+    fn refresh_relations(&mut self) {
+        if !self.relations.iter().any(|r| r.dirty) {
+            return
+        }
+        let mut lanes = std.mem.replace(&mut self.relations, List<Lane>.new())
+        for i in 0..lanes.len() {
+            lanes[i].refresh(&mut self.world)
+        }
+        self.relations = lanes
+    }
+    fn dirty_relation<T>(&mut self) {
+        for i in 0..self.relations.len() {
+            if self.relations[i].path.as_str() == T.path {
+                self.relations[i].dirty = true
+            }
+        }
+    }
+    fn dirty_relation_name(&mut self, name: str) {
+        for i in 0..self.relations.len() {
+            if self.relations[i].name.as_str() == name {
+                self.relations[i].dirty = true
+            }
+        }
+    }
+    fn remove_family(&mut self, root: RuntimeHandle) {
+        if self.relations.is_empty() {
+            let _ = self.world.despawn_subtree(root)
+            return
+        }
+        self.refresh_relations()
+        let mut queue = List<u64>.from([self.entity(root).id])
+        let mut gone = Set<u64>.new()
+        // Discover the entire closure before removing any component or node:
+        // cycles, diamonds, and mixed relation types never recurse or drop twice.
+        let mut i: usize = 0
+        while i < queue.len() {
+            let src = queue[i]
+            i += 1
+            if !gone.insert(src) {
+                continue
+            }
+            let h = self.handle(Entity { id: src }) orelse continue
+            let mut next = self.world.first_child(h)
+            while let Option.Some(c) = next {
+                queue.push(self.entity(c).id)
+                next = self.world.next_sibling(c)
+            }
+            for rel in self.relations.iter() {
+                if rel.on_source == OnDespawn.Cascade {
+                    if let Option.Some(to) = rel.forward.get(&src) {
+                        queue.push(*to)
+                    }
+                }
+                if rel.on_target == OnDespawn.Cascade {
+                    if let Option.Some(owners) = rel.backward.get(&src) {
+                        for id in owners.iter() {
+                            queue.push(id)
+                        }
+                    }
+                }
+            }
+        }
+        for id in queue {
+            if let Option.Some(h) = self.handle(Entity { id }) {
+                let _ = self.world.despawn_subtree(h)
+            }
+        }
+        for j in 0..self.relations.len() {
+            self.relations[j].dirty = true
+        }
+        self.refresh_relations()
+    }
+}
+/// Read a type's outgoing/incoming links and dependency order. Results are
+/// owned identities: no table borrow outlives the system.
+struct Relations<T> {
+    priv cell: Cell,
+}
+Relations<T> : SystemParam where T: Relation {
+    fn access(out: &mut Access) {
+        out.relation<T>()
+    }
+    fn fetch(cell: &Cell): Relations<T> {
+        Relations<T> { cell: cell.share() }
+    }
+}
+Relations<T> where T: Relation {
+    priv fn index(&self): &Lane {
+        let core = self.cell.core()
+        let n = core.relations.iter().position(|v| v.path.as_str() == T.path).unwrap()
+        &core.relations[n]
+    }
+    /// The live target of this source, if it has this relation.
+    fn target(&self, source: Entity): Option<Entity> {
+        self.index().forward.get(&source.id).map(|id| Entity { id: *id })
+    }
+    /// All sources in stable entity-ID order.
+    fn sources(&self, target: Entity): List<Entity> {
+        let mut out = List<Entity>.new()
+        if let Option.Some(rows) = self.index().backward.get(&target.id) {
+            for id in rows.iter() {
+                out.push(Entity { id })
+            }
+        }
+        out
+    }
+    /// Order distinct live members of a selection with their targets before
+    /// sources. Unrelated roots use stable ID order. A cycle in the selected
+    /// graph is reported rather than silently breaking a dependency.
+    fn ordered(&self, items: [Entity]): Result<List<Entity>, String> {
+        let rel = self.index()
+        let mut selected = Set<u64>.new()
+        for e in items {
+            if self.cell.core().handle(e).is_some() {
+                let _ = selected.insert(e.id)
+            }
+        }
+        let mut queue = List<u64>.new()
+        for id in selected.iter() {
+            let target = rel.forward.get(id)
+            let constrained = match target {
+                Option.Some(p) => selected.contains(p),
+                Option.None => false,
+            }
+            if !constrained {
+                queue.push(*id)
+            }
+        }
+        queue.sort()
+        let mut i: usize = 0
+        while i < queue.len() {
+            let at = queue[i]
+            i += 1
+            if let Option.Some(rows) = rel.backward.get(&at) {
+                for id in rows.iter() {
+                    if selected.contains(&id) {
+                        queue.push(id)
+                    }
+                }
+            }
+        }
+        if queue.len() != selected.len() {
+            return Result.Err(format("{}: cycle in selected relations", T.name))
+        }
+        let mut out = List<Entity>.with_capacity(queue.len())
+        for id in queue {
+            out.push(Entity { id })
+        }
+        Result.Ok(out)
+    }
+}
