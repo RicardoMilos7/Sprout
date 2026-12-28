@@ -413,7 +413,7 @@ packages do not depend on the editor.
 
 ### Inspect a running game
 
-While playing a project with game code, open **Scene → Inspect running world** to see
+While playing a scene with or without a game code package, open **Scene → Inspect running world** to see
 entities as they exist in the game process, rather than its original editable scene.
 Filter by exact component type (case-insensitive), page through 32 objects at a time,
 then select an object and click a reflected field to watch its last 32 changed samples.
@@ -432,6 +432,32 @@ carrot build packages/script_host --example live_world --locked -o ./sprout-worl
 ./sprout-world-probe packages/game
 ./sprout-world-probe packages/game crash
 ```
+
+#### Stop on a breakpoint and inspect variables
+
+1. Install the Carrot toolchain and its LLDB DAP backend (`lldb-dap` on PATH,
+   or use `CARROT_DAP_BACKEND` to name it). Start the project with **Play**.
+2. In **Code**, save the source. Put the caret on an executable line, then press
+   **F9** or choose **Debug → Toggle breakpoint at caret**. The gutter and the
+   Debugger panel show the requested line. A pending point is **not** verified;
+   the backend may move a breakpoint on a blank/comment line.
+3. Choose **Debug → Attach debugger to running game**. Studio attaches only to
+   the game process it launched. A breakpoint pauses that process (not Studio).
+   The panel selects the first project frame and opens its file/line. Choose a
+   different frame to see its scopes; select a scope or a variable with
+   children to expand it. These are the debugger's actual locals, not editable
+   scene properties. **F5** continues; **Detach** keeps the game running.
+4. Production signing and OS debugging permissions still apply. If attachment
+   is denied, Studio reports the backend error and leaves gameplay alone. It
+   never changes system ptrace or code-signing settings. Optimized-away values
+   may be unavailable; Studio builds the game library in debug mode with `-g`.
+
+Run `python scripts/check-debugger.py` on a desktop that permits native debugger
+attachment. It builds and starts its own fixture, binds a real source line,
+and requires the debugger to read `sap = 41` from its stack before continuing.
+On POSIX, `--protocol-only` exercises the **real Carrot adapter transport** with
+a scripted backend, including source resolution, variables and disconnect;
+this is explicitly not a substitute for the native LLDB test.
 
 ### The game window
 
