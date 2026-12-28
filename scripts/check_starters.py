@@ -41,6 +41,10 @@ def play(sprout, carrot, parent, kinds, exports=None):
         made = json.loads(run(command, parent))
         assert made["ready"] and made["project"] == name, made
         assert (parent / made["scene"]).is_file()
+        assert (target / "Sprout-LICENSE.txt").read_bytes() == (ROOT / "LICENSE").read_bytes()
+        assert "license =" not in (target / "carrot.toml").read_text(encoding="utf-8")
+        if kind == "top-down":
+            assert (target / "sound/LICENSE.txt").read_bytes() == (ROOT / "games/script-demo/sound/LICENSE.txt").read_bytes()
         settings = json.loads((target / "game.sprout.json").read_text(encoding="utf-8"))
         assert settings["title"] == name
         assert settings["view"] == ("3d" if kind == "third-person" else "2d")

@@ -22,6 +22,7 @@ ONCE = {"spawn", "spawn-compare", "remove", "remove-compare"}
 FRAMED = {"idle-frame", "iterate", "move-compare"}
 BURST = {"events", "events-compare"}
 OPS = ONCE | FRAMED | BURST
+INPUTS = ("packages", "spikes/game-scale", "toolchain/carrot.json")
 
 
 def records(output, mode):
@@ -62,10 +63,10 @@ def verify(receipt, base=None):
     problems = []
     for n in SIZES:
         ops = receipt["results"][str(n)]
-        if ops["idle-frame"]["max_heap_requests"] != 0:
-            problems.append(f"{n} warmed full frame: {ops['idle-frame']['max_heap_requests']} heap requests, budget 0")
-        if ops["move-compare"]["max_heap_requests"] != 0:
-            problems.append(f"{n} warmed reusable moving-frame diff allocated")
+        for op in sorted(FRAMED):
+            requests = ops[op]["max_heap_requests"]
+            if requests != 0:
+                problems.append(f"{n} warmed {op}: {requests} heap requests, budget 0")
         if not ops["spawn"]["max_heap_requests"] or not ops["remove-compare"]["max_heap_requests"]:
             problems.append(f"{n}: workload did not see known allocating phases in the instrumented build")
     if base:
@@ -100,6 +101,14 @@ def main():
     env = dict(os.environ, CARROT_NO_VERDICT_CACHE="1", CARROT_JOBS="1")
     def run(command):
         return subprocess.check_output(command, cwd=root, env=env, text=True, timeout=1800)
+    def source_identity():
+        # A dirty or moving source tree cannot be attributed to a commit. Do
+        # not require generated/ignored binaries or unrelated docs to be clean.
+        if run(["git", "status", "--porcelain", "--untracked-files=normal", "--", *INPUTS]).strip():
+            raise SystemExit("commit benchmark fixtures, toolchain and package sources before recording")
+        return (run(["git", "rev-parse", "HEAD"]).strip(),
+                {p: run(["git", "rev-parse", "HEAD:" + p]).strip() for p in INPUTS})
+    before = source_identity()
     synthetic = hashlib.sha256()
     for path in sorted((pkg / "src").glob("*.ct")):
         synthetic.update(path.read_bytes())
@@ -133,9 +142,11 @@ def main():
         raw["alloc"].extend(rs)
         for op, batch in validate(rs, n, 9).items():
             results[str(n)][op]["max_heap_requests"] = max(s[2] for s in batch)
-    git_sha = run(["git", "rev-parse", "HEAD"]).strip()
+    if source_identity() != before:
+        raise SystemExit("source changed while the benchmark was running; no receipt written")
+    git_sha, inputs = before
     receipt = {"schema": 1, "workload": synthetic.hexdigest(), "compiler": identity,
-               "machine_id": args.machine_id, "sprout_commit": git_sha, "processes": args.processes,
+               "machine_id": args.machine_id, "source_objects": inputs, "sprout_commit": git_sha, "processes": args.processes,
                "frames": args.frames, "system": [platform.system(), platform.release(), platform.machine()],
                "results": results, "raw_records": raw}
     args.out.parent.mkdir(parents=True, exist_ok=True)

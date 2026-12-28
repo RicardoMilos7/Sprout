@@ -12,6 +12,7 @@ import subprocess as sp
 import tempfile
 
 from stage import version
+from notices import homebrew_notices
 
 
 def run(cmd): sp.run(cmd,check=True)
@@ -49,6 +50,7 @@ def link_closure(binaries,lib):
             else: raise ValueError(f'unknown reference {ref} in {binary}')
             if not (source.is_relative_to(brew) or source.is_relative_to(lib)) or not source.is_file():
                 raise ValueError(f'unapproved build-machine library {source}')
+            homebrew_notices(source,brew,lib.parent)
             name=Path(ref).name
             dest=lib/name
             if dest not in done and dest not in queue:
@@ -68,6 +70,17 @@ def link_closure(binaries,lib):
             if not ref.startswith('@loader_path/') or not (binary.parent/ref[len('@loader_path/'):]).resolve().is_file():
                 raise ValueError(f'unrelocatable final binary {binary}: {ref}')
     return sorted(done)
+
+
+def prepare(payload):
+    # Do this on the build runner while exact Homebrew dependency bytes exist.
+    binaries=[*payload.joinpath('bin').iterdir(), *payload.joinpath('programs').iterdir(),
+              payload/'toolchain/bin/carrot', payload/'lib/libwgpu_native.dylib']
+    link_closure(binaries, payload/'lib')
+    # This launcher is later copied to Contents/MacOS without an SDK lib/
+    # sibling: require all of its own imports to be Apple system libraries.
+    if not all(system(r) for r in dependencies(payload/'bin/sprout-studio')):
+        raise ValueError('bundle launcher unexpectedly needs non-system libraries')
 
 
 def make(payload,out_dir):
@@ -114,5 +127,8 @@ def make(payload,out_dir):
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('payload',type=Path);p.add_argument('out',type=Path)
-    a=p.parse_args();print(make(a.payload.resolve(),a.out.resolve()))
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('payload',type=Path);p.add_argument('out',nargs='?',type=Path);p.add_argument('--prepare',action='store_true')
+    a=p.parse_args()
+    if a.prepare: prepare(a.payload.resolve())
+    elif a.out: print(make(a.payload.resolve(),a.out.resolve()))
+    else: p.error('supply an output directory or --prepare')

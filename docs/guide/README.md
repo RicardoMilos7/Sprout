@@ -22,6 +22,8 @@ In **New project**, choose the name and parent directory, select a starter, and 
 | Crate Room | `third-person` | Walk in 3D, put a crate on a plate, and go through the open door. |
 | Empty game | `empty` | Press Play: a startup system logs once, with no objects in the scene. Add an object and attach its example `Marker` component. |
 
+Your new folder includes `Sprout-LICENSE.txt`, copied from the version of Sprout that supplied the starter. That notice covers the supplied Sprout code, not any original code you add. Seed Run’s audio has its own notice in `sound/LICENSE.txt`; keep it with those assets.
+
 The Garden Starter and 2D Tile Map choices are also available as authoring scenes. They are not these component-based starter games.
 
 To create the same game without the Hub, open a terminal in your own projects directory. Replace the engine argument with the actual Sprout checkout. Use a lowercase identifier for the CLI’s new folder, e.g.:

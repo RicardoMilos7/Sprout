@@ -127,3 +127,6 @@ size, thread or other invariant that applies; a label alone is insufficient.
 `python3 scripts/unsafe_inventory.py` prints counts per Carrot file, including
 runnable examples and spikes, and fails if a block lacks a marked explanation.
 Code review, not word counting, verifies that the invariant is true.
+
+For building or checking the installable editor (not an exported game), see
+[Studio SDK packaging and release verification](../packaging/studio/README.md).

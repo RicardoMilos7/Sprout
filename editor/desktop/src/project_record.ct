@@ -1,0 +1,282 @@
+//! The project's engine selection travels with its files. The per-user Hub is
+//! a cache, not authority to replace metadata another Studio has updated.
+priv use std.fs
+priv use std.io.IoErrorKind
+priv use std.path.Path
+priv use std.serialize.default
+
+priv use appdirs
+priv use json
+priv use tempfile.TempFile
+
+priv const FILENAME: str = "sprout.project.json"
+priv const FILE_LIMIT: usize = 16384
+
+struct ProjectMeta : Clone, Eq, Debug, Serialize, Deserialize {
+    #[default] name: String,
+    #[default] version: String,
+    #[default] template: String,
+    #[default] icon: String,
+}
+
+struct ProjectRecord {
+    meta: ProjectMeta,
+    // Preserve unrecognized settings; future releases or project tools may own them.
+    priv extra: List<(String, json.Value)>,
+    priv before: Option<String>,
+    needs_version: bool,
+}
+
+priv fn equal_path(a: str, b: str): bool {
+    if target.os == target.Os.Windows {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+// Callers pass the canonical project folder captured at entry to the Hub. Never
+// accept it silently moving through a link/junction between selection and write.
+priv fn ordinary_root(root: str): Result<(), String> {
+    let dir = fs.metadata(root).map_err(|e| format("Inspect project folder: {}", e))?
+    let real = fs.canonicalize(root).map_err(|e| format("Resolve project folder: {}", e))?
+    if dir.is_symlink() || !dir.is_dir() || !equal_path(root, real.as_str()) {
+        return Result.Err("Project folder moved or resolves through a link; reimport it.".to_string())
+    }
+    Result.Ok(())
+}
+
+priv fn source(root: str): Result<Option<String>, String> {
+    ordinary_root(root)?
+    let file = Path.new(root).join(FILENAME)
+    let m = match fs.metadata(file.as_str()) {
+        Result.Ok(value) => value,
+        Result.Err(e) if e.kind() == IoErrorKind.NotFound => {
+            // Some filesystems (notably Windows' stat) report dangling links as
+            // missing. A directory entry still occupying the name is not legacy.
+            let mut rows = fs.read_dir_entries(root).map_err(|why| format("List project: {}", why))?
+            while let Option.Some(row) = rows.next() {
+                let item = row.map_err(|why| format("Inspect project entry: {}", why))?
+                if equal_path(item.name.as_str(), FILENAME) {
+                    return Result.Err("Project metadata exists but cannot be opened.".to_string())
+                }
+            }
+            return Result.Ok(Option.None)
+        }
+        Result.Err(e) => return Result.Err(format("Inspect project metadata: {}", e)),
+    }
+    let real = fs.canonicalize(file.as_str()).map_err(|e| format("Resolve project metadata: {}", e))?
+    if m.is_symlink() || !m.is_file() || !equal_path(file.as_str(), real.as_str()) {
+        return Result.Err("Project metadata must be an ordinary file within the project, not a link.".to_string())
+    }
+    let data = appdirs
+        .load_settings_text(file.as_str(), FILE_LIMIT)
+        .map_err(|e| format("Read project metadata: {:?}", e))?
+    if data.is_none() {
+        return Result.Err("Project metadata disappeared while opening it.".to_string())
+    }
+    Result.Ok(data)
+}
+
+fn load_record(root: str, fallback: &ProjectMeta): Result<ProjectRecord, String> {
+    let before = source(root)?
+    let mut meta = (*fallback).clone()
+    let mut extra = List<(String, json.Value)>.new()
+    let mut needs_version = true
+    if let Option.Some(text) = before.clone() {
+        let doc = json.Document
+            .parse_with_limits(text.as_str(), json.Limits.new(FILE_LIMIT, 32, 4096))
+            .map_err(|e| format("Invalid project metadata: {}", e))?
+        let entries = doc.root().as_object().ok_or("Project metadata must be a JSON object.".to_string())?
+        for (key, value) in entries {
+            match key.as_str() {
+                "name" | "version" | "template" | "icon" => {
+                    let s = value.as_str().ok_or(format("Project metadata '{}' must be a string.", key))?
+                    match key.as_str() {
+                        "icon" => meta.icon = s.to_string(),
+                        "name" if !s.trim().is_empty() => meta.name = s.to_string(),
+                        "template" if !s.trim().is_empty() => meta.template = s.to_string(),
+                        "version" if !s.trim().is_empty() => {
+                            meta.version = s.to_string()
+                            needs_version = false
+                        }
+                        _ => (),
+                    }
+                }
+                _ => extra.push((key.clone(), value.clone())),
+            }
+        }
+    }
+    Result.Ok(ProjectRecord { meta, before, extra, needs_version })
+}
+
+priv fn quoted(s: &String): Result<String, String> {
+    json.to_string(s).map_err(|e| format("Encode project metadata string: {}", e))
+}
+
+// JSON document values preserve numeric source spelling and object membership.
+// Never coerce an unfamiliar setting to text/float when editing the version.
+priv fn value_json(v: &json.Value, out: &mut String): Result<(), String> {
+    match *v {
+        json.Value.Null => out.push_str("null"),
+        json.Value.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        json.Value.Number(n) => out.push_str(n.text()),
+        json.Value.String(s) => out.push_str(quoted(&s)?.as_str()),
+        json.Value.Array(items) => {
+            out.push('[')
+            for i in 0..items.len() {
+                if i != 0 {
+                    out.push(',')
+                }
+                value_json(&items[i], out)?
+            }
+            out.push(']')
+        }
+        json.Value.Object(entries) => {
+            out.push('{')
+            for i in 0..entries.len() {
+                if i != 0 {
+                    out.push(',')
+                }
+                out.push_str(quoted(&entries[i].0)?.as_str())
+                out.push(':')
+                value_json(&entries[i].1, out)?
+            }
+            out.push('}')
+        }
+    }
+    Result.Ok(())
+}
+
+ProjectRecord {
+    fn exists(&self): bool {
+        self.before.is_some()
+    }
+
+    fn write(&self, root: str): Result<(), String> {
+        let mut text = json.to_string(&self.meta).map_err(|e| format("Encode project metadata: {}", e))?
+        let _ = text.pop() // the serializer emitted a JSON object
+        for (key, value) in self.extra.iter() {
+            text.push(',')
+            text.push_str(quoted(&key)?.as_str())
+            text.push(':')
+            value_json(&value, &mut text)?
+        }
+        text.push('}')
+        text.push('\n')
+        if text.len() > FILE_LIMIT {
+            return Result.Err("New project metadata exceeds 16 KiB; the original was not changed.".to_string())
+        }
+        ordinary_root(root)?
+        let mut stage = TempFile.new_in(root).map_err(|e| format("Stage project metadata: {}", e))?
+        stage.write_all(text.as_bytes()).map_err(|e| format("Write project metadata: {}", e))?
+        stage.sync_all().map_err(|e| format("Sync project metadata: {}", e))?
+        // The backup and write may be separated by minutes. Compare the exact
+        // original bytes again, after staging and immediately before publishing.
+        if source(root)? != self.before {
+            return Result.Err("Project metadata changed on disk; reopen it and confirm again.".to_string())
+        }
+        let dest = Path.new(root).join(FILENAME)
+        if self.before.is_none() {
+            stage.persist_noclobber_closed(dest.as_str()).map_err(|e| format("Create project metadata: {}", e))
+        } else {
+            stage.persist_closed(dest.as_str()).map_err(|e| format("Publish project metadata: {}", e))
+        }
+    }
+}
+
+priv fn fixture_meta(): ProjectMeta {
+    ProjectMeta {
+        name: "fallback".to_string(),
+        version: "0.1.0".to_string(),
+        template: "imported".to_string(),
+        icon: String.new(),
+    }
+}
+
+test "project records preserve future fields, disk engine, and edited name across a catalog rename" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let root = fs.canonicalize(dir.path()).unwrap()
+    let path = Path.new(root.as_str()).join(FILENAME)
+    let initial = r#"{"version":"future","name":"Edited","icon":"ink","tools":{"a/b":[null,true,1.09900e-29,"q\"x"]}}"#
+    fs.write(path.as_str(), initial.as_bytes()).unwrap()
+    let mut record = load_record(root.as_str(), &fixture_meta()).unwrap()
+    assert(!record.needs_version)?
+    assert_eq(record.meta.version.as_str(), "future")?
+    assert_eq(record.meta.name.as_str(), "Edited")?
+    record.meta.icon = "tree".to_string()
+    record.write(root.as_str()).unwrap()
+    let after = json.Document.parse(io.read_to_string(path.as_str()).unwrap().as_str()).unwrap()
+    let before = json.Document.parse(initial).unwrap()
+    assert_eq(after.root().get("tools"), before.root().get("tools"))?
+    let again = load_record(root.as_str(), &fixture_meta()).unwrap()
+    assert_eq(again.meta.version.as_str(), "future")?
+    assert_eq(again.meta.icon.as_str(), "tree")?
+}
+
+test "project record creation and stale writes never replace a newly added or externally changed record" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let root = fs.canonicalize(dir.path()).unwrap()
+    let path = Path.new(root.as_str()).join(FILENAME)
+    let first = load_record(root.as_str(), &fixture_meta()).unwrap()
+    let parallel = load_record(root.as_str(), &fixture_meta()).unwrap()
+    assert(first.needs_version)?
+    first.write(root.as_str()).unwrap()
+    assert(parallel.write(root.as_str()).is_err())?
+    let mut stale = load_record(root.as_str(), &fixture_meta()).unwrap()
+    let edited = r#"{"name":"newer","version":"0.4"}"#
+    fs.write(path.as_str(), edited.as_bytes()).unwrap()
+    stale.meta.version = "0.2".to_string()
+    assert(stale.write(root.as_str()).is_err())?
+    assert_eq(io.read_to_string(path.as_str()).unwrap().as_str(), edited)?
+}
+
+test "project record refuses malformed, oversized, invalid UTF8, directory and duplicate fields instead of assuming legacy" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let root = fs.canonicalize(dir.path()).unwrap()
+    let path = Path.new(root.as_str()).join(FILENAME)
+    for bad in ["null", r#"{"#, r#"{"version":1}"#, r#"{"name":"a","name":"b"}"#, "[]"] {
+        fs.write(path.as_str(), bad.as_bytes()).unwrap()
+        assert(load_record(root.as_str(), &fixture_meta()).is_err())?
+        assert_eq(io.read_to_string(path.as_str()).unwrap().as_str(), bad)?
+    }
+    fs.write(path.as_str(), List<u8>.from([255 as u8]).as_slice()).unwrap()
+    assert(load_record(root.as_str(), &fixture_meta()).is_err())?
+    let mut big = String.new()
+    for _ in 0..(FILE_LIMIT + 1) {
+        big.push(' ')
+    }
+    fs.write(path.as_str(), big.as_bytes()).unwrap()
+    assert(load_record(root.as_str(), &fixture_meta()).is_err())?
+    fs.remove_file(path.as_str()).unwrap()
+    fs.create_dir(path.as_str()).unwrap()
+    assert(load_record(root.as_str(), &fixture_meta()).is_err())?
+}
+
+test "project record rejects filesystem aliases including a dangling metadata symlink" {
+    if target.os == target.Os.Windows {
+        return Result.Ok(())
+    }
+    let dir = tempfile.TempDir.new().unwrap()
+    let project = dir.join("game")
+    fs.create_dir(project.as_str()).unwrap()
+    let root = fs.canonicalize(project.as_str()).unwrap()
+    let file = Path.new(root.as_str()).join(FILENAME)
+    let elsewhere = dir.join("other-file")
+    fs.write(elsewhere.as_str(), r#"{"version":"elsewhere"}"#.as_bytes()).unwrap()
+    let alias = dir.join("alias")
+    let mut link = process.Command.new("ln")
+    link.arg("-s")
+    link.arg(root.as_str())
+    link.arg(alias.as_str())
+    assert(link.status().unwrap().success())?
+    assert(load_record(alias.as_str(), &fixture_meta()).is_err())?
+    let mut field = process.Command.new("ln")
+    field.arg("-s")
+    field.arg(elsewhere.as_str())
+    field.arg(file.as_str())
+    assert(field.status().unwrap().success())?
+    assert(load_record(root.as_str(), &fixture_meta()).is_err())?
+    fs.remove_file(elsewhere.as_str()).unwrap()
+    assert(load_record(root.as_str(), &fixture_meta()).is_err())?
+}

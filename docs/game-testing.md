@@ -104,8 +104,8 @@ a sub-2-ms kernel does not imply a sub-2-ms whole frame.
 Timing comes from the optimized standalone binary, not a checking allocator;
 a separate native test run counts actual allocation requests around the same
 operations. Setup, compilation, println and oracle loops are outside the timed
-intervals. The CI job checks zero warm idle-frame allocations at all three
-sizes, keeps raw timings, and rejects median or p99 regressions above 10%
+intervals. The CI job checks zero warm allocations for both idle frames and moving
+frames (iteration and diff independently) at all three sizes. It keeps raw timings, and rejects median or p99 regressions above 10%
 against **the same workload on the same runner** when a base is available.
 The reference desktop's absolute 2-ms 100K ECS integration budget still has
 its own gate. Hosted CPU tests do not measure display latency or GPU time.

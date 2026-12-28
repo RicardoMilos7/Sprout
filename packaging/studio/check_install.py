@@ -5,6 +5,7 @@ Checks that installed compiler/engine suffice to build a new game and exercise
 Studio's child crash + Play controls. --windows also presents real GPU frames.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,9 +22,33 @@ def run(cmd,cwd,env):
     return p.stdout+'\n'+p.stderr
 
 
-def check(root,windows=False,allow_dev_llvm=False):
+def verify_notices(root):
+    from notices import NATIVE
+    known={'sprout-engine':'LICENSE', **NATIVE}
+    rows=json.loads((root/'licenses/sources.json').read_text())
+    if not isinstance(rows,list) or len(rows)!=len(known) or {r.get('component') for r in rows}!=set(known):
+        raise ValueError('incomplete original-notice manifest')
+    for row in rows:
+        key=row['component']; source=Path(known[key]); artifact=Path('licenses')/key/source.name
+        if row.get('source')!=source.as_posix() or row.get('file')!=artifact.as_posix():
+            raise ValueError(f'wrong installed notice path: {key}')
+        original=(root/source).read_bytes()
+        if not original or (root/artifact).read_bytes()!=original or hashlib.sha256(original).hexdigest()!=row.get('sha256'):
+            raise ValueError(f'missing or changed installed notice: {key}')
+    if not (root/'licenses/rust/COPYRIGHT-library.html').is_file() or not (root/'licenses/llvm').is_dir():
+        raise ValueError('missing native toolchain notices')
+    records=json.loads((root/'licenses/cargo.json').read_text())
+    if not records: raise ValueError('no Cargo notices')
+    for row in records:
+        f=Path(row['file'])
+        if f.is_absolute() or '..' in f.parts or not f.is_relative_to(Path('licenses/cargo')): raise ValueError('unexpected Cargo notice path')
+        if hashlib.sha256((root/f).read_bytes()).hexdigest()!=row.get('sha256'): raise ValueError(f'changed {f}')
+
+
+def check(root,windows=False,allow_dev_llvm=False,gpu=False,require_notices=False):
     root=root.resolve()
     marker=json.loads((root/'sprout-install.json').read_text())
+    if require_notices: verify_notices(root)
     if marker.get('schema')!=1 or marker.get('installed') is not True: raise ValueError('not an installed SDK')
     ext='.exe' if os.name=='nt' else ''
     cli=root/'bin'/('sprout'+ext);studio=root/'bin'/('sprout-studio'+ext)
@@ -51,15 +76,23 @@ def check(root,windows=False,allow_dev_llvm=False):
                   'play':r'Studio played [1-9]\d* objects in process [1-9]\d*, paused, stepped one frame, resumed, restarted and stopped it; the edit scene is unchanged\.'}
         if windows: receipts.update(window=r'Native 2D, 3D and code window frames presented\.',
                                      game=r'The game window showed [1-9]\d* game frames at \d+ fps \([\d.]+ ms\) and closed\.')
+        if gpu: receipts['gpu']=r'GPU oracle: 2D and 3D each rendered once, reused [1-9]\d* chrome-only frames, then redrew for direct camera navigation\.'
         receipts['crash']=re.escape(receipts['crash'])
         for name,expected in receipts.items():
             project=temp/name;shutil.copytree(root/'editor/demo',project)
+            if name=='crash': (project/'note.ct').write_text('saved\n',encoding='utf-8')
             got=run([studio,'--project',project,'--'+name+'-smoke'],temp,env)
             if not any(re.fullmatch(expected,l.strip()) for l in got.splitlines()): raise ValueError(f'{name} receipt missing: {got[-1000:]}')
+            if name=='gpu':
+                for dimension in ('2D','3D'):
+                    if not re.search(r'^GPU pixel oracle '+dimension+r': .*0 changed scene pixels across chrome-only edits; [1-9]\d* changed with camera\.$',got,re.M):
+                        raise ValueError(f'{dimension} pixel oracle missing')
             print(name+': passed',flush=True)
 
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('root',type=Path);p.add_argument('--windows',action='store_true')
     p.add_argument('--allow-dev-llvm',action='store_true',help='local dev only: permit an externally built libLLVM')
-    a=p.parse_args();check(a.root,a.windows,a.allow_dev_llvm)
+    p.add_argument('--gpu',action='store_true',help='require native 2D/3D offscreen GPU pixel oracles')
+    p.add_argument('--require-notices',action='store_true',help='check original provider/compiler notices after installation')
+    a=p.parse_args();check(a.root,a.windows,a.allow_dev_llvm,a.gpu,a.require_notices)

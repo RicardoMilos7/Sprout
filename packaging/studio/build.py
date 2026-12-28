@@ -8,6 +8,7 @@ import subprocess as sp
 import sys
 
 from stage import ROOT, parser, stage, version
+from notices import first_party, llvm_notices, rust_notices, rust_std_notices
 
 
 def call(args, **kw): sp.run(args,check=True,**kw)
@@ -49,6 +50,10 @@ def build(v, output, scratch):
           '--compiler',str(compiler),'--graphics',gpu,'--physics',str(libs)]
     if win: args+=['--llvm-dll',str(Path(env['LLVM_SYS_231_PREFIX'])/'bin/LLVM-C.dll')]
     stage(parser().parse_args(args))
+    first_party(output,strict=True)
+    rust_notices(output,src,target)
+    rust_std_notices(output,src)
+    llvm_notices(output,Path(env['LLVM_SYS_231_PREFIX']).resolve(),target)
 
 
 if __name__=='__main__':

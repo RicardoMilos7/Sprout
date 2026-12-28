@@ -1,0 +1,229 @@
+name: Packaged Studio
+on:
+  push:
+    tags: ['v[0-9]*']
+# Produces reviewed candidates. No token here can tag the repo, create or
+# publish a release, upload GitHub Release assets or update the trusted keys.
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a versioned, reviewed tree and redistribution decision
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          # Never treat a missing license / trust anchor as permission to ship.
+          test -s LICENSE
+          test -s docs/third-party-notices.md
+          # Compiler, LLVM and external native dependencies need reviewed
+          # redistribution notices in addition to the documented inventory.
+          test -s packaging/studio/notices/DISTRIBUTION.md
+          test -s packaging/studio/release-signing.asc
+          python3 - <<'PY'
+          import os, sys, tomllib
+          from pathlib import Path
+          sys.path.insert(0, 'packaging/studio')
+          from stage import version
+          tag = os.environ['REF_NAME']
+          v = version(tag.removeprefix('v'))
+          if tag != 'v' + v or tomllib.loads(Path('editor/desktop/carrot.toml').read_text())['package']['version'] != v:
+              raise SystemExit('tag and Studio package version must match')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f: print('value=' + v, file=f)
+          PY
+      - run: python3 -m unittest discover -s packaging/studio
+
+  build:
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04 }
+          - { platform: windows-x64, runner: windows-2022 }
+          - { platform: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      RELEASE: ${{ needs.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/setup-carrot
+      - name: Native link inputs for the Apple editor
+        if: runner.os == 'macOS'
+        run: brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+      - name: Build exact compiler, engine, templates and launcher
+        shell: python
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          t = Path(os.environ['RUNNER_TEMP'])
+          subprocess.run([sys.executable,'packaging/studio/build.py',os.environ['RELEASE'],t/'sdk',t/'studio-build'],check=True)
+          if sys.platform == 'darwin':
+              subprocess.run([sys.executable,'packaging/studio/macos.py','--prepare',t/'sdk'],check=True)
+          # Tar preserves executable permissions across artifact download.
+          subprocess.run(['tar','-czf','studio-sdk.tar.gz','-C',t,'sdk'],check=True)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sdk-${{ matrix.platform }}
+          path: studio-sdk.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  package:
+    needs: [gate, build]
+    environment: sprout-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04 }
+          - { platform: windows-x64, runner: windows-2022 }
+          - { platform: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/studio
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: 'sdk-${{ matrix.platform }}' }
+      - run: tar -xzf studio-sdk.tar.gz
+      - if: runner.os == 'Linux'
+        run: python3 packaging/studio/debian.py sdk artifacts
+      - name: Provision ephemeral Apple signing identity
+        if: runner.os == 'macOS'
+        env:
+          MAC_P12_B64: ${{ secrets.SPROUT_MAC_P12_B64 }}
+          MAC_P12_PASSWORD: ${{ secrets.SPROUT_MAC_P12_PASSWORD }}
+          MAC_NOTARY_KEY_ID: ${{ vars.SPROUT_MAC_NOTARY_KEY_ID }}
+          MAC_NOTARY_ISSUER: ${{ vars.SPROUT_MAC_NOTARY_ISSUER }}
+          MAC_NOTARY_P8_B64: ${{ secrets.SPROUT_MAC_NOTARY_P8_B64 }}
+        run: bash packaging/studio/setup_mac_signing.sh
+      - name: Sign, notarize and staple the DMG
+        if: runner.os == 'macOS'
+        env:
+          SPROUT_MAC_IDENTITY: ${{ vars.SPROUT_MAC_IDENTITY }}
+        run: python3 packaging/studio/macos.py sdk artifacts
+      - name: Sign native Windows executables, setup and uninstaller
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CERT_B64: ${{ secrets.SPROUT_WIN_PFX_B64 }}
+          CERT_PASSWORD: ${{ secrets.SPROUT_WIN_PFX_PASSWORD }}
+          SPROUT_WIN_THUMBPRINT: ${{ vars.SPROUT_WIN_THUMBPRINT }}
+          SPROUT_WIN_TIMESTAMP_URL: ${{ vars.SPROUT_WIN_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if (!$env:CERT_B64 -or !$env:CERT_PASSWORD) {throw 'Protected Windows publisher credentials are not configured'}
+          $pfx=Join-Path $env:RUNNER_TEMP 'sprout-release.pfx'
+          [IO.File]::WriteAllBytes($pfx,[Convert]::FromBase64String($env:CERT_B64))
+          try {
+            $pw=ConvertTo-SecureString -String $env:CERT_PASSWORD -AsPlainText -Force
+            $cert=Import-PfxCertificate -FilePath $pfx -Password $pw -CertStoreLocation Cert:\CurrentUser\My
+            if ($cert.Thumbprint -ne $env:SPROUT_WIN_THUMBPRINT) {throw 'Wrong configured publisher fingerprint'}
+            & ./packaging/studio/windows.ps1 -Payload sdk -Out artifacts
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force
+            if ($cert) {Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -Force}
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate-${{ matrix.platform }}
+          path: artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+
+  installed:
+    needs: [gate, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04 }
+          - { platform: windows-x64, runner: windows-2022 }
+          - { platform: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      RELEASE: ${{ needs.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: packaging/studio
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: candidate-${{ matrix.platform }}
+          path: artifacts
+      - name: Install, start Studio and compile/play a game, uninstall (Ubuntu)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e /opt/sprout-studio
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y xvfb xauth mesa-vulkan-drivers "./artifacts/sprout-studio-$RELEASE-linux-x64.deb"
+          test "$(command -v sprout)" = /usr/bin/sprout
+          xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' python3 packaging/studio/check_install.py /opt/sprout-studio --windows --gpu --require-notices
+          sudo apt-get remove -y sprout-studio
+          test ! -e /usr/bin/sprout-studio
+          test ! -e /opt/sprout-studio/bin/sprout
+      - name: Verify publisher, mount, install/start/remove (Apple Silicon)
+        if: runner.os == 'macOS'
+        env:
+          SPROUT_MAC_TEAM_ID: ${{ vars.SPROUT_MAC_TEAM_ID }}
+        run: bash packaging/studio/install_mac_ci.sh "artifacts/sprout-studio-$RELEASE-macos-arm64.dmg"
+      - name: Verify publisher, install/start/uninstall (Windows x64)
+        if: runner.os == 'Windows'
+        env:
+          SPROUT_WIN_THUMBPRINT: ${{ vars.SPROUT_WIN_THUMBPRINT }}
+        shell: pwsh
+        run: |
+          ./packaging/studio/install_windows_ci.ps1 -Installer (Resolve-Path "artifacts/sprout-studio-$env:RELEASE-windows-x64.exe")
+
+  verified:
+    needs: [gate, installed]
+    runs-on: ubuntu-24.04
+    environment: sprout-release
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: packaging/studio
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: candidate-*
+          path: artifacts
+          merge-multiple: true
+      - name: Sign and independently verify the exact three installer checksums
+        env:
+          RELEASE: ${{ needs.gate.outputs.version }}
+          SPROUT_GPG_PRIVATE_KEY: ${{ secrets.SPROUT_GPG_PRIVATE_KEY }}
+          SPROUT_GPG_PASSPHRASE: ${{ secrets.SPROUT_GPG_PASSPHRASE }}
+          SPROUT_GPG_FINGERPRINT: ${{ vars.SPROUT_GPG_FINGERPRINT }}
+        run: bash packaging/studio/sign_checksums.sh "$RELEASE" artifacts packaging/studio/release-signing.asc
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-studio-${{ needs.gate.outputs.version }}
+          path: artifacts/*
+          if-no-files-found: error
+          compression-level: 0

@@ -15,6 +15,8 @@ import sys
 import tempfile
 import tomllib
 
+from notices import first_party
+
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = {"linux-x64": ("linux", "x86_64", "libwgpu_native.so"),
              "macos-arm64": ("darwin", "arm64", "libwgpu_native.dylib"),
@@ -22,7 +24,7 @@ PLATFORMS = {"linux-x64": ("linux", "x86_64", "libwgpu_native.so"),
 # The tagged tree, not filesystem globs: caches, recovery data, credentials and
 # untracked game projects are never collected from a build machine.
 ENGINE = ["carrot.toml", "carrot.lock", "toolchain/carrot.json", "packages", "cli", "games", "editor",
-          "spikes", "cmake", "docs", "skills", "README.md", "ENGINE.md", "LICENSE", "LICENSES", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+          "spikes", "cmake", "docs", "skills", "README.md", "ENGINE.md", "LICENSE", "LICENSES", "NOTICE", "packaging/studio/notices"]
 
 
 def version(text):
@@ -114,7 +116,7 @@ def stage(args):
     with tempfile.TemporaryDirectory(dir=args.output.parent, prefix='.sprout-stage-') as scratch:
         out = Path(scratch) / 'payload'; out.mkdir()
         tracked(root, out, ENGINE)
-        tracked(carrot, out / 'toolchain' / 'packages', ['packages'], strip='packages')
+        tracked(carrot, out / 'toolchain', ['std', 'packages'])
         ext = '.exe' if family == 'win32' else ''
         for name, src in [('programs/sprout-studio',args.studio),('programs/sprout-cli',args.cli),('bin/sprout',args.launcher),('bin/sprout-studio',args.launcher),('toolchain/bin/carrot',args.compiler)]:
             checked_copy(src, out / (name+ext), True)
@@ -127,6 +129,7 @@ def stage(args):
         info={'schema':1,'product':'Sprout Studio','installed':True,'version':release,'platform':args.platform,
               'engineCommit':git(root,'rev-parse','HEAD').decode().strip(),'compilerCommit':pin['commit'],
               'compilerVersion':pin['version'],'llvmVersion':details['llvm']}
+        first_party(out)
         (out/'sprout-install.json').write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')
         out.rename(args.output)
     return args.output

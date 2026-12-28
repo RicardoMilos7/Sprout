@@ -87,13 +87,35 @@ South button activates a focused button. Left/Right changes a focused
 slider. Supply useful accessible names on controls and images; leave a
 button's explicit name empty to use its visible caption. Hidden or clipped
 controls are not focus stops. The game-window host uses the same clipped
-geometry for rendering and hit testing. Tests send the window events of a
-mouse, a finger, a keyboard and a controller through the sample's menus. They
-do not replace a try with real touch and controller hardware.
+geometry for rendering and hit testing. A press goes to the HUD **or** the
+game, not both. Holding a controller button or the Enter/Space activation
+key does not activate the next menu. Releasing outside the window or
+cancelling a touch must not activate its button. A new primary finger can
+use the HUD after the window regains focus.
 
-Names and roles are ready for a screen reader, but the game window does not
-hand them to the system yet: Radish offers that only for windows it runs
-itself ([carrot#2158](https://github.com/RicardoMilos7/carrot/issues/2158)).
+The widget tree exposes named buttons and sliders, text, progress, images
+and groups. A client of that **in-process tree** can activate a button or
+adjust a slider; a hidden, disabled or stale control must not accept an
+action. This is not yet a claim about a system screen reader in Play or an
+exported game. Sprout's pinned Radish does not publish an application-owned
+window to the OS. [Carrot #2158](https://github.com/RicardoMilos7/carrot/issues/2158)
+adds `NativeAccess` after Carrot 0.13.2; [Sprout #135](https://github.com/RicardoMilos7/Sprout/issues/135)
+tracks adopting a release that contains it. That adapter must be opened on
+the main thread **before the first show**, updated with the real window's
+focus, metrics and scale, and closed **before window destruction**. The
+editor and exported-game hosts both need the integration. No private native
+symbols or unsupported compiler overrides are needed by projects.
+
+**Device check.** With the HUD demo open, use two connected controllers to
+navigate independently. Press and hold South on Start, then release: it must
+start once, not immediately harvest. Unplug a controller while held and
+reconnect it. On a touchscreen, hold Start, switch focus, and lift outside;
+a fresh tap must start the game once. Repeat in an exported build. When
+the public adapter is adopted, verify the same sample with Narrator, VoiceOver
+or Orca: read the seedling image, activate Start, read the changed score,
+change the pause slider, and verify that hidden menu items disappear.
+Synthetic window events and the in-process semantic tree do not substitute
+for these checks.
 
 `sprout-editor --project games/hud-demo --game-capture game.png --run hud:start`
 draws the game after pressing the control with the key `start`. Repeat `--run`
@@ -102,3 +124,5 @@ for more presses.
 To test the game logic, run `carrot test games/hud-demo --locked --offline`.
 To test the portable layout rules, run
 `carrot test packages/ui --locked --offline`.
+For native controller edge ownership run `carrot test packages/player 'HUD input' --locked --offline`.
+For the mounted widgets run `carrot test editor/desktop --locked --offline`.

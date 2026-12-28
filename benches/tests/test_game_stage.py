@@ -10,7 +10,7 @@ import game_stage as bench
 
 def mock_receipt():
     r = dict(workload="fixture", machine_id="same-host", system=["host"], compiler="pinned", processes=3, frames=5)
-    r["results"] = {str(n): {op: {"max_heap_requests": int(op not in {"idle-frame", "move-compare"}), "time_ns": {"median": 100, "p99": 200}}
+    r["results"] = {str(n): {op: {"max_heap_requests": int(op not in bench.FRAMED), "time_ns": {"median": 100, "p99": 200}}
                               for op in bench.OPS} for n in bench.SIZES}
     return r
 
@@ -31,9 +31,10 @@ class Gate(unittest.TestCase):
         r = mock_receipt()
         r["results"]["10000"]["spawn"]["max_heap_requests"] = 0
         self.assertTrue(bench.verify(r))
-        r = mock_receipt()
-        r["results"]["10000"]["idle-frame"]["max_heap_requests"] = 1
-        self.assertTrue(bench.verify(r))
+        for op in bench.FRAMED:
+            r = mock_receipt()
+            r["results"]["10000"][op]["max_heap_requests"] = 1
+            self.assertTrue(bench.verify(r), op)
 
     def test_missing_operation_or_truncated_burst(self):
         n = 10000

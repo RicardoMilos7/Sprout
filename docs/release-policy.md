@@ -31,7 +31,28 @@ that file is not proof that the project's Carrot dependencies or scene files
 have been migrated. Keep the old version and working copy until the new engine
 has actually opened and played the game.
 
-Before upgrading:
+### What the Hub does
+
+- Importing a legacy folder with no recorded engine writes the selected version
+  into the project. Reimporting or opening an existing project reads the version
+  on disk, even if another machine last edited it. An unregistered engine, an
+  unreadable record, a link to another record or malformed JSON is not silently
+  replaced with the default. Correct the record or register its engine.
+- To switch versions, select the project in the Hub, choose a registered
+  engine, review the manual migration steps and confirm **Back up and switch**.
+  The original folder stays in place. Studio creates a new sibling such as
+  `Garden-sprout-backup-1` before changing the version. It includes hidden
+  project files; only the root `target/` build output is excluded. It checks
+  copied bytes and directory contents. Existing backups are never overwritten.
+- Stop other programs writing this project before switching: a normal
+  filesystem copy is not an atomic snapshot. If the record changed, reselect
+  the engine and confirm again. A failed copy can leave a sibling containing
+  `.sprout-backup-incomplete`; it is not a recovery copy. The Hub refuses
+  links, special files, and trees above 32,768 entries or 8 GiB. If your tree
+  exceeds those limits, back it up independently before manually editing its
+  version record. A full backup is **not** an automatic source/schema migration.
+
+Before shipping with a new engine:
 
 1. Commit or copy the **whole** project, including scenes, prefabs, assets,
    source, `carrot.toml`, `carrot.lock` and `sprout.project.json`. Keep the copy
