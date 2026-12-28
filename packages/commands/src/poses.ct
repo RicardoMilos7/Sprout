@@ -1,0 +1,179 @@
+//! Coordinate-space edits of a scene forest. The durable rows stay in world
+//! space for compatibility; one validated journal step materializes child
+//! poses using exactly the same composition as the runtime game.
+priv use sprout_math.{ScenePose, Vec3f}
+
+priv use scene.{Command, CommandError, Position, Session, SetPosition}
+priv use visual.Visual
+
+/// Position, XYZ rotation in degrees, and independent scale channels, in
+/// either local or world space. There is no implicit affine shear.
+struct ObjectPose : Copy, Clone, Debug, Serialize, Deserialize {
+    position: Position,
+    rotation: Position,
+    scale: Position,
+}
+/// An explicit pose override; each selected object appears at most once.
+struct PoseEdit : Clone, Debug {
+    id: String,
+    pose: ObjectPose,
+}
+priv fn vec(v: Position): Vec3f {
+    Vec3f.new(v.x, v.y, v.z)
+}
+priv fn pos(v: Vec3f): Position {
+    Position { x: v.x, y: v.y, z: v.z }
+}
+priv fn to_scene(v: ObjectPose): ScenePose {
+    ScenePose { position: vec(v.position), rotation: vec(v.rotation), scale: vec(v.scale) }
+}
+priv fn from_scene(v: ScenePose): ObjectPose {
+    ObjectPose { position: pos(v.position), rotation: pos(v.rotation), scale: pos(v.scale) }
+}
+priv fn same(a: Position, b: Position): bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+ObjectPose {
+    fn same_as(&self, other: ObjectPose): bool {
+        same(self.position, other.position) && same(self.rotation, other.rotation) && same(self.scale, other.scale)
+    }
+}
+priv fn pose_error(id: str, message: str): CommandError {
+    CommandError {
+        code: "invalid_pose".to_string(),
+        location: format("/entities/{}/pose", id),
+        message: message.to_string(),
+        suggestion: "Use a finite transform with invertible parent scale.".to_string(),
+    }
+}
+priv fn moved(old: ObjectPose, new: ObjectPose, child: ObjectPose): Option<ObjectPose> {
+    // Translation does not need a quaternion round trip. In particular it
+    // must not synthesize a visual for an unstyled child or change its angles.
+    if same(old.rotation, new.rotation) && same(old.scale, new.scale) {
+        let p = child.position
+        let mut next = child
+        next.position = Position {
+            x: p.x + (new.position.x - old.position.x),
+            y: p.y + (new.position.y - old.position.y),
+            z: p.z + (new.position.z - old.position.z),
+        }
+        return if next.position.valid() { Option.Some(next) } else { Option.None }
+    }
+    Option.Some(from_scene(to_scene(new).attach(to_scene(child).relative_to(to_scene(old))?)?))
+}
+priv fn for_edit(id: String, old: ObjectPose, next: ObjectPose, look: Option<Visual>): Command {
+    if same(old.rotation, next.rotation) && same(old.scale, next.scale) {
+        return Command.SetPosition(SetPosition { id, position: next.position })
+    }
+    let mut visual = look orelse Visual.new("marker", "#87a9d8")
+    visual.rotation = next.rotation
+    visual.scale = next.scale
+    Command.PoseRecord(id, next.position, Option.Some(visual))
+}
+priv struct Branch : Copy, Clone {
+    before: ObjectPose,
+    after: ObjectPose,
+}
+Session {
+    /// Complete authored world pose, including identity channels on markers.
+    fn world_pose(&self, id: str): Result<ObjectPose, CommandError> {
+        let at = self.entity(id)?.position
+        if let Option.Some(v) = self.visual_for_entity(id)? {
+            return Result.Ok(ObjectPose { position: at, rotation: v.rotation, scale: v.scale })
+        }
+        Result.Ok(ObjectPose { position: at, rotation: Position.origin(), scale: Position { x: 1.0, y: 1.0, z: 1.0 } })
+    }
+    /// Read the same parent-relative pose a game system sees.
+    fn local_pose(&self, id: str): Result<ObjectPose, CommandError> {
+        let here = self.world_pose(id)?
+        let parent = self.entity(id)?.parent orelse return Result.Ok(here)
+        let up = self.world_pose(parent.as_str())?
+        let local =
+            to_scene(here).relative_to(to_scene(up))
+            orelse return Result.Err(pose_error(id, "parent has no finite inverse"))
+        Result.Ok(from_scene(local))
+    }
+    /// Expand all selected world or local pose writes into one canonical
+    /// record per affected entity. Explicit overrides win on overlap, and
+    /// local overrides use the *new* parent. A child preceding its parent in
+    /// the stable ID stream still sees the right transform.
+    fn pose_changes(&self, edits: List<PoseEdit>, local: bool = false): Result<List<Command>, CommandError> {
+        let mut wanted = Map<String, ObjectPose>.new()
+        for e in edits.iter() {
+            let _ = self.entity(e.id.as_str())?
+            if wanted.contains_key(&e.id) || !to_scene(e.pose).valid() {
+                return Result.Err(pose_error(e.id.as_str(), "duplicate target or non-finite pose"))
+            }
+            let _ = wanted.insert(e.id.clone(), e.pose)
+        }
+        let mut stack = List<(String, Option<Branch>)>.new()
+        for e in edits {
+            // A single selection is common, so do not scan any ancestors
+            // unless more than one explicit override could overlap.
+            let mut hidden = false
+            if wanted.len() > 1 {
+                let mut parent = self.entity(e.id.as_str())?.parent
+                while let Option.Some(p) = parent {
+                    if wanted.contains_key(&p) {
+                        hidden = true
+                        break
+                    }
+                    parent = self.entity(p.as_str())?.parent
+                }
+            }
+            if !hidden {
+                stack.push((e.id.clone(), Option.None))
+            }
+        }
+        let mut out = List<Command>.new()
+        while let Option.Some((id, inherited)) = stack.pop() {
+            let row = self.entity(id.as_str())?
+            let target = wanted.get(&row.id).map(|p| *p)
+            let mut effect: Option<Branch> = Option.None
+            if target.is_some() || inherited.is_some() {
+                let old = self.world_pose(row.id.as_str())?
+                let mut next = old
+                if let Option.Some(t) = target {
+                    next = t
+                    if local {
+                        if let Option.Some(id) = row.parent.clone() {
+                            let parent = if let Option.Some(b) = inherited {
+                                b.after
+                            } else {
+                                self.world_pose(id.as_str())?
+                            }
+                            let at =
+                                to_scene(parent).attach(to_scene(t))
+                                orelse return Result.Err(pose_error(row.id.as_str(), "local pose overflows"))
+                            next = from_scene(at)
+                        }
+                    }
+                } else if let Option.Some(b) = inherited {
+                    next =
+                        moved(b.before, b.after, old)
+                        orelse return Result.Err(pose_error(row.id.as_str(), "child cannot follow this pose"))
+                }
+                if !same(old.position, next.position)
+                    || !same(old.rotation, next.rotation)
+                    || !same(old.scale, next.scale) {
+                    effect = Option.Some(Branch { before: old, after: next })
+                }
+                if effect.is_some() || target.is_some() {
+                    out.push(for_edit(row.id.clone(), old, next, self.visual_for_entity(row.id.as_str())?))
+                }
+            }
+            if let Option.Some(below) = self.children_of(&row.id) {
+                for child in below.iter() {
+                    stack.push((child.clone(), effect))
+                }
+            }
+        }
+        Result.Ok(out)
+    }
+    /// Change a complete pose; the edit and all affected descendants undo
+    /// together. A local write is relative to the entity's present parent.
+    fn set_pose(&mut self, id: str, pose: ObjectPose, local: bool = false): Result<(), CommandError> {
+        let edits = self.pose_changes([PoseEdit { id: id.to_string(), pose }].to_list(), local)?
+        self.execute_batch(edits)
+    }
+}

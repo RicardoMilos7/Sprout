@@ -32,6 +32,7 @@ priv use gameplay.{
     validate_system,
 }
 priv use nodes.{NodeUse, SetNode, StoredNode, validate_node}
+priv use poses.PoseEdit
 priv use visual.{SetVisual, StoredVisual, Visual, validate_visual}
 
 /// Limits apply to hostile edit-scene input, not runtime ECS capacities.
@@ -126,6 +127,8 @@ enum Command : Clone, Debug {
     // Journal only, not decoded from transport commands. Always checks address
     // and current value before restoring the selected property.
     RestoreProperty(PropertyChange, bool),
+    // One reversible absolute row in a composed hierarchy edit.
+    PoseRecord(String, Position, Option<Visual>),
 }
 
 #[deny_unknown_fields]
@@ -174,6 +177,8 @@ FrozenScene {
 /// or journal history. Restore a checkpoint with `from_snapshot`.
 struct Session {
     priv scene: Snapshot,
+    // Derived adjacency only. Never serialized or stored in undo records.
+    priv children: Map<String, List<String>>,
     priv registry: SchemaRegistry,
     priv undo_stack: List<JournalStep>,
     priv redo_stack: List<JournalStep>,
@@ -445,6 +450,21 @@ Snapshot {
                 self.components[i].record = candidate
                 Result.Ok(Command.RestoreProperty(change, true))
             }
+            Command.PoseRecord(id, position, visual) => {
+                let row = self.index(id.as_str())?
+                validate_position(position)?
+                if let Option.Some(v) = visual.clone() {
+                    validate_visual(&v)?
+                }
+                let old_pos = self.entities[row].position
+                let (i, found) = self.visual_location(id.as_str())
+                let old_visual = if found { Option.Some(self.visuals.remove(i).visual) } else { Option.None }
+                if let Option.Some(v) = visual {
+                    self.visuals.insert(i, StoredVisual { entity: id.clone(), visual: v })
+                }
+                self.entities[row].position = position
+                Result.Ok(Command.PoseRecord(id, old_pos, old_visual))
+            }
             Command.SetVisual(request) => {
                 let _ = self.index(request.id.as_str())?
                 if let Option.Some(next) = request.visual.clone() {
@@ -551,6 +571,34 @@ Snapshot {
     }
 }
 
+priv fn child_index(rows: [Entity]): Map<String, List<String>> {
+    let mut out = Map<String, List<String>>.new()
+    for row in rows {
+        if let Option.Some(p) = row.parent.clone() {
+            out.get_or_insert(p, List<String>.new()).push(row.id.clone())
+        }
+    }
+    out
+}
+priv fn child_slot(list: &List<String>, id: str): usize {
+    let (mut lo, mut hi): (usize, usize) = (0, list.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list[mid].as_str() < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+priv fn structural(cmd: &Command): bool {
+    match *cmd {
+        Command.Reparent(_) | Command.Create(_) | Command.Delete(_) => true,
+        _ => false,
+    }
+}
+
 Session {
     /// Start an empty scene with a durable world namespace.
     ///
@@ -574,6 +622,7 @@ Session {
                 scripts: .new(),
                 nodes: .new(),
             },
+            children: .new(),
             registry: builtin_registry()?,
             undo_stack: .new(),
             redo_stack: .new(),
@@ -769,7 +818,8 @@ Session {
             let _ = scene.index(owner.as_str())?
             validate_node(&scene.nodes[i].node)?
         }
-        Result.Ok(Session { scene, registry, undo_stack: .new(), redo_stack: .new() })
+        let children = child_index(scene.entities.as_slice())
+        Result.Ok(Session { scene, children, registry, undo_stack: .new(), redo_stack: .new() })
     }
 
     fn count(&self): usize {
@@ -804,8 +854,85 @@ Session {
             .map_err(|e| make_error("encode_scene", "/", format("{}", e).as_str(), "validate the scene"))
     }
 
+    /// Owned IDs in canonical order; leaf reads don't copy the scene.
+    fn children_of(&self, id: &String): Option<&List<String>> {
+        self.children.get(id)
+    }
+    priv fn unlink(&mut self, parent: Option<String>, id: &String) {
+        let p = parent orelse return
+        if let Option.Some(list) = self.children.get_mut(&p) {
+            if let Option.Some(i) = list.iter().position(|v| *v == *id) {
+                let _ = list.remove(i)
+            }
+            if list.is_empty() {
+                let _ = self.children.remove(&p)
+            }
+        }
+    }
+    priv fn link(&mut self, parent: Option<String>, id: &String) {
+        let p = parent orelse return
+        let below = self.children.get_or_insert(p, List<String>.new())
+        let at = child_slot(&*below, id.as_str())
+        below.insert(at, (*id).clone())
+    }
+    priv fn edit_one(&mut self, cmd: Command): Result<Command, CommandError> {
+        let back = self.scene.edit(&self.registry, cmd)?
+        let seen = &back
+        match *seen {
+            Command.Delete(r) => {
+                let parent = self.entity(r.id.as_str())?.parent
+                self.link(parent, &r.id)
+            }
+            Command.Create(e) => { self.unlink(e.parent.clone(), &e.id) }
+            Command.Reparent(r) => {
+                self.unlink(r.parent.clone(), &r.id)
+                let parent = self.entity(r.id.as_str())?.parent
+                self.link(parent, &r.id)
+            }
+            _ => {}
+        }
+        Result.Ok(back)
+    }
+    /// Raw set_position/set_visual calls on a parent retain the descendants'
+    /// relative frames, just like the typed pose tools. Appearance-only edits
+    /// and all leaf commands keep their normal inverse-only fast path.
     fn execute(&mut self, cmd: Command): Result<(), CommandError> {
-        let inverse = self.scene.edit(&self.registry, cmd)?
+        let seen = &cmd
+        let entity = match *seen {
+            Command.SetPosition(r) => Option.Some(r.id.clone()),
+            Command.SetVisual(r) => Option.Some(r.id.clone()),
+            _ => Option.None,
+        }
+        if let Option.Some(id) = entity {
+            if self.children.contains_key(&id) {
+                let old = self.world_pose(id.as_str())?
+                let mut next = old
+                match *seen {
+                    Command.SetPosition(r) => next.position = r.position,
+                    Command.SetVisual(r) => {
+                        if let Option.Some(v) = r.visual.clone() {
+                            next.rotation = v.rotation
+                            next.scale = v.scale
+                        } else {
+                            next.rotation = Position.origin()
+                            next.scale = Position { x: 1.0, y: 1.0, z: 1.0 }
+                        }
+                    }
+                    _ => {}
+                }
+                if !old.same_as(next) {
+                    let mut writes = self.pose_changes([PoseEdit { id, pose: next }].to_list())?
+                    // Preserve the actual requested mesh/colour/removal,
+                    // not the old appearance used to plan child motion.
+                    writes[0] = cmd
+                    return self.execute_records(writes)
+                }
+            }
+        }
+        self.execute_one(cmd)
+    }
+    priv fn execute_one(&mut self, cmd: Command): Result<(), CommandError> {
+        let inverse = self.edit_one(cmd)?
         self.undo_stack.push(JournalStep.Single(inverse))
         self.redo_stack.clear()
         Result.Ok(())
@@ -816,6 +943,13 @@ Session {
     /// uses a private candidate. Failure leaves the scene, undo and redo
     /// unchanged; success adds exactly one journal step.
     fn execute_batch(&mut self, commands: List<Command>): Result<(), CommandError> {
+        if commands.len() == 1 {
+            let mut singleton = commands
+            return self.execute(singleton.pop().unwrap())
+        }
+        self.execute_records(commands)
+    }
+    priv fn execute_records(&mut self, commands: List<Command>): Result<(), CommandError> {
         if commands.is_empty() || commands.len() > MAX_ENTITIES {
             return Result.Err(
                 make_error("batch_size", "/commands", "empty or oversized edit batch", "supply 1–16384 commands"),
@@ -827,7 +961,7 @@ Session {
             // inverse/redo entry. Do not copy the full scene for a nudge of
             // one object, nor on undo/redo of that nudge.
             let mut singleton = commands
-            return self.execute(singleton.pop().unwrap())
+            return self.execute_one(singleton.pop().unwrap())
         }
         let inverse = self.apply_step(JournalStep.Group(commands))?
         self.undo_stack.push(inverse)
@@ -836,7 +970,7 @@ Session {
     }
     priv fn apply_step(&mut self, step: JournalStep): Result<JournalStep, CommandError> {
         match step {
-            JournalStep.Single(command) => Result.Ok(JournalStep.Single(self.scene.edit(&self.registry, command)?)),
+            JournalStep.Single(command) => Result.Ok(JournalStep.Single(self.edit_one(command)?)),
             JournalStep.Group(commands) => {
                 let mut candidate = self.scene.clone()
                 let mut inverses = List<Command>.with_capacity(commands.len())
@@ -844,6 +978,9 @@ Session {
                     inverses.push(candidate.edit(&self.registry, cmd)?)
                 }
                 inverses.reverse()
+                if inverses.iter().any(|cmd| structural(cmd)) {
+                    self.children = child_index(candidate.entities.as_slice())
+                }
                 self.scene = candidate
                 Result.Ok(JournalStep.Group(inverses))
             }
