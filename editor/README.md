@@ -286,6 +286,25 @@ or has one in a `game` folder. Studio builds and runs it only when you press **P
 always in a child process. What systems log appears in the console. Saving a source file
 swaps the new code into the running game, which keeps its objects and values.
 
+### Export a game
+
+![The export window: the game's title and version, where its package goes, and the Export button](studio-export.png)
+
+**File → Export…** makes a ZIP file that a player unpacks and starts, without
+Sprout or Carrot. The code is compiled into a program of its own, and nothing of
+Studio is in it. The window shows each step and can stop it; close the window
+and the export goes on, with its progress in the status bar. **Show in folder**
+opens the place of the finished package. Save your changes first: an export
+takes what is stored.
+
+**File → Project settings…** has the title, the version, the icon, the size of
+the window, fullscreen and the start scene. They apply at once and are in
+`game.sprout.json`, except the start scene, which the project's scenes name.
+
+A package is for the system that Studio runs on. `sprout export desktop` makes
+the same one; its [guide](../cli/README.md#export-a-game-made-in-studio) says what
+is inside, and what an unsigned program means for players.
+
 ### Write code
 
 ![The Code tab: a tab for each open file and a Carrot file with completion](studio-code.png)
@@ -411,6 +430,8 @@ carrot run editor/desktop --locked -- --project editor/demo --asset-capture stud
 carrot run editor/desktop --locked -- --project editor/demo --play-smoke
 # Read the game's code, play the sample game to a win and save a picture of Studio beside it.
 carrot run editor/desktop --locked -- --project games/script-demo --play-capture play.png
+# Export the project from the File menu and save a picture of the finished window.
+carrot run editor/desktop --locked -- --project games/hop-demo --export-capture export.png
 # Draw the game window itself on the GPU, without opening it.
 carrot run editor/desktop --locked -- --project games/script-demo --game-capture game.png --run stats
 carrot test editor/desktop --locked
@@ -434,7 +455,7 @@ The threshold tolerates different GPU rasterizers. These are not
 FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
 
-The desktop package has 151 native tests: `carrot test editor/desktop --locked`.
+The desktop package has 163 native tests: `carrot test editor/desktop --locked`.
 Its debug builds are lightly optimised, because Studio's largest views need more
 than the 1 MB default stack of Windows without that. Two tests talk to the real
 `carrot lsp` and run only with `SPROUT_LSP_TESTS=1`. One builds every template
