@@ -44,6 +44,10 @@ $env:CARROT_PACKAGES = "$PWD/.toolchain/carrot/packages"
 carrot --version
 ```
 
+On Linux and macOS, Studio also links OpenSSL 3, which Carrot's `tls` package uses:
+install `libssl-dev`, or `brew install openssl@3` and
+`export LIBRARY_PATH="$(brew --prefix openssl@3)/lib"`.
+
 The compiler output must match the version, commit prefix and LLVM series in
 `toolchain/carrot.json`. Run `python3 scripts/check.py --profile debug` to validate
 the actual receipt before any workspace checks.

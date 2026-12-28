@@ -86,6 +86,21 @@ def main():
         print("+", *map(str, cmd), flush=True)
         subprocess.run(cmd, check=True, cwd=ROOT, env=env)
 
+    # One package that fails does not hide what the others would say: a hosted
+    # run takes over an hour, so it reports every failure at once.
+    failed = []
+
+    def attempt(*cmd):
+        try:
+            run(*cmd)
+        except subprocess.CalledProcessError as error:
+            print(f"FAILED ({error.returncode}); going on with the rest", flush=True)
+            failed.append(" ".join(map(str, cmd[1:])))
+
+    def settle():
+        if failed:
+            raise SystemExit("\n".join([f"{len(failed)} package checks failed:", *failed]))
+
     release = ["--release"] if args.profile == "release" else []
     graph = json.loads(subprocess.check_output([exe, "metadata", ".", "--no-deps"], env=env, cwd=ROOT))
     packages = workspace_packages(graph, ROOT)
@@ -98,13 +113,14 @@ def main():
         run(sys.executable, ROOT / "scripts/unsafe_inventory.py")
         run(exe, "fmt", "--workspace", "--check")
         for package in packages:
-            run(exe, "check", package, "--all-targets", "--locked", *release)
-            run(exe, "lint", package, "--deny-warnings")
+            attempt(exe, "check", package, "--all-targets", "--locked", *release)
+            attempt(exe, "lint", package, "--deny-warnings")
             prune_ci_cache(env)
     sanitizer = ["--sanitize", args.sanitize] if args.sanitize else []
     for package in packages:
-        run(exe, "test", package, "--locked", *release, *sanitizer)
+        attempt(exe, "test", package, "--locked", *release, *sanitizer)
         prune_ci_cache(env)
+    settle()
     if args.tests_only:
         return
     if args.profile == "release" and not args.sanitize:
