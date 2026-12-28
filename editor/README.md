@@ -254,9 +254,26 @@ sent.
 
 In the **Inspector**, every component of the selected objects is a card with its
 fields: numbers, switches, choices for an enum, X, Y and Z, and a picker for a field
-that names another object. A grey value is the one in the code; the arrow beside a
+that names another object, a file, a scene, a prefab or a colour. A grey value is the one in the code; the arrow beside a
 changed one goes back to it. The comment above a field is its tooltip. While the game
 plays, the fields show and change the running object, and that lasts until you stop.
+
+![A drone's route in the Inspector: a list of stops, one of them open with its place, wait and colour](studio-lists.png)
+
+A list has **+** to add an item, and each item has arrows to move it and a bin to remove
+it. Structs, and lists in lists, fold open. An `Option` of one is given a value with
+**+** and none with **×**. The game's code can give a field a range, steps, a unit, a
+group and a kind of picker, or hide it:
+[How Studio edits a field](../packages/game/README.md#how-studio-edits-a-field).
+
+You can also drag onto a field: a file from **Assets**, a scene or prefab from **Project**,
+an object from the scene tree, or a colour from **Appearance**. The field lights up when
+it takes what you hold. Dropped on a list, it becomes a new item.
+
+With several objects selected, a change goes to all of them and each keeps the rest of
+its value: the wait of stop 2 changes and its place stays. A name in orange says that the
+values differ. An object without a stop 2 is left alone, and Studio says how many
+changed. Everything here can be undone, and each change of a list is one step.
 
 **Add component** lists the components of the game and the built-in `Timer` and
 `Area`. **New** writes one: give it a name, pick what it starts as and Studio makes the

@@ -13,6 +13,7 @@ something lies on it.
 | Plate sensor | `RigidBody` (static), `Collider` with `sensor` | Counts crates with `ContactStarted` and `ContactEnded` |
 | Door | `RigidBody` (kinematic), `Collider` | Gives it a velocity |
 | Pendulum | `RigidBody` (dynamic), `Collider`, `PhysicsJoint` | Nothing |
+| Drone, scout | `Tour`: a list of stops with a place, a wait and a colour | `fly` takes them from stop to stop; add, move and change stops in the Inspector, also while the game plays |
 | Way out | `Area` | Hears `Entered` |
 | Crates | `Model3D` with [crate.glb](art/crate.glb) | Nothing |
 | North walls | `Material` with colour, surface and normal maps | Nothing |

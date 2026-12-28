@@ -37,9 +37,51 @@ or start with `sprout game new NAME --engine ROOT` and the [CLI](../../cli/READM
 | Resource | `#[resource] struct`: one value for the whole game |
 | Event | `#[event] struct`: something that happened, for any system to hear |
 
-Every component, resource and event needs a default for its fields. `u32`, `f32`,
-`bool`, `String`, `Vec3`, `Entity`, `Option` of these and enums without data can be
-edited in Studio.
+Every component, resource and event needs a default for its fields. Numbers, `bool`,
+`String`, `Vec3`, `Entity`, enums without data, structs of the game's own, and `Option`
+and `List` of all these to any depth can be edited in Studio. A struct inside a field
+says `Clone, Serialize, Deserialize`.
+
+### How Studio edits a field
+
+`#[edit(…)]` above a field says how the Inspector shows it. The game itself does not
+look at it: code can still put any value there.
+
+```carrot
+struct Stop : Clone, Serialize, Deserialize {
+    at: Vec3,
+    #[edit(min: 0.0, step: 0.5, unit: "s")]
+    wait: f32,
+    #[edit(pick: Pick.Color)]
+    glow: u32,
+}
+#[component]
+struct Tour {
+    stops: List<Stop>,
+    #[edit(min: 0.0, max: 12.0, step: 0.5, unit: "m/s", group: "Flight")]
+    speed: f32,
+    #[edit(pick: Pick.Sound)]
+    hum: String,
+    #[edit(hidden: true)]
+    next: u32,
+}
+```
+
+| Setting | What it does |
+| --- | --- |
+| `min`, `max` | A number typed beyond them becomes the limit |
+| `step` | Adds − and + beside the number |
+| `unit` | Is written after the field |
+| `group` | Puts fields with the same group under one heading that folds |
+| `hidden` | Leaves the field out of the Inspector and the World panel |
+| `pick` | `Pick.Color` for a number; `Pick.Picture`, `Pick.Model`, `Pick.Sound`, `Pick.Scene` or `Pick.Prefab` for a `String` or a list of them: a list to choose from, and a place to drop one |
+
+Import `edit`, and `Pick` where it is used, from `sprout_game`. A setting that Studio
+cannot read is listed with its line in the **World** panel.
+
+`value_at`, `items_of` and `change_at` read and change a part of a stored value by its
+path, such as `stops/2/wait`. `Poke` takes the same paths as its field; there
+`stops/+2` puts a value before item 2, `stops/-2` removes it and `stops/2>0` moves it.
 
 ## What a system can ask for
 
