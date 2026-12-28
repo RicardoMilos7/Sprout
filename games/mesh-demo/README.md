@@ -48,6 +48,15 @@ SPROUT_MESHES_SHADOW_BENCH=100 SPROUT_MESHES_SHADOW_POLICY=refresh carrot run ga
 
 This separate workload fills a 1920×1080 camera with 10,000 imported triangle instances. Raised columns project shadows onto neighboring columns under a directional light. Four 2048² directional cascades occupy a 4096² atlas. Material colors change each frame; `cached` retains the static atlas, and `refresh` rebuilds all four from *all 10,000 casters* each frame. Both paths use the same camera, geometry, material changes, color/motion/depth passes, and queue fence. After timing, every column is checked against an actual unshadowed reference: 1,000 darkened receivers, 9,000 unaffected lit interiors with the expected tint, and 10,000 clear exterior samples. Software-adapter results do not qualify a GPU for the physical 60-FPS gate.
 
+**On the [reference PC](../../docs/reference-hardware.md)** (Radeon RX 7800 XT, Dx12, December 28, 2026), 1,000 frames each, twice:
+
+| 10,000 meshes, 1920×1080, until the GPU is done | Median | p99 | Worst |
+| --- | ---: | ---: | ---: |
+| Four shadow cascades drawn anew each frame (`refresh`) | 2.60–2.62 ms | 3.50–3.57 ms | 8.4 ms |
+| Shadows kept (`cached`) | 0.41–0.42 ms | 0.97–1.05 ms | 6.2 ms |
+
+No frame came near 16.7 ms. `steps` waits for the GPU after the shadows and again after the picture: the four cascades take 2.34 ms (p99 3.07), and color, depth and motion together 0.42 ms (p99 1.04). Most of the shadow time is the CPU's, which sorts all 10,000 casters again. The meshes are single triangles, so this measures many objects, not many triangles.
+
 [Software reference run](benchmarks/lavapipe-shadow1080p.json), release Carrot `857d02a0`, four llvmpipe workers: cached atlas p50/p99 completed frame **99.165/354.043 ms**, fully refreshed **121.334/267.711 ms**. Both completed 12 warmup + 100 measured frames and passed all 20,000 final visibility samples. These individual, noisy software trials **do not meet 60 FPS**; repeat on the named physical reference system.
 
 The skybox probe compares all 4,096 pixels against independent view-ray and color references for six scene/camera configurations: procedural gradient+sun, an equirectangular panorama, translation without parallax, two rotations including the longitude seam, and an off-center orthographic camera. All background motion codes must remain invalid. Another 2×4,064 probes check opaque depth and transparent-over-sky blending against the actual sky before adding a mesh.
