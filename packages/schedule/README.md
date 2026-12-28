@@ -49,6 +49,8 @@ carrot run . --example frame --target wasm32-browser
 # Native compilers with sanitizer runtimes:
 carrot test . --sanitize thread
 carrot test . --sanitize address,undefined
+# Seeded schedules at 0 (inline), 1, 2, 4, 8, 16 and 64 threads; add SEEDS FRAMES for more:
+carrot run . --example stress --sanitize thread -- 16 10
 python3 tools/check_frame_allocations.py
 ```
 
