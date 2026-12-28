@@ -274,7 +274,10 @@ still work.
 - Arrows in the margin mark functions that fill in an interface.
 - Unsaved files are marked with a dot. **Play** saves them first, so the game runs
   what you see. Saving formats the file unless you turn that off. Closing Studio
-  asks about unsaved code; code has no recovery copy.
+  asks about unsaved code. If Studio stops unexpectedly, reopen the same project
+  and choose **Review code drafts** in the status bar. Compare each draft with
+  the saved file, then restore it into an unsaved tab or discard just that copy.
+  See [code draft recovery](RECOVERY.md#unsaved-code-files) for timing and limits.
 - If another program changes a file you have open, Studio loads the new text. If
   you also have changes, it asks which to keep and never overwrites silently.
 - **Settings → Code editor** has twelve colour themes, the text size and switches

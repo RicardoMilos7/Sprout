@@ -1,4 +1,4 @@
-# Durable edit-scene recovery
+# Recovering scenes and unsaved code
 
 The editor has a durable **autosave sidecar**, distinct from `scene.sprout.json`
 and the dock layout. Open a project normally, edit it and continue working; an
@@ -99,3 +99,47 @@ serialization and restoration, restart, reversed autosave callbacks, undo,
 old save acknowledgment alongside a newer edit, conflict and explicit
 retirement, file lock contention, oversized and checksum-damaged files, and
 POSIX permission denial. They never write the user's actual project.
+
+## Unsaved code files
+
+After **750 ms without another edit in that file**, the Code editor hands a
+snapshot of the current text to a background worker. It writes one recovery
+record per project-relative file under `.sprout-code-recovery/`, next to
+the scene sidecar. Typing in a different tab does not cancel its timer.
+The editor doesn't modify the source file to make a recovery copy. Last
+keystrokes that haven't reached the worker at the time of a crash can be lost.
+
+1. Reopen the same project. Choose **Review code drafts** in the status bar
+   (or open the Code workspace) to list the recovered files.
+2. Select a filename. The `−` lines show the current file on disk, the `+`
+   lines show the draft. Use **Previous** and **Next** to page through the
+   difference. Studio warns if the source changed externally or was deleted.
+3. Choose **Restore into tab** to put that draft in the editor without
+   modifying the disk file. A missing file stays missing until you Save.
+   **Discard copy** drops only the selected journal record; other files
+   and their drafts are untouched.
+4. Save to publish your restored text. A successful explicit save or a
+   deliberate close without saving retires that tab’s recovery copy.
+   Closing just the separate Code *window* docks it again: the tabs and their
+   recovery remain live. You can also leave unopened candidates for later.
+
+Each record contains a versioned JSON header (relative path and baseline/draft
+SHA-256 digests), one newline, and the draft’s original UTF-8 bytes. The
+filename is derived from the relative path. The file limit is 4,000,000 bytes,
+the same as an editor tab. No git operation, network service, or LSP is
+required. Do not copy drafts between projects. Corrupt records are reported
+and left untouched for manual recovery; Studio will not adopt an absolute
+path, traversal, or symlinked destination. Competing editors compare exact
+record receipts rather than silently overwriting one another.
+
+Normal recovery reads and writes go through a background worker. Each
+publication syncs the contents of a same-directory temporary file before
+atomically replacing the journal record. As with scene recovery above,
+the API has no parent-directory fsync: this is crash recovery, not a
+power-loss or backup guarantee.
+
+To run the native journal and Studio restart tests on a disposable project:
+
+```sh
+carrot test editor/desktop --locked --filter 'code draft'
+```
