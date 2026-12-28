@@ -271,3 +271,33 @@ does not invalidate the cached shadow draw. Use `GpuMesh.deform_if_changed`
 if you need to know whether a submit occurred. If your own pass overwrites the
 raw buffer, call `mesh.invalidate_deformation()` before sampling the same
 pose. Invalid input never changes the last successfully submitted sample.
+### Draw the right mesh for the view
+
+Build a `sprout_streaming.LodChain` once. Each `LodLevel.mesh_id` must be a **renderer mesh handle** returned by
+`ForwardRenderer.add_mesh`, not a persistent asset ID. Supply measured local-space geometric error in metres,
+the triangle count and a bounding box covering **every** representation. Prepare the lens once per camera after
+you know its render-target height. Keep a separate `MeshLodHistory` for every instance **and view**; reset it
+before reusing an instance slot or replacing its chain.
+
+```carrot
+let lens = MeshLodView.new(&camera, target_height, 2.0, 0.15)?
+let pick = history.select(&lens, &chain, authored_instance)
+visible.push(pick.draw)
+```
+
+Submit that same instance list to `RenderQueue.build` and, for shadow casters, `RenderQueue.casters`.
+Selection preserves the authored material, motion history and transform. An impostor level can use a
+separately uploaded authored proxy. Non-uniform scale, mirror transforms, nearest forward bounds depth,
+orthographic zoom and split-screen views are respected. This path switches a single mesh with hysteresis;
+it does **not** generate an impostor, add transparency to a material, or draw two opaque meshes on top of
+one another. For an atlas with a different material, set the selected draw's material before queuing it.
+
+**Reproduce:** `carrot run packages/render3d --example lod_traverse --locked --release`.
+The oracle uploads three distinct geometries, moves the camera out and back, and checks every RGBA pixel
+against an independently selected reference mesh. It also checks that the alternative mesh actually renders
+differently. One Linux x86-64 offscreen Mesa **software Vulkan** run (96×96, 16 warm-up, 128 measured frames)
+submitted 520 rather than 1,024 triangles across 48 mesh transitions, with **1,179,648** measured pixels
+matched. Camera/selection/submit/synchronized readback p50/p99/worst were **0.576/3.217/3.611 ms**;
+0 samples exceeded 16.67 ms; process peak RSS was **128,860 KiB** including driver and startup. This is not
+a physical GPU, desktop presentation time, or a full-game 60 Hz claim. The separate [65,536-instance CPU
+sweep](../streaming/bench/LOD.md) measures selector cost without a GPU.

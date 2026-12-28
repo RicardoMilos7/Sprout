@@ -91,7 +91,9 @@ fails the test.
 CI runs both profiles on native Linux x64, Windows x64 MSVC and Apple Silicon
 macOS; it runs undefined-behavior checks on all three and ASan on Linux (Carrot
 does not support ASan on the other two). These are configured gates, not a
-claim that a platform passed before its job completes. See the [build-time
+claim that a platform passed before its job completes. The [pinned desktop
+qualification](native-toolchain-receipts.md) links one complete six-profile
+Native matrix and records its separate failed or unavailable checks. See the [build-time
 method and same-machine comparison](reference-hardware.md).
 
 ### What the desktop gates cover
