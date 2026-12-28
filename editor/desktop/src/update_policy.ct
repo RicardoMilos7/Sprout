@@ -1,0 +1,274 @@
+//! Release policy for Studio, independent of the window, network and wall clock.
+//! Only summaries of bounded, public release metadata are cached. Release assets,
+//! HTML URLs, commands and arbitrary URLs from the response are never used.
+priv use std.serialize.default
+
+priv use json
+priv use semver.Version
+
+const RELEASES: str = "https://github.com/RicardoMilos7/Sprout/releases"
+const MAX_PAGES: usize = 8
+const MAX_PAGE_BYTES: usize = 1048576
+const DAY: i64 = 86400
+// SystemTime is nanosecond-based. Keep user-edited timestamps representable.
+const LAST_SECOND: i64 = 9223372036
+
+/// Valid GitHub tags are one SemVer with an optional lower-case v. Never use a
+/// branch, path, arbitrary release URL or an install command from release notes.
+fn tag_version(tag: str): Option<Version> {
+    if tag.is_empty() || tag.len() > 128 || tag.trim() != tag {
+        return Option.None
+    }
+    let plain = tag.strip_prefix("v") orelse tag
+    if !plain.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+') {
+        return Option.None
+    }
+    Version.parse(plain).ok()
+}
+/// This exact request uses a GitHub strong or weak digest ETag. Other shapes
+/// are safe to ignore: omit the conditional rather than forwarding arbitrary
+/// user-edited settings or header characters to GitHub.
+fn safe_etag(value: str): bool {
+    let v = value.strip_prefix("W/") orelse value
+    if v.len() < 3 || v.len() > 130 || !v.starts_with("\"") || !v.ends_with("\"") {
+        return false
+    }
+    v[1..v.len() - 1].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+priv fn excerpt(body: str): String {
+    let mut out = String.new()
+    let mut space = false
+    for ch in body.chars() {
+        if out.len() >= 500 {
+            out.push('…')
+            break
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            space = !out.is_empty()
+        } else {
+            if space {
+                out.push(' ')
+                space = false
+            }
+            out.push(ch)
+        }
+    }
+    out
+}
+
+struct UpdateOffer : Clone, Eq, Debug, Serialize, Deserialize {
+    tag: String,
+    notes: String,
+}
+
+UpdateOffer {
+    fn page(&self): Option<String> {
+        let _ = tag_version(self.tag.as_str())?
+        Option.Some(format("{}/tag/{}", RELEASES, self.tag))
+    }
+}
+
+/// A page is bound to its position in the fixed GitHub query. 304 reuses
+/// precisely that page, including its summaries and presence of a next page.
+struct ReleasePage : Clone, Eq, Debug, Default, Serialize, Deserialize {
+    etag: String,
+    more: bool,
+    stable: Option<UpdateOffer>,
+    nightly: Option<UpdateOffer>,
+}
+
+priv struct RemoteRelease : Deserialize {
+    draft: bool,
+    prerelease: bool,
+    tag_name: String,
+    body: Option<String>,
+}
+
+priv fn retain_newer(best: &mut Option<UpdateOffer>, next: &UpdateOffer) {
+    let Option.Some(v) = tag_version(next.tag.as_str()) else { return }
+    if let Option.Some(old) = *best {
+        if let Option.Some(previous) = tag_version(old.tag.as_str()) {
+            if v.cmp(&previous) != Ordering.Greater {
+                return
+            }
+        }
+    }
+    *best = Option.Some((*next).clone())
+}
+
+/// Fail closed on malformed API payloads; a release with a non-version tag
+/// (e.g. "nightly") is legitimate GitHub data but cannot establish an upgrade.
+fn parse_page(body: str, etag: str, more: bool): Result<ReleasePage, String> {
+    if body.len() > MAX_PAGE_BYTES {
+        return Result.Err("GitHub's release list is too large.".to_string())
+    }
+    let rows = json.from_str<List<RemoteRelease>>(body).map_err(|_| "GitHub returned an unreadable release list.".to_string())?
+    if rows.len() > 100 {
+        return Result.Err("GitHub returned too many releases in one page.".to_string())
+    }
+    let mut page = ReleasePage.default()
+    page.etag = if safe_etag(etag) { etag.to_string() } else { String.new() }
+    page.more = more
+    for row in rows.iter() {
+        if row.draft { continue }
+        let Option.Some(ver) = tag_version(row.tag_name.as_str()) else { continue }
+        let note = match row.body {
+            Option.Some(s) => excerpt(s.as_str()),
+            Option.None => String.new(),
+        }
+        let offer = UpdateOffer { tag: row.tag_name.clone(), notes: note }
+        retain_newer(&mut page.nightly, &offer)
+        if !row.prerelease && !ver.is_prerelease() {
+            retain_newer(&mut page.stable, &offer)
+        }
+    }
+    Result.Ok(page)
+}
+
+/// All update preferences/cache are per-user, never project or scene metadata.
+struct UpdatePrefs : Clone, Eq, Debug, Default, Serialize, Deserialize {
+    #[default] channel: String,
+    #[default] frequency: String,
+    #[default] last_check: i64,
+    #[default] retry_at: i64,
+    #[default] later_until: i64,
+    #[default] skipped: String,
+    #[default] pages: List<ReleasePage>,
+}
+
+UpdatePrefs {
+    fn repair(&mut self) {
+        if self.channel.as_str() != "nightly" { self.channel = "stable".to_string() }
+        match self.frequency.as_str() {
+            "launch" | "daily" | "weekly" | "never" => {}
+            _ => self.frequency = "daily".to_string(),
+        }
+        if self.last_check < 0 || self.last_check > LAST_SECOND { self.last_check = 0 }
+        if self.retry_at < 0 || self.retry_at > LAST_SECOND { self.retry_at = 0 }
+        if self.later_until < 0 || self.later_until > LAST_SECOND { self.later_until = 0 }
+        if tag_version(self.skipped.as_str()).is_none() { self.skipped.clear() }
+        if self.pages.len() > MAX_PAGES { self.pages.clear() }
+        for page in self.pages.iter_mut() {
+            if !safe_etag(page.etag.as_str()) { page.etag.clear() }
+            if let Option.Some(offer) = page.stable.take() {
+                let mut offer = offer
+                offer.notes = excerpt(offer.notes.as_str())
+                page.stable = Option.Some(offer)
+            }
+            if let Option.Some(offer) = page.nightly.take() {
+                let mut offer = offer
+                offer.notes = excerpt(offer.notes.as_str())
+                page.nightly = Option.Some(offer)
+            }
+        }
+    }
+
+    /// The caller supplies UTC seconds. A clock moved backwards does not
+    /// freeze checks until the old timestamp; obey a genuine rate-limit wait.
+    fn due(&self, now: i64, this_launch: bool, manual: bool): bool {
+        if self.frequency.as_str() == "never" || now <= 0 { return false }
+        let rolled_back = self.last_check > now
+        if !rolled_back && now < self.retry_at { return false }
+        if self.frequency.as_str() == "launch" {
+            return if manual {
+                self.last_check == 0 || rolled_back || now - self.last_check >= 60
+            } else {
+                !this_launch
+            }
+        }
+        let period = if self.frequency.as_str() == "weekly" { DAY * 7 } else { DAY }
+        self.last_check == 0 || rolled_back || now - self.last_check >= period
+    }
+
+    fn offer(&self, current: str, now: i64): Option<UpdateOffer> {
+        if self.frequency.as_str() == "never" || now < self.later_until { return Option.None }
+        let cur = tag_version(current)?
+        let mut best: Option<UpdateOffer> = Option.None
+        for page in self.pages.iter() {
+            let selected = if self.channel.as_str() == "nightly" { &page.nightly } else { &page.stable }
+            if let Option.Some(item) = *selected { retain_newer(&mut best, &item) }
+        }
+        let candidate = best?
+        let latest = tag_version(candidate.tag.as_str())?
+        if latest.cmp(&cur) != Ordering.Greater { return Option.None }
+        if let Option.Some(skipped) = tag_version(self.skipped.as_str()) {
+            if latest.cmp(&skipped) == Ordering.Equal { return Option.None }
+        }
+        Option.Some(candidate)
+    }
+}
+
+test "releases: choose the largest newer semantic version, not GitHub order or tag text" {
+    let source = r#"[{"tag_name":"v1.1.0-beta.11","draft":false,"prerelease":true,"body":"Testing\n  candidate"},
+        {"tag_name":"2.0.0","draft":true,"prerelease":false},
+        {"tag_name":"v1.1.0-beta.2","draft":false,"prerelease":false},
+        {"tag_name":"v1.0.10","draft":false,"prerelease":false,"body":"This is stable.","html_url":"https://elsewhere.test/"},
+        {"tag_name":"v1.0.2","draft":false,"prerelease":false},
+        {"tag_name":"latest","draft":false,"prerelease":false},
+        {"tag_name":"1.0.11","draft":false,"prerelease":true}]"#
+    let page = parse_page(source, "W/\"abcdef00\"", false).unwrap()
+    assert_eq(page.etag.as_str(), "W/\"abcdef00\"")?
+    let mut prefs = UpdatePrefs.default()
+    prefs.repair()
+    prefs.pages.push(page)
+    let stable = prefs.offer("1.0.1", DAY).unwrap()
+    assert_eq(stable.tag.as_str(), "v1.0.10")?
+    assert_eq(stable.page().unwrap().as_str(), "https://github.com/RicardoMilos7/Sprout/releases/tag/v1.0.10")?
+    assert(prefs.offer("1.0.10+rebuild", DAY).is_none())?
+    assert(prefs.offer("1.0.12", DAY).is_none())?
+    prefs.channel = "nightly".to_string()
+    let nightly = prefs.offer("1.0.10", DAY).unwrap()
+    assert_eq(nightly.tag.as_str(), "v1.1.0-beta.11")?
+    assert_eq(nightly.notes.as_str(), "Testing candidate")?
+    prefs.skipped = "1.1.0-beta.11".to_string()
+    assert(prefs.offer("1.0.10", DAY).is_none())?
+    prefs.pages.push(parse_page(r#"[{"tag_name":"1.1.0","draft":false,"prerelease":false}]"#, "", false).unwrap())
+    assert_eq(prefs.offer("1.0.10", DAY).unwrap().tag.as_str(), "1.1.0")?
+    prefs.later_until = DAY + 100
+    assert(prefs.offer("1.0.10", DAY).is_none())?
+    assert(prefs.offer("1.0.10", DAY + 100).is_some())?
+}
+
+test "releases: preferences and a fake clock control cadence and retry limits" {
+    let mut p = UpdatePrefs.default()
+    p.channel = "broken".to_string()
+    p.frequency = "hourly?!".to_string()
+    p.last_check = i64.MAX
+    p.repair()
+    assert_eq(p.channel.as_str(), "stable")?
+    assert_eq(p.frequency.as_str(), "daily")?
+    assert_eq(p.last_check, 0)?
+    assert(p.due(DAY, false, false))?
+    p.last_check = DAY
+    assert(!p.due(DAY + 1, false, true))?
+    assert(p.due(DAY * 2, true, false))?
+    p.frequency = "weekly".to_string()
+    assert(!p.due(DAY * 7, false, false))?
+    assert(p.due(DAY * 8, true, false))?
+    p.frequency = "launch".to_string()
+    assert(p.due(DAY + 1, false, false))?
+    assert(!p.due(DAY + 1, true, false))?
+    assert(!p.due(DAY + 1, true, true))?
+    p.retry_at = DAY * 2
+    assert(!p.due(DAY + 150, false, true))?
+    assert(p.due(DAY * 2, true, true))?
+    p.frequency = "never".to_string()
+    assert(!p.due(DAY * 9, false, false))?
+    assert(!p.due(DAY * 9, true, true))?
+    assert(p.offer("0.1.0", DAY).is_none())?
+    assert_eq(json.from_str<UpdatePrefs>(json.to_string(&p).unwrap().as_str()).unwrap(), p)?
+}
+
+test "releases: malformed responses, credential-like validators, links and arbitrary tags are not trusted" {
+    for s in ["", "{{}}", "[1]", r#"[{"tag_name":"1.2.3"}]"#] {
+        assert(parse_page(s, "", false).is_err())?
+    }
+    for tag in ["v../../program", " v1.2.3", "1.2.3?token=abc", "file:///tmp/execute", "nightly"] {
+        assert(UpdateOffer { tag: tag.to_string(), notes: String.new() }.page().is_none())?
+    }
+    for value in ["secret", "\"x\"\r\nAuthorization: token", "W/\"user@example.org\""] {
+        assert(!safe_etag(value))?
+        assert(parse_page("[]", value, false).unwrap().etag.is_empty())?
+    }
+}
