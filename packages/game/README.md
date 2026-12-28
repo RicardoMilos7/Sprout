@@ -238,3 +238,13 @@ rename or transform older saved fields before validation. Format/version/area
 or game mismatch, bad checksums, duplicate ids/fields, invalid field values and
 capacity errors refuse the whole load without partially applying it. Checksums
 detect accidental damage; they're not authentication.
+
+## Player controls
+
+In a system with `input: Res<Input>`, `input.value.player(0)` is the keyboard,
+pointer and touches; connected pads have separate player IDs. Query
+`player.value("throttle")`, `player.label("jump")` or
+`input.value.player_pressed(id, "jump")`. There is no pad slot assigned by
+list order. Both sticks, both triggers, mouse buttons, scroll units and touch
+edges are data, not window handles. See [coordinates, persistent rebinding,
+vibration, and testing](../../docs/game-input.md).

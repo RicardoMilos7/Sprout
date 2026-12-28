@@ -419,8 +419,8 @@ the console, and cannot take Studio down.
 | Restart | F9 | Starts the scene again |
 | Speed | | 0.1× to 8× |
 | 2D, 3D | | Which view shows the game |
-| Camera | F4 | Drag and scroll the picture to look around; F4 gives the camera back |
-| Input | | Keyboard and controllers together, the keyboard only or one controller, and what is pressed now |
+| Camera | F4 | Enable **Picture and window → Navigate camera** to drag or scroll the camera instead of sending pointer input to the game; F4 gives control back |
+| Input | | Choose active devices, see pressed controls, and [edit project bindings](../docs/game-input.md) |
 | Statistics | F3 | Frame rate and time; press again for the slowest frame, simulation time, a graph, objects, memory and resources |
 | Picture and window | | Frame rate limit, aspect ratio, window size, grid, objects without a look, smooth edges, shadows, on top |
 | Fullscreen | F11 | |

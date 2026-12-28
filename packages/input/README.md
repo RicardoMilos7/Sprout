@@ -102,3 +102,12 @@ UBSan test dispatcher also ran all 11 entries successfully on Linux; host
 LeakSanitizer's process-inspection restriction required
 `ASAN_OPTIONS=detect_leaks=0` for direct execution. No LSan pass is claimed,
 and the regular sanitizer CI remains enabled.
+
+## Named gameplay actions
+
+The Studio/game host additionally uses `ActionProfile`, an editable portable
+map. Unlike a numeric `InputState` slot, a named action is shared between
+game code, the project, controller prompts and personal settings. The default
+comes from `standard_profile()`. A project can instead ship
+[`input.sprout.json`](../../docs/game-input.md#project-file), and Studio
+can edit it directly. See the [authoring and rebinding guide](../../docs/game-input.md).
