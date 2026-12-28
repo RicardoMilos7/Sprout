@@ -73,11 +73,35 @@ a device/Simulator app linked to the three like-target archives. Never substitut
 the device ARM64 object for Simulator ARM64. A cross-built archive is **not**
 a Windows/macOS/iOS/Android execution result.
 
-**Browser:** not built. At the recorded pin Carrot refused C objects on
-`wasm32-browser`. It now links freestanding WebAssembly objects passed with
-`--link-lib`, so the remaining work is Sprout's: build Jolt without a host C++
-runtime, then run it. This spike does not disguise a JavaScript or CPU
-approximation as Jolt.
+## Run in a browser
+
+```sh
+# A WASI SDK holds clang and the C++ headers; the ones of version 35 are used in CI.
+python3 spikes/physics/web/build.py --sdk /path/to/wasi-sdk --chromium /path/to/chrome
+```
+
+`--llvm-bin` and `--sysroot` name an LLVM and a WASI sysroot separately, and
+`--archive` an offline copy of Jolt. The script compiles the same pinned Jolt and
+the same C bridge to WebAssembly, runs the table above under Node, then opens a
+page in the browser, in debug and in release.
+
+A Carrot page has no C++ library, no exceptions, and nothing that runs before
+`main`. So:
+
+- `web/support.cpp` supplies the few functions Jolt expects. Locks do nothing,
+  because a page has one thread. No library file of the SDK is linked, only its
+  headers are read.
+- Jolt's static data moves into a function that the bridge calls first. Only
+  the 103 files that the bridge reaches are linked.
+- The bridge runs on a stack of 1 MiB of its own. Carrot gives a page 64 KiB
+  ([carrot#2166](https://github.com/RicardoMilos7/carrot/issues/2166)), and the
+  first contact between two boxes needs more.
+
+On December 28, 2026 the eight boxes in headless Chrome on Windows were at 4 m,
+3.4312334 m and 0.47999972 m at ticks 0, 20 and 120, all asleep at tick 120:
+the same numbers as the native Linux run. A step took about 0.003 ms on average
+over 600 ticks, most of them with the boxes asleep. Jolt's SIMD code and its
+threads are not used there.
 
 ### Recorded scope on Carrot `831b822ad5d1`
 
@@ -87,7 +111,7 @@ approximation as Jolt.
 | Windows x64, macOS Apple Silicon | Actual Carrot relocatable archives export the smoke function and import the Jolt C bridge. | Native MSVC and Apple Silicon executions of `verify.py`. |
 | Android ARM64, x86-64 | NDK r27d compiled Jolt and the wrapper for each ABI and linked both full API 29 Carrot executables. Each has the Android loader, 16 KiB-compatible load segments, and no shared Jolt or C++ runtime dependency. | Run the final binaries on a device and emulator. |
 | iOS ARM64 device and Simulator | Both Carrot archives have the right CPU, distinct platform tags, minimum OS 15.0, and the correct C symbols. | The corresponding Xcode SDK links and actual runtime checks. |
-| Browser | The pinned compiler explicitly refused a reachable C call and a compatible Wasm object. | Carrot #2117, then real Jolt browser execution. |
+| Browser | That compiler refused C code. Carrot 0.13.1 links it, and the boxes fall and settle in Chrome (see above). | Nothing for this spike. |
 
 ## Boundary and scope
 

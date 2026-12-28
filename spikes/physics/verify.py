@@ -19,7 +19,7 @@ def cmake_build(cmake, build, archive, jobs, *options, tests=True):
     args = [cmake, "-S", HERE, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
             f"-DBUILD_TESTING={'ON' if tests else 'OFF'}", *options]
     if archive:
-        args.append(f"-DSPROUT_JOLT_ARCHIVE={archive.resolve()}")
+        args.append(f"-DSPROUT_JOLT_ARCHIVE={archive.resolve().as_posix()}")
     run(*args)
     run(cmake, "--build", build, "--config", "Release", "--parallel", jobs)
     if tests:

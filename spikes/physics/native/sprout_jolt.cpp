@@ -16,6 +16,11 @@
 #include <cstddef>
 #include <mutex>
 
+#ifndef __cpp_exceptions
+extern "C" void sprout_web_statics();
+extern "C" void sprout_web_run(void (*run)(void *), void *argument);
+#endif
+
 namespace {
 constexpr uint32_t max_boxes = 64;
 constexpr JPH::ObjectLayer fixed = 0, moving = 1;
@@ -117,7 +122,14 @@ int32_t sprout_jolt_drop(uint32_t count, uint32_t ticks, float initial_y, sprout
     // Never propagate an exception across the C ABI.
     try { return simulate(count, ticks, initial_y, *out); }
     catch (...) { return SPROUT_DROP_ENGINE; }
-#else // The browser build has none.
-    return simulate(count, ticks, initial_y, *out);
+#else // The browser build has none, and nothing there runs before main (web/build.py).
+    sprout_web_statics();
+    struct Call { uint32_t count, ticks; float initial_y; sprout_drop_sample *out; int32_t status; };
+    Call call{count, ticks, initial_y, out, SPROUT_DROP_ENGINE};
+    sprout_web_run([](void *argument) {
+        Call &it = *static_cast<Call *>(argument);
+        it.status = simulate(it.count, it.ticks, it.initial_y, *it.out);
+    }, &call);
+    return call.status;
 #endif
 }

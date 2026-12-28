@@ -41,7 +41,7 @@ def main():
     stage = build / "stage"
     command = [cmake, "-S", HERE, "-B", build, "-DCMAKE_BUILD_TYPE=Release"]
     if args.archive:
-        command.append(f"-DSPROUT_JOLT_ARCHIVE={args.archive.resolve()}")
+        command.append(f"-DSPROUT_JOLT_ARCHIVE={args.archive.resolve().as_posix()}")
     run(*command)
     run(cmake, "--build", build, "--config", "Release", "--parallel", args.jobs)
     ctest = cmake.with_name("ctest" + (".exe" if os.name == "nt" else ""))
