@@ -1,0 +1,546 @@
+//! Offline, native Android/iOS game export. Only fixed SDK commands are run;
+//! the manifest supplies data, never shell commands or signing credentials.
+priv use std.path.Path
+
+priv use json
+priv use sprout_assets.Digest
+priv use sprout_commands.CommandError
+priv use subprocess.{Command, Stdio}
+
+priv use export_tools.engine_notice
+priv use mobile_artifact.verify_mobile
+priv use project_io.{ProjectRoot, bounded_file, file_error}
+
+priv const HEADER: str = embed("mobile_sdk/sprout_game.h")
+priv const JNI: str = embed("mobile_sdk/bridge.c")
+priv const ACTIVITY: str = embed("mobile_sdk/GameScreen.java")
+priv const UIKIT: str = embed("mobile_sdk/GameScreen.m")
+priv const MAX_PAYLOAD: usize = 96 * 1024 * 1024
+priv const MANIFEST: str = "sprout.mobile.json"
+
+priv struct MobileConfig : Deserialize {
+    schema: u32,
+    profile: String,
+    application_id: String,
+    title: String,
+    version: String,
+    build: u32,
+}
+priv struct MobileReceipt : Serialize {
+    target: String,
+    output: String,
+    application_id: String,
+    bytes: usize,
+    sha256: String,
+    architectures: List<String>,
+    signing: String,
+    installed: bool,
+    executed: bool,
+    cleanup_pending: List<String>,
+}
+priv fn problem(at: str, message: str, hint: str): CommandError {
+    file_error("mobile_export", at, message, hint)
+}
+fn mobile_target(name: str): bool {
+    name == "android" || name == "ios" || name == "ios-simulator"
+}
+priv fn mobile_name(name: str): bool {
+    if name.len() < 3 || name.len() > 150 || !name.contains(".") {
+        return false
+    }
+    for part in name.split(".") {
+        let bytes = part.as_bytes()
+        if bytes.is_empty() || bytes[0] < 97 || bytes[0] > 122 {
+            return false
+        }
+        for b in bytes.iter() {
+            if !(b >= 97 && b <= 122 || b >= 48 && b <= 57) {
+                return false
+            }
+        }
+    }
+    true
+}
+priv fn bad_config(): CommandError {
+    problem(
+        MANIFEST,
+        "not a native-rgba-v1 mobile game manifest",
+        "add sprout.mobile.json and a static Carrot library implementing the documented game ABI; see games/pong/mobile",
+    )
+}
+priv fn config(root: &ProjectRoot): Result<MobileConfig, CommandError> {
+    let bytes = bounded_file(root, MANIFEST, 16384).map_err(|_| bad_config())?
+    let text = str.from_utf8(bytes.as_slice()).map_err(|_| bad_config())?
+    let c = json.from_str<MobileConfig>(text).map_err(|_| bad_config())?
+    if c.schema != 1
+        || c.profile.as_str() != "native-rgba-v1"
+        || !mobile_name(c.application_id.as_str())
+        || c.title.as_str().trim().is_empty()
+        || c.title.len() > 100
+        || c.title.as_str().starts_with("@")
+        || c.title.as_str().starts_with("?")
+        || c.title.as_str().starts_with("\\")
+        || c.build == 0
+        || c.build > 2100000000 {
+        return Result.Err(bad_config())
+    }
+    for b in c.title.as_str().as_bytes().iter() {
+        if b < 32 || b == 127 {
+            return Result.Err(bad_config())
+        }
+    }
+    let parts = c.version.as_str().split(".").to_list()
+    if parts.is_empty() || parts.len() > 3 {
+        return Result.Err(bad_config())
+    }
+    for p in parts.iter() {
+        if p.is_empty() || p.len() > 4 {
+            return Result.Err(bad_config())
+        }
+        for b in p.as_bytes().iter() {
+            if b < 48 || b > 57 {
+                return Result.Err(bad_config())
+            }
+        }
+    }
+    Result.Ok(c)
+}
+priv fn xml(s: str): String {
+    s
+        .replace("&", "&amp;")
+        .as_str()
+        .replace("<", "&lt;")
+        .as_str()
+        .replace(">", "&gt;")
+        .as_str()
+        .replace("\"", "&quot;")
+        .as_str()
+        .replace("'", "&apos;")
+}
+priv fn child_path(base: str, name: str): String {
+    Path.new(base).join(name).as_str().to_string()
+}
+priv fn directory(name: str): Result<(), CommandError> {
+    fs
+        .create_dir_all(name)
+        .map_err(
+            |e| problem(
+                name,
+                format("cannot create staging directory: {}", e).as_str(),
+                "check local free space and permissions",
+            ),
+        )
+}
+priv fn write(name: str, bytes: [u8]): Result<(), CommandError> {
+    let p = Path.new(name)
+    if let Option.Some(parent) = p.parent() {
+        directory(parent.as_str())?
+    }
+    fs
+        .write(name, bytes)
+        .map_err(
+            |e| problem(name, format("cannot stage input: {}", e).as_str(), "check local free space and permissions"),
+        )
+}
+priv fn tool<const N: usize>(program: str, args: [str; N], what: str): Result<(), CommandError> {
+    let mut cmd = Command.new(program)
+    cmd.stdin(Stdio.Null)
+    cmd.stdout(Stdio.Null)
+    for arg in args {
+        cmd.arg(arg)
+    }
+    let mut process = cmd
+        .spawn()
+        .map_err(
+            |e| problem(
+                program,
+                format("{} could not start: {}", what, e).as_str(),
+                "install the documented SDK/tool and check PATH; no downloads are performed",
+            ),
+        )?
+    let out = process
+        .wait_timeout(time.Duration.from_secs(600))
+        .map_err(
+            |e| problem(
+                program,
+                format("{}: {}", what, e).as_str(),
+                "check SDK paths and stderr; nothing was published",
+            ),
+        )?
+    if !out.success() {
+        return Result.Err(
+            problem(
+                program,
+                format("{} failed: {:?}", what, out.code).as_str(),
+                "inspect the SDK/compiler diagnostic; no installation or signing was performed",
+            ),
+        )
+    }
+    Result.Ok(())
+}
+priv fn require_path(p: String, hint: str): Result<String, CommandError> {
+    let real = match fs.canonicalize(p.as_str()) {
+        Result.Ok(canonical) => canonical,
+        Result.Err(_) => return Result.Err(problem(p.as_str(), "missing required SDK file", hint)),
+    }
+    if fs.metadata(real.as_str()).is_ok_and(|m| m.is_file()) {
+        Result.Ok(real.as_str().to_string())
+    } else {
+        Result.Err(problem(p.as_str(), "missing required SDK file", hint))
+    }
+}
+priv fn compiler(root: &ProjectRoot, at: str, triple: str): Result<(), CommandError> {
+    tool(
+        "carrot",
+        ["build", root.path(), "--locked", "--offline", "--release", "-j1", "--target", triple, "-o", at],
+        "static mobile game compilation",
+    )
+}
+priv fn values(template: str, c: &MobileConfig): String {
+    template
+        .replace("@ID@", c.application_id.as_str())
+        .as_str()
+        .replace("@BUILD@", format("{}", c.build).as_str())
+        .as_str()
+        .replace("@VERSION@", c.version.as_str())
+        .as_str()
+        .replace("@TITLE@", xml(c.title.as_str()).as_str())
+}
+priv fn apk_manifest(c: &MobileConfig): String {
+    values(embed("mobile_sdk/AndroidManifest.xml"), c)
+}
+priv fn info_plist(c: &MobileConfig, sim: bool): String {
+    let source = embed("mobile_sdk/Info.plist").replace("@PLATFORM@", if sim { "iPhoneSimulator" } else { "iPhoneOS" })
+    values(source.as_str(), c)
+}
+priv fn resources(root: &ProjectRoot, at: str, engine: Option<String>, extras: &List<String>): Result<
+    (),
+    CommandError,
+> {
+    let bytes =
+        engine_notice(root, engine)?
+        orelse return Result.Err(
+            problem(
+                "/engine",
+                "no original Sprout license notice was found",
+                "pass --engine <Sprout source root> or set SPROUT_ROOT",
+            ),
+        )
+    write(child_path(at, "licenses/Sprout-MIT.txt").as_str(), bytes.as_slice())?
+    if extras.len() > 60 {
+        return Result.Err(problem("/files", "too many mobile resources", "select at most 60 relative files"))
+    }
+    let mut names = ["licenses/sprout-mit.txt".to_string()].to_list()
+    let mut total: usize = bytes.len()
+    for path in extras.iter() {
+        let name = root.entry_name(path.as_str())?
+        let key = name.as_str().to_lowercase()
+        for other in names.iter() {
+            if other.as_str() == key.as_str()
+                || key.starts_with(format("{}/", other).as_str())
+                || other.as_str().starts_with(format("{}/", key).as_str()) {
+                return Result.Err(
+                    problem(
+                        name.as_str(),
+                        "mobile resource name collision",
+                        "keep each portable path unique; the Sprout notice is reserved",
+                    ),
+                )
+            }
+        }
+        let source = bounded_file(root, path.as_str(), (64 * 1024 * 1024 - total).min(16 * 1024 * 1024))?
+        write(child_path(at, name.as_str()).as_str(), source.as_slice())?
+        total += source.len()
+        names.push(key)
+    }
+    Result.Ok(())
+}
+priv fn android(root: &ProjectRoot, c: &MobileConfig, work: str, engine: Option<String>, extras: &List<String>): Result<
+    String,
+    CommandError,
+> {
+    let hint = "set ANDROID_SDK_ROOT to a local SDK with Platform 35 and Build Tools 35.0.0, ANDROID_NDK_HOME to NDK 27.3.13750724, and put JDK 17+ on PATH"
+    let sdk =
+        env.get("ANDROID_SDK_ROOT").or_else(|| env.get("ANDROID_HOME"))
+        orelse return Result.Err(problem("/sdk", "Android SDK is not configured", hint))
+    let ndk = env.get("ANDROID_NDK_HOME").unwrap_or(child_path(sdk.as_str(), "ndk/27.3.13750724"))
+    let jar = require_path(child_path(sdk.as_str(), "platforms/android-35/android.jar"), hint)?
+    let tools = child_path(sdk.as_str(), "build-tools/35.0.0")
+    let suffix = if target.os == Os.Windows { ".exe" } else { "" }
+    let aapt = require_path(format("{}/aapt2{}", tools, suffix), hint)?
+    let align = require_path(format("{}/zipalign{}", tools, suffix), hint)?
+    let d8 = require_path(child_path(tools.as_str(), "lib/d8.jar"), hint)?
+    let host = if target.os == Os.Windows {
+        "windows-x86_64"
+    } else if target.os == Os.MacOs {
+        "darwin-x86_64"
+    } else {
+        "linux-x86_64"
+    }
+    let clang = require_path(format("{}/toolchains/llvm/prebuilt/{}/bin/clang{}", ndk, host, suffix), hint)?
+    let manifest = child_path(work, "AndroidManifest.xml")
+    let java_source = child_path(work, "GameScreen.java")
+    let bridge = child_path(work, "bridge.c")
+    write(manifest.as_str(), apk_manifest(c).as_bytes())?
+    write(java_source.as_str(), ACTIVITY.as_bytes())?
+    write(bridge.as_str(), JNI.as_bytes())?
+    write(child_path(work, "sprout_game.h").as_str(), HEADER.as_bytes())?
+    let payload = child_path(work, "payload")
+    let assets = child_path(payload.as_str(), "assets")
+    resources(root, assets.as_str(), engine, extras)?
+    for (abi, triple) in [("arm64-v8a", "aarch64-linux-android"), ("x86_64", "x86_64-linux-android")] {
+        let archive = format("{}/{}.a", work, abi)
+        compiler(root, archive.as_str(), triple)?
+        let libdir = format("{}/lib/{}", payload, abi)
+        directory(libdir.as_str())?
+        let lib = child_path(libdir.as_str(), "libsproutgame.so")
+        let cc_target = format("--target={}29", triple)
+        tool(
+            clang.as_str(),
+            [
+                cc_target.as_str(),
+                "-fPIC",
+                "-shared",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wl,--no-undefined,-z,max-page-size=16384",
+                bridge.as_str(),
+                archive.as_str(),
+                "-landroid",
+                "-llog",
+                "-ldl",
+                "-lm",
+                "-o",
+                lib.as_str(),
+            ],
+            "link Android game and JNI host",
+        )?
+    }
+    let classes = child_path(work, "classes")
+    directory(classes.as_str())?
+    tool(
+        "java",
+        [
+            "-m",
+            "jdk.compiler/com.sun.tools.javac.Main",
+            "-source",
+            "8",
+            "-target",
+            "8",
+            "-bootclasspath",
+            jar.as_str(),
+            "-d",
+            classes.as_str(),
+            java_source.as_str(),
+        ],
+        "compile Android activity",
+    )?
+    let program = child_path(work, "classes.jar")
+    tool(
+        "java",
+        [
+            "-m",
+            "jdk.jartool/sun.tools.jar.Main",
+            "--create",
+            "--no-manifest",
+            "--file",
+            program.as_str(),
+            "-C",
+            classes.as_str(),
+            ".",
+        ],
+        "stage activity classes",
+    )?
+    tool(
+        "java",
+        [
+            "-cp",
+            d8.as_str(),
+            "com.android.tools.r8.D8",
+            "--release",
+            "--min-api",
+            "29",
+            "--lib",
+            jar.as_str(),
+            "--output",
+            payload.as_str(),
+            program.as_str(),
+        ],
+        "compile Android DEX",
+    )?
+    let raw = child_path(work, "raw.apk")
+    tool(
+        aapt.as_str(),
+        ["link", "-I", jar.as_str(), "--manifest", manifest.as_str(), "-o", raw.as_str()],
+        "link Android resources",
+    )?
+    // Updating the existing AAPT2 package retains its genuine binary manifest.
+    tool(
+        "java",
+        [
+            "-m",
+            "jdk.jartool/sun.tools.jar.Main",
+            "--update",
+            "--no-manifest",
+            "--no-compress",
+            "--file",
+            raw.as_str(),
+            "-C",
+            payload.as_str(),
+            "classes.dex",
+            "-C",
+            payload.as_str(),
+            "lib",
+            "-C",
+            payload.as_str(),
+            "assets",
+        ],
+        "store DEX, native libraries and notices in APK",
+    )?
+    let final = child_path(work, "unsigned.apk")
+    tool(align.as_str(), ["-P", "16", "-f", "4", raw.as_str(), final.as_str()], "align Android APK")?
+    tool(align.as_str(), ["-c", "-P", "16", "4", final.as_str()], "verify Android APK alignment")?
+    Result.Ok("unsigned.apk".to_string())
+}
+priv fn apple(
+    root: &ProjectRoot,
+    c: &MobileConfig,
+    work: str,
+    sim: bool,
+    engine: Option<String>,
+    extras: &List<String>,
+): Result<String, CommandError> {
+    if target.os != Os.MacOs || target.arch != Arch.Aarch64 {
+        return Result.Err(
+            problem(
+                "/sdk",
+                "building an Apple app requires Apple Silicon macOS and Xcode",
+                "set DEVELOPER_DIR or select Xcode; cross-built Carrot archives alone are not runnable apps",
+            ),
+        )
+    }
+    let sdk = if sim { "iphonesimulator" } else { "iphoneos" }
+    let triple = if sim { "aarch64-apple-ios-sim" } else { "aarch64-apple-ios" }
+    let cc_target = if sim { "arm64-apple-ios15.0-simulator" } else { "arm64-apple-ios15.0" }
+    let base = if sim { work.to_string() } else { child_path(work, "Payload") }
+    let app = child_path(base.as_str(), "SproutGame.app")
+    directory(app.as_str())?
+    resources(root, child_path(app.as_str(), "resources").as_str(), engine, extras)?
+    write(child_path(work, "sprout_game.h").as_str(), HEADER.as_bytes())?
+    let native = child_path(work, "GameScreen.m")
+    write(native.as_str(), UIKIT.as_bytes())?
+    write(child_path(app.as_str(), "Info.plist").as_str(), info_plist(c, sim).as_bytes())?
+    let archive = child_path(work, "game.a")
+    compiler(root, archive.as_str(), triple)?
+    let binary = child_path(app.as_str(), "SproutGame")
+    tool(
+        "xcrun",
+        [
+            "--sdk",
+            sdk,
+            "clang",
+            "-target",
+            cc_target,
+            "-fobjc-arc",
+            "-O2",
+            "-Wl,-no_adhoc_codesign",
+            native.as_str(),
+            archive.as_str(),
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "UIKit",
+            "-framework",
+            "CoreGraphics",
+            "-framework",
+            "QuartzCore",
+            "-o",
+            binary.as_str(),
+        ],
+        "link native Apple game against Xcode SDK",
+    )?
+    let final = if sim { "simulator.zip" } else { "unsigned.ipa" }
+    let where_ = if sim { app.as_str() } else { base.as_str() }
+    tool(
+        "ditto",
+        ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--keepParent", where_, child_path(work, final).as_str()],
+        "package unsigned Apple app",
+    )?
+    Result.Ok(final.to_string())
+}
+fn export_mobile(kind: str, project: str, output: str, engine: Option<String>, extras: &List<String>): Result<
+    String,
+    CommandError,
+> {
+    let root = ProjectRoot.open(project)?
+    let c = config(&root)?
+    let ext = if kind == "android" { ".apk" } else if kind == "ios-simulator" { ".zip" } else { ".ipa" }
+    let _ = root.output_path(output, ext)?
+    let stage = root.create_stage()?
+    let work = root.stage_path(stage.as_str())
+    let built = if kind == "android" {
+        android(&root, &c, work.as_str(), engine, extras)
+    } else {
+        apple(&root, &c, work.as_str(), kind == "ios-simulator", engine, extras)
+    }
+    let archive = match built {
+        Result.Ok(name) => bounded_file(&root, format("{}/{}", stage, name).as_str(), MAX_PAYLOAD),
+        Result.Err(e) => Result.Err(e),
+    }
+    let cleanup = fs.remove_dir_all(work.as_str()).is_err()
+    let bytes = match archive {
+        Result.Ok(data) => data,
+        Result.Err(mut e) => {
+            if cleanup {
+                e.suggestion = format("{}; staging remains in {}", e.suggestion, stage)
+            }
+            return Result.Err(e)
+        }
+    }
+    let bytes = verify_mobile(kind, bytes)?
+    let mut pending = List<String>.new()
+    if cleanup {
+        pending.push(stage)
+    }
+    if let Option.Some(temp) = root.publish_bytes(output, ext, bytes.as_slice())? {
+        pending.push(temp)
+    }
+    let architectures = if kind == "android" {
+        ["arm64-v8a".to_string(), "x86_64".to_string()].to_list()
+    } else {
+        ["arm64".to_string()].to_list()
+    }
+    json
+        .to_string(
+            &MobileReceipt {
+                target: kind.to_string(),
+                output: output.to_string(),
+                application_id: c.application_id,
+                bytes: bytes.len(),
+                sha256: Digest.of(bytes.as_slice()).hex(),
+                architectures,
+                signing: "unsigned".to_string(),
+                installed: false,
+                executed: false,
+                cleanup_pending: pending,
+            },
+        )
+        .map_err(
+            |_| problem(
+                output,
+                "archive was published but the receipt could not be encoded",
+                "inspect the exported file",
+            ),
+        )
+}
+test "mobile application IDs and manifest XML never turn user text into attributes or platform paths" {
+    assert(mobile_name("org.sprout.pong"))?
+    for invalid in ["pong", "org..pong", "../game", "org.9x", "Org.App", "org.a/b", "org.x-evil", "org.app\n"] {
+        assert(!mobile_name(invalid))?
+    }
+    assert_eq(xml("<&\"' Sprout >").as_str(), "&lt;&amp;&quot;&apos; Sprout &gt;")?
+}

@@ -192,3 +192,5 @@ and optional-object paths are not assumed stable in a bound component shape.
 Keep `timeline.clip()` for `ClipPlayer` event delivery and sprite-frame
 selection. Events remain separate from field assignments so applying one
 sample to multiple entities need not deliver the event more than once.
+
+See [the runnable camera timeline](../../games/timeline-demo/) for a real ECS system, inspector readback and event callback.

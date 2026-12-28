@@ -68,7 +68,7 @@ class OldProjects(unittest.TestCase):
         _, cur, old = previous.select(self.root)
         self.assertEqual((cur, old[0]), ("0.11.0", "v0.11.0"))
 
-    def exercise(self, *, reject=None):
+    def exercise(self, *, reject=None, checkpoint=lambda _: None):
         def runner(argv, cwd, env):
             if "--upgrade-smoke-from" in argv:
                 p = argv[2]
@@ -83,7 +83,7 @@ class OldProjects(unittest.TestCase):
                 (p / previous.RECORD).write_text(json.dumps(data))
                 return json.dumps({"previous": "0.10.0", "current": "0.11.0", "backup": str(backup)})
             if "--play-smoke" in argv:
-                if reject == "no_play":
+                if reject == "no_play" or (reject == "no_seed_play" and argv[2].name == "script-demo"):
                     return "All good"
                 if reject == "modified":
                     (argv[2] / "scene.sprout.json").write_text("overwritten")
@@ -101,7 +101,7 @@ class OldProjects(unittest.TestCase):
         with patch.object(previous, "receipt", return_value={"commit": "a"*12, "llvm": "23.1.9"}):
             return previous.qualify(self.root, release_tag="v0.11.0", studio=Path("studio"),
                 compiler=Path("carrot"), engine=self.root, packages=self.root / "packages",
-                env={"PATH": ""}, run_cmd=runner)
+                env={"PATH": ""}, run_cmd=runner, checkpoint=checkpoint)
 
     def test_restores_only_previous_bytes_and_requires_each_independent_receipt(self):
         result = self.exercise()
@@ -112,6 +112,17 @@ class OldProjects(unittest.TestCase):
         for failure, message in (("backup", "bytes changed"), ("no_play", "real game process"), ("modified", "bytes changed"), ("no_native_link", "preflight library")):
             with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, message):
                 self.exercise(reject=failure)
+
+    def test_failed_release_keeps_earlier_sample_receipt_and_exact_failing_stage(self):
+        path = Path(self.home.name) / "reports" / "previous-projects.json"
+        with self.assertRaisesRegex(ValueError, "real game process"):
+            self.exercise(reject="no_seed_play", checkpoint=lambda data: previous.save_report(path, data))
+        got = json.loads(path.read_bytes())
+        self.assertEqual((got["status"], got["sample"], got["stage"]),
+                         ("failed", previous.SEED, "native-studio-open-play-and-restart"))
+        self.assertEqual(set(got["samples"]), {previous.GARDEN})
+        self.assertTrue(got["samples"][previous.GARDEN]["checkedBackup"])
+        self.assertFalse(path.with_suffix(".json.tmp").exists())
 
     def test_only_previously_owned_glue_can_regenerate_and_never_in_backup(self):
         tree = Path(self.home.name) / "game"

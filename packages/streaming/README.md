@@ -69,3 +69,19 @@ entity registration and unregistration preserve attachment invariants.
 
 For per-camera selection at scale, see the [world-scale LOD sweep](bench/LOD.md)
 with verified output, before/after timings and process memory.
+
+### One stable entity, one set of runtime services
+
+Use `WorldServiceLeases<T>.new(max_attached)` on the simulation thread. `T` can
+own navigation state, a physics body handle, an AI registration and an audio
+voice for the same stable entity ID. Pass **every** event from
+`WorldStreamer.update`, `register_entity`, and `unregister_entity` to
+`leases.apply(serial, event, &mut host, acquire, release)` in emission order.
+Serials start at one. Replay is inert; a gap, stale cell, full table, or failed
+acquisition leaves both the registry and its cursor unchanged. Retry that
+event before consuming later ones. An acquisition callback must roll back
+any partial subsystem work on failure. The exclusive release callback takes
+ownership once. Prefetch/proxy cell events do not spawn physical entities.
+Unregister remaining entities and apply their events before destroying the
+host. Keep persistent gameplay data by **entity ID**, never by a reclaimed
+native handle.

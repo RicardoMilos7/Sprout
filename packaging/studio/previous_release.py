@@ -35,6 +35,13 @@ GENERATED_PREFIX = {
 }
 
 
+def save_report(path, data):
+    """Leave a readable checkpoint if a release worker dies in a long build."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_suffix(path.suffix + ".tmp")
+    pending.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    pending.replace(path)
+
 
 def git_text(repo, *args):
     return git(repo, *args).decode("utf-8").strip()
@@ -116,8 +123,9 @@ def run(argv, cwd, env):
     return p.stdout
 
 
-def exercise(project, *, studio, compiler, root, env, old, current, source_check, run_cmd=run):
+def exercise(project, *, studio, compiler, root, env, old, current, source_check, run_cmd=run, stage=lambda _: None):
     """The backup, restarted scene, and child process must all return receipts."""
+    stage("freeze-authored-inputs")
     before = digest_tree(project)
     owned = {path for path in before if generator_owned(project, path)}
     if "scene.sprout.json" not in before or (source_check and "carrot.toml" not in before):
@@ -127,6 +135,7 @@ def exercise(project, *, studio, compiler, root, env, old, current, source_check
         if actual.get("version") != ver:
             raise ValueError(f"{folder.name}: wrong project engine record")
     env = dict(env, SPROUT_RELEASE_CORPUS=str(root))
+    stage("hub-upgrade-and-verify-backup")
     result = run_cmd([studio, "--project", project, "--upgrade-smoke-from", old], root, env)
     values = [json.loads(s) for s in result.splitlines() if s.startswith("{")]
     if len(values) != 1 or values[0].get("previous") != old or values[0].get("current") != current:
@@ -151,6 +160,7 @@ def exercise(project, *, studio, compiler, root, env, old, current, source_check
         cmd = [compiler, "check", ".", "--offline"]
         if "carrot.lock" in before:
             cmd.append("--locked")
+        stage("check-previous-Carrot-source")
         run_cmd(cmd, project, env)
         # Also link the OLD authored source directly, independently of Studio's
         # generated guest glue + loader. Never count type-checking as execution.
@@ -158,20 +168,23 @@ def exercise(project, *, studio, compiler, root, env, old, current, source_check
         build = [compiler, "build", "-g", ".", "--offline", "-o", lib]
         if "carrot.lock" in before:
             build.append("--locked")
+        stage("link-previous-native-game")
         run_cmd(build, project, env)
         if not lib.is_file() or lib.stat().st_size == 0:
             raise ValueError("The pinned compiler did not produce the native guest preflight library")
+    stage("native-studio-open-play-and-restart")
     output = run_cmd([studio, "--project", project, "--play-smoke"], root, env)
     completed = [m for line in output.splitlines() if (m := PLAY.fullmatch(line.strip()))]
     if len(completed) != 1:
         raise ValueError("Studio did not open, play, pause, step, resume, restart and stop a real game process")
+    stage("compare-authored-project-after-play")
     refreshed = same_authored(project, before, changed_record=True, may_refresh=owned)
     ensure_record(project, current)
     return dict(trackedFiles=len(before), regeneratedGlue=refreshed, checkedCarrotSource=source_check, linkedCarrotGuest=source_check, checkedBackup=old != current,
                 objects=int(completed[0].group(1)), playReceipt=completed[0].group(0))
 
 
-def qualify(repo, *, release_tag, studio, compiler, engine, packages, env, run_cmd=run):
+def qualify(repo, *, release_tag, studio, compiler, engine, packages, env, run_cmd=run, checkpoint=lambda _: None):
     head, current, predecessor = select(repo, release_tag)
     result = dict(schema=1, candidateCommit=head, candidateVersion=current, samples={})
     if predecessor is None:
@@ -190,9 +203,21 @@ def qualify(repo, *, release_tag, studio, compiler, engine, packages, env, run_c
                    CARROT_HOME=str(corpus / ".compiler-cache"), PATH=str(compiler.parent) + os.pathsep + env["PATH"],
                    XDG_CONFIG_HOME=str(corpus / ".config"), XDG_DATA_HOME=str(corpus / ".data"))
         for name in SAMPLES:
-            result["samples"][name] = exercise(corpus / name, studio=studio, compiler=compiler, root=corpus,
-                                               env=env, old=tag[1:], current=current, source_check=name == SEED,
-                                               run_cmd=run_cmd)
+            current_stage = "open-corpus"
+            def stage(label):
+                nonlocal current_stage
+                current_stage = label
+                checkpoint(dict(result, status="in-progress", sample=name, stage=label))
+            try:
+                result["samples"][name] = exercise(corpus / name, studio=studio, compiler=compiler, root=corpus,
+                    env=env, old=tag[1:], current=current, source_check=name == SEED, run_cmd=run_cmd, stage=stage)
+            except Exception as exc:
+                # The command still fails. Its full original traceback stays in the CI log.
+                # Preserve the last stage and only the samples which actually completed.
+                first_line = str(exc).splitlines()[:1]
+                checkpoint(dict(result, status="failed", sample=name, stage=current_stage,
+                                error=(first_line[0][:800] if first_line else type(exc).__name__)))
+                raise
     return dict(result, status="passed")
 
 
@@ -222,9 +247,8 @@ def main():
         compiler = Path(os.environ["CARROT_BIN"]).resolve()
         packages = Path(os.environ["CARROT_PACKAGES"]).resolve()
     result = qualify(repo, release_tag=args.release_tag, studio=studio, compiler=compiler, engine=engine,
-                     packages=packages, env=os.environ.copy())
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+                     packages=packages, env=os.environ.copy(), checkpoint=lambda data: save_report(args.output, data))
+    save_report(args.output, result)
     print(json.dumps(result, indent=2), flush=True)
 
 

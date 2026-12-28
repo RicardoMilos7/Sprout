@@ -95,7 +95,9 @@ still match, including old generated files. On main, the engine version might
 not yet have been bumped;
 in that case the project is still reopened and played, but no unnecessary
 backup is expected. The `previous-projects` receipt records the two commits,
-compiler, actual native Play receipts and which source/backup checks ran.
+compiler, actual native Play receipts and which source/backup checks ran. If
+a later sample fails, CI keeps the earlier receipts and names the failing
+project and step; an incomplete run is never a compatibility pass.
 
 A complete tag history is required. With no previous stable release, the
 receipt says `no-previous-stable-release` and lists **zero** tested projects.

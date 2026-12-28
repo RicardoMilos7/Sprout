@@ -188,8 +188,37 @@ byte-identical. Input resources are bounded (32 MiB/file and 64 MiB total,
 64 files), canonical ordinary project files only, and the same trusted-local
 path/atomic publication contract as import applies. No arbitrary shell
 commands, remote execution, project signing, notarization, app-store
-distribution, mobile or cross-desktop SDK setup are implied. Android/iOS
-export remains explicitly unsupported while engine platform gates are open.
+distribution or cross-platform SDK setup are implied.
+
+### Android and iOS
+
+For a portable native game such as [Pong](../games/pong/mobile), build an
+unsigned app from a locked, offline Carrot static library and its local SDK:
+
+```sh
+sprout export android --project-root games/pong/mobile --output pong.apk
+sprout export ios --project-root games/pong/mobile --output pong.ipa
+sprout export ios-simulator --project-root games/pong/mobile --output pong-sim.zip
+```
+
+All output names are **fresh files in the project root**. Android requires
+JDK 17+, Android SDK Platform 35, Build Tools 35.0.0 and NDK 27.3.13750724;
+set `ANDROID_SDK_ROOT` and optionally `ANDROID_NDK_HOME`. Packages contain
+arm64-v8a and x86_64 libraries; Android 10/API 29 is the minimum OS. Apple
+packages require Apple Silicon macOS and Xcode: device and Simulator are
+**different ARM64 platforms**, so choose the matching command. Minimum iOS
+is 15. Export never installs apps, starts a simulator, signs a binary, fetches
+an SDK, grants permissions, notarizes it or submits it to a store. A device
+IPA alone cannot be installed without the owner's certificate and profile.
+Signing, provisioning and any device-install steps are separate.
+
+Set the application ID, display name, version and build in
+`sprout.mobile.json`; see the [sample and C ABI](../games/pong/mobile).
+This `native-rgba-v1` profile presents opaque pixels supplied by **your
+Carrot game** and forwards multiple touches, pauses and orientation changes.
+It is not a GPU renderer or a mobile port of arbitrary desktop Studio
+projects. Select additional resources/notices with repeated `--file`
+project-relative paths; the engine's MIT notice is included independently.
 
 Extract the browser release and serve its directory over a local HTTP server;
 WebGPU requires a suitable browser/secure context and adapter. Verify actual
