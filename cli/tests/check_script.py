@@ -79,6 +79,17 @@ def reload(state):
     return lambda e: e is not None and e.get("reload") == state
 
 
+def only_live_generation(game, watcher):
+    """Every published swap must retire the previous image and its own files."""
+    staging = game / "target/sprout-live"
+    builds = sorted(staging.iterdir())
+    assert len(builds) == 1, f"replaced builds were not removed: {builds}"
+    library = builds[0] / ("game" + EXT)
+    assert library.is_file() and library.stat().st_size, f"missing live library: {library}"
+    assert_live_image(watcher.p.pid, staging, library)
+    return builds[0]
+
+
 def check_new_and_live(binary, cwd):
     created = json.loads(run(binary, "game", "new", "my_game", "--engine", str(ROOT), "--json", cwd=cwd))
     assert created["ready"], created
@@ -105,6 +116,7 @@ def check_new_and_live(binary, cwd):
     live = Watcher(binary, cwd, "my_game")
     try:
         live.until(logged("one 60 at 3"))
+        first = only_live_generation(game, live)
         # A broken edit is reported and the running game does not notice.
         source.write_text(counting.replace("mover.count += 1", "mover.count += nonsense"))
         refused, _ = live.until(reload("refused"))
@@ -112,10 +124,13 @@ def check_new_and_live(binary, cwd):
         at = 1 + counting[:counting.index("mover.count += 1")].count("\n")
         assert refused["detail"].startswith(f"The build stopped at src/game.ct:{at}:"), refused
         before, _ = live.until(logged("one "))
+        assert only_live_generation(game, live) == first, "refused edit disturbed the live generation"
         # A good edit keeps the count, takes the new default speed and new text.
         source.write_text(counting.replace("speed: 3.0", "speed: 7.0").replace('"one {}', '"two {}'))
         swapped, _ = live.until(reload("swapped"))
         after, _ = live.until(logged("two "))
+        second = only_live_generation(game, live)
+        assert second != first and not first.exists(), "the original generation is still present"
         count = lambda e: int(re.search(r" (\d+) at", e["log"]["text"])[1])
         assert count(after) > count(before) and after["log"]["text"].endswith("at 7"), (before, after)
         assert after["log"]["frame"] == count(after), "a frame was lost or repeated across the swap"
@@ -130,8 +145,8 @@ def check_new_and_live(binary, cwd):
         live.until(reload("swapped"))
         with_same_time, _ = live.until(logged("six "))
         assert count(with_same_time) > count(after) and with_same_time["log"]["frame"] == count(with_same_time)
-        builds = list((game / "target/sprout-live").iterdir())
-        assert len(builds) == 1, f"replaced builds were not removed: {builds}"
+        third = only_live_generation(game, live)
+        assert third not in (first, second) and not second.exists(), "the second generation was not retired"
         print(f"edit reached the running game in {swapped['detail']}")
     finally:
         live.close()

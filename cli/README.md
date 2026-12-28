@@ -53,6 +53,11 @@ made for another engine, leaves the old code playing. `glue` only writes the
 status is 1 if the game could not run. With `--json` every log line, reload
 and the final state is one JSON object per line.
 
+Each running session owns its own library under `target/sprout-live/`. A failed
+compile or migration discards only the candidate; a successful swap unloads the
+old library before removing its directory. You don't need to clean this folder
+between edits, and should not delete it while Studio or the CLI is playing.
+
 Give entities components with the `set_game_component` scene command, set what a
 resource starts with with `set_resource`, and switch systems with `set_system`. `run`
 executes the package's native code, so only run packages you trust.
