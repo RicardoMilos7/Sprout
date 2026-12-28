@@ -102,6 +102,23 @@ for cold/warm launch comparisons, not only a same-process tab switch. The
 Python runner controls Mesa's cache directory only; it does not purge a
 Windows/Metal/system cache.
 
+### What the Linux profile found
+
+On Mesa 25.0.7 llvmpipe/Vulkan, the first 3D tab took a median **10.79 s**
+with a fresh driver cache and **1.33 s** after starting a second Studio process
+against that cache. The cold owner dispatched in **6.10 ms** and finished
+painting the loading UI in **51.88 ms**. It accepted edits while preparing;
+returning to the already-open tab took **4.34 ms**. The first 3D queue wait
+was **9.41 s** cold versus **140 ms** after cache reuse. Creating the WGSL
+module itself took **4.23 ms** cold. These are medians of three independent
+pairs on a shared host, not a speedup over an older Studio revision.
+
+[Raw samples, build flags, hardware and check commands](../benches/baselines/studio-first-3d-linux-vulkan.json).
+All six runs used the original device, rendered a real scene and invalidated it
+after a camera move. This is a development build on a **software GPU**. It
+does not substitute for the reported Windows/DX12 release workload, Apple
+Metal, physical display latency, or the native window smoke.
+
 ### Native ownership and shutdown invariants
 
 - wgpu 29's native [Device](https://docs.rs/wgpu/29.0.1/wgpu/struct.Device.html)
