@@ -102,7 +102,8 @@ remove just the macOS bundle, or run `sudo apt remove sprout-studio` on Debian
 or Ubuntu. None of these deletes game projects or per-user data.
 
 Linux packaging and the installed SDK were exercised on a local engineering
-build: real Debian extraction, compiler receipt, two frames of a newly built
+build with the [standalone, static-LLVM compiler](linux-receipt.md#standalone-compiler-pass):
+real Debian extraction, checked notices, two frames of a newly built
 game, four isolated child crashes and Play/pause/step/restart. This is not a
 claim that the public release was signed or that a native Mac or Windows
 installer has already run. See [#131](https://github.com/RicardoMilos7/Sprout/issues/131)

@@ -108,10 +108,14 @@ def stage(args):
     if args.output.exists() or args.output.is_symlink():
         raise FileExistsError(f"will not overwrite {args.output}")
     root = args.engine.resolve(); carrot = args.carrot_source.resolve()
-    pin = json.loads(git(root, "show", "HEAD:toolchain/carrot.json"))
-    if git(carrot, "rev-parse", "HEAD").decode().strip() != pin['commit']:
+    # Resolve both heads once. Even when a developer advances the checkout
+    # while staging, the manifest, bytes and installed receipt name one tree.
+    engine_rev = git(root, "rev-parse", "HEAD^{commit}").decode().strip()
+    compiler_rev = git(carrot, "rev-parse", "HEAD^{commit}").decode().strip()
+    pin = json.loads(git(root, "show", f"{engine_rev}:toolchain/carrot.json"))
+    if compiler_rev != pin['commit']:
         raise ValueError("official packages must come from the compiler pin")
-    manifest = tomllib.loads(git(root, "show", "HEAD:editor/desktop/carrot.toml").decode())
+    manifest = tomllib.loads(git(root, "show", f"{engine_rev}:editor/desktop/carrot.toml").decode())
     if manifest['package']['version'] != release:
         raise ValueError("release version must match Studio's package version")
     details = receipt(args.compiler, pin)
@@ -119,8 +123,8 @@ def stage(args):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent, prefix='.sprout-stage-') as scratch:
         out = Path(scratch) / 'payload'; out.mkdir()
-        tracked(root, out, ENGINE)
-        tracked(carrot, out / 'toolchain', ['std', 'packages'])
+        tracked(root, out, ENGINE, revision=engine_rev)
+        tracked(carrot, out / 'toolchain', ['std', 'packages'], revision=compiler_rev)
         ext = '.exe' if family == 'win32' else ''
         for name, src in [('programs/sprout-studio',args.studio),('programs/sprout-cli',args.cli),('bin/sprout',args.launcher),('bin/sprout-studio',args.launcher),('toolchain/bin/carrot',args.compiler)]:
             checked_copy(src, out / (name+ext), True)
@@ -131,9 +135,9 @@ def stage(args):
             if args.llvm_dll is None or args.llvm_dll.name != 'LLVM-C.dll': raise ValueError("LLVM-C.dll is required for the Windows compiler")
             checked_copy(args.llvm_dll, out/'toolchain/bin/LLVM-C.dll')
         info={'schema':1,'product':'Sprout Studio','installed':True,'version':release,'platform':args.platform,
-              'engineCommit':git(root,'rev-parse','HEAD').decode().strip(),'compilerCommit':pin['commit'],
+              'engineCommit':engine_rev,'compilerCommit':pin['commit'],
               'compilerVersion':pin['version'],'llvmVersion':details['llvm']}
-        first_party(out)
+        first_party(out, strict=True)
         (out/'sprout-install.json').write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')
         out.rename(args.output)
     return args.output

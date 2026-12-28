@@ -27,6 +27,28 @@ digest-verified wgpu-native 29.0.1.1 provider and a compiler built from
   full redistribution review and signing credentials, and fresh OS-level
   install, start, render, play and uninstall runs.
 
+## Standalone compiler pass
+
+A second Linux package bundled a real **static-LLVM** optimized Carrot 0.13.1
+driver from the same pin. With no externally installed LLVM 23, no development
+library paths and plain `/usr/bin:/bin`, `carrot --version` reported LLVM
+23.1.9; `readelf -d` listed no LLVM shared library. The driver was
+186,693,160 bytes. This specific engineering .deb was 71,674,712 bytes
+(SHA-256 `0113e9d2ea50b2cb3a0a11640150082e7c11efde09f60910db66604012e999b4`).
+It contained the engine MIT and nine first-party/native inventory rows, 40
+original Cargo notices covering 20 locked crates, Rust standard-library
+notices and the LLVM distribution's original notices.
+
+From a fresh unpack of those bytes, `check_install.py --require-notices`
+verified the compiler and notices, compiled a newly created game without
+`--engine`, loaded its library and ran two frames, passed all four isolated
+crashes preserving edits, and exercised Play/pause/step/restart. A second
+clean invocation with `--require-notices --gpu` passed both native offscreen
+2D/3D pixel oracles on Mesa Vulkan/llvmpipe with the installed provider,
+without exposing a development LLVM or external wgpu path. The source
+and unstripped Studio/CLI inputs are engineering snapshots; checks on them
+are not a signed-release or hosted fresh-OS-install receipt.
+
 Reproduce with the commands in [README.md](README.md), writing only to fresh
 directories. Exact package bytes depend on compiler/build inputs; verify a real
 download with the fingerprint and signature of its release, not this receipt.

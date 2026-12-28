@@ -31,6 +31,16 @@ class StageTests(unittest.TestCase):
         self.assertEqual(list(self.out.iterdir()), [self.out / 'fixture.ct'])
         self.assertEqual((self.out / 'fixture.ct').read_bytes(), b'committed\x00bytes\n')
 
+    def test_pinned_committed_snapshot_does_not_move_with_branch(self):
+        source=self.src/'README.md'
+        source.write_text('snapshot')
+        self.git('add','README.md'); self.git('commit','-qm','first')
+        original=self.git('rev-parse','HEAD^{commit}').decode().strip()
+        source.write_text('newer')
+        self.git('add','README.md'); self.git('commit','-qm','next')
+        stage.tracked(self.src,self.out,['README.md'],revision=original)
+        self.assertEqual((self.out/'README.md').read_text(),'snapshot')
+
     @unittest.skipIf(os.name == 'nt', 'local Windows symlink creation may require privileges')
     def test_never_follows_a_tracked_symlink(self):
         (self.src / 'link').symlink_to('outside-repo')
