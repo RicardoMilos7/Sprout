@@ -10,6 +10,8 @@
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Body/BodyLockMulti.h>
+#include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
@@ -763,6 +765,29 @@ int32_t change_collision(World *world,const sp2_handle *handle,uint32_t member,u
     api.ActivateBodiesInAABox(bounds, {}, {});
     return SP2_OK;
 }
+// A sleeping shape pair may have no solver manifold. Use Jolt's actual
+// transformed shapes instead of promoting an AABB overlap to a contact.
+template<class World>
+int32_t pair_touching(World *world,const sp2_handle *a,const sp2_handle *b,float tolerance,uint32_t *out) {
+    if (!world || !a || !b || !out || world->parallel_workers || !between(tolerance,0,1.0f)) return SP2_ARGUMENT;
+    const auto *sa=world->get(*a), *sb=world->get(*b);
+    if (!sa || !sb) return SP2_STALE;
+    if (sa==sb) { *out=0; return SP2_OK; }
+    const JPH::BodyID pair[]={sa->id,sb->id};
+    JPH::BodyLockMultiRead lock(world->system.GetBodyLockInterface(), pair,2);
+    const auto *first=lock.GetBody(0), *second=lock.GetBody(1);
+    if (!first || !second) return SP2_STALE;
+    if (!first->GetCollisionGroup().CanCollide(second->GetCollisionGroup())) { *out=0; return SP2_OK; }
+    // Translate both shapes into a shared origin before narrowing to floats.
+    const auto base=first->GetCenterOfMassPosition();
+    auto t1=first->GetCenterOfMassTransform().PostTranslated(-base).ToMat44();
+    auto t2=second->GetCenterOfMassTransform().PostTranslated(-base).ToMat44();
+    JPH::CollideShapeSettings settings; settings.mMaxSeparationDistance=tolerance;
+    JPH::AnyHitCollisionCollector<JPH::CollideShapeCollector> hits;
+    JPH::CollisionDispatch::sCollideShapeVsShape(first->GetShape(),second->GetShape(),JPH::Vec3::sOne(),JPH::Vec3::sOne(),
+        t1,t2,{},{},settings,hits);
+    *out=uint32_t(hits.HadHit());return SP2_OK;
+}
 template<class World>
 int32_t change_gravity(World *world, JPH::Vec3 value) {
     if (!world || world->parallel_workers) return SP2_ARGUMENT;
@@ -822,6 +847,7 @@ bool valid_ticks(World *world, uint32_t ticks) {
 }
 } // namespace sprout_jolt_detail
 
+int32_t sp2_touching(sp2_world *w,const sp2_handle *a,const sp2_handle *b,float tolerance,uint32_t *out) { return pair_touching(w,a,b,tolerance,out); }
 int32_t sp2_set_filter(sp2_world *world,const sp2_handle *body,uint32_t layers,uint32_t mask) {
     return change_collision(world,body,layers,mask,-1);
 }

@@ -336,3 +336,9 @@ those feet, then call `set_character_velocity` before the next tick to avoid
 resetting midair movement. Use 3D vectors for these same operations on
 `World3D`. Controller layers apply to other controllers and rigid colliders;
 triggers do not become supporting walls.
+
+Both worlds expose `touching(a, b, tolerance_metres: 0.02)` to distinguish a
+sleeping contact from actual separation. It asks Jolt about the current pair
+of shapes, not just their bounding boxes, and respects both bodies' masks.
+The tolerance is a distance in metres (0 for exact touching); it does not
+predict a future collision. Stale or foreign handles are rejected.

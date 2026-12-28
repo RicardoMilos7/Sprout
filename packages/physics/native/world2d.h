@@ -97,6 +97,7 @@ int32_t sp2_teleport(sp2_world *world, const sp2_handle *body, float x, float y,
 int32_t sp2_awake(sp2_world *world, const sp2_handle *body, uint32_t awake);
 /* Authored 32-bit groups and masks. Mutual acceptance affects native solver
    contacts and casts; all changes precede the next simulation step. */
+int32_t sp2_touching(sp2_world *w,const sp2_handle *a,const sp2_handle *b,float tolerance,uint32_t *out);
 int32_t sp2_set_filter(sp2_world *world,const sp2_handle *body,uint32_t layers,uint32_t mask);
 int32_t sp2_set_trigger(sp2_world *world,const sp2_handle *body,uint32_t trigger);
 int32_t sp2_set_gravity(sp2_world *world,float x,float y);

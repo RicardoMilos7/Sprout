@@ -214,6 +214,7 @@ int32_t sp3_teleport(sp3_world *world,const sp2_handle *body,const sp3_vec *p,co
     return SP2_OK;
 }
 int32_t sp3_awake(sp3_world *world,const sp2_handle *body,uint32_t awake) { return native_awake(world,body,awake); }
+int32_t sp3_touching(sp3_world *w,const sp2_handle *a,const sp2_handle *b,float tolerance,uint32_t *out) { return pair_touching(w,a,b,tolerance,out); }
 int32_t sp3_set_filter(sp3_world *world,const sp2_handle *body,uint32_t layers,uint32_t mask) {
     return change_collision(world,body,layers,mask,-1);
 }
