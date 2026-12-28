@@ -156,7 +156,7 @@ follows the position of its parent, but not its rotation or scale.
 
 ### Make a game
 
-![The World panel: every system with what it changes, reads, hears and sends](studio-world.png)
+![The World panel beside the Scene tree, with one component open and the systems that use it lit](studio-world.png)
 
 A game is an entity component system written in Carrot, much like Bevy. An object of
 the scene is an *entity*. A *component* is data you give to objects, a *system* is a
@@ -183,18 +183,21 @@ That is all the wiring there is. Studio reads the marks, writes the code that jo
 everything, and builds it when you press **Play**. The [game API](../packages/game/README.md)
 lists what a system can ask for.
 
-**World** shows how the game fits together, read from the source as you type:
+**World**, a tab beside **Scene** on the left, shows how the game fits together, read
+from the source as you type. Every system, component, resource and event is one line.
+Click a line to open it in place: the others that have to do with it light up and say
+how, such as `changes` or `sends`. The names inside are links to those lines, and
+**Code** goes to the source. Grey names belong to the engine.
 
-- Systems in the order they run, each with what it changes, reads, hears and sends.
-  Click a name to light up everything that has to do with it. The switch turns a
-  system off for this scene, also in a game that is running.
-- Components with the objects that have them. **Select** picks those objects, and
-  **Add to selection** gives the component to the selected ones.
-- Resources with the values they start with, which you can change here.
-- Events with who sends and who hears them.
+- Systems are in the order they run. The switch in an open one turns it off for this
+  scene, also in a game that is running.
+- Components have the number of objects that use them. **Select** picks those objects,
+  and **Add to selection** gives the component to the selected ones.
+- Resources open on the values they start with, which you can change here.
+- Events open on who sends and who hears them.
 - Marks that do not work, such as `#[component]` on a function, with a way to the line.
 
-While the game plays, the same cards show the live numbers: what each system costs,
+While the game plays, the same lines show the live numbers: what each system costs,
 how many objects have a component, the values of resources and how many events were
 sent.
 
@@ -338,7 +341,7 @@ carrot run editor/desktop --locked -- --project editor/demo --gpu-smoke
 carrot run editor/desktop --locked -- --project editor/demo --gpu-capture out.png --size 1440x900 --menu Settings --set theme=daylight
 # The code editor with the real language server: go to a place, type, and wait for the answer.
 carrot run editor/desktop --locked -- --project games/script-demo --gpu-capture code.png --open code --run code:at:26:1 --run "code:type:time."
-# The World panel with everything about one component lit, or a new component being made.
+# The World panel with one component open, or a new component being made.
 carrot run editor/desktop --locked -- --project games/script-demo --gpu-capture world.png --open world --run world:Beetle
 carrot run editor/desktop --locked -- --project games/script-demo --gpu-capture new.png --select 0000000000000004 --run part.new
 # The same for the code's own window.

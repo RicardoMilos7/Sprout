@@ -10,7 +10,7 @@ Measured on Windows 11 x64. Linux and macOS have not run this yet.
   `#[resource]` and `#[event]` mark the parts of a game in any file, and Sprout writes
   the code that joins them. Systems run on `sprout_ecs` tables, one after another, in an
   order set by phase, file, `after` and `before`.
-- **Studio:** the World panel shows every system with what it changes, reads, hears and
+- **Studio:** the World panel, beside the scene tree, shows every system with what it changes, reads, hears and
   sends, and each component, resource and event with who uses it. The Inspector edits the
   fields of components, also in a game that is running, and creates new ones as Carrot
   files from 20 templates.
