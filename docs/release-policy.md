@@ -108,7 +108,10 @@ Play/pause/step/resume/restart/stop cycle. The exact pinned Carrot compiler
 also linked Seed Run separately. No authored file changed. This proves the
 migration workflow on this Linux build; it is not a test of a published
 predecessor, a signed installer, or another OS. The first release without a
-real predecessor is explicitly reported as `no-previous-stable-release`.
+real predecessor is explicitly reported as `no-previous-stable-release`. The
+same receipt includes a separate CLI regression against the tracked MIT
+manifests for all three project-creation paths and against a differently
+versioned SDK; unrelated manifest fields must not prevent project creation.
 
 A complete tag history is required. With no previous stable release, the
 receipt says `no-previous-stable-release` and lists **zero** tested projects.

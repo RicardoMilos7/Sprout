@@ -5,7 +5,8 @@ desktop and browser builds. This profile renders opaque 320×180 sRGB pixels in
 Carrot; the platform only presents the buffer and forwards touch/lifecycle.
 It is not a WebView, Jolt or a GPU-performance demonstration.
 
-Tap the middle third to serve. Touch the upper or lower half on either side to
+Tap the middle third to serve immediately, or wait for the serve countdown.
+After either player reaches seven, tap the middle again for a new match. Touch the upper or lower half on either side to
 move its paddle; two players can hold independently. A cancelled pointer only
 releases its own control. The original fixed-step rules and score apply.
 

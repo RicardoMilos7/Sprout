@@ -1,0 +1,302 @@
+//! An original field of 10,003 two-colored leaves. Read back complete forward
+//! color, motion and visibility; compare them with the independent CPU path.
+//! No external assets, network service, optional indirect-first-instance feature
+//! or physical display is required.
+use std.env
+use std.time.Instant
+
+use gpu.Device
+use sprout_math.{Mat4f, Quatf, Transform3, Vec3f}
+use sprout_render3d.{
+    AlphaMode,
+    Bounds3,
+    Camera3d,
+    DrawInstance,
+    ForwardRenderer,
+    GpuCullPipeline,
+    LightRig,
+    MeshData,
+    MeshVertex,
+    PbrMaterial,
+    Render3dConfig,
+    RenderQueue,
+    SkyEnvironment,
+    SsaoConfig,
+}
+
+#[track_caller]
+priv fn need(v: bool, msg: str) {
+    if !v {
+        panic("GPU visibility oracle: {msg}")
+    }
+}
+priv fn vec(x: f32, y: f32, z: f32): Vec3f {
+    Vec3f.new(x, y, z)
+}
+priv fn mesh(): Result<MeshData> {
+    let a = MeshVertex { position: [-0.44, -0.43, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], color: [1.0; 4] }
+    let mut t = [a; 3]
+    t[1].position = [0.43, -0.40, 0.0]
+    t[2].position = [-0.05, 0.46, 0.0]
+    Result.Ok(MeshData.from_vertices(t[0..3])?)
+}
+priv fn light(): LightRig {
+    let mut r = LightRig.new()
+    let mut s = SkyEnvironment.default()
+    s.ambient_intensity = 0.0
+    s.sun_intensity = 0.0
+    r.set_sky(s).unwrap()
+    r
+}
+priv fn material(red: bool, mode: AlphaMode): PbrMaterial {
+    PbrMaterial.new([1.0; 4], 0.0, 0.6, if red { [1.2, 0.0, 0.0] } else { [0.0, 1.2, 0.0] }, 0.5, mode, true).unwrap()
+}
+priv fn camera(x: f32, width: f32): Camera3d {
+    let projection = Mat4f.orthographic_rh(-width, width, -width, width, 0.2, 15.0).unwrap()
+    Camera3d.look_at(vec(x, 0.0, 5.0), vec(x, 0.0, 0.0), vec(0.0, 1.0, 0.0), projection).unwrap()
+}
+priv fn field(n: usize, bounds: Bounds3): List<DrawInstance> {
+    let mut out = List<DrawInstance>.with_capacity(n)
+    let up = vec(0.0, 0.0, 1.0)
+    for i in 0..n {
+        // Non-symmetric OBBs, a mirrored axis, a finite near/far outlier,
+        // stable material interleaving, and motion history distinguish rows
+        // sharing the same current depth.
+        let x = (i % 100) as f32 - 50.1
+        let y = (i / 100) as f32 - 49.7
+        let z: f32 = if i % 89 == 0 { 9.0 } else if i % 61 == 0 { -24.0 } else { (i % 5) as f32 * 0.02 }
+        let angle = ((i % 19) as f32 - 9.0) * 0.07
+        let q = Quatf.from_axis_angle(up, angle).unwrap()
+        let scale = vec(if i % 7 == 0 { -0.83 } else { 0.95 }, (i % 4) as f32 * 0.03 + 0.9, 1.0)
+        let now = match Transform3.trs(vec(x, y, z), q, scale) {
+            Option.Some(t) => t,
+            Option.None => panic("invalid current transform"),
+        }
+        let prev = match Transform3.trs(vec(x + (i % 13) as f32 * 0.08, y - 0.27, z), q, scale) {
+            Option.Some(t) => t,
+            Option.None => panic("invalid previous transform"),
+        }
+        let red = i % 3 != 0
+        // lint: allow(large_copy_in_loop)
+        out.push(
+            DrawInstance.with_previous(
+                0,
+                if red { 0 } else { 1 },
+                now,
+                prev,
+                bounds,
+                if red { .Opaque } else { .Mask },
+            ),
+        )
+    }
+    out
+}
+/// Compare GPU row identity/order and every current/previous matrix word, not
+/// just a population total (a duplicated visible row could hide a dropped one).
+/// For this fixture a 0.02-unit OBB expansion contains the deliberately wider
+/// f32 roundoff guard. Borderline extra rows must pass that independent bound.
+priv fn verify_rows(d: &Device, r: &ForwardRenderer, c: &Camera3d, data: [DrawInstance], counts: [u32]): Result<usize> {
+    let hull = c.frustum()
+    let mut boundary: usize = 0
+    for b in 0..counts.len() {
+        let words = r.read_gpu_instance_words(d, b)?
+        need(words.len() == counts[b] as usize * 36, "actual compacted stream length")
+        let mut at: usize = 0
+        for item in data {
+            if item.material_id as usize != b {
+                continue
+            }
+            let current = item.world.matrix()
+            let columns = current.column_major()
+            let found =
+                at < words.len()
+                && columns[12] == words[at + 12]
+                && columns[13] == words[at + 13]
+                && columns[14] == words[at + 14]
+            let required = hull.visible(item.bounds, &item.world)
+            if !found {
+                need(!required, "GPU omitted a CPU-visible row or reordered encounters")
+                continue
+            }
+            if !required {
+                let lo = item.bounds.min()
+                let hi = item.bounds.max()
+                let outer = Bounds3
+                    .new(vec(lo.x - 0.02, lo.y - 0.02, lo.z - 0.02), vec(hi.x + 0.02, hi.y + 0.02, hi.z + 0.02))
+                    .unwrap()
+                need(hull.visible(outer, &item.world), "overretained row away from a frustum boundary")
+                boundary += 1
+            }
+            let prior = item.previous_world.matrix()
+            let before = prior.column_major()
+            for k in 0..16 as usize {
+                need(
+                    words[at + k] == columns[k] && words[at + 16 + k] == before[k],
+                    "compacted temporal matrix mismatch",
+                )
+            }
+            need(
+                words[at + 32] == item.material_id as f32
+                    && words[at + 33] == item.mesh_id as f32
+                    && words[at + 34] == item.alpha_mode.as_u32() as f32
+                    && words[at + 35] == 0.0,
+                "compacted row metadata",
+            )
+            at += 36
+        }
+        need(at == words.len(), "unexpected row in GPU bucket")
+    }
+    Result.Ok(boundary)
+}
+priv fn verify(
+    d: &Device,
+    p: &GpuCullPipeline,
+    r: &ForwardRenderer,
+    c: &Camera3d,
+    data: [DrawInstance],
+    expected_nonempty: bool,
+): Result<usize> {
+    let cpu = RenderQueue.build(c, data)
+    let q = r.draw(d, c, &cpu, 0x030507ff)?
+    let color = d.read_rgba(r.output())?
+    let motion = d.read_rgba(r.motion_texture().unwrap())?
+    let gpu = r.draw_gpu(d, p, c, 0x030507ff)?
+    let actual = d.read_rgba(r.output())?
+    let flow = d.read_rgba(r.motion_texture().unwrap())?
+    let counts = r.read_gpu_visibility(d)?
+    let mut expected: [u32; 2] = [0; 2]
+    for b in cpu.batches() {
+        expected[b.material_id as usize] = b.instance_count
+    }
+    need(counts.len() == 2 && counts[0] >= expected[0] && counts[1] >= expected[1], "dropped required GPU instances")
+    let boundary = verify_rows(d, r, c, data, counts.as_slice())?
+    need(counts[0] as usize + counts[1] as usize == q.instances + boundary, "unexplained GPU instances")
+    need(q.instances == expected[0] as usize + expected[1] as usize && gpu.submitted == data.len(), "receipt count")
+    need(
+        gpu.color_draws == 2
+            && gpu.motion_draws == 2
+            && gpu.occlusion_depth_draws == 2
+            && gpu.uploaded_frame_bytes == 304,
+        "indirect pass counts and transfer size",
+    )
+    need(color == actual && motion == flow, "GPU color or motion pixels differ from CPU reference")
+    let mut red: usize = 0
+    let mut green: usize = 0
+    for i in 0..color.len() / 4 {
+        if color[i * 4] > 100 && color[i * 4 + 1] < 10 {
+            red += 1
+        }
+        if color[i * 4 + 1] > 100 && color[i * 4] < 10 {
+            green += 1
+        }
+    }
+    need(
+        if expected_nonempty { red > 25 && green > 10 } else { red == 0 && green == 0 },
+        "missing independent raster footprint",
+    )
+    println(
+        "visible={}:{} conservative_boundary={boundary} rgba_bytes={} motion_bytes={} red={} green={}",
+        counts[0],
+        counts[1],
+        color.len(),
+        motion.len(),
+        red,
+        green,
+    )
+    Result.Ok(q.instances)
+}
+priv fn measure(d: &Device, p: &GpuCullPipeline, r: &ForwardRenderer, data: [DrawInstance], mode: str): Result<()> {
+    need(mode == "cpu" || mode == "gpu", "SPROUT_CULL_BENCH must be cpu or gpu")
+    let q = d.queue()?
+    for i in 0..17 as usize {
+        // Same moving cameras in both processes. Each reference timing includes
+        // rebuilding culling+sort and uploading its visible matrices. No readback
+        // or one-time scene upload in timing; last submission actually fenced.
+        let c = camera(-16.1 + (i % 5) as f32 * 2.7, 18.75)
+        let t = Instant.now()
+        let sent = if mode == "cpu" {
+            let cpu = RenderQueue.build(&c, data)
+            r.draw(d, &c, &cpu, 0x030507ff)?.uploaded_frame_bytes
+        } else {
+            r.draw_gpu(d, p, &c, 0x030507ff)?.uploaded_frame_bytes
+        }
+        let submitted = t.elapsed().as_micros()
+        q.on_submitted_work_done()?
+        let fenced = t.elapsed().as_micros()
+        if i >= 2 {
+            println("bench,{},{},{},{},{}", mode, i, submitted, fenced, sent)
+        }
+    }
+    Result.Ok(())
+}
+fn main(): Result<()> {
+    let d = Device.open()?
+    let p = GpuCullPipeline.new(&d)?
+    let src = mesh()?
+    let bounds = src.bounds()
+    let mut cfg = Render3dConfig.portable(128, 128)
+    cfg.jitter_enabled = true
+    let mut r = ForwardRenderer.new(&d, cfg, 65536, 3)?
+    let _ = r.add_mesh(src.upload(&d)?)?
+    let _ = r.add_material(material(true, .Opaque))?
+    let _ = r.add_material(material(false, .Mask))?
+    r.set_lights(&light())?
+    r.set_ssao(&d, SsaoConfig.default())?
+    let scene = field(10003, bounds)
+    let m = r.prepare_gpu(&d, &p, scene.as_slice())?
+    need(
+        m.candidates == 10003 && m.batches == 2 && m.source_bytes == 10003 * 176 && m.output_bytes == 10003 * 144,
+        "memory receipt",
+    )
+    let initial = r.read_gpu_visibility(&d)?
+    need(initial[0] == 0 && initial[1] == 0, "uninitialized draw counts")
+    let mut partial = camera(-16.1, 18.75)
+    let wide = camera(0.0, 56.5)
+    let empty = camera(1000.0, 12.0)
+    let a = verify(&d, &p, &r, &partial, scene.as_slice(), true)?
+    need(partial.set_jitter(0.385, -0.45, 128, 128), "camera jitter")
+    let b = verify(&d, &p, &r, &partial, scene.as_slice(), true)?
+    let all = verify(&d, &p, &r, &wide, scene.as_slice(), true)?
+    need(
+        verify(&d, &p, &r, &empty, scene.as_slice(), false)? == 0
+            && a > 500
+            && b > 500
+            && all > a * 4
+            && all < scene.len(),
+        "partial, dense, and empty workloads",
+    )
+    // Rejected upload preserves earlier scene; mask/transparent classification
+    // and stale mesh IDs cannot silently execute a GPU draw.
+    let mut bad = scene[0]
+    bad.alpha_mode = .Blend
+    need(r.prepare_gpu(&d, &p, [bad][0..1]).is_err(), "transparent candidate accepted")
+    bad.alpha_mode = .Mask
+    bad.material_id = 42
+    need(r.prepare_gpu(&d, &p, [bad][0..1]).is_err(), "stale material accepted")
+    let _ = verify(&d, &p, &r, &partial, scene.as_slice(), true)?
+    let bench: Option<String> = if std.target.os == std.target.Os.Browser {
+        Option.None
+    } else {
+        env.get("SPROUT_CULL_BENCH")
+    }
+    if let Option.Some(mode) = bench {
+        measure(&d, &p, &r, scene.as_slice(), mode.as_str())?
+    }
+    let _ = r.prepare_gpu(&d, &p, scene.as_slice()[0..0])?
+    let blank = r.draw_gpu(&d, &p, &empty, 0x030507ff)?
+    need(blank.submitted == 0 && blank.color_draws == 0 && r.read_gpu_visibility(&d)?.is_empty(), "empty scene")
+    r.clear_gpu_scene()
+    need(r.draw_gpu(&d, &p, &empty, 0).is_err(), "clear must remove obsolete indirect commands")
+    let info = d.info()
+    println(
+        "adapter={} backend={:?} software={} candidates={} bytes(source/output/scratch)={}/{}/{}",
+        info.name,
+        info.backend,
+        info.software,
+        m.candidates,
+        m.source_bytes,
+        m.output_bytes,
+        m.scratch_bytes,
+    )
+    Result.Ok(())
+}
