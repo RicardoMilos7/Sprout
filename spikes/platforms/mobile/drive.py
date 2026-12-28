@@ -12,6 +12,7 @@ import argparse
 import io
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 
@@ -173,11 +174,18 @@ def ios(args):
     run(*sim, "install", args.device, args.app, timeout=300)
     touch = args.out / "touch"
     touch.mkdir(exist_ok=True)
-    run("xcodegen", "generate", "--spec", HERE / "ios/uitest/project.yml", "--project", touch, timeout=120)
+    # The project looks for its sources beside itself.
+    for name in ("project.yml", "ProbeTouch.swift"):
+        shutil.copy(HERE / "ios/uitest" / name, touch)
+    run("xcodegen", "generate", "--spec", touch / "project.yml", "--project", touch, timeout=120)
     build = ("xcodebuild", "-project", touch / "ProbeTouch.xcodeproj", "-scheme", "ProbeTouch",
              "-destination", f"id={args.device}", "-derivedDataPath", touch / "build")
-    with (args.out / "ios-touch-build.log").open("wb") as out:
-        run(*build, "build-for-testing", timeout=900, stdout=out, stderr=subprocess.STDOUT)
+    built = args.out / "ios-touch-build.log"
+    with built.open("wb") as out:
+        made = subprocess.run([str(a) for a in (*build, "build-for-testing")], timeout=900, stdout=out,
+                              stderr=subprocess.STDOUT)
+    if made.returncode:
+        raise SystemExit("The touch test does not build:\n" + built.read_text(errors="replace")[-4000:])
     log = args.out / "ios-report.log"
     with log.open("wb") as out:
         app = subprocess.Popen([*sim, "launch", "--terminate-running-process", "--console-pty", args.device, APP],
