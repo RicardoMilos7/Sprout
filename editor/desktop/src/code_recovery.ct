@@ -1,0 +1,223 @@
+//! Durable per-file code drafts. Only the editor's explicit Save writes the
+//! source. Recovery writes a synced temporary followed by an atomic replace.
+priv use std.io.IoErrorKind
+priv use std.sync.Mutex
+priv use filelock.{FileLock, LockMode}
+priv use sprout_editor.recovery_digest
+priv use tempfile.TempFile
+priv use code_lsp.clean_path
+priv use project.read_text
+
+const DIR: str = ".sprout-code-recovery"
+const MAX_TEXT: usize = 4000000
+priv const MAX_RECORD: usize = MAX_TEXT + 32768
+priv const MAX_PATH: usize = 4096
+
+struct Entry : Clone {
+    relative: String,
+    receipt: String,
+}
+struct Catalog : Clone {
+    entries: List<Entry>,
+    warnings: List<String>,
+}
+struct Review : Clone {
+    entry: Entry,
+    disk: Option<String>,
+    draft: String,
+    changed_base: bool,
+    first: usize,
+    before: List<String>,
+    after: List<String>,
+}
+priv struct Header : Serialize, Deserialize {
+    format_version: u32,
+    relative: String,
+    base: String,
+    digest: String,
+}
+// No paths from the journal are trusted. Normalized canonical file/root names
+// must match, even on Windows, where metadata can follow junctions.
+priv fn safe_relative(s: str): bool {
+    if s.is_empty() || s.len() > MAX_PATH || s.contains("\\") || s.contains(":") {
+        return false
+    }
+    for p in s.split("/") {
+        if p.is_empty() || p == "." || p == ".." || p.eq_ignore_ascii_case(".git")
+            || p.eq_ignore_ascii_case(DIR) || p.starts_with(".sprout-recovery") {
+            return false
+        }
+        for b in p.as_bytes() {
+            if b < 32 || b == 127 { return false }
+        }
+    }
+    true
+}
+priv fn same(a: str, b: str): bool {
+    if target.os == target.Os.Windows { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+priv fn real(path: str, folder: bool, missing: bool): Result<bool, String> {
+    let m = match fs.metadata(path) {
+        Result.Ok(v) => v,
+        Result.Err(e) if missing && e.kind() == IoErrorKind.NotFound => return Result.Ok(false),
+        Result.Err(e) => return Result.Err(format("Inspect {}: {}", path, e)),
+    }
+    if m.is_symlink() || (folder && !m.is_dir()) || (!folder && !m.is_file()) {
+        return Result.Err(format("{} is not an ordinary project entry.", path))
+    }
+    let resolved = fs.canonicalize(path).map_err(|e| format("Resolve {}: {}", path, e))?
+    if !same(clean_path(resolved.as_str()).as_str(), path) {
+        return Result.Err(format("{} resolves elsewhere.", path))
+    }
+    Result.Ok(true)
+}
+fn relative_to(root: str, path: str): Option<String> {
+    if root.is_empty() || path.len() <= root.len() || !path.is_char_boundary(root.len()) || !same(path[0..root.len()], root) { return Option.None }
+    let tail = path[root.len()..path.len()]
+    let name = if root.ends_with("/") { tail } else { tail.strip_prefix("/")? }
+    if safe_relative(name) { Option.Some(name.to_string()) } else { Option.None }
+}
+fn under(root: str, name: str): String {
+    format("{}/{}", root.trim_end_matches("/"), name)
+}
+priv fn dir(root: str, create: bool): Result<Option<String>, String> {
+    let path = under(root, DIR)
+    if !real(path.as_str(), true, true)? {
+        if !create { return Result.Ok(Option.None) }
+        match fs.create_dir(path.as_str()) {
+            Result.Err(e) if e.kind() != IoErrorKind.AlreadyExists => return Result.Err(format("Create draft folder: {}", e)),
+            _ => {}
+        }
+        let _ = real(path.as_str(), true, false)?
+    }
+    Result.Ok(Option.Some(path))
+}
+/// Return the source bytes as saved, or None for a missing leaf. Do not follow
+/// symlinks, including a symlinked parent of a missing source.
+fn source(root: str, name: str): Result<Option<String>, String> {
+    if !safe_relative(name) { return Result.Err("Invalid project-relative code path.".to_string()) }
+    let path = under(root, name)
+    let cut = path.rfind_str("/") orelse return Result.Err("Invalid project root.".to_string())
+    let parent = &path[0..cut]
+    let _ = real(if cut == 0 { "/" } else { parent }, true, false)?
+    if !real(path.as_str(), false, true)? { return Result.Ok(Option.None) }
+    Result.Ok(Option.Some(read_text(path.as_str(), MAX_TEXT)?))
+}
+priv fn id(name: str): String { format("{}.draft", recovery_digest(name)) }
+priv fn hex(s: str): bool {
+    s.len() == 64 && s.as_bytes().iter().all(|b| (b >= 48 && b <= 57) || (b >= 97 && b <= 102))
+}
+priv fn read_record(folder: str, file: str): Result<(Entry, Header, String), String> {
+    let key = file.strip_suffix(".draft") orelse return Result.Err("Invalid draft filename.".to_string())
+    if !hex(key) { return Result.Err("Invalid draft key.".to_string()) }
+    let path = under(folder, file)
+    let _ = real(path.as_str(), false, false)?
+    let raw = read_text(path.as_str(), MAX_RECORD)?
+    let split = raw.find_str("\n") orelse return Result.Err("Incomplete code draft.".to_string())
+    if split > 32767 || raw.len() - split - 1 > MAX_TEXT { return Result.Err("Oversized code draft.".to_string()) }
+    let h = json.from_str<Header>(raw[0..split]).map_err(|e| format("Invalid code draft header: {}", e))?
+    let body = raw[split+1..raw.len()]
+    if h.format_version != 1 || !safe_relative(h.relative.as_str()) || id(h.relative.as_str()).as_str() != file
+        || !hex(h.base.as_str()) || recovery_digest(body) != h.digest {
+        return Result.Err("Code draft is damaged or misplaced; it was left untouched.".to_string())
+    }
+    Result.Ok((Entry { relative: h.relative.clone(), receipt: recovery_digest(raw.as_str()) }, h, body.to_string()))
+}
+fn scan(root: str): Result<Catalog, String> {
+    let mut list = Catalog { entries: .new(), warnings: .new() }
+    let Option.Some(folder) = dir(root, false)? else { return Result.Ok(list) }
+    let found = fs.read_dir_entries(folder.as_str()).map_err(|e| format("List code drafts: {}", e))?
+    for entry in found {
+        let e = entry.map_err(|why| format("Read code draft directory: {}", why))?
+        if !e.name.ends_with(".draft") { continue }
+        match read_record(folder.as_str(), e.name.as_str()) {
+            Result.Ok((one, _, _)) => list.entries.push(one),
+            Result.Err(why) => {
+                if list.warnings.len() < 8 { list.warnings.push(why) }
+            }
+        }
+    }
+    list.entries.sort_by(|a, b| a.relative.cmp(&b.relative))
+    Result.Ok(list)
+}
+fn inspect(root: str, entry: &Entry): Result<Review, String> {
+    let folder = dir(root, false)?.ok_or("Code draft disappeared.".to_string())?
+    let (fresh, h, draft) = read_record(folder.as_str(), id(entry.relative.as_str()).as_str())?
+    if fresh.receipt != entry.receipt { return Result.Err("The code draft changed. Refresh the list.".to_string()) }
+    let disk = source(root, entry.relative.as_str())?
+    let (saved, changed) = match disk {
+        Option.Some(v) => (v.as_str(), recovery_digest(v.as_str()) != h.base),
+        Option.None => ("", true),
+    }
+    let mut before: List<String> = saved.split("\n").map(|line: str| line.to_string()).collect()
+    let mut after: List<String> = draft.as_str().split("\n").map(|line: str| line.to_string()).collect()
+    let mut first: usize = 0
+    while first < before.len() && first < after.len() && before[first] == after[first] { first += 1 }
+    while before.len() > first && after.len() > first && before[before.len()-1] == after[after.len()-1] {
+        let _ = before.pop()
+        let _ = after.pop()
+    }
+    Result.Ok(Review { entry: fresh, disk, draft, changed_base: changed, first, before, after })
+}
+
+priv struct WriteOrder {
+    sequence: u64,
+    expected: Option<String>,
+}
+/// Clones refer to the same tab's disk authority. Do not perform I/O in
+/// new(): editing starts a debounce timer and submits an owned snapshot later.
+struct Slot : Clone {
+    root: String,
+    relative: String,
+    priv state: Shared<Mutex<WriteOrder>>,
+}
+Slot {
+    fn new(root: str, name: str, expected: Option<String>): Slot {
+        Slot { root: root.to_string(), relative: name.to_string(), state: Shared.new(Mutex.new(WriteOrder { sequence: 0, expected })) }
+    }
+    /// Serialize saves/retirements per tab. File locking and exact receipts
+    /// also prevent different Studio processes overwriting unseen drafts.
+    fn apply(&self, sequence: u64, change: Option<(String, String)>): Result<(), String> {
+        self.state.get().lock(|s|: Result<(), String> {
+            if sequence <= s.sequence { return Result.Ok(()) }
+            s.sequence = sequence
+            if !safe_relative(self.relative.as_str()) { return Result.Err("Invalid recovery path.".to_string()) }
+            if change.is_none() && s.expected.is_none() { return Result.Ok(()) }
+            let Option.Some(folder) = dir(self.root.as_str(), change.is_some())? else { return Result.Ok(()) }
+            let lockpath = under(folder.as_str(), "lock")
+            let _ = real(lockpath.as_str(), false, true)?
+            let guard = FileLock.try_lock(lockpath.as_str(), LockMode.Exclusive).map_err(|e| format("Lock drafts: {}", e))?
+                .ok_or("Code drafts are busy in another window. Try again.".to_string())?
+            let key = id(self.relative.as_str())
+            let path = under(folder.as_str(), key.as_str())
+            let actual = if real(path.as_str(), false, true)? {
+                Option.Some(read_record(folder.as_str(), key.as_str())?.0.receipt)
+            } else { Option.None }
+            if actual != s.expected {
+                return Result.Err(format("A different recovery for {} is pending. Review it before replacing it.", self.relative))
+            }
+            match change {
+                Option.Some((base, text)) => {
+                    // Verify the canonical parent even if the source was deleted.
+                    let _ = source(self.root.as_str(), self.relative.as_str())?
+                    if text.len() > MAX_TEXT { return Result.Err("The code draft exceeds the file limit.".to_string()) }
+                    let h = Header { format_version: 1, relative: self.relative.clone(), base: recovery_digest(base.as_str()), digest: recovery_digest(text.as_str()) }
+                    let head = json.to_string(&h).map_err(|e| format("Encode code draft: {}", e))?
+                    let raw = format("{}\n{}", head, text)
+                    let mut tmp = TempFile.new_in(folder.as_str()).map_err(|e| format("Create code draft: {}", e))?
+                    tmp.write_all(raw.as_bytes()).map_err(|e| format("Write code draft: {}", e))?
+                    tmp.persist_closed(path.as_str()).map_err(|e| format("Publish code draft: {}", e))?
+                    s.expected = Option.Some(recovery_digest(raw.as_str()))
+                }
+                Option.None => {
+                    if actual.is_some() {
+                        fs.remove_file(path.as_str()).map_err(|e| format("Retire code draft: {}", e))?
+                    }
+                    s.expected = Option.None
+                }
+            }
+            drop(guard)
+            Result.Ok(())
+        })
+    }
+}
