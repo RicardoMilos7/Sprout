@@ -93,7 +93,49 @@ Run the real subprocess fixture:
 python3 cli/tests/check_import.py target/carrot/debug/bin/sprout
 ```
 
-## Export a runnable desktop release or browser site
+## Export a game made in Studio
+
+```sh
+sprout export desktop --project-root games/hop-demo
+sprout export desktop --project-root games/hop-demo --output hop.zip --replace
+```
+
+A project with a scene and no program of its own becomes a ZIP with everything
+a player needs, for the system that the command runs on. It is the same package
+as **File → Export…** makes in Studio. Without `--output` it goes to
+`exports/<Title>-<version>-<system>.zip` in the project. A player unpacks it and
+starts `<Title>.exe`, `<Title>.app` or, on Linux, the file `<Title>`; neither
+Sprout nor Carrot has to be there.
+
+| In the package | What it is |
+| --- | --- |
+| The program | The game's code, linked with Sprout's player. Nothing of Studio is in it |
+| `wgpu_native` | The graphics library; on Windows also `vcruntime140.dll`, which it needs |
+| `data/` | The scenes, prefabs, controls, settings, and **every** picture and sound of the project |
+| `licenses/` | The licences of the libraries and fonts inside |
+| `sprout-export.json` | The size and SHA-256 of each file |
+
+`game.sprout.json` holds the title, the version, the icon, the size of the
+window, and whether it starts in fullscreen. The start scene is the one that
+the project's scenes name. Studio changes all of them in **File → Project
+settings…**.
+
+- `--file PATH` adds another file of the project, such as a level that code reads.
+- `--replace` puts the package in place of an older one.
+- `--engine FOLDER` names the folder with Sprout's source for a project without
+  code. A project with code names it in its `carrot.toml`.
+- The first export builds the player in release mode, which takes a minute or so.
+- The program is not signed. Windows SmartScreen and macOS Gatekeeper warn
+  about it until you sign it, and on macOS notarize it, yourself.
+- Linux needs a Vulkan driver, and a C library at least as new as the one of the
+  system that made the package.
+- `<program> --frames 300 --picture shot.png` plays that many frames, saves the
+  last one and prints what was seen and heard, to check a package.
+
+`scripts/check_game_export.py` makes such packages and plays them in a clean
+folder with real key presses; CI does so on machines without Sprout.
+
+## Export a package that is a program, or a browser site
 
 ```sh
 sprout export desktop --project-root games/pong --output pong-release.zip

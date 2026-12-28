@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Check exported games.
+
+  make SPROUT PROJECT PACKAGE.zip   export a project and inspect the package
+  faults SPROUT                     projects that cannot be exported, and one without code
+  run PACKAGE.zip [--picture FILE]  unpack it and play it with real key presses
+
+`run` needs nothing from this repository, so that it can be copied to a computer
+without Carrot or Sprout.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+
+MANIFEST = "sprout-export.json"
+# Packages that only Studio has. A linked file leaves its path in the program.
+EDITOR = [b"editor_play", b"sprout_editor", b"editor3d", b"script_host", b"editor/desktop", b"editor\\desktop"]
+
+
+def inspect(package):
+    """The manifest agrees with the files. Returns the manifest."""
+    with zipfile.ZipFile(package) as z:
+        assert z.testzip() is None
+        manifest = json.loads(z.read(MANIFEST))
+        names = z.namelist()
+        assert len(names) == len(set(names))
+        assert set(names) == {row["path"] for row in manifest["files"]} | {MANIFEST}, names
+        assert not any(Path(n).is_absolute() or ".." in Path(n).parts or "\\" in n for n in names), names
+        for row in manifest["files"]:
+            content = z.read(row["path"])
+            assert len(content) == row["bytes"], row
+            assert hashlib.sha256(content).hexdigest() == row["sha256"], row
+        program = z.read(manifest["entry"])
+        found = [word.decode() for word in EDITOR if word in program]
+        assert not found, f"code of the editor is in the game: {found}"
+        assert not any(n.endswith((".ct", "carrot.toml")) for n in names), "source code is in the package"
+    return manifest
+
+
+def system_only(package, manifest):
+    """The program needs no library that only a developer has."""
+    if sys.platform not in ("linux", "darwin"):
+        return
+    with tempfile.TemporaryDirectory() as temp:
+        with zipfile.ZipFile(package) as z:
+            files = [z.extract(row["path"], temp) for row in manifest["files"]
+                     if row["path"] == manifest["entry"] or row["path"].endswith((".so", ".dylib"))]
+        for file in files:
+            tool = ["otool", "-L", file] if sys.platform == "darwin" else ["readelf", "-d", file]
+            words = subprocess.run(tool, capture_output=True, text=True, check=True).stdout
+            needs = re.findall(r"^\t(\S+) \(", words, re.M) if sys.platform == "darwin" else \
+                re.findall(r"NEEDED.*\[(.*)\]", words)
+            print(f"{Path(file).name} needs {', '.join(needs)}")
+            odd = [n for n in needs if re.search(r"homebrew|/usr/local|runner|ssl|crypto|jolt", n, re.I)]
+            assert not odd, odd
+
+
+def make(sprout, project, package):
+    package = Path(package).resolve()
+    package.unlink(missing_ok=True)
+    base = [str(Path(sprout).resolve()), "export", "desktop", "--project-root", str(Path(project).resolve())]
+    began = time.monotonic()
+    done = subprocess.run([*base, "--output", str(package), "--json"], capture_output=True, timeout=1500)
+    assert done.returncode == 0, (done.stdout, done.stderr.decode(errors="replace")[-4000:])
+    receipt = json.loads(done.stdout)
+    raw = package.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == receipt["sha256"] and len(raw) == receipt["bytes"], receipt
+    manifest = inspect(package)
+    assert manifest["entry"] == receipt["entry"] and len(manifest["files"]) + 1 == receipt["files"]
+    assert receipt["missing"] == [], receipt
+    system_only(package, manifest)
+    # An export never takes the place of a file without being told to.
+    again = subprocess.run([*base, "--output", str(package), "--json"], capture_output=True, timeout=300)
+    assert again.returncode != 0 and json.loads(again.stdout)["code"] == "output_exists", again.stdout
+    assert package.read_bytes() == raw
+    print(f"Made {package.name} in {time.monotonic() - began:.0f} s: {receipt['files']} files, {len(raw)} bytes")
+
+
+def faults(sprout):
+    """What stops an export has a code, a place and advice, and leaves nothing."""
+    repo = Path(__file__).resolve().parents[1]
+    sample = repo / "games" / "hop-demo"
+
+    def export(change, *words):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            project = Path(temp).resolve() / "game"
+            shutil.copytree(sample, project, ignore=shutil.ignore_patterns("target", ".sprout*", "exports"))
+            manifest = project / "carrot.toml"
+            here = (repo / "packages").as_posix()
+            manifest.write_text(manifest.read_text(encoding="utf-8").replace("../../packages", here), encoding="utf-8")
+            change(project)
+            package = project / "out.zip"
+            command = [str(Path(sprout).resolve()), "export", "desktop", "--project-root", str(project),
+                       "--output", str(package), "--json", *words]
+            done = subprocess.run(command, capture_output=True, timeout=900)
+            answer = json.loads(done.stdout)
+            left = [f.name for f in project.iterdir() if f.is_file()]
+            if done.returncode == 0:
+                return answer, inspect(package)
+            assert not package.exists() and not any(n.endswith((".tmp", ".zip")) for n in left), left
+            assert answer["code"] and answer["message"] and answer["suggestion"], answer
+            return answer, None
+
+    def write(name, text):
+        return lambda project: (project / name).write_text(text, encoding="utf-8")
+
+    def settings(**new):
+        def change(project):
+            file = project / "game.sprout.json"
+            file.write_text(json.dumps(json.loads(file.read_text(encoding="utf-8")) | new), encoding="utf-8")
+        return change
+
+    def codeless(project):
+        shutil.rmtree(project / "src")
+        (project / "carrot.toml").unlink()
+
+    for name, change, code, word in [
+        ("settings that are not JSON", write("game.sprout.json", "{"), "export_settings", ""),
+        ("no title", settings(title=" "), "export_settings", "title"),
+        ("an icon that is not there", settings(icon="none.png"), "export_icon", "none.png"),
+        ("an icon that is no picture", lambda p: (write("bad.png", "x")(p), settings(icon="bad.png")(p)),
+         "export_icon", "bad.png"),
+        ("a broken scene", write("scene.sprout.json", "{"), "export_scene", ""),
+        ("code that does not compile", write("src/hop.ct", "fn broken( {"), "export_build", "hop.ct"),
+    ]:
+        answer, _ = export(change)
+        assert answer.get("code") == code and word in json.dumps(answer), (name, answer)
+        print(f"{name}: {answer['message'].splitlines()[0]}")
+    answer, manifest = export(codeless, "--engine", str(repo))
+    assert manifest, answer
+    print("A project without code exports too.")
+
+
+def windows_keys(process, title):
+    import ctypes
+    from ctypes import wintypes
+
+    user = ctypes.WinDLL("user32", use_last_error=True)
+
+    class Key(ctypes.Structure):
+        _fields_ = [("vk", wintypes.WORD), ("scan", wintypes.WORD), ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
+
+    class Any(ctypes.Union):
+        _fields_ = [("key", Key), ("room", ctypes.c_byte * 32)]
+
+    class Event(ctypes.Structure):
+        _fields_ = [("kind", wintypes.DWORD), ("of", Any)]
+
+    user.FindWindowW.restype = wintypes.HWND
+    user.GetForegroundWindow.restype = wintypes.HWND
+    window = None
+    while window is None and process.poll() is None:
+        window = user.FindWindowW(None, title)
+        time.sleep(0.1)
+
+    def press(vk, up):
+        # Keys go to the window in front: never to another program.
+        user.SetForegroundWindow(wintypes.HWND(window))
+        if user.GetForegroundWindow() != window and not up:
+            return False
+        event = Event(kind=1)
+        event.of.key = Key(vk, user.MapVirtualKeyW(vk, 0), 2 if up else 0, 0, 0)
+        return user.SendInput(1, ctypes.byref(event), ctypes.sizeof(event)) == 1
+
+    time.sleep(1)
+    while process.poll() is None:
+        if press(0x44, False):
+            time.sleep(0.4)
+            press(0x44, True)
+        time.sleep(0.1)
+
+
+def linux_keys(process, title):
+    found = ""
+    while not found and process.poll() is None:
+        found = subprocess.run(["xdotool", "search", "--name", title], capture_output=True, text=True).stdout.strip()
+        time.sleep(0.1)
+    time.sleep(1)
+    while process.poll() is None:
+        window = found.split()[-1]
+        # Without a window manager nobody else gives the window its focus.
+        subprocess.run(["xdotool", "windowfocus", window], capture_output=True)
+        subprocess.run(["xdotool", "keydown", "d", "sleep", "0.4", "keyup", "d"], capture_output=True)
+        time.sleep(0.1)
+
+
+def mac_keys(process, title):
+    time.sleep(2)
+    while process.poll() is None:
+        tried = subprocess.run(["osascript", "-e", 'tell application "System Events" to key code 2'],
+                               capture_output=True, text=True, timeout=30)
+        if tried.returncode:
+            print("macOS does not let this program press keys:", tried.stderr.strip())
+            return
+        time.sleep(0.3)
+
+
+def bare():
+    """An environment that knows nothing of Carrot or Sprout."""
+    keep = ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME",
+            "USER", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "LANG", "TMPDIR"]
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    root = os.environ.get("SYSTEMROOT", "C:\\Windows")
+    env["PATH"] = f"{root}\\System32;{root}" if os.name == "nt" else "/usr/bin:/bin"
+    return env
+
+
+def play(entry, title, frames, picture, keys):
+    env = bare()
+    if os.name == "nt":
+        # Settings and saves of this check go to a place of their own.
+        for name in ["APPDATA", "LOCALAPPDATA"]:
+            env[name] = str(entry.parent.parent)
+    command = [str(entry), "--frames", str(frames)] + (["--picture", str(picture)] if picture else [])
+    # Another folder, because players do not start a game from its own.
+    process = subprocess.Popen(command, cwd=tempfile.gettempdir(), env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    if keys:
+        fingers = {"win32": windows_keys, "darwin": mac_keys}.get(sys.platform, linux_keys)
+        threading.Thread(target=fingers, args=(process, title), daemon=True).start()
+    try:
+        out, err = process.communicate(timeout=frames / 60 * 4 + 60)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        out, err = process.communicate()
+        raise AssertionError(f"the game did not end\n{out}\n{err}") from None
+    return process.returncode, out, err
+
+
+def run(package, picture, frames, need_keys, need_sound):
+    manifest = inspect(package)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+        home = Path(temp).resolve() / "a new folder"
+        with zipfile.ZipFile(package) as z:
+            z.extractall(home)
+            for info in z.infolist():
+                if os.name != "nt":
+                    (home / info.filename).chmod(stat.S_IMODE(info.external_attr >> 16))
+        entry = home / manifest["entry"]
+        shot = Path(picture).resolve() if picture else home / "shot.png"
+        shot.unlink(missing_ok=True)
+        code, out, err = play(entry, manifest["title"], frames, shot, True)
+        print(out + err)
+        assert code == 0, f"the game ended with {code}"
+        assert shot.stat().st_size > 1000
+        heard = int(re.search(r"(\d+) keys heard", out).group(1))
+        assert heard > 0 or not need_keys, "the game heard no key"
+        assert not need_sound or "a device plays" in out, "the game is silent"
+        # A package that lost its files says so and does not hang.
+        data = next(p for p in home.rglob("data") if p.is_dir())
+        data.rename(data.with_name("lost"))
+        code, out, err = play(entry, manifest["title"], 10, None, False)
+        assert code == 1 and "data" in err, (code, out, err)
+    print(f"{manifest['title']} {manifest['release']} plays from its package alone.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    jobs = parser.add_subparsers(dest="job", required=True)
+    one = jobs.add_parser("make")
+    one.add_argument("sprout")
+    one.add_argument("project")
+    one.add_argument("package")
+    three = jobs.add_parser("faults")
+    three.add_argument("sprout")
+    two = jobs.add_parser("run")
+    two.add_argument("package")
+    two.add_argument("--picture")
+    two.add_argument("--frames", type=int, default=300)
+    two.add_argument("--need-keys", action="store_true")
+    two.add_argument("--need-sound", action="store_true")
+    a = parser.parse_args()
+    if a.job == "make":
+        make(a.sprout, a.project, a.package)
+    elif a.job == "faults":
+        faults(a.sprout)
+    else:
+        run(a.package, a.picture, a.frames, a.need_keys, a.need_sound)

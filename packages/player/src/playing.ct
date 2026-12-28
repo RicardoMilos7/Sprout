@@ -1,0 +1,255 @@
+//! A game whose code is linked into this program, playing one of its scenes.
+//! It steps at 60 Hz as in Studio, and draws nothing itself.
+priv use sprout_commands.NodeUse
+priv use sprout_game.{App, Controls, HudEdit, LogLevel, LogLine, Placement, PlayerRequest, Setup, SlotOp, Stage}
+priv use sprout_game_scene.{SceneBook, StageNews, placements, setup}
+priv use sprout_save_io.DiskSlots
+
+priv use art.Art
+priv use scene.GameScene
+priv use sound.Band
+
+priv const STEP_NS: f64 = 1000000000.0 / 60.0
+priv const STEP: f32 = 1.0 / 60.0
+/// Real time caught up with in one update, so a stall is dropped, not replayed.
+priv const MOST_NS: u64 = 100000000
+/// Requests of the game for the player's devices, kept between two pictures.
+priv const MOST_REQUESTS: usize = 128
+
+struct Playing {
+    priv offer: Fn(): App,
+    priv start: List<Placement>,
+    priv setup: Setup,
+    priv stage: Option<Stage>,
+    priv disk: DiskSlots,
+    /// The name of the game's saves; empty for a game without code.
+    game: String,
+    scene: GameScene,
+    band: Band,
+    hud_edits: List<HudEdit>,
+    requests: List<PlayerRequest>,
+    logs: List<LogLine>,
+    /// Counts starts.
+    runs: u32,
+    frame: u64,
+    /// Why the game stopped.
+    problem: String,
+    priv debt_ns: f64,
+}
+
+/// Whether a scene is flat, from its camera or else from what is in it.
+priv fn flat(nodes: [(u64, NodeUse)]): bool {
+    for depth in ["2D", "3D"] {
+        if nodes.iter().any(|n| n.1.kind.as_str() == format("Camera{}", depth) && n.1.on("current")) {
+            return depth == "2D"
+        }
+    }
+    !nodes.iter().any(|n| n.1.kind.ends_with("3D") || n.1.kind.as_str() == "WorldEnvironment")
+}
+
+Playing {
+    /// The start scene of the game whose files are in `data`, with the code
+    /// that `offer` gives. Equal seeds give equal random numbers.
+    fn open(data: str, offer: Fn(): App, seed: u64): Result<(Playing, bool), String> {
+        let book = SceneBook.open(data)?
+        let first = book.document(book.start())?
+        let start = placements(&first).map_err(|e| e.message)?
+        let mut settings = setup(&first, seed)
+        if book.enabled() {
+            settings.library = Option.Some(book.library(Option.None, book.start())?)
+        }
+        let mut nodes = List<(u64, NodeUse)>.new()
+        for row in first.node_rows() {
+            let id = first.world_id(row.entity.as_str()).map_err(|e| e.message)?.object()
+            nodes.push((id, row.node.clone()))
+        }
+        let mut scene = GameScene.new(start.as_slice(), nodes.as_slice(), Art.new(data))
+        scene.stepped = true
+        let level = flat(nodes.as_slice())
+        let mut out = Playing {
+            offer,
+            band: Band.new(nodes.as_slice()),
+            scene,
+            start,
+            setup: settings,
+            stage: Option.None,
+            disk: DiskSlots.new(""),
+            game: String.new(),
+            hud_edits: .new(),
+            requests: .new(),
+            logs: .new(),
+            runs: 0,
+            frame: 0,
+            problem: String.new(),
+            debt_ns: 0.0,
+        }
+        out.restart()
+        if out.stopped() {
+            return Result.Err(out.problem)
+        }
+        Result.Ok((out, level))
+    }
+    fn stopped(&self): bool {
+        self.stage.is_none()
+    }
+    /// Begin again from the start scene.
+    fn restart(&mut self) {
+        self.stage = Option.None
+        self.problem.clear()
+        self.debt_ns = 0.0
+        self.frame = 0
+        self.runs += 1
+        let offer = &self.offer
+        match Stage.new(offer(), self.start.clone(), self.setup.clone()) {
+            Result.Ok(stage) => {
+                self.game = stage.save_game_id()
+                self.disk = DiskSlots.new(self.game.as_str())
+                self.stage = Option.Some(stage)
+            }
+            Result.Err(e) => self.problem = format("{}", e),
+        }
+        if self.runs > 1 {
+            self.scene.reset(self.start.as_slice())
+            self.band.restart()
+            self.hud_edits.clear()
+            self.requests.clear()
+        }
+    }
+    /// Let real time pass. Returns the frames simulated.
+    fn update(&mut self, elapsed_ns: u64, input: Controls): u32 {
+        if self.stopped() {
+            return 0
+        }
+        self.debt_ns += elapsed_ns.min(MOST_NS) as f64
+        // The nudge keeps rounding from losing a frame that is due.
+        let due = (self.debt_ns / STEP_NS + 0.000001).floor() as u32
+        if due == 0 {
+            return 0
+        }
+        self.debt_ns = (self.debt_ns - due as f64 * STEP_NS).max(0.0)
+        let mut news = StageNews.empty()
+        let mut sample = input
+        for _ in 0..due {
+            if let Result.Err(why) = self.step(sample.clone(), &mut news) {
+                self.problem = why
+                break
+            }
+            sample.hud_events.clear()
+            for player in sample.players.iter_mut() {
+                player.clear_edges()
+            }
+        }
+        self.scene.absorb(&news)
+        self.band.absorb(&news)
+        self.hud_edits.extend(news.hud_edits)
+        for request in news.player_requests.into_iter() {
+            if self.requests.len() < MOST_REQUESTS {
+                self.requests.push(request)
+            }
+        }
+        self.logs.extend(news.logs)
+        due
+    }
+    priv fn step(&mut self, input: Controls, news: &mut StageNews): Result<(), String> {
+        // A stage that fails is not put back.
+        let mut stage = self.stage.take() orelse return Result.Ok(())
+        let disk = &mut self.disk
+        stage.advance_systems(STEP, input).map_err(|e| format("{}", e))?
+        for wish in stage.pending_slots().into_iter() {
+            let done = match wish.op {
+                SlotOp.Save => match stage.encode_slot(wish.area) {
+                    Result.Ok(text) => disk.write(wish.area, wish.name.as_str(), text.as_str()),
+                    Result.Err(why) => Result.Err(why),
+                }
+                SlotOp.Load => match disk.read(wish.area, wish.name.as_str()) {
+                    Result.Ok(text) => stage.apply_pending_slot(wish.area, text.as_str()),
+                    Result.Err(why) => Result.Err(why),
+                }
+            }
+            if let Result.Err(why) = done {
+                stage.slot_error(wish.system.as_str(), format("slot {}: {}", wish.name, why).as_str())
+            }
+        }
+        let frame = stage.finish_frame().map_err(|e| format("{}", e))?
+        self.frame = frame.frame
+        news.add(frame)
+        self.stage = Option.Some(stage)
+        Result.Ok(())
+    }
+    /// A line about the game as a whole.
+    fn complain(&mut self, why: str) {
+        self.logs.push(LogLine {
+            level: LogLevel.Warning,
+            frame: self.frame,
+            system: String.new(),
+            text: why.to_string(),
+        })
+    }
+}
+
+priv use sprout_game.{Commands, Component, Entity, Input, Name, Query, Res, SystemNote, Time, Transform}
+
+priv struct Lost {
+    points: i32,
+}
+Lost : Component {}
+priv fn walk(all: Query<&mut Transform>, input: Res<Input>, time: Res<Time>) {
+    for at in all.iter() {
+        at.position = at.position + input.value.stick().scaled(time.value.delta)
+    }
+}
+priv fn vanish(all: Query<(Entity, &Name)>, commands: Commands) {
+    for (who, _) in all.iter() {
+        commands.despawn(who)
+    }
+}
+priv fn seek(_lost: Res<Lost>) {}
+
+priv const LONE: str = r#"{"version":2,"world":"0000000000000001","entities":[{"id":"0000000000000001","name":"Hero","parent":null,"position":{"x":0,"y":0,"z":0}}],"components":[]}"#
+
+priv fn begin(offer: Fn(): App): Result<Playing, String> {
+    fs.write("scene.sprout.json", LONE.as_bytes()).unwrap()
+    Playing.open(".", offer, 1).map(|both| both.0)
+}
+
+test "a linked game steps at its own pace, drops a stall and begins again" {
+    let mut game = begin(|| {
+        let mut app = App.new()
+        app.system3(SystemNote.new("walk"), walk)
+        app
+    }).unwrap()
+    let right = || Controls.axes(1.0, 0.0)
+    assert_eq((game.update(10000000, right()), game.update(10000000, right())), (0 as u32, 1 as u32))?
+    // Two seconds away from the desk are no two seconds of play.
+    assert_eq(game.update(2000000000, right()), 6)?
+    assert_eq((game.frame, game.runs), (7 as u64, 1 as u32))?
+    let x = game.scene.place(1).unwrap().x
+    assert((x - 7.0 / 60.0).abs() < 0.001)?
+    game.restart()
+    assert_eq((game.frame, game.runs, game.stopped()), (0 as u64, 2 as u32, false))?
+    assert_eq(game.scene.place(1).unwrap().x, 0.0)?
+}
+
+test "a game takes objects away, and one that cannot start says why" {
+    let mut game = begin(|| {
+        let mut app = App.new()
+        app.system2(SystemNote.new("vanish"), vanish)
+        app
+    }).unwrap()
+    assert_eq(game.scene.bodies(true).len(), 1)?
+    let _ = game.update(17000000, Controls.axes(0.0, 0.0))
+    assert_eq(game.scene.bodies(true).len(), 0)?
+    let refused = begin(|| {
+        let mut app = App.new()
+        app.system1(SystemNote.new("seek"), seek)
+        app
+    })
+    assert(refused.err().unwrap().contains("seek"))?
+}
+
+test "the view comes from the current camera, or else from what is there" {
+    let node = |kind: str| (1 as u64, NodeUse.new(kind))
+    assert(flat(List<(u64, NodeUse)>.new().as_slice()))?
+    assert(!flat(List.from([node("MeshInstance3D")]).as_slice()))?
+    assert(flat(List.from([node("Sprite2D")]).as_slice()))?
+}
