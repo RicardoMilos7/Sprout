@@ -10,6 +10,17 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
+
+
+def leave(folder):
+    """Windows keeps the folder until the detached debugger has gone too."""
+    for _ in range(50):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not folder.exists():
+            return
+        time.sleep(0.2)
+    print(f"Still in use, left behind: {folder}", flush=True)
 
 
 def main():
@@ -28,8 +39,8 @@ def main():
     tool = os.environ.get("CARROT") or shutil.which("carrot")
     if not tool:
         raise SystemExit("Set CARROT to the pinned compiler or put carrot on PATH.")
-    with tempfile.TemporaryDirectory(prefix="sprout-dap-") as work:
-        root = Path(work)
+    root = Path(tempfile.mkdtemp(prefix="sprout-dap-"))
+    try:
         (root / "src").mkdir()
         (root / "carrot.toml").write_text('[package]\nname="sprout_debug_fixture"\nversion="0.1.0"\nedition="2027"\n', encoding="utf-8")
         source = """fn main() {
@@ -44,7 +55,19 @@ def main():
         check = root / ("inspect.exe" if os.name == "nt" else "inspect")
         subprocess.run([tool, "build", str(root), "-g", "-o", str(exe)], check=True)
         subprocess.run([tool, "build", str(repo / "packages/editor_play"), "--example", "debug_inspection", "--locked", "-o", str(check)], check=True)
-        subprocess.run([str(check), str(exe), str(root), "4"], check=True, timeout=30, env=env)
+        subprocess.run([str(check), str(root), "src/main.ct", "4", "sap", "41", str(exe)], check=True, timeout=30, env=env)
+        if args.protocol_only:
+            return
+        # A game's own code is a library that Studio's game process loads. Stop in one of its systems.
+        host = root / ("host.exe" if os.name == "nt" else "host")
+        game = root / "orchard"
+        subprocess.run([tool, "build", str(repo / "packages/script_host"), "--example", "live_world", "--locked", "-o", str(host)], check=True)
+        play = [str(host), str(repo / "packages/game"), "debug", str(game)]
+        # Once without a debugger, so the library is built before the time below starts.
+        subprocess.run(play, check=True, timeout=300, input=b"go\n")
+        subprocess.run([str(check), str(game), "src/seed.ct", "13", "growth", "1", *play], check=True, timeout=60, env=env)
+    finally:
+        leave(root)
 
 
 if __name__ == "__main__":

@@ -474,6 +474,8 @@ carrot build packages/script_host --example live_world --locked -o ./sprout-worl
 Run `python scripts/check-debugger.py` on a desktop that permits native debugger
 attachment. It builds and starts its own fixture, binds a real source line,
 and requires the debugger to read `sap = 41` from its stack before continuing.
+Then it does the same in a system of a game library that is loaded like Studio's.
+It passed on Windows 11 with `lldb-dap` 23.1.7 on 2026-12-28.
 On POSIX, `--protocol-only` exercises the **real Carrot adapter transport** with
 a scripted backend, including source resolution, variables and disconnect;
 this is explicitly not a substitute for the native LLDB test. It runs in Linux CI.
