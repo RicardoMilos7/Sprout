@@ -1,5 +1,6 @@
 //! Play while editing: watches the sources, rebuilds on another thread and
 //! swaps the result in at a frame boundary.
+priv use std.atomic.AtomicU64
 priv use std.channel.{Channel, TryRecv}
 priv use std.thread.Thread
 
@@ -8,6 +9,7 @@ priv use sprout_game.{Controls, Frame, Insight, Placement, Poke, Setup, View}
 priv use module.{HostError, ScriptLibrary}
 priv use play.Play
 priv use project.{Built, ScriptProject}
+priv use source_watch.SourceWatch
 
 /// Something the author should see.
 enum LiveNews : Clone, Eq, Debug {
@@ -22,6 +24,7 @@ priv struct Work {
     thread: Thread<()>,
     done: Channel<Result<Built, HostError>>,
     since: time.Instant,
+    before: Shared<AtomicU64>,
 }
 
 struct LiveScripts {
@@ -32,38 +35,42 @@ struct LiveScripts {
     priv work: Option<Work>,
     // Sources the running or pending build was made from.
     priv stamp: u64,
-    priv looked: time.Instant,
+    priv watch: SourceWatch,
     priv quick: bool,
 }
 
 /// A first build on its way, so a caller can keep drawing meanwhile.
 struct Starting {
     priv project: ScriptProject,
-    priv stamp: u64,
     priv work: Work,
 }
 
-priv fn build(project: &ScriptProject, quick: bool): Work {
+priv fn build(project: &ScriptProject, quick: bool, first: bool): Work {
     let done = Channel<Result<Built, HostError>>.bounded(1)
     let out = done.clone()
     let mine = (*project).clone()
+    let before = Shared.new(AtomicU64.new(0))
+    let sampled = before.clone()
     let worker = thread.spawn(|| {
+        if first {
+            mine.sweep()
+        }
+        // Captured before invoking the compiler. If another save happens
+        // during compile, the following scan will schedule it separately.
+        sampled.get().store(mine.stamp())
         let _ = out.send(if quick { mine.build_quickly() } else { mine.build() })
     })
-    Work { thread: worker, done, since: time.Instant.now() }
+    Work { thread: worker, done, since: time.Instant.now(), before }
 }
 
 Starting {
     fn new(project: ScriptProject): Starting {
-        project.sweep()
-        // Taken first: an edit during the build is then noticed after it.
-        let stamp = project.stamp()
-        let work = build(&project, false)
-        Starting { project, stamp, work }
+        let work = build(&project, false, true)
+        Starting { project, work }
     }
-    /// What the sources looked like when this build began.
+    /// What the sources looked like when this build began. Read after ready.
     fn stamp(&self): u64 {
-        self.stamp
+        self.work.before.get().load()
     }
     fn elapsed_ms(&self): u64 {
         self.work.since.elapsed().as_millis() as u64
@@ -73,19 +80,16 @@ Starting {
     }
     /// Load the build and start `scene`. Waits if the build is not `ready`.
     fn finish(self, scene: List<Placement>, setup: Setup): Result<LiveScripts, HostError> {
-        let Starting { project, stamp, work } = self
+        let Starting { project, work } = self
         let result = work.done.recv() orelse Result.Err(HostError.Build("the build stopped unexpectedly".to_string()))
         let _ = work.thread.join()
+        let stamp = work.before.get().load()
         let built = result?
         let play = Play.start(ScriptLibrary.open(built.library())?, scene, setup)?
-        Result.Ok(
-            LiveScripts { play, built, project, work: Option.None, stamp, looked: time.Instant.now(), quick: false },
-        )
+        let watch = SourceWatch.new(&project)
+        Result.Ok(LiveScripts { play, built, project, work: Option.None, stamp, watch, quick: false })
     }
 }
-
-/// How often the sources are looked at.
-const WATCH_MS: u64 = 200
 
 LiveScripts {
     /// Build the project, load it and start `scene`.
@@ -106,6 +110,10 @@ LiveScripts {
     }
     fn swaps(&self): u32 {
         self.play.swaps()
+    }
+    /// The last build's inputs, even if a subsequent edit has just been saved.
+    fn source_stamp(&self): u64 {
+        self.stamp
     }
     fn inspect(&mut self, entity: u64): Result<Insight, HostError> {
         self.play.inspect(entity)
@@ -133,6 +141,7 @@ LiveScripts {
                 TryRecv.Value(result) => {
                     let since = work.since
                     let _ = work.thread.join()
+                    self.stamp = work.before.get().load()
                     return Option.Some(self.install(result, since))
                 }
                 TryRecv.Closed => {
@@ -143,16 +152,12 @@ LiveScripts {
             }
             return Option.None
         }
-        if self.looked.elapsed().as_millis() < WATCH_MS {
-            return Option.None
-        }
-        self.looked = time.Instant.now()
-        let stamp = self.project.stamp()
+        let stamp = self.watch.poll() orelse return Option.None
         if stamp == self.stamp {
             return Option.None
         }
         self.stamp = stamp
-        self.work = Option.Some(build(&self.project, self.quick))
+        self.work = Option.Some(build(&self.project, self.quick, false))
         Option.Some(LiveNews.Rebuilding)
     }
 

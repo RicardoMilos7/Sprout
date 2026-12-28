@@ -301,3 +301,21 @@ matched. Camera/selection/submit/synchronized readback p50/p99/worst were **0.57
 0 samples exceeded 16.67 ms; process peak RSS was **128,860 KiB** including driver and startup. This is not
 a physical GPU, desktop presentation time, or a full-game 60 Hz claim. The separate [65,536-instance CPU
 sweep](../streaming/bench/LOD.md) measures selector cost without a GPU.
+
+For groups, select using **the group's** conservative union bounds. Then
+`selection.submit_group(children, &mut submitted)` emits the independently
+posed/materialled children at full detail, or exactly one aggregate mesh at
+coarse levels. Nested groups may be composed; empty groups remain empty. For a
+camera-facing atlas use
+`selection.facing_impostor(&camera, &previous_camera, proxy_bounds, material, AlphaMode.Mask)`
+to derive the draw (or replace `selection.draw` before submitting a group).
+Local +X follows camera right, +Y follows camera up (including roll), +Z faces
+the lens. Both current **and previous** pivot/axis lengths are retained for
+motion; on a cut supply the current camera twice. A non-impostor level keeps
+its authored pose and material. If a pathological transformed axis cannot be
+represented, the method returns None instead of submitting invalid matrices.
+The traversal oracle also renders and compares the hierarchy approaching,
+viewing it from the side, and returning: 2 children → 1 facing proxy → 2
+children. An unaligned side-on proxy is explicitly required to produce a
+different image. This is runtime selection/drawing of supplied meshes, not an
+offline automatic simplifier or atlas baker.

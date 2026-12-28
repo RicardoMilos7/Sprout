@@ -12,6 +12,15 @@ carrot test packages/game --locked --sanitize=address,undefined
 python cli/tests/check_script.py --soak-only --cycles 10000 --release
 ```
 
+For hot-reload input detection run `carrot test packages/script_host 'hot reload' --locked`.
+The watcher reads authored source, manifests and dependency locks on a background
+worker. The game loop polls a bounded mailbox; it does not walk packages or read
+files. Identical bytes do not start a build just because an editor touched the
+file. The CLI walkthrough in `cli/tests/check_script.py` changes the text of a
+running system while preserving its exact previous size and modification time
+and checks that the new output continues the same frame and component count.
+This tests detecting edits, not [the 3 s compiler target](https://github.com/RicardoMilos7/carrot/issues/2167).
+
 The list-model differential drives 2,048 actual Stage ticks across four fixed
 seeds, with spawns, despawns, membership changes, optional and mutable query
 lanes, include/exclude filters, events, and 32 independent snapshot reloads.

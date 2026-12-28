@@ -119,6 +119,17 @@ def check_new_and_live(binary, cwd):
         count = lambda e: int(re.search(r" (\d+) at", e["log"]["text"])[1])
         assert count(after) > count(before) and after["log"]["text"].endswith("at 7"), (before, after)
         assert after["log"]["frame"] == count(after), "a frame was lost or repeated across the swap"
+        # A same-size edit with the precise timestamps restored used to be
+        # invisible to a running game. Exercise the real two-image reload.
+        original_stat = source.stat()
+        previous = source.read_bytes()
+        updated = previous.replace(b'"two {}', b'"six {}')
+        assert previous != updated and len(previous) == len(updated)
+        source.write_bytes(updated)
+        os.utime(source, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        live.until(reload("swapped"))
+        with_same_time, _ = live.until(logged("six "))
+        assert count(with_same_time) > count(after) and with_same_time["log"]["frame"] == count(with_same_time)
         builds = list((game / "target/sprout-live").iterdir())
         assert len(builds) == 1, f"replaced builds were not removed: {builds}"
         print(f"edit reached the running game in {swapped['detail']}")

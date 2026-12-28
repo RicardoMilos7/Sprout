@@ -1,0 +1,276 @@
+//! Compile field names into an immutable route over T's public reflected schema.
+//! The hot path uses typed field access. It does not serialize the component,
+//! rebuild a list of path strings, touch neighboring fields or require unsafe.
+priv use std.reflect.TypeKind
+
+priv use sprout_math.{Quatf, Vec3f}
+
+priv use clip.{AnimationClip, PropertyValue}
+priv use errors.{AnimationError, MAX_TRACKS}
+
+/// Adapt a user-defined unit or property to a scalar timeline. Setters must be
+/// infallible for finite samples; e.g. a FogDensity type may clamp its own range.
+interface TimelineScalar {
+    fn write_scalar(&mut self, value: f32)
+}
+interface TimelineVec3 {
+    fn write_vec3(&mut self, value: Vec3f)
+}
+interface TimelineQuat {
+    fn write_quat(&mut self, value: [f32; 4])
+}
+
+f32 : TimelineScalar {
+    fn write_scalar(&mut self, value: f32) {
+        *self = value
+    }
+}
+f64 : TimelineScalar {
+    fn write_scalar(&mut self, value: f32) {
+        *self = value as f64
+    }
+}
+Vec3f : TimelineVec3 {
+    fn write_vec3(&mut self, value: Vec3f) {
+        *self = value
+    }
+}
+[f32; 3] : TimelineVec3 {
+    fn write_vec3(&mut self, value: Vec3f) {
+        *self = [value.x, value.y, value.z]
+    }
+}
+[f32; 4] : TimelineQuat {
+    fn write_quat(&mut self, value: [f32; 4]) {
+        *self = value
+    }
+}
+Quatf : TimelineQuat {
+    fn write_quat(&mut self, value: [f32; 4]) {
+        // The official Quatf constructor accepts axis/angle; the zero-vector
+        // quaternion (w=+/-1) is the identity rotation, not an invalid axis.
+        let x = value[0] as f64
+        let y = value[1] as f64
+        let z = value[2] as f64
+        let length = (x * x + y * y + z * z).sqrt()
+        *self = if length == 0.0 {
+            Quatf.identity()
+        } else {
+            Quatf
+                .from_axis_angle(Vec3f.new(value[0], value[1], value[2]), (2.0 * length.atan2(value[3] as f64)) as f32)
+                .unwrap()
+        }
+    }
+}
+
+error enum BindingError : Clone, Eq, Debug {
+    BadPath(String) "unknown, private, too deep, or incompatible animation field: {0}",
+    Conflict(String) "animation also assigns this field or one of its parents: {0}",
+    InvalidSample "animation sample is non-finite or has an invalid rotation",
+    InvalidClip "invalid clip bounds or too many tracks",
+}
+priv enum Kind : Copy, Clone, Eq {
+    Scalar,
+    Vec,
+    Quat,
+}
+priv struct Route : Copy, Clone {
+    steps: [usize; 16],
+    len: usize,
+}
+Route {
+    priv fn empty(): Route {
+        Route { steps: [0; 16], len: 0 }
+    }
+    priv fn overlaps(&self, other: &Route): bool {
+        for i in 0..self.len.min(other.len) {
+            if self.steps[i] != other.steps[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+priv fn fits<T>(kind: Kind): bool {
+    match kind {
+        Kind.Scalar => implements<T, TimelineScalar>(),
+        Kind.Vec => implements<T, TimelineVec3>(),
+        Kind.Quat => implements<T, TimelineQuat>(),
+    }
+}
+priv fn index_of(segment: str): Option<usize> {
+    if segment.is_empty() || (segment.len() > 1 && segment.as_bytes()[0] == 48) {
+        return Option.None
+    }
+    let mut n: usize = 0
+    for b in segment.as_bytes() {
+        if b < 48 || b > 57 || n > (usize.MAX - 9) / 10 {
+            return Option.None
+        }
+        n = n * 10 + (b - 48) as usize
+    }
+    Option.Some(n)
+}
+priv fn route<T>(name: str, kind: Kind, path: &mut Route): bool {
+    if name.is_empty() || path.len >= 16 {
+        return false
+    }
+    let dot = name.find('.') orelse name.len()
+    if dot == 0 || dot + 1 == name.len() {
+        return false
+    }
+    let head = name[0..dot]
+    let last = dot == name.len()
+    if T.kind == TypeKind.Array {
+        let n = index_of(head) orelse return false
+        if n >= T.len {
+            return false
+        }
+        path.steps[path.len] = n
+        path.len += 1
+        if last {
+            return fits<T.Element>(kind)
+        }
+        return route<T.Element>(name[dot + 1..name.len()], kind, path)
+    } else if T.kind == TypeKind.Struct && !T.path.starts_with("std.") {
+        for f in T.fields {
+            if f.is_pub && f.name == head {
+                path.steps[path.len] = f.index
+                path.len += 1
+                if last {
+                    return fits<f.Type>(kind)
+                }
+                return route<f.Type>(name[dot + 1..name.len()], kind, path)
+            }
+        }
+    }
+    false
+}
+priv interface ArrayTarget {
+    fn store_item(&mut self, path: [usize], at: usize, value: PropertyValue)
+}
+[E; N] : ArrayTarget {
+    fn store_item(&mut self, path: [usize], at: usize, value: PropertyValue) {
+        store<E>(&mut self[path[at]], path, at + 1, value)
+    }
+}
+priv fn store<T>(subject: &mut T, path: [usize], at: usize, value: PropertyValue) {
+    if at == path.len() {
+        match value {
+            PropertyValue.Scalar(x) => {
+                if implements<T, TimelineScalar>() {
+                    subject.write_scalar(x)
+                }
+            }
+            PropertyValue.Vec3(vec) => {
+                if implements<T, TimelineVec3>() {
+                    subject.write_vec3(vec)
+                }
+            }
+            PropertyValue.Quat(q) => {
+                if implements<T, TimelineQuat>() {
+                    subject.write_quat(q)
+                }
+            }
+        }
+        return
+    }
+    let step = path[at]
+    if implements<T, ArrayTarget>() {
+        subject.store_item(path, at, value)
+    } else if T.kind == TypeKind.Struct && !T.path.starts_with("std.") {
+        for f in T.fields {
+            if f.is_pub && f.index == step {
+                store<f.Type>(&mut subject.{f.name}, path, at + 1, value)
+                return
+            }
+        }
+    }
+}
+
+priv fn add<T>(out: &mut List<Route>, name: str, kind: Kind): Result<(), BindingError> {
+    let mut path = Route.empty()
+    if name.len() > 512 || !route<T>(name, kind, &mut path) {
+        return Result.Err(BindingError.BadPath(name.to_string()))
+    }
+    for existing in out.iter() {
+        if path.overlaps(&existing) {
+            return Result.Err(BindingError.Conflict(name.to_string()))
+        }
+    }
+    out.push(path)
+    Result.Ok(())
+}
+
+/// A reusable timeline bound to one concrete component type. Paths are relative
+/// to the component: e.g. "camera.zoom" or "points.2". Binding validates every
+/// target before playback and rejects aliases between parent and child writes.
+struct BoundTimeline<T> {
+    priv clip: AnimationClip,
+    priv routes: List<Route>,
+    priv sampled: List<PropertyValue>,
+}
+BoundTimeline<T> {
+    fn new(clip: AnimationClip): Result<BoundTimeline<T>, BindingError> {
+        let count = clip.total_tracks()
+        if count > MAX_TRACKS || !clip.duration.is_finite() || clip.duration < 0.0 {
+            return Result.Err(BindingError.InvalidClip)
+        }
+        let mut routes = List<Route>.with_capacity(count)
+        for t in clip.scalar_tracks.iter() {
+            add<T>(&mut routes, t.property.as_str(), .Scalar)?
+        }
+        for t in clip.vec3_tracks.iter() {
+            add<T>(&mut routes, t.property.as_str(), .Vec)?
+        }
+        for t in clip.quat_tracks.iter() {
+            add<T>(&mut routes, t.property.as_str(), .Quat)?
+        }
+        let mut sampled = List<PropertyValue>.new()
+        sampled.resize(count, PropertyValue.Scalar(0.0))
+        Result.Ok(BoundTimeline { clip, routes, sampled })
+    }
+    fn clip(&self): &AnimationClip {
+        &self.clip
+    }
+    fn channels(&self): usize {
+        self.routes.len()
+    }
+    /// Sample then commit: if any later curve is invalid the component is
+    /// unchanged. Both route and scratch storage are reserved at bind time.
+    fn apply(&mut self, subject: &mut T, time: f32): Result<(), BindingError> {
+        if !time.is_finite() {
+            return Result.Err(BindingError.InvalidSample)
+        }
+        let t = self.clip.wrap_or_clamp(time)
+        let mut n: usize = 0
+        for named in self.clip.scalar_tracks.iter() {
+            let val = named.track.sample(t)
+            if !val.is_finite() {
+                return Result.Err(BindingError.InvalidSample)
+            }
+            self.sampled[n] = .Scalar(val)
+            n += 1
+        }
+        for named in self.clip.vec3_tracks.iter() {
+            let v = named.track.sample(t)
+            if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+                return Result.Err(BindingError.InvalidSample)
+            }
+            self.sampled[n] = .Vec3(v)
+            n += 1
+        }
+        for named in self.clip.quat_tracks.iter() {
+            let q = named.track
+                .try_sample(t)
+                .map_err(|_e: AnimationError|: BindingError { BindingError.InvalidSample })?
+            self.sampled[n] = .Quat(q)
+            n += 1
+        }
+        for i in 0..n {
+            let path = &self.routes[i]
+            store<T>(subject, path.steps[0..path.len], 0, self.sampled[i])
+        }
+        Result.Ok(())
+    }
+}

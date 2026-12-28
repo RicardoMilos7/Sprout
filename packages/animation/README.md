@@ -160,3 +160,35 @@ To draw the resulting pose instead of sampling one point on the CPU, use
 [`MeshData.upload_skinned` and `ForwardRenderer.deform_mesh`](../render3d/README.md#gpu-deformation).
 The [leaf demo](../../games/skin-demo/) checks the GPU's actual drawable
 vertices against the reference above, then reads the rendered silhouettes.
+
+### Apply a timeline directly to reflected component fields
+
+Build a `BoundTimeline<T>` once for a concrete game component. Each track
+uses its public Carrot field name, relative to the component. Dots descend
+through nested records and zero-based fixed array elements (`points.2.x`).
+The binder rejects unknown/private fields, incompatible channel types,
+out-of-bounds slots, and conflicting writes such as `position` and
+`position.x`. It never falls back to a best-effort partial assignment.
+
+```carrot
+let mut zoom = AnimationClip.new("approach".to_string(), 1.0, false)?
+let curve = ScalarTrack.from_keyframes(List.from([
+    ScalarKeyframe.new(0.0, 10.0), ScalarKeyframe.new(1.0, 4.0)
+]), .Linear)?
+zoom.add_scalar_track("size".to_string(), curve)?
+let mut timeline = BoundTimeline<Camera2D>.new(zoom)?
+timeline.apply(&mut camera, 0.5)? // updates the actual camera's size to 7
+```
+
+All curves, including strict quaternion interpolation, are sampled and
+validated **before** changing the first field. Playback uses the bound field
+routes and reusable value storage; no JSON, scene edit strings, or unsafe
+offsets. `f32` / `f64`, `Vec3f` / `[f32; 3]`, and `Quatf` / XYZW
+`[f32; 4]` have built-in adapters. Implement `TimelineScalar`, `TimelineVec3`
+or `TimelineQuat` on your own value type for units or constrained properties.
+Setters receive a validated value and must be infallible. Dynamic list indices
+and optional-object paths are not assumed stable in a bound component shape.
+
+Keep `timeline.clip()` for `ClipPlayer` event delivery and sprite-frame
+selection. Events remain separate from field assignments so applying one
+sample to multiple entities need not deliver the event more than once.
