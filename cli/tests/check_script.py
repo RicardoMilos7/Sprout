@@ -170,8 +170,11 @@ def check_soak(cwd, cycles, release=False):
     soak, first, second = cwd / "soak.exe", images / f"a{EXT}", images / f"b{EXT}"
     builds = [["packages/script_host", "--example", "reload_soak", "-o", str(soak)],
               [str(DEMO), "-o", str(first)], [str(DEMO), "-o", str(second)]]
+    # The walkthrough builds the same game meanwhile, and the compiler links all
+    # builds of a library at one place in the target folder.
+    env = dict(os.environ, CARROT_TARGET_DIR=str(cwd / "target"))
     for args in builds:
-        subprocess.run(["carrot", "build", *args, "--locked", *(["--release"] if release else [])], cwd=ROOT, check=True, capture_output=True, timeout=300)
+        subprocess.run(["carrot", "build", *args, "--locked", *(["--release"] if release else [])], cwd=ROOT, env=env, check=True, capture_output=True, timeout=300)
     p = subprocess.Popen([str(soak), str(first), str(second), str(cycles)], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, text=True)
     sizes = []
