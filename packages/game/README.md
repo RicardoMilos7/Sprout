@@ -363,7 +363,7 @@ changes that field, and updates the index before the next system. It does not
 serialize the reverse index. Example:
 
 ```carrot
-priv use sprout_game.{Entity, OnDespawn, Relations, relation, system}
+priv use sprout_game.{Entity, Log, OnDespawn, Relations, relation, system}
 
 #[relation(on_target: OnDespawn.Cascade)]
 struct Follows {
@@ -372,11 +372,13 @@ struct Follows {
 }
 
 #[system]
-fn check_followers(links: Relations<Follows>) {
+fn check_followers(links: Relations<Follows>, log: Log) {
     let leader = Entity { id: 8 }
     let followers = links.sources(leader)
     for follower in followers.iter() {
-        assert(links.target(follower) == Option.Some(leader))
+        if links.target(follower) == Option.Some(leader) {
+            log.info("follower is still linked")
+        }
     }
 }
 ```
@@ -394,3 +396,12 @@ targets are remapped even when a target occurs later in the template. An
 external target is preserved only if it exists. Invalid graphs, out-of-range
 IDs and singular parent transforms are rejected before creating anything.
 The returned entity list is in template order; `offset` defaults to zero.
+
+
+To exercise the full native path (generate glue, compile, load, reload and
+check the relation again), run from the Sprout workspace with the pinned
+`carrot` on PATH:
+
+```sh
+carrot run packages/script_host --example relation_game --locked --offline -- packages/game
+```
