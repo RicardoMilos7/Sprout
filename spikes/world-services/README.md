@@ -72,3 +72,50 @@ Pinned native Linux Release. Web/mobile here are **quality presets**, not tests
 on browsers or phones. A native unit regression checks each per-tick cap,
 non-starvation, resumption elapsed time, and zero fresh heap allocations over
 256 warmed 96-actor planning passes.
+
+## M14 full streamed-world/render crossing
+
+The same native seeded test can run physics, navigation, AI, audio, cell
+handoff **and actual GPU rendering in the same measured frame**. 64 terrain
+cells share two meshes cooked from a real heightfield. Residency controls
+submission: unloaded/prefetch-only cells do not draw, proxy cells use the
+coarse mesh, and loaded cells select from actual camera projection and
+per-instance history. Both lenses cross mixed-resolution boundaries; the
+renderer reads back its offscreen 96×96 color attachment and requires terrain
+pixels on visible frames and a genuine clear when the world has unloaded.
+Before drawing, absolute sectors are differenced in integer space.
+The comparison forces the full mesh for the same cells on exactly the same
+route. It changes geometric detail, **not** visibility, gameplay, or
+which events are consumed. It is not a pixel-identical rendering A/B.
+
+```sh
+# Use the same Jolt/locked build setup shown above and a real supported GPU provider.
+python3 spikes/world-services/check.py /tmp/world-services \
+  --compare-lod --rounds 3 --out /tmp/m14-world.json
+```
+
+Pinned native Linux x86-64, software Vulkan (Mesa llvmpipe LLVM 19.1.7),
+CPU 8, three interleaved pairs. Each process: 64 warmup + 2,048 measured
+frames, 1,856 visible/192 empty, peak 21 drawn instances. The same 1,941
+service attachments/retirements and gameplay digest passed in every lane.
+LOD drew **3,846,392 vs 8,270,336 triangles** (53.5% fewer); 5,310
+full-detail instances and 10,843 simplified instances. Per-process p50 fell
+in **3/3 pairs**, median paired reduction **41.5%**. Aggregate results below;
+near/far bins are alternating low/high camera passes, including blank
+teleport frames in both groups.
+
+| Full frame including readback | All fine | LOD |
+|---|---:|---:|
+| Near/far p50 (ms) | 1.945 / 2.276 | 1.872 / 0.799 |
+| Overall p50 / p99 (ms) | 1.996 / 5.675 | 1.156 / 3.026 |
+| p99.9 / worst (ms) | 26.243 / 67.066 | 7.602 / 61.952 |
+| Above 16.667 ms | 7 / 6,144 | 3 / 6,144 |
+| Peak process RSS (KiB, includes driver) | 134,300 | 101,040 |
+
+[Raw samples, adapter, per-process memory and build identity](linux-gpu-crossing.json).
+Three LOD frames still missed 60 Hz. This is a published reference gate, not a
+hitch-free claim, physical input-to-display latency result, or a Metal, DX12
+or mobile-hardware result. Meshes are shared and resident; neither lane reads
+from disk. Hosted Vulkan correctness checks also retain their raw timings;
+enforce a chosen worst-frame threshold with `--max-worst-ms` only on a
+controlled reference device.

@@ -1,0 +1,195 @@
+//! Optional real GPU half of the same deterministic world-services traversal.
+//! Reuse two uploaded representations of a seam-matched 50 m terrain tile;
+//! stream only resident/proxy cells, and measure actual submitted batches.
+priv use gpu.Device
+priv use sprout_math.{Mat4f, Transform3, Vec3f}
+priv use sprout_render3d.{
+    AlphaMode,
+    Bounds3,
+    Camera3d,
+    DrawInstance,
+    ForwardRenderer,
+    MeshLodHistory,
+    MeshLodView,
+    PbrMaterial,
+    Render3dConfig,
+    RenderQueue,
+    simplify_heightfield,
+}
+priv use sprout_streaming.{CellState, LodChain, LodLevel, SectorCoord, WorldStreamer}
+priv const BASE: i32 = 1_000_000
+
+struct CrossingView {
+    priv gpu: Device,
+    priv renderer: ForwardRenderer,
+    priv chain: LodChain,
+    priv draws: List<DrawInstance>,
+    priv history: [MeshLodHistory; 64],
+    priv material: u32,
+    priv hull: Bounds3,
+    priv fine: u32,
+    priv coarse: u32,
+    priv faces: [usize; 2],
+    priv counts: [u64; 2],
+    priv whole: usize,
+    priv background: usize,
+    priv peak: usize,
+    priv all_fine: bool,
+}
+CrossingView {
+    fn new(): Result<CrossingView> {
+        let gpu = Device.open()?
+        let info = gpu.info()
+        println("WORLD_RENDER_ADAPTER backend={:?} name={} software={}", info.backend, info.name, info.software)
+        let mut renderer = ForwardRenderer.new(&gpu, Render3dConfig.portable(96, 96), 64, 4)?
+        let mut heights = List<f32>.with_capacity(17 * 17)
+        for z in 0..17 as usize {
+            for x in 0..17 as usize {
+                // Alternating small ridges, with exactly common border samples.
+                let h: f32 = if z == 0 || x == 0 || x == 16 || z == 16 {
+                    0.0
+                } else {
+                    ((x * 5 + z * 13) % 6) as f32 * 0.75
+                }
+                heights.push(h)
+            }
+        }
+        let full = simplify_heightfield(17, 17, 3.125, 3.125, heights.as_slice(), 1)?
+        let reduced = simplify_heightfield(17, 17, 3.125, 3.125, heights.as_slice(), 4)?
+        let hull = full.mesh.bounds()
+        let fine = renderer.add_mesh(full.mesh.upload(&gpu)?)?
+        let coarse = renderer.add_mesh(reduced.mesh.upload(&gpu)?)?
+        let material = renderer.add_material(
+            PbrMaterial.new([1.0; 4], 0.0, 0.8, [0.25, 0.75, 0.15], 0.5, AlphaMode.Opaque, true)?,
+        )?
+        let chain = LodChain.new(List.from([
+                LodLevel { mesh_id: fine, geometric_error: 0.0, triangle_count: full.triangles, is_impostor: false },
+                LodLevel {
+                    mesh_id: coarse,
+                    geometric_error: reduced.geometric_error,
+                    triangle_count: reduced.triangles,
+                    is_impostor: false,
+                },
+            ]))?
+        Result.Ok(
+            CrossingView {
+                gpu,
+                renderer,
+                chain,
+                draws: List<DrawInstance>.with_capacity(64),
+                history: [MeshLodHistory.new(); 64],
+                material,
+                hull,
+                fine,
+                coarse,
+                faces: [full.triangles as usize, reduced.triangles as usize],
+                counts: [0; 2],
+                whole: 0,
+                background: 0,
+                peak: 0,
+                all_fine: std.env.get("SPROUT_WORLD_FINE_REFERENCE").is_some(),
+            },
+        )
+    }
+    fn frame(&mut self, frame: usize, viewer: SectorCoord, world: &WorldStreamer): Result<()> {
+        // Keep simulation identities in integer sectors. Project into this
+        // camera's local origin before converting to the f32 render world.
+        let high = (frame / 16) % 2 == 1
+        let lift = if high { 230.0 as f32 } else { 28.0 as f32 }
+        let cam = Camera3d.perspective(
+            Vec3f.new(25.0, lift, 55.0),
+            Vec3f.new(25.0, 0.0, 25.0),
+            Vec3f.new(0.0, 0.0, -1.0),
+            1.1,
+            1.0,
+            0.25,
+            550.0,
+        )?
+        let view = MeshLodView.new(&cam, 96, 2.0, 0.15)?
+        self.draws.clear()
+        for i in 0..64 as usize {
+            let cell = SectorCoord.new(BASE + (i % 8) as i32, 0, -BASE + (i / 8) as i32)
+            let state = world.cell_state(cell)
+            if state != CellState.Loaded && state != CellState.ProxyOnly {
+                self.history[i].reset()
+                continue
+            }
+            let x = (cell.x as i64 - viewer.x as i64) * 50
+            let z = (cell.z as i64 - viewer.z as i64) * 50
+            let pose = Transform3.from_matrix(Mat4f.translation(Vec3f.new(x as f32, 0.0, z as f32))).unwrap()
+            let mut item = DrawInstance.new(self.fine, self.material, pose, self.hull)
+            if state == CellState.ProxyOnly {
+                item.mesh_id = self.coarse
+                self.history[i].reset()
+            } else {
+                let mut hist = self.history[i]
+                item = hist.select(&view, &self.chain, item).draw
+                self.history[i] = hist
+            }
+            if self.all_fine {
+                item.mesh_id = self.fine
+            }
+            self.draws.push(item)
+        }
+        let q = RenderQueue.build(&cam, self.draws.as_slice())
+        let stats = self.renderer.draw(&self.gpu, &cam, &q, 0x000000ff)?
+        let colors = self.gpu.read_rgba(self.renderer.output())?
+        // Show that *submitted* visible terrain actually reaches the attachment.
+        let mut lit = false
+        let mut pixel: usize = 0
+        while pixel < colors.len() {
+            if colors[pixel + 1] > 12 {
+                lit = true
+                break
+            }
+            pixel += 4
+        }
+        if stats.instances == 0 {
+            assert(!lit)
+        } else {
+            assert(lit)
+        }
+        if frame >= 64 {
+            self.peak = self.peak.max(stats.instances)
+            if lit {
+                self.whole += 1
+            } else {
+                self.background += 1
+            }
+            for b in q.batches() {
+                let k = if b.mesh_id == self.fine { 0 as usize } else { 1 as usize }
+                self.counts[k] += b.instance_count as u64
+            }
+        }
+        Result.Ok(())
+    }
+    fn finish(&self) {
+        assert(
+            self.counts[0] > 0
+                && (self.counts[1] > 0 || self.all_fine)
+                && self.whole > 0
+                && self.background > 0
+                && self.peak <= 64,
+        )
+        let submitted = self.counts[0] * self.faces[0] as u64 + self.counts[1] * self.faces[1] as u64
+        let highest = (self.counts[0] + self.counts[1]) * self.faces[0] as u64
+        if self.all_fine {
+            assert_eq(submitted, highest)
+        } else {
+            assert(submitted < highest)
+        }
+        println(
+            "WORLD_RENDER frames={} drawn={} empty={} fine_instances={} coarse_instances={} fine_faces={} coarse_faces={} submitted_triangles={} all_fine_triangles={} peak_instances={}",
+            self.whole + self.background,
+            self.whole,
+            self.background,
+            self.counts[0],
+            self.counts[1],
+            self.faces[0],
+            self.faces[1],
+            submitted,
+            highest,
+            self.peak,
+        )
+    }
+}

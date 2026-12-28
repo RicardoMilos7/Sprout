@@ -1,0 +1,197 @@
+//! Optional GPU frustum classification and stable indirect instancing. Input
+//! transforms are uploaded once. Each camera update writes only its six planes.
+//! Visibility never requires an indirect-first-instance feature or a CPU map.
+priv use gpu.{BindGroup, Buffer, BufferUsage, ComputePipeline, Device, GpuError, MapMode}
+
+priv use camera.Camera3d
+priv use scene.{DrawInstance, OpaqueBatch, pack_instance}
+
+priv fn invalid(message: str): GpuError {
+    GpuError { operation: "GpuCullPipeline".to_string(), message: message.to_string() }
+}
+/// One shader module and three compute pipelines per device, shared by scenes.
+struct GpuCullPipeline {
+    priv classify: ComputePipeline,
+    priv scan: ComputePipeline,
+    priv scatter: ComputePipeline,
+}
+priv struct GpuBatch {
+    color: BindGroup,
+    args: Buffer,
+    classify: BindGroup,
+    scan: BindGroup,
+    scatter: BindGroup,
+    groups: u32,
+}
+priv struct GpuScene {
+    batches: List<GpuBatch>,
+    draws: List<OpaqueBatch>,
+    camera: Buffer,
+    memory: GpuCullMemory,
+}
+/// GPU buffer payload only. Driver objects and the rest of the renderer are not included.
+struct GpuCullMemory : Copy, Clone, Eq, Debug {
+    candidates: usize,
+    batches: usize,
+    source_bytes: usize,
+    output_bytes: usize,
+    scratch_bytes: usize,
+}
+/// Counts *submissions*, not visibility. Screen-coverage/visibility is available
+/// only through the optional readback, not a blocking copy in the frame path.
+struct GpuForwardStats : Copy, Clone, Debug {
+    submitted: usize,
+    color_draws: usize,
+    motion_draws: usize,
+    occlusion_depth_draws: usize,
+    uploaded_frame_bytes: usize,
+}
+GpuCullPipeline {
+    fn new(d: &Device): Result<GpuCullPipeline, GpuError> {
+        let sh = d.shader(embed("gpu_cull.wgsl"))?
+        Result.Ok(GpuCullPipeline {
+            classify: d.compute_pipeline(&sh, "classify")?,
+            scan: d.compute_pipeline(&sh, "scan")?,
+            scatter: d.compute_pipeline(&sh, "scatter")?,
+        })
+    }
+    priv fn bind(
+        &self,
+        d: &Device,
+        camera: &Buffer,
+        words: [f32],
+        vertices: u32,
+        out: &Buffer,
+        color: BindGroup,
+    ): Result<GpuBatch, GpuError> {
+        let n = words.len() / 44
+        let groups = (n + 63) / 64
+        if n == 0
+            || n > 65536
+            || n * 44 != words.len()
+            || vertices == 0
+            || words.len() as u64 * 4 > d.limits().max_storage_buffer_binding_size {
+            return Result.Err(invalid("invalid GPU bucket or adapter storage limit"))
+        }
+        let src = d.buffer(words.len() as u64 * 4, BufferUsage.storage())?
+        let ranks = d.buffer(n as u64 * 4, BufferUsage.storage())?
+        let offsets = d.buffer(groups as u64 * 4, BufferUsage.storage())?
+        let args = d.buffer(16, BufferUsage.storage().combine(BufferUsage.indirect()))?
+        let q = d.queue()?
+        q.write_f32(&src, 0, words)?
+        let arg = [vertices, 0, 0, 0]
+        q.write_u32(&args, 0, arg[0..4])?
+        let mut classify = self.classify.bind_group_layout(0)?.bindings()?
+        classify.buffer(0, camera)?
+        classify.buffer(1, &src)?
+        classify.buffer(2, &ranks)?
+        classify.buffer(3, &offsets)?
+        let mut scan = self.scan.bind_group_layout(0)?.bindings()?
+        scan.buffer(3, &offsets)?
+        scan.buffer(5, &args)?
+        let mut scatter = self.scatter.bind_group_layout(0)?.bindings()?
+        scatter.buffer(1, &src)?
+        scatter.buffer(2, &ranks)?
+        scatter.buffer(3, &offsets)?
+        scatter.buffer(4, out)?
+        Result.Ok(
+            GpuBatch {
+                color,
+                args,
+                classify: classify.finish()?,
+                scan: scan.finish()?,
+                scatter: scatter.finish()?,
+                groups: groups as u32,
+            },
+        )
+    }
+    priv fn run(&self, d: &Device, scene: &GpuScene, c: &Camera3d): Result<(), GpuError> {
+        if scene.batches.is_empty() {
+            return Result.Ok(())
+        }
+        let mut p = d.command_encoder()?.begin_compute()?
+        let planes = c.frustum().packed_planes()
+        let q = d.queue()?
+        q.write_f32(&scene.camera, 0, planes[0..24])?
+        // Dispatch order makes all classify writes visible to scan, and all scan
+        // writes visible to scatter. Buckets have disjoint storage.
+        p.set_pipeline(&self.classify)?
+        for b in scene.batches.iter() {
+            p.set_bind_group(0, &b.classify)?
+            p.dispatch(b.groups)?
+        }
+        p.set_pipeline(&self.scan)?
+        for b in scene.batches.iter() {
+            p.set_bind_group(0, &b.scan)?
+            p.dispatch(1)?
+        }
+        p.set_pipeline(&self.scatter)?
+        for b in scene.batches.iter() {
+            p.set_bind_group(0, &b.scatter)?
+            p.dispatch(b.groups)?
+        }
+        q.submit(p.end()?.finish()?)
+    }
+}
+/// Stable sort on initial upload only. All alpha blending stays on the CPU's
+/// back-to-front path, not an approximated GPU order.
+priv fn order(instances: [DrawInstance]): Result<List<usize>, GpuError> {
+    if instances.len() > 65536 {
+        return Result.Err(invalid("scene exceeds 65,536 GPU candidates"))
+    }
+    let mut ids = List<usize>.with_capacity(instances.len())
+    for i in 0..instances.len() {
+        if instances[i].alpha_mode.is_transparent() {
+            return Result.Err(invalid("use the sorted CPU path for blended materials"))
+        }
+        ids.push(i)
+    }
+    ids.sort_by(|a: &usize, b: &usize|: Ordering {
+        instances[*a].mesh_id
+            .cmp(&instances[*b].mesh_id)
+            .then(instances[*a].material_id.cmp(&instances[*b].material_id))
+            .then(a.cmp(b))
+    })
+    Result.Ok(ids)
+}
+priv fn append_instance(out: &mut List<f32>, i: &DrawInstance) {
+    let a = i.world.matrix()
+    let mut supported = true
+    for v in a.column_major() {
+        supported = supported && v.abs() <= 1.0e12
+    }
+    pack_instance(out, i)
+    let lo = i.bounds.min()
+    let hi = i.bounds.max()
+    let l = [lo.x, lo.y, lo.z]
+    let u = [hi.x, hi.y, hi.z]
+    for k in 0..3 as usize {
+        supported = supported && l[k].abs() <= 1.0e12 && u[k].abs() <= 1.0e12
+        out.push(((l[k] as f64 + u[k] as f64) * 0.5) as f32)
+    }
+    // A conservative fail-open sentinel for ranges too wide for WGSL f32 dot products.
+    out.push(if supported { 1.0 } else { 0.0 })
+    for k in 0..3 as usize {
+        out.push(((u[k] as f64 - l[k] as f64) * 0.5) as f32)
+    }
+    out.push(0.0)
+}
+GpuScene {
+    priv fn counts(&self, d: &Device): Result<List<u32>, GpuError> {
+        let mut result = List<u32>.with_capacity(self.batches.len())
+        if self.batches.is_empty() {
+            return Result.Ok(result)
+        }
+        let mut mapped = d.buffer(self.batches.len() as u64 * 4, BufferUsage.readback())?
+        let mut e = d.command_encoder()?
+        for i in 0..self.batches.len() {
+            e.copy_buffer(&self.batches[i].args, 4, &mapped, i as u64 * 4, 4)?
+        }
+        d.queue()?.submit(e.finish()?)?
+        mapped.map_async(MapMode.Read)?
+        for n in mapped.mapped_u32() {
+            result.push(n)
+        }
+        Result.Ok(result)
+    }
+}

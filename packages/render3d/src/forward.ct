@@ -32,6 +32,7 @@ priv use sprout_math.{Transform3, Vec3f}
 priv use camera.Camera3d
 priv use cascades.DirectionalCascades
 priv use clusters.{ClusterCensus, ClusterConfig, ClusterLayout, LightClusters, cluster_layout}
+priv use gpu_cull.{GpuBatch, GpuCullMemory, GpuCullPipeline, GpuForwardStats, GpuScene, append_instance, order}
 priv use lighting.{LightRig, MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SPOT_LIGHTS}
 priv use lighting.CascadeConfig
 priv use maps.{MapOptions, MaterialMap, MaterialMaps, map_layout}
@@ -203,6 +204,7 @@ struct ForwardRenderer {
     priv modes: List<AlphaMode>,
     priv two_sided: List<bool>,
     priv resident: Option<ResidentScene>,
+    priv gpu_scene: Option<GpuScene>,
     priv sun: SunShadows,
     priv maps: MaterialMaps,
     priv sky: SkyBackground,
@@ -325,6 +327,7 @@ ForwardRenderer {
             modes: List<AlphaMode>.with_capacity(max_materials),
             two_sided: List<bool>.with_capacity(max_materials),
             resident: Option.None,
+            gpu_scene: Option.None,
             sun,
             maps,
             sky: SkyBackground.new(),
@@ -539,6 +542,7 @@ ForwardRenderer {
         if id as usize >= self.meshes.len() {
             return Result.Err(reject("unknown mesh"))
         }
+        self.gpu_scene = Option.None // indirect vertex count belongs to the old mesh
         self.meshes[id as usize] = mesh
         self.resident = Option.None
         self.sun.invalidate()
@@ -605,6 +609,9 @@ ForwardRenderer {
         self.queue.write_f32(&self.materials, id as u64 * 48, packed[0..12])?
         // Opaque and Mask share the depth-writing path. A transition into
         // or out of Blend invalidates sorting and cached command classification.
+        if self.modes[id as usize] != m.alpha_mode {
+            self.gpu_scene = Option.None
+        }
         if self.modes[id as usize].is_transparent() != m.alpha_mode.is_transparent() {
             self.resident = Option.None
         }
@@ -843,6 +850,7 @@ ForwardRenderer {
         batches: [OpaqueBatch],
         g: &BindGroup,
         sun: &BindGroup,
+        gpu: Option<&GpuScene>,
     ): Result<(usize, bool), GpuError> {
         let occ = self.clusters.ambient_depth() orelse return Result.Ok((0, false))
         occ.write_view(&self.queue, c)?
@@ -869,7 +877,8 @@ ForwardRenderer {
             p.set_bind_group(1, sun)?
         }
         let mut last: Option<bool> = Option.None
-        for b in batches {
+        for i in 0..batches.len() {
+            let b = batches[i]
             if cutout {
                 p.set_bind_group(2, self.maps.get(b.material_id))?
             } else {
@@ -886,7 +895,13 @@ ForwardRenderer {
             }
             let m = &self.meshes[b.mesh_id as usize]
             p.set_vertex_buffer(m.buffer())?
-            p.draw(m.vertices(), b.instance_count, 0, b.first_instance)?
+            if let Option.Some(scene) = gpu {
+                let b = &scene.batches[i]
+                p.set_bind_group(0, &b.color)?
+                p.draw_indirect(&b.args)?
+            } else {
+                p.draw(m.vertices(), b.instance_count, 0, b.first_instance)?
+            }
         }
         self.queue.submit(p.end()?.finish()?)?
         Result.Ok((batches.len(), cutout))
@@ -901,6 +916,7 @@ ForwardRenderer {
         cluster_group: &BindGroup,
         features: usize,
         motion: bool,
+        gpu: Option<&GpuScene>,
     ): Result<(), GpuError> {
         let mut p = pass
         if !batches.is_empty() {
@@ -922,11 +938,18 @@ ForwardRenderer {
             p.set_bind_group(0, group)?
             p.set_bind_group(1, shadow_group)?
             p.set_bind_group(3, cluster_group)?
-            for batch in batches {
+            for i in 0..batches.len() {
+                let batch = batches[i]
                 p.set_bind_group(2, self.maps.get(batch.material_id))?
                 let mesh = &self.meshes[batch.mesh_id as usize]
                 p.set_vertex_buffer(mesh.buffer())?
-                p.draw(mesh.vertices(), batch.instance_count, 0, batch.first_instance)?
+                if let Option.Some(scene) = gpu {
+                    let b = &scene.batches[i]
+                    p.set_bind_group(0, &b.color)?
+                    p.draw_indirect(&b.args)?
+                } else {
+                    p.draw(mesh.vertices(), batch.instance_count, 0, batch.first_instance)?
+                }
             }
         }
         if !motion {
@@ -1000,21 +1023,154 @@ ForwardRenderer {
         }
         let data = device.buffer((bytes.max(INSTANCE_STRIDE_BYTES)) as u64, BufferUsage.storage())?
         let layout = self.solid.bind_group_layout(0)?
-        let mut bind = layout.bindings()?
-        bind.buffer(0, &self.view)?
-        bind.buffer(1, &data)?
-        bind.buffer(2, &self.materials)?
-        bind.buffer(3, &self.environment)?
-        bind.buffer(4, &self.sunlight)?
-        bind.buffer(5, &self.points)?
-        bind.buffer(6, &self.spots)?
-        let group = bind.finish()?
+        let group = self.instance_group(&layout, &data)?
         if bytes > 0 {
             self.queue.write_f32(&data, 0, q.instance_f32())?
         }
         self.resident = Option.Some(ResidentScene { data, group, commands: q.finish_upload() })
         Result.Ok(bytes)
     }
+    priv fn instance_group(&self, layout: &gpu.BindGroupLayout, data: &Buffer): Result<BindGroup, GpuError> {
+        let mut bind = layout.bindings()?
+        bind.buffer(0, &self.view)?
+        bind.buffer(1, data)?
+        bind.buffer(2, &self.materials)?
+        bind.buffer(3, &self.environment)?
+        bind.buffer(4, &self.sunlight)?
+        bind.buffer(5, &self.points)?
+        bind.buffer(6, &self.spots)?
+        bind.finish()
+    }
+    /// Store static opaque/masked candidates once. Dynamic cameras recull on
+    /// the device. Invalid input leaves the last valid scene intact. Max 65,536
+    /// candidates, 256 material/mesh buckets; blended ordering stays on draw().
+    fn prepare_gpu(&mut self, d: &Device, pipeline: &GpuCullPipeline, instances: [DrawInstance]): Result<
+        GpuCullMemory,
+        GpuError,
+    > {
+        if instances.len() > self.max_instances {
+            return Result.Err(reject("GPU scene exceeds renderer instance capacity"))
+        }
+        let ids = order(instances)?
+        let mut draws = List<OpaqueBatch>.new()
+        let mut scratch: usize = 96 // Six frustum planes, shared by every bucket.
+        let mut memory = GpuCullMemory {
+            candidates: ids.len(),
+            batches: 0,
+            source_bytes: ids.len() * 176,
+            output_bytes: ids.len() * 144,
+            scratch_bytes: 0,
+        }
+        let mut start: usize = 0
+        while start < ids.len() {
+            let item = &instances[ids[start]]
+            if !self.valid_ids(item.mesh_id, item.material_id, false)
+                || self.modes[item.material_id as usize] != item.alpha_mode {
+                return Result.Err(reject("GPU candidate has missing mesh/material or mismatched alpha mode"))
+            }
+            if draws.len() >= 256 {
+                return Result.Err(reject("GPU scene exceeds 256 mesh/material buckets"))
+            }
+            let mut end = start + 1
+            while end < ids.len() {
+                let next = &instances[ids[end]]
+                if next.mesh_id != item.mesh_id || next.material_id != item.material_id {
+                    break
+                }
+                if next.alpha_mode != item.alpha_mode {
+                    return Result.Err(reject("GPU candidate alpha class mismatch"))
+                }
+                end += 1
+            }
+            let n = end - start
+            if n as u64 * 176 > d.limits().max_storage_buffer_binding_size {
+                return Result.Err(reject("GPU scene exceeds adapter storage binding size"))
+            }
+            scratch += n * 4 + ((n + 63) / 64) * 4 + 16
+            draws.push(
+                OpaqueBatch {
+                    mesh_id: item.mesh_id,
+                    material_id: item.material_id,
+                    first_instance: 0,
+                    instance_count: n as u32,
+                },
+            )
+            start = end
+        }
+        memory.batches = draws.len()
+        memory.scratch_bytes = scratch
+        let mut buckets = List<GpuBatch>.new()
+        let camera = d.buffer(96, BufferUsage.uniform())?
+        let layout = self.solid.bind_group_layout(0)?
+        start = 0
+        for draw in draws.iter() {
+            let n = draw.instance_count as usize
+            let mut words = List<f32>.with_capacity(n * 44)
+            for i in start..start + n {
+                append_instance(&mut words, &instances[ids[i]])
+            }
+            let out = d.buffer(n as u64 * 144, BufferUsage.storage())?
+            let color = self.instance_group(&layout, &out)?
+            buckets.push(
+                pipeline.bind(
+                    d,
+                    &camera,
+                    words.as_slice(),
+                    self.meshes[draw.mesh_id as usize].vertices(),
+                    &out,
+                    color,
+                )?,
+            )
+            start += n
+        }
+        self.gpu_scene = Option.Some(GpuScene { batches: buckets, draws, camera, memory })
+        Result.Ok(memory)
+    }
+    /// Reuses Stage A's actual materials, lighting, SSAO and motion passes.
+    /// No CPU visibility readback; use read_gpu_visibility only for diagnostics.
+    fn draw_gpu(&self, d: &Device, pipeline: &GpuCullPipeline, camera: &Camera3d, clear: u32): Result<
+        GpuForwardStats,
+        GpuError,
+    > {
+        let scene = match self.gpu_scene {
+            Option.Some(x) => &x,
+            Option.None => return Result.Err(reject("no GPU scene; call prepare_gpu")),
+        }
+        pipeline.run(d, scene, camera)?
+        let empty: [TransparentDraw; 0] = []
+        let result = self.frame(
+            d,
+            camera,
+            scene.draws.as_slice(),
+            empty[0..0],
+            &self.group,
+            scene.memory.candidates,
+            clear,
+            if scene.batches.is_empty() { 0 } else { 96 },
+            Option.Some(scene),
+        )?
+        Result.Ok(
+            GpuForwardStats {
+                submitted: scene.memory.candidates,
+                color_draws: result.color_draws,
+                motion_draws: result.motion_draws,
+                occlusion_depth_draws: result.occlusion_depth_draws,
+                uploaded_frame_bytes: result.uploaded_frame_bytes,
+            },
+        )
+    }
+    /// Explicit *synchronous* diagnostics, one count per stable mesh/material
+    /// bucket, initially zero. Not needed to draw or compute visibility.
+    fn read_gpu_visibility(&self, d: &Device): Result<List<u32>, GpuError> {
+        match self.gpu_scene {
+            Option.Some(scene) => scene.counts(d),
+            Option.None => Result.Err(reject("no GPU scene; call prepare_gpu")),
+        }
+    }
+    fn clear_gpu_scene(&mut self) {
+        self.gpu_scene = Option.None
+    }
+
     /// Rebuild after camera/frustum, mesh instance, or alpha-class changes.
     /// Lighting and same-class material edits do not force matrix uploads.
     fn draw_prepared(&self, device: &Device, camera: &Camera3d, clear: u32): Result<ForwardStats, GpuError> {
@@ -1034,6 +1190,7 @@ ForwardRenderer {
             r.commands.count,
             clear,
             0,
+            Option.None,
         )
     }
     fn clear_prepared(&mut self) {
@@ -1057,6 +1214,7 @@ ForwardRenderer {
             q.instance_count(),
             clear,
             q.instance_count() * INSTANCE_STRIDE_BYTES,
+            Option.None,
         )
     }
     priv fn frame(
@@ -1069,6 +1227,7 @@ ForwardRenderer {
         count: usize,
         clear: u32,
         uploaded: usize,
+        gpu: Option<&GpuScene>,
     ): Result<ForwardStats, GpuError> {
         let jitter = camera.jitter_ndc()
         if !self.settings.jitter_enabled && (jitter[0] != 0.0 || jitter[1] != 0.0) {
@@ -1102,6 +1261,7 @@ ForwardRenderer {
             batches,
             group,
             shadow_group,
+            gpu,
         )?
         let ao = self.clusters.ambient_depth().is_some()
         let cluster_group = self.clusters.sampled(camera)
@@ -1121,6 +1281,7 @@ ForwardRenderer {
                     (if self.clusters.has_probes() { 2 as usize } else { 0 as usize })
             },
             false,
+            gpu,
         )?
         let calls = batches.len() + transparent.len()
         let mut motion_draws: usize = 0
@@ -1134,6 +1295,7 @@ ForwardRenderer {
                 cluster_group,
                 0,
                 true,
+                gpu,
             )?
             motion_draws = calls
         }
