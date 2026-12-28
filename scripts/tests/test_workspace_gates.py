@@ -19,12 +19,37 @@ class WorkspaceGates(unittest.TestCase):
                 manifest.touch()
                 packages.append({"name": name, "manifest_path": str(manifest)})
             graph = {"workspace_members": ["b", "a"], "packages": packages}
-            self.assertEqual(workspace_packages(graph, root), [root / "a", root / "b"])
+            self.assertEqual(workspace_packages(graph, root),
+                             [(root / name).resolve() for name in ("a", "b")])
             for bad_members in ([], ["a", "a"], ["missing"]):
                 with self.subTest(bad_members=bad_members), self.assertRaises(ValueError):
                     workspace_packages({**graph, "workspace_members": bad_members}, root)
             with self.assertRaises(ValueError):
                 workspace_packages({**graph, "packages": packages + [packages[0]]}, root)
+
+    def test_symlinked_workspace_preserves_identity_and_refuses_escapes(self):
+        # macOS temp roots commonly spell /private/var as /var. Exercise the
+        # same alias on other POSIX hosts; do not make a Windows symlink a CI prerequisite.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            real = base / "workspace"
+            alias = base / "alias"
+            (real / "app").mkdir(parents=True)
+            (real / "app/carrot.toml").touch()
+            external = base / "external"
+            external.mkdir()
+            (external / "carrot.toml").touch()
+            try:
+                alias.symlink_to(real, target_is_directory=True)
+                (real / "escape").symlink_to(external, target_is_directory=True)
+            except (OSError, NotImplementedError) as err:
+                self.skipTest(f"directory symlinks unsupported: {err}")
+            graph = {"workspace_members": ["app"], "packages": [
+                {"name": "app", "manifest_path": str(alias / "app/carrot.toml")}]}
+            self.assertEqual(workspace_packages(graph, alias), [real / "app"])
+            graph["packages"][0]["manifest_path"] = str(alias / "escape/carrot.toml")
+            with self.assertRaisesRegex(ValueError, "invalid workspace manifest"):
+                workspace_packages(graph, alias)
 
     def test_refuse_manifest_outside_root_or_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
