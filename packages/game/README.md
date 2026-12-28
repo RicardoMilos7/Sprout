@@ -191,7 +191,7 @@ that: `#[system, after("walk")]`. Systems run one after another, on one thread.
 | | |
 | --- | --- |
 | Components | `Transform`, `Look`, `Name`, `Tags`, `Camera`, `Timer`, `Area`, and [every kind of node](#nodes-from-code) |
-| Resources | `Time` (`delta`, `elapsed`, `frame`), `Input` (`stick`, `held`, `pressed`, `released`), `Random` (`next`, `between`) |
+| Resources | `Time` (`delta`, `elapsed`, `frame`), [`SoundLevels`](#sound-from-code), `Input` (`stick`, `held`, `pressed`, `released`), `Random` (`next`, `between`) |
 | Events | `Entered` and `Left` from an `Area`, `Rang` from a `Timer`, `AnimationEnded` from an `AnimatedSprite2D` |
 
 A game cannot give a component, resource or event of its own one of these names.
@@ -208,7 +208,7 @@ away, or gives it to an entity it spawns. The game window shows it in the same f
 | 2D | `Node2D`, `Camera2D`, `Sprite2D`, `AnimatedSprite2D`, `Label`, `PointLight2D`, `Particles2D` |
 | 3D | `Node3D`, `Camera3D`, `Sprite3D`, `DirectionalLight3D`, `OmniLight3D`, `SpotLight3D`, `WorldEnvironment`, `Particles3D` |
 | Screen | `ScreenText`, `ScreenImage`, `ScreenButton`, `ScreenSlider`, `ScreenBar`, `ScreenRow`, `ScreenColumn` |
-| Sound | `AudioPlayer` |
+| Sound | `AudioPlayer`, `AudioListener` |
 
 ```carrot
 #[system]
@@ -232,13 +232,59 @@ repeats them and does nothing if they already play, so it can be called every fr
 `AnimationEnded` names the sprite. `restart()`, `stop()` and `resume()` do what they say.
 
 Values out of range are brought inside it when they are shown. Of several cameras that
-are `current`, the first one counts. The game plays the sounds of an `AudioPlayer` that
-its scene started with; changing one from code is not heard yet
-([#104](https://github.com/RicardoMilos7/Sprout/issues/104)).
+are `current`, the first one counts.
 
 [Lamplighter](../../games/nodes-demo/README.md) uses a label, a light, an animated
 sprite, particles and a camera from code. Controls of the screen are in
 [game menus and HUDs](../../docs/game-hud.md).
+
+## Sound from code
+
+Play a sound once with `commands.play`:
+
+```carrot
+let _ = commands.play(SoundCue.new("sound/jump.wav"))
+let _ = commands.play(SoundCue.new("sound/hit.wav").volume(0.6).pitch(1.2).on("ui"))
+let _ = commands.play(SoundCue.new("sound/splash.wav").at(there.position, 5.0))
+```
+
+Music, and anything else that goes on, is an `AudioPlayer` on an entity. It ends with
+the entity:
+
+```carrot
+let _ = commands.spawn("Music").with(AudioPlayer.new("sound/theme.ogg", 0.5))
+
+#[system]
+fn calm(players: Query<&mut AudioPlayer>, game: Res<Game>) {
+    for music in players.iter() {
+        if game.value.over && music.playing {
+            music.fade_out(2.0)
+        }
+    }
+}
+```
+
+| | |
+| --- | --- |
+| `play()`, `stop()` | From the beginning; to the end |
+| `pause()`, `resume()` | Keep the place |
+| `fade_to(volume, seconds)`, `fade_out(seconds)` | Change evenly; `fade_out` stops there |
+| `sound`, `volume`, `pitch`, `looping` | Can change while it plays. Another `sound` takes over |
+| `fade` | Seconds that every start, stop and change of volume takes |
+| `near` | 0 is heard the same everywhere. Otherwise it comes from its entity: fully within this distance, and quieter and from its side beyond |
+
+What has a place is heard by the first current `AudioListener`, otherwise by the camera.
+On a 2D scene only the plane counts.
+
+Every sound belongs to a bus: `effects` (a cue), `music` (a player), `dialogue` or `ui`.
+The resource `SoundLevels` holds the volume of each and of `all`.
+
+Sprout plays WAV, Ogg Vorbis, MP3 and FLAC files of up to about 170 seconds. It loads files
+up to 512 KB before they are needed; a larger one starts when it is loaded. Up to 64
+sounds are heard at once, and up to 64 cues can start in a frame. Without a sound device
+the game goes on and the console says that it is silent. If the device is unplugged,
+looping sounds start again with the next one. Tests and `sprout game run` play nothing:
+look at `sounds`, `nodes` and `levels` of the `Frame`.
 
 ## While it plays
 

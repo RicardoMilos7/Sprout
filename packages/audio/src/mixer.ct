@@ -2,10 +2,23 @@
 //! never decodes, resamples, copies a clip, grows a list, logs or locks.
 priv use std.sync.Shared
 
-priv use audio.{AudioBuffer, ResampleQuality, RtBuffer, remix_channels, resample}
+priv use audio.{AudioBuffer, RtBuffer}
 
-priv use command_pipe.{CommandReader, command_pipe}
-priv use control.{ClipId, MixCommand, MixerControl, RuntimeCounters, Source, clip_id, controls, new_bank}
+priv use command_pipe.{PipeReader, pipe}
+priv use control.{
+    ClipId,
+    Delivery,
+    MAX_CLIPS,
+    MixCommand,
+    MixerControl,
+    PreparedClip,
+    RuntimeCounters,
+    Source,
+    claim_clip,
+    clip_id,
+    controls,
+    new_bank,
+}
 priv use mix_types.{BusFilter, MixError, Stereo}
 priv use stream.{StreamFeed, StreamLane, stream_pair}
 
@@ -15,8 +28,16 @@ priv struct Voice : Copy, Clone {
     source: Source,
     bus: usize,
     levels: Stereo,
+    // Where the levels are going and how many frames are left until then.
+    goal: Stereo,
+    left: usize,
+    ending: bool,
+    held: bool,
     looping: bool,
     cursor: usize,
+    // Between two samples, for a pitch other than 1.
+    part: f32,
+    pitch: f32,
 }
 priv fn idle(): Voice {
     Voice {
@@ -25,20 +46,30 @@ priv fn idle(): Voice {
         source: Source.Clip(0),
         bus: 0,
         levels: Stereo.silence(),
+        goal: Stereo.silence(),
+        left: 0,
+        ending: false,
+        held: false,
         looping: false,
         cursor: 0,
+        part: 0.0,
+        pitch: 1.0,
     }
 }
 
 struct GameMixer {
     priv bank: u64,
     priv rate: u32,
-    priv clips: List<AudioBuffer>,
+    // Every place from the start, so that the callback never grows the list.
+    priv clips: List<PreparedClip>,
+    // What an empty place holds. Kept, so that the callback never frees it.
+    priv blank: PreparedClip,
     priv streams: List<StreamLane>,
     priv voices: List<Voice>,
     priv buses: [BusFilter; 4],
     priv master: f32,
-    priv queue: CommandReader,
+    priv queue: PipeReader<MixCommand>,
+    priv shelf: PipeReader<Delivery>,
     priv counters: Shared<RuntimeCounters>,
 }
 
@@ -55,22 +86,28 @@ GameMixer {
             return Result.Err(MixError.Invalid("expected 8–192 kHz, 1–128 voices and 2–4096 commands".to_string()))
         }
         let bank = new_bank()?
-        let (writer, queue) = command_pipe(command_capacity)
+        let (writer, queue) = pipe<MixCommand>(command_capacity)
+        let (sender, shelf) = pipe<Delivery>(64)
         let counters = Shared.new(RuntimeCounters.new())
-        let control = controls(bank, writer, counters.clone())
+        let control = controls(bank, rate, writer, sender, counters.clone())
         let mut voices = List<Voice>.with_capacity(voice_capacity)
         voices.resize(voice_capacity, idle())
+        let blank = PreparedClip.blank(rate)
+        let mut clips = List<PreparedClip>.with_capacity(MAX_CLIPS)
+        clips.resize(MAX_CLIPS, blank.clone())
         Result.Ok(
             (
                 GameMixer {
                     bank,
                     rate,
-                    clips: .new(),
+                    clips,
+                    blank,
                     streams: .new(),
                     voices,
                     buses: [BusFilter.new(); 4],
                     master: 1.0,
                     queue,
+                    shelf,
                     counters,
                 },
                 control,
@@ -83,35 +120,12 @@ GameMixer {
     }
 
     /// Convert to a common stereo/rate on the loading thread, not in mix().
+    /// Once the device has the mixer, `MixerControl.add_clip` brings more.
     fn add_clip(&mut self, pcm: &AudioBuffer): Result<ClipId, MixError> {
-        if self.clips.len() >= 1024
-            || pcm.frame_count() == 0
-            || pcm.channels == 0
-            || pcm.channels > 32
-            || pcm.sample_rate < 1000
-            || pcm.sample_rate > 384000
-            || pcm.samples.len() > 16777216
-            || pcm.samples.len() % (pcm.channels as usize) != 0 {
-            return Result.Err(MixError.Invalid("empty, malformed, oversized clip or full bank".to_string()))
-        }
-        for sample in pcm.samples.iter() {
-            if !sample.is_finite() || sample < -1.0 || sample > 1.0 {
-                return Result.Err(MixError.Invalid("clip PCM must be finite and normalized".to_string()))
-            }
-        }
-        let output_frames = (pcm.frame_count() as u64) * (self.rate as u64) / (pcm.sample_rate as u64)
-        if output_frames == 0 || output_frames > 8388608 {
-            return Result.Err(MixError.Capacity("resampled clip length".to_string()))
-        }
-        let stereo = remix_channels(pcm, 2).map_err(|e| MixError.Invalid(format("{}", e)))?
-        let sound = if stereo.sample_rate == self.rate {
-            stereo
-        } else {
-            resample(&stereo, self.rate, ResampleQuality.WindowedSinc).map_err(|e| MixError.Invalid(format("{}", e)))?
-        }
-        let result = clip_id(self.bank, self.clips.len())
-        self.clips.push(sound)
-        Result.Ok(result)
+        let clip = PreparedClip.new(pcm, self.rate)?
+        let slot = claim_clip(self.counters.get())?
+        self.clips[slot] = clip
+        Result.Ok(clip_id(self.bank, slot))
     }
 
     /// Register the ring before starting the audio thread, then hand the
@@ -131,7 +145,7 @@ GameMixer {
                 let mut free = self.voices.len()
                 let mut blocked = false
                 match source {
-                    Source.Clip(s) => blocked = s >= self.clips.len(),
+                    Source.Clip(s) => blocked = s >= self.clips.len() || self.clips[s].frames() == 0,
                     Source.Stream(s) => {
                         if s >= self.streams.len() {
                             blocked = true
@@ -162,8 +176,14 @@ GameMixer {
                         source,
                         bus: bus.index(),
                         levels: settings.balance(),
+                        goal: settings.balance(),
+                        left: 0,
+                        ending: false,
+                        held: false,
                         looping: settings.looping,
                         cursor: 0,
+                        part: 0.0,
+                        pitch: settings.pitch,
                     }
                 }
             }
@@ -179,9 +199,41 @@ GameMixer {
                 for i in 0..self.voices.len() {
                     if self.voices[i].playing && self.voices[i].token == token {
                         self.voices[i].levels = settings.balance()
+                        self.voices[i].goal = settings.balance()
+                        self.voices[i].left = 0
+                        self.voices[i].ending = false
+                        self.voices[i].pitch = settings.pitch
                         if let Source.Clip(_) = self.voices[i].source {
                             self.voices[i].looping = settings.looping
                         }
+                        break
+                    }
+                }
+            }
+            MixCommand.Glide(token, settings, frames, stop) => {
+                for i in 0..self.voices.len() {
+                    if self.voices[i].playing && self.voices[i].token == token {
+                        let v = &mut self.voices[i]
+                        v.goal = settings.balance()
+                        v.left = frames
+                        v.ending = stop
+                        v.pitch = settings.pitch
+                        if let Source.Clip(_) = v.source {
+                            v.looping = settings.looping
+                        }
+                        if frames == 0 || v.held && stop {
+                            v.levels = v.goal
+                            v.left = 0
+                            v.playing = !stop
+                        }
+                        break
+                    }
+                }
+            }
+            MixCommand.Hold(token, held) => {
+                for i in 0..self.voices.len() {
+                    if self.voices[i].playing && self.voices[i].token == token {
+                        self.voices[i].held = held
                         break
                     }
                 }
@@ -209,6 +261,10 @@ GameMixer {
             return
         }
         // Every valid stereo frame is overwritten below; no redundant clear.
+        for _ in 0..8 {
+            let new = self.shelf.pop() orelse break
+            self.clips[new.slot] = new.clip
+        }
         for _ in 0..32 {
             let cmd = self.queue.pop() orelse break
             self.apply(cmd)
@@ -220,34 +276,56 @@ GameMixer {
         let mut active = [0 as usize; 128]
         let mut active_count: usize = 0
         for i in 0..self.voices.len() {
-            if self.voices[i].playing {
+            if self.voices[i].playing && !self.voices[i].held {
                 active[active_count] = i
                 active_count += 1
             }
         }
         let mut underruns: usize = 0
         let mut finishes: usize = 0
+        // Taken out for the block, so that a voice is worked on in place while
+        // clips and buses are read. An empty list allocates nothing.
+        let mut voices = mem.replace(&mut self.voices, .new())
+        let clips = mem.replace(&mut self.clips, .new())
+        let streams = mem.replace(&mut self.streams, .new())
         for frame in 0..out.frames() {
             let mut groups = [Stereo.silence(); 4]
             for j in 0..active_count {
                 let i = active[j]
-                let mut v = self.voices[i]
+                let v = &mut voices[i]
                 if !v.playing {
                     continue
                 }
                 let mut sample = Stereo.silence()
                 match v.source {
                     Source.Clip(k) => {
-                        let clip = &self.clips[k]
+                        let clip = clips[k].samples()
+                        let frames = clip.len() / 2
                         let at = v.cursor * 2
-                        sample = Stereo { left: clip.samples[at], right: clip.samples[at + 1] }
-                        v.cursor += 1
-                        // add_clip owns an already-converted interleaved stereo
-                        // buffer. Use its known two-channel layout; do not
-                        // perform general channel validation/division per sample.
-                        if v.cursor >= clip.samples.len() / 2 {
+                        sample = Stereo { left: clip[at], right: clip[at + 1] }
+                        if v.pitch == 1.0 && v.part == 0.0 {
+                            v.cursor += 1
+                        } else {
+                            // A line between two samples; the end meets the start
+                            // of a loop, or silence.
+                            let mut next = Stereo.silence()
+                            if v.cursor + 1 < frames {
+                                next = Stereo { left: clip[at + 2], right: clip[at + 3] }
+                            } else if v.looping {
+                                next = Stereo { left: clip[0], right: clip[1] }
+                            }
+                            sample.left += (next.left - sample.left) * v.part
+                            sample.right += (next.right - sample.right) * v.part
+                            let on = v.part + v.pitch
+                            v.cursor += on as usize
+                            v.part = on - on.floor()
+                        }
+                        if v.cursor >= frames {
                             if v.looping {
-                                v.cursor = 0
+                                v.cursor -= frames
+                                if v.cursor >= frames {
+                                    v.cursor %= frames
+                                }
                             } else {
                                 v.playing = false
                                 finishes += 1
@@ -255,7 +333,7 @@ GameMixer {
                         }
                     }
                     Source.Stream(k) => {
-                        let lane = &self.streams[k]
+                        let lane = &streams[k]
                         if let Option.Some(chunk) = lane.pop() {
                             sample = chunk
                         } else if lane.ended() {
@@ -268,7 +346,19 @@ GameMixer {
                 }
                 groups[v.bus].left += sample.left * v.levels.left
                 groups[v.bus].right += sample.right * v.levels.right
-                self.voices[i] = v
+                if v.left > 0 {
+                    let share = 1.0 / v.left as f32
+                    v.levels.left += (v.goal.left - v.levels.left) * share
+                    v.levels.right += (v.goal.right - v.levels.right) * share
+                    v.left -= 1
+                    if v.left == 0 {
+                        v.levels = v.goal
+                        if v.ending && v.playing {
+                            v.playing = false
+                            finishes += 1
+                        }
+                    }
+                }
             }
             let mut sum = Stereo.silence()
             for b in 0..4 {
@@ -281,6 +371,9 @@ GameMixer {
             out.set_frame(frame, 0, if l < -1.0 { -1.0 } else if l > 1.0 { 1.0 } else { l })
             out.set_frame(frame, 1, if r < -1.0 { -1.0 } else if r > 1.0 { 1.0 } else { r })
         }
+        self.voices = voices
+        self.clips = clips
+        self.streams = streams
         let counts = self.counters.get()
         let _ = counts.frames.fetch_add(out.frames())
         if underruns != 0 {

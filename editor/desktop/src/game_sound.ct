@@ -1,129 +1,634 @@
-//! The sounds of a scene's AudioPlayer nodes. They start with the game, stop
-//! and start again with a restart, and hold still while it is paused.
+//! What a playing game sounds like. `Band` holds what should be heard, as the
+//! scene and the game's systems say; `Speaker` loads the files on a thread of its
+//! own and makes the mixer follow. Without a sound device the game goes on, and
+//! the console says why it is silent.
+priv use std.channel.{Channel, TryRecv}
+
 priv use audio.{StreamConfig, decode_file}
-priv use sprout_audio.{Bus, ClipId, GameAudioDevice, GameMixer, MixerControl, VoiceSettings}
+priv use sprout_audio.{
+    Bus,
+    BusSettings,
+    ClipId,
+    GameAudioDevice,
+    GameMixer,
+    MixerControl,
+    PreparedClip,
+    VoiceId,
+    VoiceSettings,
+}
 priv use sprout_commands.NodeUse
+priv use sprout_editor_play.StageNews
+priv use sprout_game.{MAX_CUES, NodeNews, SoundCue, SoundLevels, Vec3}
+priv use sprout_math.Vec3f
+priv use sprout_script_host.part_node
+
+priv use game_scene.GameScene
+priv use node_desk.matching_files
 
 priv const RATE: u32 = 48000
+priv const VOICES: usize = 64
+/// Files that Sprout can play, by their ending.
+priv const PLAYABLE: str = "wav ogg mp3 flac"
+/// Short files are loaded before anything asks for them, so that the first jump
+/// is heard at once.
+priv const SHORT_BYTES: u64 = 512 * 1024
+priv const MAX_EARLY: usize = 64
+/// A sound that starts this many seconds after its cue would only confuse.
+priv const LATE: f32 = 0.5
+/// Even a sudden change takes this long, because a jump in volume clicks.
+priv const SOFT: f32 = 0.02
+/// Seconds between two tries to find a device after the old one has gone.
+priv const RETRY: f32 = 2.0
 
-/// The open sound device with its loaded clips.
+/// An AudioPlayer as the game has it now.
+priv struct Player : Clone {
+    id: u64,
+    sound: String,
+    volume: f32,
+    pitch: f32,
+    bus: String,
+    looping: bool,
+    playing: bool,
+    paused: bool,
+    near: f32,
+    fade: f32,
+    starts: String,
+    /// Where its entity is, when it is heard from there.
+    at: Option<Vec3f>,
+}
+priv fn player(id: u64, node: &NodeUse): Player {
+    Player {
+        id,
+        sound: node.text("sound"),
+        volume: node.number("volume"),
+        pitch: node.number("pitch"),
+        bus: node.text("bus"),
+        looping: node.on("loop"),
+        playing: node.on("playing"),
+        paused: false,
+        near: node.number("near"),
+        fade: node.number("fade"),
+        starts: String.new(),
+        at: Option.None,
+    }
+}
+priv struct Cue {
+    what: SoundCue,
+    age: f32,
+}
+
+/// What should be heard.
+struct Band {
+    // The players that the scene starts with.
+    priv first: List<Player>,
+    priv players: List<Player>,
+    priv cues: List<Cue>,
+    priv levels: SoundLevels,
+}
+Band {
+    fn new(nodes: [(u64, NodeUse)]): Band {
+        let mut first = List<Player>.new()
+        for (id, node) in nodes {
+            if node.kind.as_str() == "AudioPlayer" {
+                first.push(player(id, &node))
+            }
+        }
+        Band { players: first.clone(), first, cues: .new(), levels: SoundLevels.default() }
+    }
+    /// A new run starts with the players of the scene.
+    fn restart(&mut self) {
+        self.players = self.first.clone()
+        self.cues.clear()
+        self.levels = SoundLevels.default()
+    }
+    priv fn learn(&mut self, news: &NodeNews) {
+        if news.kind.as_str() != "AudioPlayer" {
+            return
+        }
+        let Option.Some(part) = news.part.clone() else {
+            self.players.retain(|p: &Player| { p.id != news.id })
+            return
+        }
+        let node = part_node(&part) orelse return
+        let mut now = player(news.id, &node)
+        for field in part.fields.iter() {
+            match field.name.as_str() {
+                "paused" => now.paused = field.value.as_str() == "true",
+                "starts" => now.starts = field.value.clone(),
+                _ => {}
+            }
+        }
+        for old in self.players.iter_mut() {
+            if old.id == now.id {
+                *old = now
+                return
+            }
+        }
+        self.players.push(now)
+    }
+    fn absorb(&mut self, news: &StageNews) {
+        for change in news.nodes.iter() {
+            self.learn(&change)
+        }
+        if !news.removed.is_empty() {
+            self.players.retain(|p: &Player| { !news.removed.contains(&p.id) })
+        }
+        if let Option.Some(levels) = news.levels {
+            self.levels = levels
+        }
+        for cue in news.sounds.iter() {
+            if self.cues.len() >= MAX_CUES {
+                let _ = self.cues.remove(0)
+            }
+            self.cues.push(Cue { what: cue.clone(), age: 0.0 })
+        }
+    }
+    /// Note where the players are that are heard from their place.
+    fn stand(&mut self, scene: &GameScene) {
+        for p in self.players.iter_mut() {
+            p.at = if p.near > 0.0 { scene.place(p.id) } else { Option.None }
+        }
+    }
+    /// Whether anything comes from a place, so that somebody has to listen there.
+    fn placed(&self): bool {
+        self.players.iter().any(|p| p.near > 0.0) || self.cues.iter().any(|c| c.what.place.is_some())
+    }
+}
+
+/// Where the player hears from.
+struct Ears : Copy, Clone {
+    at: Vec3f,
+    right: Vec3f,
+    /// On a plane, depth is not distance.
+    flat: bool,
+}
+Ears {
+    fn origin(): Ears {
+        Ears { at: Vec3f.new(0.0, 0.0, 0.0), right: Vec3f.new(1.0, 0.0, 0.0), flat: true }
+    }
+    /// How loud something at `there` is, and how far to the right, -1 to 1.
+    fn hear(&self, there: Vec3f, near: f32): (f32, f32) {
+        let (x, y) = (there.x - self.at.x, there.y - self.at.y)
+        let z: f32 = if self.flat { 0.0 } else { there.z - self.at.z }
+        let far = (x * x + y * y + z * z).sqrt()
+        if !far.is_finite() {
+            return (0.0, 0.0)
+        }
+        let near = near.max(0.001)
+        let side = x * self.right.x + y * self.right.y + z * self.right.z
+        // Close by, a sound does not jump from one ear to the other.
+        (near / far.max(near), (side / far.max(near)).max(-1.0).min(1.0))
+    }
+}
+
+/// A file on its way from the disk to the mixer.
+priv struct Shelf {
+    clip: Option<PreparedClip>,
+    /// Its place in the mixer that is open now.
+    place: Option<ClipId>,
+    broken: bool,
+}
+priv struct Loaded {
+    file: String,
+    clip: Result<PreparedClip, String>,
+}
+
+/// What the mixer plays for one player of the band.
+priv struct Track {
+    want: Player,
+    voice: Option<VoiceId>,
+    /// The start that this voice, or the last one, stands for.
+    begun: bool,
+    level: f32,
+    /// How much the level changes in a second.
+    pace: f32,
+    held: bool,
+    told: Option<VoiceSettings>,
+}
+/// The open device, if there is one, and the way to its mixer.
 priv struct Desk {
-    device: GameAudioDevice,
+    device: List<GameAudioDevice>,
     control: MixerControl,
-    clips: List<(ClipId, VoiceSettings)>,
+    /// The levels it was told.
+    levels: SoundLevels,
 }
 
 struct Speaker {
+    priv project: String,
     priv desk: List<Desk>,
+    priv shelves: Map<String, Shelf>,
+    priv ask: Channel<String>,
+    priv done: Channel<Loaded>,
+    priv loading: bool,
+    priv tracks: List<Track>,
+    // Voices that end, until the mixer has taken the order.
+    priv leaving: List<(VoiceId, VoiceSettings)>,
     /// What could not be played and why, in words for the user.
     troubles: List<String>,
     // The run the sounds were started for, and whether they are moving.
     priv runs: Option<u32>,
     priv moving: bool,
+    // No device was found; tried again only with a new run.
+    priv silent: bool,
+    // The device went away; seconds until the next try.
+    priv lost: Option<f32>,
 }
-Speaker {
-    /// Load the sounds of these nodes from the project's folder. A device is
-    /// opened only when there is something to play.
-    fn new(project: str, nodes: [(u64, NodeUse)]): Speaker {
-        let mut out = Speaker { desk: .new(), troubles: .new(), runs: Option.None, moving: false }
-        let mut wanted = List<NodeUse>.new()
-        for (_, node) in nodes {
-            if node.kind.as_str() == "AudioPlayer" && !node.text("sound").is_empty() {
-                wanted.push(node.clone())
-            }
+
+priv fn load(project: String, ask: Channel<String>, done: Channel<Loaded>) {
+    while let Option.Some(file) = ask.recv() {
+        let at = path.Path.new(project.as_str()).join(file.as_str()).as_str().to_string()
+        let clip = match decode_file(at.as_str()) {
+            Result.Ok(pcm) => PreparedClip.new(&pcm, RATE).map_err(|e| format("{}", e)),
+            Result.Err(why) => Result.Err(format("{}", why)),
         }
-        if wanted.is_empty() {
-            return out
-        }
-        let (mut mixer, control) = match GameMixer.new(RATE, 64, 64) {
-            Result.Ok(made) => made,
-            Result.Err(why) => {
-                out.troubles.push(format("Sound: {}", why))
-                return out
-            }
-        }
-        let mut clips = List<(ClipId, VoiceSettings)>.new()
-        for node in wanted.iter() {
-            let file = node.text("sound")
-            let at = path.Path.new(project).join(file.as_str()).as_str().to_string()
-            let pcm = match decode_file(at.as_str()) {
-                Result.Ok(pcm) => pcm,
-                Result.Err(why) => {
-                    out.troubles.push(format("The sound {} cannot be played: {}", file, why))
-                    continue
-                }
-            }
-            match mixer.add_clip(&pcm) {
-                Result.Ok(clip) => clips.push(
-                    (clip, VoiceSettings { gain: node.number("volume"), pan: 0.0, looping: node.on("loop") }),
-                ),
-                Result.Err(why) => out.troubles.push(format("The sound {} cannot be played: {}", file, why)),
-            }
-        }
-        if clips.is_empty() {
-            return out
-        }
-        match GameAudioDevice.open(mixer, StreamConfig.new(RATE, 2, 256)) {
-            Result.Ok(device) => out.desk.push(Desk { device, control, clips }),
-            Result.Err(why) => out.troubles.push(format("No sound device: {}", why)),
-        }
-        out
-    }
-    /// Keep up with the game: which run it is in and whether it moves.
-    fn follow(&mut self, runs: u32, running: bool) {
-        if self.desk.is_empty() {
+        if done.send(Loaded { file, clip }).is_err() {
             return
         }
-        if self.desk[0].device.poll_removed() {
-            self.desk.clear()
-            return
-        }
-        let start = running && self.runs != Option.Some(runs)
-        let turn = running != self.moving
-        self.moving = running
-        if start {
-            self.runs = Option.Some(runs)
-        }
-        let desk = &mut self.desk[0]
-        if start {
-            let _ = desk.control.stop_all()
-            for (clip, settings) in desk.clips {
-                let _ = desk.control.play_clip(clip, Bus.Music, settings)
-            }
-        }
-        if turn {
-            if running {
-                desk.device.resume()
-            } else {
-                desk.device.pause()
-            }
-        }
     }
-    /// How many sounds are loaded.
-    fn loaded(&self): usize {
-        if self.desk.is_empty() {
-            0
-        } else {
-            self.desk[0].clips.len()
-        }
+}
+priv fn settings(level: f32, pan: f32, pitch: f32, looping: bool): VoiceSettings {
+    VoiceSettings { gain: level.max(0.0).min(4.0), pan, looping, pitch: pitch.max(0.05).min(8.0) }
+}
+priv fn same(a: &VoiceSettings, b: &VoiceSettings): bool {
+    a.gain == b.gain && a.pan == b.pan && a.pitch == b.pitch && a.looping == b.looping
+}
+priv fn bus(name: str): Bus {
+    Bus.named(name) orelse Bus.Effects
+}
+priv fn loudness(level: f32): f32 {
+    if level.is_finite() {
+        level.max(0.0).min(4.0)
+    } else {
+        1.0
     }
 }
 
-test "a scene without sounds opens nothing and a missing file is said" {
-    let quiet = [(1 as u64, NodeUse.new("Timer")), (2 as u64, NodeUse.new("AudioPlayer"))].to_list()
-    let none = Speaker.new("", quiet.as_slice())
-    assert(none.loaded() == 0 && none.troubles.is_empty())?
-    let mut node = NodeUse.new("AudioPlayer")
-    node.set("sound", "art/song.ogg")
-    let lost = [(3 as u64, node)].to_list()
-    let mut speaker = Speaker.new("game", lost.as_slice())
-    assert(speaker.loaded() == 0 && speaker.troubles.len() == 1)?
-    assert(speaker.troubles[0].contains("art/song.ogg"))?
-    speaker.follow(1, true)
+Speaker {
+    /// Get ready to play the sounds of a project. A project without sound files
+    /// opens nothing.
+    fn new(project: str, band: &Band): Speaker {
+        let mut out = Speaker {
+            project: project.to_string(),
+            desk: .new(),
+            shelves: .new(),
+            ask: Channel<String>.unbounded(),
+            done: Channel<Loaded>.unbounded(),
+            loading: false,
+            tracks: .new(),
+            leaving: .new(),
+            troubles: .new(),
+            runs: Option.None,
+            moving: false,
+            silent: false,
+            lost: Option.None,
+        }
+        for p in band.players.iter() {
+            out.want(p.sound.as_str())
+        }
+        if !project.is_empty() {
+            for file in matching_files(project, PLAYABLE).iter() {
+                if out.shelves.len() >= MAX_EARLY {
+                    break
+                }
+                let at = path.Path.new(project).join(file.as_str()).as_str().to_string()
+                if fs.metadata(at.as_str()).is_ok_and(|m| m.size <= SHORT_BYTES) {
+                    out.want(file.as_str())
+                }
+            }
+        }
+        out
+    }
+    /// Load a file unless that has begun already.
+    priv fn want(&mut self, file: str) {
+        if file.is_empty() || self.shelves.contains_key(&file.to_string()) {
+            return
+        }
+        if !self.loading {
+            self.loading = true
+            let (project, ask, done) = (self.project.clone(), self.ask.clone(), self.done.clone())
+            let _ = thread.spawn(|| load(project, ask, done))
+        }
+        let _ = self.shelves.insert(file.to_string(), Shelf { clip: Option.None, place: Option.None, broken: false })
+        let _ = self.ask.send(file.to_string())
+    }
+    priv fn unpack(&mut self) {
+        loop {
+            let TryRecv.Value(new) = self.done.try_recv() else {
+                return
+            }
+            let mut shelf = Shelf { clip: Option.None, place: Option.None, broken: false }
+            match new.clip {
+                Result.Ok(clip) => shelf.clip = Option.Some(clip),
+                Result.Err(why) => {
+                    self.troubles.push(format("The sound {} cannot be played: {}", new.file, why))
+                    shelf.broken = true
+                }
+            }
+            let _ = self.shelves.insert(new.file, shelf)
+        }
+    }
+    /// Open a mixer without a device, for a test to listen to.
+    priv fn offline(&mut self): GameMixer {
+        let (mixer, control) = GameMixer.new(RATE, VOICES, 1024).unwrap()
+        self.desk.push(Desk { device: .new(), control, levels: SoundLevels.default() })
+        mixer
+    }
+    priv fn open(&mut self): Result<(), String> {
+        let (mixer, control) = GameMixer.new(RATE, VOICES, 1024).map_err(|e| format("{}", e))?
+        let device = GameAudioDevice.open(mixer, StreamConfig.new(RATE, 2, 256)).map_err(|e| format("{}", e))?
+        let mut opened = List<GameAudioDevice>.new()
+        opened.push(device)
+        self.desk.push(Desk { device: opened, control, levels: SoundLevels.default() })
+        Result.Ok(())
+    }
+    // Everything has to be handed to the next mixer again.
+    priv fn forget(&mut self) {
+        self.desk.clear()
+        self.leaving.clear()
+        for t in self.tracks.iter_mut() {
+            t.voice = Option.None
+            t.told = Option.None
+            // Music goes on with the next device; what was heard once is over.
+            t.begun = t.begun && !t.want.looping
+        }
+        for (_, shelf) in self.shelves.iter_mut() {
+            shelf.place = Option.None
+        }
+    }
+    /// The clip of a file. None while it is loading or if there is none.
+    priv fn clip(&mut self, file: str): Option<ClipId> {
+        let shelf = self.shelves.get(&file.to_string())?
+        if shelf.place.is_some() || self.desk.is_empty() {
+            return shelf.place
+        }
+        let clip = shelf.clip.clone()?
+        let place = self.desk[0].control.add_clip(clip).ok()
+        self.shelves.get_mut(&file.to_string())?.place = place
+        place
+    }
+    /// Keep up with the game: which run it is in, whether it moves, what the band
+    /// should play and where it is heard.
+    fn follow(&mut self, band: &mut Band, runs: u32, running: bool, seconds: f32, ears: Ears) {
+        for p in band.players.iter() {
+            if p.playing {
+                self.want(p.sound.as_str())
+            }
+        }
+        for c in band.cues.iter() {
+            self.want(c.what.sound.as_str())
+        }
+        self.unpack()
+        if !self.desk.is_empty() && !self.desk[0].device.is_empty() && self.desk[0].device[0].poll_removed() {
+            self.forget()
+            self.lost = Option.Some(RETRY)
+            self.troubles.push(
+                "The sound device has gone. The game goes on silently until there is another one.".to_string(),
+            )
+        }
+        if self.runs != Option.Some(runs) {
+            if running {
+                self.runs = Option.Some(runs)
+            }
+            self.silent = false
+            self.tracks.clear()
+            self.leaving.clear()
+            if !self.desk.is_empty() {
+                let _ = self.desk[0].control.stop_all()
+            }
+        }
+        let turn = running != self.moving
+        self.moving = running
+        if self.desk.is_empty() {
+            self.reach(&*band, running, seconds)
+        } else if turn && !self.desk[0].device.is_empty() {
+            if running {
+                self.desk[0].device[0].resume()
+            } else {
+                self.desk[0].device[0].pause()
+            }
+        }
+        if self.desk.is_empty() || !running {
+            if running {
+                self.shorten(band, seconds)
+            }
+            return
+        }
+        self.level(&band.levels)
+        self.play_band(&*band, seconds, ears)
+        self.play_cues(band, seconds, ears)
+        let mut late = List<(VoiceId, VoiceSettings)>.new()
+        for (voice, set) in mem.replace(&mut self.leaving, .new()).into_iter() {
+            if self.desk[0].control.glide(voice, set, SOFT, stop: true).is_err() {
+                late.push((voice, set))
+            }
+        }
+        self.leaving = late
+    }
+    // Open a device once something could be heard.
+    priv fn reach(&mut self, band: &Band, running: bool, seconds: f32) {
+        let ready = self.shelves.iter().any(|item| item.1.clip.is_some())
+        if !running || !ready || self.silent || (band.players.is_empty() && band.cues.is_empty()) {
+            return
+        }
+        if let Option.Some(left) = self.lost {
+            if left > seconds {
+                self.lost = Option.Some(left - seconds)
+                return
+            }
+        }
+        match self.open() {
+            Result.Ok(()) => {
+                if self.lost.is_some() {
+                    self.troubles.push("There is a sound device again.".to_string())
+                }
+                self.lost = Option.None
+            }
+            Result.Err(why) => {
+                if self.lost.is_some() {
+                    self.lost = Option.Some(RETRY)
+                    return
+                }
+                self.silent = true
+                self.troubles.push(format("No sound device, so the game is silent: {}", why))
+            }
+        }
+    }
+    // Cues that nobody could hear in time are over.
+    priv fn shorten(&mut self, band: &mut Band, seconds: f32) {
+        for c in band.cues.iter_mut() {
+            c.age += seconds
+        }
+        band.cues.retain(|c: &Cue| { c.age < LATE })
+    }
+    priv fn level(&mut self, now: &SoundLevels) {
+        let desk = &mut self.desk[0]
+        if desk.levels == *now {
+            return
+        }
+        let mut told = desk.control.set_master(loudness(now.all)).is_ok()
+        for (bus, gain) in [
+            (Bus.Effects, now.effects),
+            (Bus.Music, now.music),
+            (Bus.Dialogue, now.dialogue),
+            (Bus.Ui, now.ui),
+        ] {
+            let mut set = BusSettings.normal()
+            set.gain = loudness(gain)
+            told = desk.control.set_bus(bus, set).is_ok() && told
+        }
+        if told {
+            desk.levels = *now
+        }
+    }
+    priv fn play_band(&mut self, band: &Band, seconds: f32, ears: Ears) {
+        let mut kept = List<Track>.with_capacity(self.tracks.len())
+        for track in mem.replace(&mut self.tracks, .new()).into_iter() {
+            if band.players.iter().any(|p| p.id == track.want.id) {
+                kept.push(track)
+            } else {
+                self.dismiss(track.voice, &track.told)
+            }
+        }
+        self.tracks = kept
+        for p in band.players.iter() {
+            let mut at = self.tracks.len()
+            for i in 0..self.tracks.len() {
+                if self.tracks[i].want.id == p.id {
+                    at = i
+                    break
+                }
+            }
+            if at == self.tracks.len() {
+                let mut idle = p.clone()
+                idle.playing = false
+                self.tracks.push(
+                    Track {
+                        want: idle,
+                        voice: Option.None,
+                        begun: false,
+                        level: 0.0,
+                        pace: 0.0,
+                        held: false,
+                        told: Option.None,
+                    },
+                )
+            }
+            self.play_one(at, &p, seconds, ears)
+        }
+    }
+    // Let a voice end without a click.
+    priv fn dismiss(&mut self, voice: Option<VoiceId>, told: &Option<VoiceSettings>) {
+        if let Option.Some(id) = voice {
+            let last = *told orelse settings(0.0, 0.0, 1.0, false)
+            self.leaving.push((id, VoiceSettings { gain: 0.0, ..last }))
+        }
+    }
+    priv fn play_one(&mut self, at: usize, now: &Player, seconds: f32, ears: Ears) {
+        let before = self.tracks[at].want.clone()
+        if now.playing && (!before.playing || before.starts != now.starts || before.sound != now.sound) {
+            let (voice, told) = (self.tracks[at].voice, self.tracks[at].told)
+            self.dismiss(voice, &told)
+            let track = &mut self.tracks[at]
+            track.voice = Option.None
+            track.told = Option.None
+            track.begun = false
+            track.held = false
+            track.level = if now.fade > 0.0 { 0.0 } else { now.volume }
+            track.pace = if now.fade > 0.0 { now.volume / now.fade } else { 0.0 }
+        } else if before.volume != now.volume || before.playing != now.playing {
+            let goal = if now.playing { now.volume } else { 0.0 }
+            let track = &mut self.tracks[at]
+            track.pace = if now.fade > 0.0 { (goal - track.level).abs() / now.fade } else { 0.0 }
+        }
+        self.tracks[at].want = (*now).clone()
+        let goal = if now.playing { now.volume } else { 0.0 }
+        if !now.paused {
+            let track = &mut self.tracks[at]
+            let step = track.pace * seconds
+            track.level = if track.pace <= 0.0 || (goal - track.level).abs() <= step {
+                goal
+            } else if goal > track.level {
+                track.level + step
+            } else {
+                track.level - step
+            }
+        }
+        let mut gain = self.tracks[at].level
+        let mut pan: f32 = 0.0
+        if now.near > 0.0 {
+            if let Option.Some(there) = now.at {
+                let (reach, side) = ears.hear(there, now.near)
+                gain *= reach
+                pan = side
+            }
+        }
+        let set = settings(gain, pan, now.pitch, now.looping)
+        if now.playing && !self.tracks[at].begun {
+            let clip = self.clip(now.sound.as_str()) orelse return
+            if let Result.Ok(voice) = self.desk[0].control.play_clip(clip, bus(now.bus.as_str()), set) {
+                self.tracks[at].voice = Option.Some(voice)
+                self.tracks[at].told = Option.Some(set)
+                self.tracks[at].begun = true
+            }
+        }
+        let voice = self.tracks[at].voice orelse return
+        if !now.playing && (self.tracks[at].level <= 0.0 || now.paused) {
+            let told = self.tracks[at].told
+            self.dismiss(Option.Some(voice), &told)
+            self.tracks[at].voice = Option.None
+            self.tracks[at].told = Option.None
+            return
+        }
+        if self.tracks[at].held != now.paused && self.desk[0].control.hold(voice, now.paused).is_ok() {
+            self.tracks[at].held = now.paused
+        }
+        let news = match self.tracks[at].told {
+            Option.Some(old) => !same(&old, &set),
+            Option.None => true,
+        }
+        if news && self.desk[0].control.glide(voice, set, seconds.max(SOFT).min(1.0)).is_ok() {
+            self.tracks[at].told = Option.Some(set)
+        }
+    }
+    priv fn play_cues(&mut self, band: &mut Band, seconds: f32, ears: Ears) {
+        let mut waiting = List<Cue>.new()
+        for cue in mem.replace(&mut band.cues, .new()).into_iter() {
+            let mut cue = cue
+            let Option.Some(clip) = self.clip(cue.what.sound.as_str()) else {
+                cue.age += seconds
+                let broken = self.shelves.get(&cue.what.sound).is_some_and(|s| s.broken)
+                if cue.age < LATE && !broken {
+                    waiting.push(cue)
+                }
+                continue
+            }
+            let mut gain = cue.what.loud
+            let mut pan: f32 = 0.0
+            if let Option.Some(p) = cue.what.place {
+                let (reach, side) = ears.hear(Vec3f.new(p.x, p.y, p.z), cue.what.near)
+                gain *= reach
+                pan = side
+            }
+            let set = settings(gain, pan, cue.what.speed, false)
+            let _ = self.desk[0].control.play_clip(clip, bus(cue.what.bus.as_str()), set)
+        }
+        band.cues = waiting
+    }
 }
-test "a sound file is loaded and follows the game" {
-    // A tenth of a second of silence, as a WAV file.
-    let size: u32 = 4800 * 2
+Speaker : Drop {
+    fn drop(&mut self) {
+        // The loading thread ends with its file; nobody waits for it.
+        self.ask.close()
+        self.done.close()
+    }
+}
+
+priv use audio.RtBuffer
+priv use sprout_script_host.node_part
+
+/// A tenth of a second of one level, as a WAV file.
+priv fn tone(file: str, level: i32) {
+    let frames: u32 = 4800
     let mut wav = List<u8>.new()
     let words = |out: &mut List<u8>, n: u32, bytes: i32| {
         for i in 0..bytes {
@@ -131,27 +636,197 @@ test "a sound file is loaded and follows the game" {
         }
     }
     wav.extend("RIFF".as_bytes().to_list())
-    words(&mut wav, size + 36, 4)
+    words(&mut wav, frames * 2 + 36, 4)
     wav.extend("WAVEfmt ".as_bytes().to_list())
     for (n, bytes) in [(16 as u32, 4), (1, 2), (1, 2), (48000, 4), (96000, 4), (2, 2), (16, 2)] {
         words(&mut wav, n, bytes)
     }
     wav.extend("data".as_bytes().to_list())
-    words(&mut wav, size, 4)
-    for _ in 0..size {
-        wav.push(0)
+    words(&mut wav, frames * 2, 4)
+    for _ in 0..frames {
+        words(&mut wav, level as u32, 2)
     }
-    fs.create_dir("game").unwrap()
-    fs.write("game/hush.wav", wav.as_slice()).unwrap()
+    fs.write(file, wav.as_slice()).unwrap()
+}
+/// A speaker that is listened to in place of a device.
+priv struct Booth {
+    band: Band,
+    speaker: Speaker,
+    mixer: GameMixer,
+    ears: Ears,
+    run: u32,
+}
+Booth {
+    fn new(nodes: List<(u64, NodeUse)>): Booth {
+        fs.create_dir("game").unwrap()
+        tone("game/low.wav", 8192)
+        tone("game/high.wav", 16384)
+        let band = Band.new(nodes.as_slice())
+        let mut speaker = Speaker.new("game", &band)
+        let mixer = speaker.offline()
+        // Both files are loaded before the first frame.
+        for _ in 0..500 {
+            speaker.unpack()
+            if speaker.shelves.iter().filter(|s| s.1.clip.is_some()).count() == 2 {
+                break
+            }
+            time.sleep(time.Duration.from_millis(10))
+        }
+        Booth { band, speaker, mixer, ears: Ears.origin(), run: 1 }
+    }
+    /// Let the game go on for a tenth of a second and say how loud each ear
+    /// hears it at the end, in 32768ths.
+    fn listen(&mut self): (i32, i32) {
+        self.speaker.follow(&mut self.band, self.run, true, 0.1, self.ears)
+        let mut out = RtBuffer.new(RATE, 2, 4800)
+        self.mixer.mix(&mut out)
+        let level = |channel: u16|: i32 { (out.get_frame(4700, channel) * 32768.0).round() as i32 }
+        (level(0), level(1))
+    }
+    /// The game's player 3 is like this now: `sound=low.wav volume=1`.
+    fn change(&mut self, fields: str) {
+        let mut part = node_part(&NodeUse.new("AudioPlayer"))
+        for field in fields.split(" ") {
+            let pair: List<str> = field.split("=").collect()
+            part = part.with(pair[0], pair[1])
+        }
+        let mut news = StageNews.empty()
+        news.nodes.push(NodeNews { id: 3, parent: 0, kind: "AudioPlayer".to_string(), part: Option.Some(part) })
+        self.band.absorb(&news)
+    }
+    fn cue(&mut self, cue: SoundCue) {
+        let mut news = StageNews.empty()
+        news.sounds.push(cue)
+        self.band.absorb(&news)
+    }
+}
+priv fn music(sound: str): (u64, NodeUse) {
     let mut node = NodeUse.new("AudioPlayer")
-    node.set("sound", "hush.wav")
-    let one = [(3 as u64, node)].to_list()
-    let mut speaker = Speaker.new("game", one.as_slice())
-    if speaker.troubles.len() == 1 && speaker.troubles[0].starts_with("No sound device") {
+    node.set("sound", sound)
+    node.set("volume", "1")
+    (3, node)
+}
+
+test "a player starts with the game, fades, pauses, changes its sound and ends with its object" {
+    let mut booth = Booth.new([music("low.wav")].to_list())
+    assert_eq(booth.listen(), (8192, 8192))?
+    // Half as loud over four tenths of a second.
+    booth.change("sound=low.wav volume=0.5 fade=0.4")
+    let on_the_way = booth.listen().0
+    assert(on_the_way > 7000 && on_the_way < 7300)?
+    for _ in 0..3 {
+        let _ = booth.listen()
+    }
+    assert_eq(booth.listen(), (4096, 4096))?
+    booth.change("sound=low.wav volume=0.5 paused=true")
+    assert_eq(booth.listen(), (0, 0))?
+    booth.change("sound=low.wav volume=0.5")
+    assert_eq(booth.listen(), (4096, 4096))?
+    booth.change("sound=high.wav volume=0.5")
+    assert_eq(booth.listen(), (8192, 8192))?
+    // It gets quieter until it stops, and plays again when it is told to.
+    booth.change("sound=high.wav volume=0.5 fade=0.2 playing=false")
+    let quieter = booth.listen().0
+    assert(quieter > 3900 && quieter < 4400)?
+    let _ = booth.listen()
+    assert_eq(booth.listen(), (0, 0))?
+    booth.change("sound=low.wav volume=1 starts=1")
+    assert_eq(booth.listen(), (8192, 8192))?
+    let mut news = StageNews.empty()
+    news.removed.push(3)
+    booth.band.absorb(&news)
+    assert_eq(booth.listen(), (0, 0))?
+    // A new run has the music of the scene again.
+    booth.run = 2
+    booth.band.restart()
+    assert_eq(booth.listen(), (8192, 8192))?
+    assert(booth.speaker.troubles.is_empty())?
+}
+test "cues play once, from their place and at the volume of their kind" {
+    let mut booth = Booth.new(.new())
+    let long = SoundCue.new("low.wav").pitch(0.5)
+    booth.cue(long.clone())
+    assert_eq(booth.listen(), (8192, 8192))?
+    assert_eq(booth.listen(), (8192, 8192))?
+    assert_eq(booth.listen(), (0, 0))?
+    // To the right of the listener and twice as far as `near`.
+    booth.ears.at = Vec3f.new(1.0, 0.0, 0.0)
+    booth.cue(long.clone().at(Vec3.new(5.0, 0.0, 9.0), 2.0))
+    assert_eq(booth.listen(), (0, 4096))?
+    let _ = booth.listen()
+    let mut news = StageNews.empty()
+    news.levels = Option.Some(SoundLevels { effects: 0.5, music: 0.0, ..SoundLevels.default() })
+    booth.band.absorb(&news)
+    booth.cue(long.clone())
+    assert_eq(booth.listen(), (4096, 4096))?
+    let _ = booth.listen()
+    booth.cue(long.on("music"))
+    assert_eq(booth.listen(), (0, 0))?
+    // One without a file is said once and the others still play.
+    for _ in 0..2 {
+        booth.cue(SoundCue.new("lost.ogg"))
+    }
+    for _ in 0..200 {
+        let _ = booth.listen()
+        if !booth.speaker.troubles.is_empty() {
+            break
+        }
+        time.sleep(time.Duration.from_millis(5))
+    }
+    assert(booth.speaker.troubles.len() == 1 && booth.speaker.troubles[0].contains("lost.ogg"))?
+}
+test "a player is heard from its object, on a plane and in space" {
+    let mut ears = Ears.origin()
+    let near = |a: (f32, f32), gain: f32, pan: f32|: bool { (a.0 - gain).abs() < 0.0001 && (a.1 - pan).abs() < 0.0001 }
+    assert(near(ears.hear(Vec3f.new(0.0, 0.0, 0.0), 2.0), 1.0, 0.0))?
+    assert(near(ears.hear(Vec3f.new(-1.0, 0.0, 50.0), 2.0), 1.0, -0.5))?
+    assert(near(ears.hear(Vec3f.new(-8.0, 0.0, 0.0), 2.0), 0.25, -1.0))?
+    ears.flat = false
+    assert(near(ears.hear(Vec3f.new(0.0, 0.0, 8.0), 2.0), 0.25, 0.0))?
+    // Turned around, right is left.
+    ears.right = Vec3f.new(-1.0, 0.0, 0.0)
+    assert(near(ears.hear(Vec3f.new(4.0, 0.0, 0.0), 2.0), 0.5, -1.0))?
+}
+test "a scene without sounds opens nothing and the game goes on without a device" {
+    let quiet = [(1 as u64, NodeUse.new("Timer")), (2 as u64, NodeUse.new("AudioPlayer"))].to_list()
+    let mut band = Band.new(quiet.as_slice())
+    let mut speaker = Speaker.new("", &band)
+    for _ in 0..3 {
+        speaker.follow(&mut band, 1, true, 0.1, Ears.origin())
+    }
+    assert(speaker.desk.is_empty() && !speaker.loading && speaker.troubles.is_empty())?
+}
+test "a device plays what a scene starts, or the console says why there is none" {
+    fs.create_dir("game").unwrap()
+    tone("game/hush.wav", 0)
+    let mut band = Band.new([music("hush.wav")].to_list().as_slice())
+    let mut speaker = Speaker.new("game", &band)
+    for _ in 0..500 {
+        speaker.follow(&mut band, 1, true, 0.01, Ears.origin())
+        if !speaker.desk.is_empty() || speaker.silent {
+            break
+        }
+        time.sleep(time.Duration.from_millis(10))
+    }
+    if speaker.silent {
+        assert_eq(speaker.troubles.len(), 1)?
+        assert(speaker.troubles[0].starts_with("No sound device, so the game is silent"))?
         return Result.Ok(())
     }
-    assert(speaker.troubles.is_empty() && speaker.loaded() == 1)?
-    speaker.follow(1, true)
-    speaker.follow(1, false)
-    speaker.follow(2, true)
+    assert(speaker.troubles.is_empty() && speaker.desk.len() == 1)?
+    speaker.follow(&mut band, 1, false, 0.01, Ears.origin())
+    speaker.follow(&mut band, 2, true, 0.01, Ears.origin())
+    // Pulled out, the game goes on; the music waits for the next device.
+    speaker.desk[0].device[0].simulate_device_loss()
+    for _ in 0..100 {
+        speaker.follow(&mut band, 2, true, 0.001, Ears.origin())
+        if !speaker.troubles.is_empty() {
+            break
+        }
+        time.sleep(time.Duration.from_millis(10))
+    }
+    assert(speaker.desk.is_empty() && speaker.troubles[0].contains("sound device has gone"))?
+    speaker.follow(&mut band, 2, true, RETRY, Ears.origin())
+    speaker.follow(&mut band, 2, true, 0.01, Ears.origin())
+    assert(speaker.troubles[1].contains("sound device again") && speaker.tracks[0].begun)?
 }

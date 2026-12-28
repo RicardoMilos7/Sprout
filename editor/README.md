@@ -152,7 +152,7 @@ Inspector.
 | --- | --- |
 | 2D | `Node2D`, `Camera2D`, `Sprite2D`, `AnimatedSprite2D`, `Label`, `PointLight2D`, `Particles2D` |
 | 3D | `Node3D`, `Camera3D`, `DirectionalLight3D`, `OmniLight3D`, `SpotLight3D`, `WorldEnvironment`, `Sprite3D`, `Particles3D` |
-| Both | `Area`, `Timer`, `AudioPlayer` |
+| Both | `Area`, `Timer`, `AudioPlayer`, `AudioListener` |
 
 The scene views and the game window draw them with the same code. A marker stands
 for what the game does not show, such as a camera. The game opens in 2D or 3D after

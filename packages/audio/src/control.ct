@@ -3,8 +3,13 @@
 priv use std.atomic.{AtomicBool, AtomicU64, AtomicUsize}
 priv use std.sync.Shared
 
-priv use command_pipe.CommandWriter
+priv use audio.{AudioBuffer, ResampleQuality, remix_channels, resample}
+
+priv use command_pipe.PipeWriter
 priv use mix_types.{Bus, BusSettings, MixError, VoiceSettings}
+
+/// How many clips a mixer can hold.
+const MAX_CLIPS: usize = 1024
 
 // Chosen off the callback. Never recycle an identity if the 64-bit counter
 // saturates, so a handle from a closed mixer cannot address its successor.
@@ -61,10 +66,67 @@ enum Source : Copy, Clone {
     Clip(usize),
     Stream(usize),
 }
+/// A clip in the mixer's own layout. Preparing one takes a while: do it on a
+/// loading thread. Clones share the samples.
+struct PreparedClip : Clone {
+    priv sound: Shared<AudioBuffer>,
+}
+PreparedClip {
+    /// Convert to stereo at `rate`, the rate of the mixer that will play it.
+    fn new(pcm: &AudioBuffer, rate: u32): Result<PreparedClip, MixError> {
+        if pcm.frame_count() == 0
+            || pcm.channels == 0
+            || pcm.channels > 32
+            || pcm.sample_rate < 1000
+            || pcm.sample_rate > 384000
+            || pcm.samples.len() > 16777216
+            || pcm.samples.len() % (pcm.channels as usize) != 0 {
+            return Result.Err(MixError.Invalid("empty, malformed or oversized clip".to_string()))
+        }
+        for sample in pcm.samples.iter() {
+            if !sample.is_finite() || sample < -1.0 || sample > 1.0 {
+                return Result.Err(MixError.Invalid("clip PCM must be finite and normalized".to_string()))
+            }
+        }
+        let output_frames = (pcm.frame_count() as u64) * (rate as u64) / (pcm.sample_rate as u64)
+        if output_frames == 0 || output_frames > 8388608 {
+            return Result.Err(MixError.Capacity("resampled clip length".to_string()))
+        }
+        let stereo = remix_channels(pcm, 2).map_err(|e| MixError.Invalid(format("{}", e)))?
+        let sound = if stereo.sample_rate == rate {
+            stereo
+        } else {
+            resample(&stereo, rate, ResampleQuality.WindowedSinc).map_err(|e| MixError.Invalid(format("{}", e)))?
+        }
+        Result.Ok(PreparedClip { sound: Shared.new(sound) })
+    }
+    /// No sound at all, for a place without a clip.
+    fn blank(rate: u32): PreparedClip {
+        PreparedClip { sound: Shared.new(AudioBuffer.from_samples(rate, 2, .new()).unwrap()) }
+    }
+    fn frames(&self): usize {
+        self.sound.get().frame_count()
+    }
+    fn sample_rate(&self): u32 {
+        self.sound.get().sample_rate
+    }
+    fn samples(&self): [f32] {
+        self.sound.get().samples.as_slice()
+    }
+}
+/// A clip on its way to the audio thread, and its place there.
+struct Delivery {
+    slot: usize,
+    clip: PreparedClip,
+}
+
 enum MixCommand : Copy, Clone {
     Play(u64, Source, Bus, VoiceSettings),
     Stop(u64),
     Update(u64, VoiceSettings),
+    /// Settings to reach within so many frames, and whether to stop there.
+    Glide(u64, VoiceSettings, usize, bool),
+    Hold(u64, bool),
     BusFx(Bus, BusSettings),
     Master(f32),
     StopAll,
@@ -77,6 +139,8 @@ struct RuntimeCounters {
     rejected: AtomicUsize,
     finished: AtomicUsize,
     invalid_blocks: AtomicUsize,
+    /// Clip places that were given out.
+    clips: AtomicUsize,
 }
 RuntimeCounters {
     fn new(): RuntimeCounters {
@@ -87,6 +151,7 @@ RuntimeCounters {
             rejected: AtomicUsize.new(0),
             finished: AtomicUsize.new(0),
             invalid_blocks: AtomicUsize.new(0),
+            clips: AtomicUsize.new(0),
         }
     }
 }
@@ -102,13 +167,28 @@ struct MixStats : Copy, Clone, Debug {
 
 struct MixerControl {
     priv bank: u64,
-    priv queue: CommandWriter,
+    priv rate: u32,
+    priv queue: PipeWriter<MixCommand>,
+    priv shelf: PipeWriter<Delivery>,
     priv counters: Shared<RuntimeCounters>,
     priv next: u64,
 }
 
-fn controls(bank: u64, queue: CommandWriter, counters: Shared<RuntimeCounters>): MixerControl {
-    MixerControl { bank, queue, counters, next: 1 }
+fn controls(
+    bank: u64,
+    rate: u32,
+    queue: PipeWriter<MixCommand>,
+    shelf: PipeWriter<Delivery>,
+    counters: Shared<RuntimeCounters>,
+): MixerControl {
+    MixerControl { bank, rate, queue, shelf, counters, next: 1 }
+}
+/// The next free place for a clip.
+fn claim_clip(counters: &RuntimeCounters): Result<usize, MixError> {
+    if counters.clips.load() >= MAX_CLIPS {
+        return Result.Err(MixError.Capacity("clips".to_string()))
+    }
+    Result.Ok(counters.clips.fetch_add(1))
 }
 
 MixerControl {
@@ -124,7 +204,7 @@ MixerControl {
     }
     priv fn play(&mut self, source: Source, bus: Bus, settings: VoiceSettings): Result<VoiceId, MixError> {
         if !settings.valid() {
-            return Result.Err(MixError.Invalid("gain or pan out of range".to_string()))
+            return Result.Err(MixError.Invalid("gain, pan or pitch out of range".to_string()))
         }
         if self.next == u64.MAX {
             return Result.Err(MixError.Capacity("voice IDs".to_string()))
@@ -137,6 +217,22 @@ MixerControl {
         self.submit(MixCommand.Play(id.value(), source, bus, settings))?
         self.next += 1
         Result.Ok(id)
+    }
+    /// Hand over a clip while the device plays. It can be played at once: the
+    /// audio thread takes new clips before new commands.
+    fn add_clip(&mut self, clip: PreparedClip): Result<ClipId, MixError> {
+        if clip.sample_rate() != self.rate {
+            return Result.Err(MixError.Invalid("the clip was prepared for another rate".to_string()))
+        }
+        if self.counters.get().closed.load() {
+            return Result.Err(MixError.ControlClosed)
+        }
+        if !self.shelf.has_room() {
+            return Result.Err(MixError.ControlFull)
+        }
+        let slot = claim_clip(self.counters.get())?
+        let _ = self.shelf.push(Delivery { slot, clip })
+        Result.Ok(clip_id(self.bank, slot))
     }
     fn play_clip(&mut self, clip: ClipId, bus: Bus, settings: VoiceSettings): Result<VoiceId, MixError> {
         if clip.bank != self.bank {
@@ -155,7 +251,7 @@ MixerControl {
     }
     fn update(&mut self, id: VoiceId, settings: VoiceSettings): Result<(), MixError> {
         if !settings.valid() {
-            return Result.Err(MixError.Invalid("gain or pan out of range".to_string()))
+            return Result.Err(MixError.Invalid("gain, pan or pitch out of range".to_string()))
         }
         if id.bank != self.bank {
             return Result.Err(MixError.Invalid("voice belongs to another mixer".to_string()))
@@ -164,6 +260,28 @@ MixerControl {
             return Result.Err(MixError.Invalid("a non-seekable stream cannot loop".to_string()))
         }
         self.submit(MixCommand.Update(id.value(), settings))
+    }
+    /// Reach these settings evenly within `seconds`, without a click, and end the
+    /// voice there if `stop` says so. The pitch changes at once.
+    fn glide(&mut self, id: VoiceId, settings: VoiceSettings, seconds: f32, stop: bool = false): Result<(), MixError> {
+        if !settings.valid() || !(seconds >= 0.0 && seconds <= 3600.0) {
+            return Result.Err(MixError.Invalid("gain, pan, pitch or time out of range".to_string()))
+        }
+        if id.bank != self.bank {
+            return Result.Err(MixError.Invalid("voice belongs to another mixer".to_string()))
+        }
+        if id.stream && settings.looping {
+            return Result.Err(MixError.Invalid("a non-seekable stream cannot loop".to_string()))
+        }
+        let frames = (seconds as f64 * self.rate as f64).round() as usize
+        self.submit(MixCommand.Glide(id.value(), settings, frames, stop))
+    }
+    /// Keep a voice where it is, silent, or let it go on from there.
+    fn hold(&mut self, id: VoiceId, held: bool): Result<(), MixError> {
+        if id.bank != self.bank {
+            return Result.Err(MixError.Invalid("voice belongs to another mixer".to_string()))
+        }
+        self.submit(MixCommand.Hold(id.value(), held))
     }
     fn stop(&mut self, id: VoiceId): Result<(), MixError> {
         if id.bank != self.bank {

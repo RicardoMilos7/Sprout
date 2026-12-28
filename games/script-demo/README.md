@@ -16,6 +16,7 @@ carrot test games/script-demo
 | [beetle.ct](src/beetle.ct) | `Beetle` and how it hunts |
 | [garden.ct](src/garden.ct) | `Seed`, `Gate`, `Sprinkler` and their systems |
 | [score.ct](src/score.ct) | The resource `Score` |
+| [sound.ct](src/sound.ct) | Music that fades out at the end, and a sound for what happens |
 | `lib.ct` | Written by Sprout from the annotations |
 
 To edit it while it runs, start `sprout game run games/script-demo --watch`
