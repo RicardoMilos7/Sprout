@@ -34,6 +34,16 @@ def library(args, out, triple=None):
          *(["--release"] if args.release else []), "-o", out])
 
 
+def provider(args, triple):
+    """The pinned wgpu library that `packages/gpu/tools/provider.py --target` put in DIR/<triple>."""
+    if not args.wgpu:
+        return None
+    found = list((args.wgpu / triple).glob("libwgpu_native.*"))
+    if len(found) != 1:
+        raise SystemExit(f"expected one libwgpu_native in {args.wgpu / triple}")
+    return found[0]
+
+
 def archive_checks(args, tmp):
     ar, nm = command("llvm-ar"), command("llvm-nm")
     for triple in (*[row[0] for row in ANDROID.values()], *APPLE):
@@ -98,7 +108,10 @@ def android(args, tmp):
     run([tools/"aapt2", "link", "-I", jar, "--manifest", HERE/"android/AndroidManifest.xml", "-o", raw])
     with zipfile.ZipFile(raw, "a") as pkg:
         pkg.write(dex/"classes.dex", "classes.dex", zipfile.ZIP_DEFLATED)
-        for abi, lib in libs.items(): pkg.write(lib, f"lib/{abi}/libsproutprobe.so", zipfile.ZIP_STORED)
+        for abi, lib in libs.items():
+            pkg.write(lib, f"lib/{abi}/libsproutprobe.so", zipfile.ZIP_STORED)
+            gpu = provider(args, ANDROID[abi][0])
+            if gpu: pkg.write(gpu, f"lib/{abi}/libwgpu_native.so", zipfile.ZIP_STORED)
     aligned = tmp / "aligned.apk"
     run([tools/"zipalign", "-P", "16", "-f", "4", raw, aligned])
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -120,8 +133,12 @@ def simulator(args, tmp):
     library(args, lib, "aarch64-apple-ios-sim")
     app = args.out
     app.mkdir(parents=True, exist_ok=True)
+    gpu = provider(args, "aarch64-apple-ios-sim")
+    # An app cannot carry a loose dylib, so the provider is linked into it and exported for Carrot to find.
+    linked = ["-force_load", gpu, "-Wl,-export_dynamic", "-framework", "IOSurface", "-framework", "CoreGraphics"] if gpu else []
     run(["xcrun", "--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios15.0-simulator", "-fobjc-arc",
-         HERE/"ios/main.m", lib, "-framework", "AVFAudio", "-framework", "Foundation", "-framework", "UIKit",
+         HERE/"ios/main.m", lib, *linked, "-framework", "CoreFoundation", "-framework", "AudioToolbox",
+         "-framework", "CoreAudio", "-framework", "AVFoundation", "-framework", "AVFAudio", "-framework", "Foundation", "-framework", "UIKit",
          "-framework", "QuartzCore", "-framework", "Metal", "-o", app/"SproutProbe"])
     info = {"CFBundleIdentifier": "org.sprout.spike", "CFBundleName": "SproutProbe", "CFBundleVersion": "1",
             "CFBundleShortVersionString": "0.1.0", "CFBundlePackageType": "APPL", "CFBundleExecutable": "SproutProbe",
@@ -139,12 +156,14 @@ def main():
     parser.add_argument("--carrot", default=os.environ.get("CARROT", "carrot"))
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--debug-sign", action="store_true", help="Android: temporary local debug signature, not a distribution key")
+    parser.add_argument("--wgpu", type=Path, help="directory with <triple>/libwgpu_native.{so,a} to put in the app")
     parser.add_argument("--sdk")
     parser.add_argument("--ndk")
     args = parser.parse_args()
     if args.task in ("android", "ios-sim") and not args.out: parser.error("this task requires --out")
     if args.debug_sign and args.task != "android": parser.error("--debug-sign applies only to Android")
     if args.out: args.out = args.out.resolve()
+    if args.wgpu: args.wgpu = args.wgpu.resolve()
     with tempfile.TemporaryDirectory(prefix="sprout-native-") as directory:
         tmp = Path(directory)
         if args.task == "host":

@@ -2,11 +2,15 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UIKit/UIKit.h>
+#include <stdio.h>
 #include "../sprout_mobile.h"
+
+/* Every line is something that happened: drive.py reads them. */
+static void report(NSString *line) { printf("PROBE %s\n", line.UTF8String); fflush(stdout); }
 
 /* Standalone unsigned simulator host; no signing credentials or app service.
    Acknowledge render failure visibly even while the independent PCM cue works. */
-@interface ProbeView : UIView
+@interface ProbeView : UIView <AVAudioPlayerDelegate>
 @end
 @implementation ProbeView {
     uintptr_t _game;
@@ -31,12 +35,14 @@
         [self addSubview:_label];
         self.isAccessibilityElement = YES;
         self.accessibilityLabel = @"Sprout platform triangle";
-        // BLOCKED(carrot#2118): OS output only; the actual cue is Carrot PCM.
+        // OS output only; the actual cue is Carrot PCM.
         size_t count = sprout_mobile_click(NULL, 0);
         if (count > 0 && count <= 16384) {
             NSMutableData *wave = [NSMutableData dataWithLength:count];
             if (sprout_mobile_click(wave.mutableBytes, count) == count) {
                 _sound = [[AVAudioPlayer alloc] initWithData:wave error:nil];
+                _sound.delegate = self;
+                _sound.meteringEnabled = YES;
                 [_sound prepareToPlay];
             }
         }
@@ -49,7 +55,7 @@
 }
 - (void)resetLayout { _lastSize = CGSizeZero; [self setNeedsLayout]; }
 - (void)tearDown {
-    if (_game) { sprout_mobile_close(_game); _game = 0; }
+    if (_game) { sprout_mobile_close(_game); _game = 0; report(@"surface closed"); }
     _pressed = NO;
     [_sound stop];
 }
@@ -75,17 +81,35 @@
     _metal.drawableSize = size;
     int32_t status = sprout_mobile_open(2, (uintptr_t)(__bridge void *)_metal,
                                         (uint32_t)size.width, (uint32_t)size.height, &_game);
-    if (status == 1) status = sprout_mobile_draw(_game, 0);
+    report([NSString stringWithFormat:@"open %dx%d status=%d", (int)size.width, (int)size.height, status]);
     _label.text = status == 1 ? @"" : [NSString stringWithFormat:
-        @"Native GPU not presented (%d)\nCarrot #2116 · tap to test PCM", status];
+        @"Native GPU not presented (%d)\nTap to test PCM", status];
+    if (status == 1) [self paint];
+}
+- (void)paint {
+    int32_t status = sprout_mobile_draw(_game, _pressed);
+    report([NSString stringWithFormat:@"draw pressed=%d status=%d", _pressed, status]);
+    if (status < 0) _label.text = @"GPU draw failed";
+}
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)whole {
+    report([NSString stringWithFormat:whole ? @"cue played frames=%d" : @"FAIL cue of %d frames was cut",
+            (int)lround(player.duration * player.format.sampleRate)]);
+}
+- (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)player error:(NSError *)error {
+    report([@"FAIL cue: " stringByAppendingString:error.localizedDescription ?: @"unknown"]);
 }
 - (void)setPressed:(BOOL)value {
     if (_pressed == value) return;
     _pressed = value;
-    if (_game && sprout_mobile_draw(_game, value) < 0) _label.text = @"GPU draw failed";
+    report(value ? @"touch down" : @"touch up");
+    if (_game) [self paint];
     if (value) {
         _sound.currentTime = 0;
-        if (![_sound play]) _label.text = @"PCM playback failed";
+        if (![_sound play]) { _label.text = @"PCM playback failed"; report(@"FAIL cue did not start"); return; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self->_sound updateMeters];
+            report([NSString stringWithFormat:@"cue peak %.1f dB", [self->_sound peakPowerForChannel:0]]);
+        });
     }
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self setPressed:YES]; }
