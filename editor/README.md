@@ -41,6 +41,8 @@ get a separate, local recovery copy after 1.5 seconds of inactivity. Reading
 or navigating a project does not create recovery files. An invalid saved scene
 opens read-only with its error instead of silently substituting the demo.
 
+**Game menus and HUDs.** Use **Add → Game UI** to place a screen-space button, slider, text, image, bar, row or column. See [the authoring guide and working Seed Counter example](../docs/game-hud.md).
+
 **Parented objects.** In the Inspector’s **Transform** card, choose **World**
 to edit where an object appears in the scene, or **Local** to enter offsets
 from its parent. Turn or resize a parent and its descendants follow in both

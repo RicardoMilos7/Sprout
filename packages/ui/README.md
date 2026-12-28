@@ -93,3 +93,7 @@ the second button focused. The oracle also checks failed-capacity rendering
 leaves the previous target unchanged and stale atlas rejection. This is
 actual GPU pipeline output; it is not a physical GPU/display or native
 mobile verification.
+
+## Authored game screens
+
+Use the retained `HudTree` and `HudSpec` for named, screen-space controls. The [game HUD guide](../../docs/game-hud.md) shows anchors, safe areas, input and events with an executable game.

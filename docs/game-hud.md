@@ -1,0 +1,79 @@
+# Put a menu or HUD in the game window
+
+Open `games/hud-demo` as a project and press **Play**. Choose **Start
+garden**, harvest three seeds, then pause and resume. The score stays
+visible through the pause screen. These controls belong to the game, not
+the editor toolbar. Switching the play camera between 2D and 3D does not
+move them.
+
+## Author the view
+
+1. In the scene workspace, choose **Add** and find the **Game UI** group.
+   Add a **ScreenColumn** named `title`. In its Inspector, set **Key** to
+   `title`, set the anchor to **center**, and size it to fit its children.
+2. Add **ScreenText** and **ScreenButton** children. Set the button's
+   key to `start`, text to **Start garden**, and accessible name to
+   **Start seed garden**. Keys must be unique within the screen. A node
+   with an empty key uses its scene object's name.
+3. Add a top-left **ScreenText** outside that column with key `score`.
+   A system can now hide the entire title without hiding the score.
+
+| Node | What it does |
+| --- | --- |
+| ScreenText | Displays short text that a system can change. |
+| ScreenImage | Fits a project image without distorting its aspect ratio; its accessible name describes the image. |
+| ScreenButton | Emits a pressed event addressed to its key. |
+| ScreenSlider | Emits a changed event, normalized to 0–1 with the authored step. |
+| ScreenBar | Displays a read-only 0–1 value, e.g. health or progress. |
+| ScreenRow, ScreenColumn | Arrange their children in order, honoring size, spacing and padding. |
+
+Root controls use one of nine anchors against the intersection of the game
+picture and the window's safe rectangle. Offsets and sizes are **logical
+pixels**; letterboxes, the editor toolbar and the camera are not part of
+the game layout. Rows and columns clip overflow. A hidden container hides
+all its children, and a disabled container disables their input. The public
+`sprout_ui.HudTree.layout(picture, safe_window)` also lets another host
+provide device-specific safe insets; the ordinary desktop client has none.
+
+## Handle an action in Carrot
+
+A button press and a slider adjustment are user events. Commands change the
+view without sending another user event back into the game:
+
+```carrot
+use sprout_game.{Commands, EventReader, HudEvent, system}
+
+#[system]
+fn menu(events: EventReader<HudEvent>, commands: Commands) {
+    for event in events.read() {
+        if event.target.as_str() == "start" && !event.changed {
+            let _ = commands.hud_visible("title", false)
+            let _ = commands.hud_text("score", "Seeds: 0")
+            let _ = commands.hud_enabled("harvest", true)
+        } else if event.target.as_str() == "level" && event.changed {
+            let _ = commands.hud_value("meter", event.value)
+        }
+    }
+}
+```
+
+Use a game resource for play/pause state, rather than pausing the entire
+simulation: the system that handles **Resume** must still run. Use the
+[complete garden system](../games/hud-demo/src/garden.ct) and [authored
+scene](../games/hud-demo/scene.sprout.json) to see the titles, permanent
+score, pause slider and progress bar together.
+
+## Input and accessibility
+
+Mouse or primary touch activates a control. Tab/Shift-Tab or controller
+D-pad down/up visits enabled game controls; Enter, Space or the controller
+South button activates a focused button. Left/Right changes a focused
+slider. Supply useful accessible names on controls and images; leave a
+button's explicit name empty to use its visible caption. Hidden or clipped
+controls are not focus stops. The game-window host uses the same clipped
+geometry for rendering and hit testing. Physical controller, touch hardware
+and screen-reader qualification are separate from synthetic input tests.
+
+To test the game logic, run `carrot test games/hud-demo --locked --offline`.
+To test the portable layout rules, run
+`carrot test packages/ui --locked --offline`.
