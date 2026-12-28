@@ -190,9 +190,55 @@ that: `#[system, after("walk")]`. Systems run one after another, on one thread.
 
 | | |
 | --- | --- |
-| Components | `Transform`, `Look`, `Name`, `Tags`, `Camera`, `Timer`, `Area` |
+| Components | `Transform`, `Look`, `Name`, `Tags`, `Camera`, `Timer`, `Area`, and [every kind of node](#nodes-from-code) |
 | Resources | `Time` (`delta`, `elapsed`, `frame`), `Input` (`stick`, `held`, `pressed`, `released`), `Random` (`next`, `between`) |
-| Events | `Entered` and `Left` from an `Area`, `Rang` from a `Timer` |
+| Events | `Entered` and `Left` from an `Area`, `Rang` from a `Timer`, `AnimationEnded` from an `AnimatedSprite2D` |
+
+A game cannot give a component, resource or event of its own one of these names.
+Sprout names the file and line when it does.
+
+## Nodes from code
+
+What a node of a scene is, such as a label, a light or a camera, is a component with
+the settings that Studio shows. A system reads and changes it like any other, takes it
+away, or gives it to an entity it spawns. The game window shows it in the same frame.
+
+| | |
+| --- | --- |
+| 2D | `Node2D`, `Camera2D`, `Sprite2D`, `AnimatedSprite2D`, `Label`, `PointLight2D`, `Particles2D` |
+| 3D | `Node3D`, `Camera3D`, `Sprite3D`, `DirectionalLight3D`, `OmniLight3D`, `SpotLight3D`, `WorldEnvironment`, `Particles3D` |
+| Screen | `ScreenText`, `ScreenImage`, `ScreenButton`, `ScreenSlider`, `ScreenBar`, `ScreenRow`, `ScreenColumn` |
+| Sound | `AudioPlayer` |
+
+```carrot
+#[system]
+fn tell(signs: Query<&mut Label, With<Sign>>, score: Res<Score>) {
+    for sign in signs.iter() {
+        sign.say(format("Points: {}", score.value.points).as_str())
+    }
+}
+
+#[system]
+fn glow(commands: Commands, input: Res<Input>) {
+    if input.value.pressed("use") {
+        let _ = commands.spawn("Glow").with(PointLight2D { energy: 3.0, ..PointLight2D.default() })
+    }
+}
+```
+
+An `AnimatedSprite2D` plays a run of the pictures on its sheet. `play(first, frames)`
+repeats them and does nothing if they already play, so it can be called every frame.
+`play(first, frames, false)` plays them once: the last picture stays and the event
+`AnimationEnded` names the sprite. `restart()`, `stop()` and `resume()` do what they say.
+
+Values out of range are brought inside it when they are shown. Of several cameras that
+are `current`, the first one counts. The game plays the sounds of an `AudioPlayer` that
+its scene started with; changing one from code is not heard yet
+([#104](https://github.com/RicardoMilos7/Sprout/issues/104)).
+
+[Lamplighter](../../games/nodes-demo/README.md) uses a label, a light, an animated
+sprite, particles and a camera from code. Controls of the screen are in
+[game menus and HUDs](../../docs/game-hud.md).
 
 ## While it plays
 

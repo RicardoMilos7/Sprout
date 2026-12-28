@@ -156,12 +156,14 @@ Inspector.
 
 The scene views and the game window draw them with the same code. A marker stands
 for what the game does not show, such as a camera. The game opens in 2D or 3D after
-the scene's camera, and looks through it. The game's code sees an
-`Area` and a `Timer` as components: they send the events `Entered`, `Left` and `Rang`.
+the scene's camera, and looks through it. The game's code sees
+every node as a [component](../packages/game/README.md#nodes-from-code) that it can change,
+add and remove. While the game plays, the node's card shows the values the game has now, and
+a change there goes to the game and not to the scene.
 
 Pictures and sounds are files of the project; pick one in the node's card. While you
 edit, animations and particles stand still, and sounds are played only in the game.
-There are no physics bodies, interface controls or animation tracks. A child
+There are no physics bodies or animation tracks. A child
 follows the position of its parent, but not its rotation or scale.
 
 ### Scenes and prefabs

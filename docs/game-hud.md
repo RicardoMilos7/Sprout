@@ -57,6 +57,22 @@ fn menu(events: EventReader<HudEvent>, commands: Commands) {
 }
 ```
 
+A control is also a component of its entity, so a system can query it instead:
+
+```carrot
+#[system]
+fn show(texts: Query<&mut ScreenText>, score: Res<Score>) {
+    for text in texts.iter() {
+        if text.key.as_str() == "score" {
+            text.text = format("Seeds: {}", score.value.points)
+        }
+    }
+}
+```
+
+Both ways change the same control. When a player moves a slider, its component has the
+new value too. Restarting the game puts every control back as the scene has it.
+
 Use a game resource for play/pause state, rather than pausing the entire
 simulation: the system that handles **Resume** must still run. Use the
 [complete garden system](../games/hud-demo/src/garden.ct) and [authored
