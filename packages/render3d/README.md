@@ -230,3 +230,38 @@ renderer.clear_ssao()?
 Off by default. When enabled the renderer captures **this frame's** opaque and alpha-tested geometry into a separate sampleable Depth24Plus image before the forward pass. The shading pass projects 4, 8, or 16 deterministic surface-hemisphere samples and checks their separation from the visible depth in world/view units, not normalized device-depth units. More samples trade cost for less directional banding. Bias must be nonnegative and smaller than the radius; strength must be in [0,1]. Out-of-view, clear, behind-camera and too-distant contacts do not darken the surface. Both ordinary sky ambient and authored SH diffuse are affected. **Direct sun/point/spot light and emission are not multiplied by an AO map.** Blend-mode surfaces neither occlude nor receive, preserving transparent compositing. No readback, depth history or floating-point color attachment is used.
 
 The extra depth image matches the view after resize (limited to 8,388,608 pixels) and is released on clear. For purely opaque geometry this is a position-only, vertex-only pass with **no color attachment or material textures**, using the material’s current one/two-sided culling. If any cutout is visible, the alternative pass can sample material opacity and discard holes; it reuses the main color attachment with all color writes disabled, then clears the target for normal shading. The final shader samples only the depth image, never the temporary color. `stats.occlusion_alpha_test` distinguishes those paths. This effect only sees front-most screen depth. It cannot provide offscreen occlusion, hidden-side geometry, true GI, long-range shadows, or temporally denoised contact shadows. Compare against the default off mode on the target device.
+
+## GPU deformation
+
+Use one `SkinPipeline` per device, shared across animated meshes. A mesh
+takes fixed four-joint weights per **emitted corner** (after indexed expansion
+and removal of degenerate triangles). Morphs are target-major: all corners
+of target zero first, then all corners of target one. Each target has position
+and normal deltas; UVs and vertex colors pass through unchanged.
+
+```carrot
+let pipe = SkinPipeline.new(&device)?
+let layout = SkinLayout { joints: skeleton.len(), morphs: 2, bounds: animated_bounds }
+let mesh = mesh_data.upload_skinned(&device, &pipe, layout, skin.as_slice(), shapes.as_slice())?
+let id = renderer.add_mesh(mesh)?
+
+// Update the same drawable. No per-frame geometry upload or CPU readback.
+clip.sample(seconds)?
+workspace.evaluate(clip.pose().unwrap(), &skeleton, inverse_bind.as_slice())?
+renderer.deform_mesh(&device, id, &pipe, workspace.skinning_matrices().unwrap(),
+                     clip.morph_weights().unwrap())?
+```
+
+Include the full animation envelope in `animated_bounds` and in the matching
+`DrawInstance`; the static bounds must fit inside it. Skin weights must sum to
+one (tolerance 0.0001), and only positive-weight joints need a valid index.
+The shader applies signed morphs before linear-blend skinning and transforms
+normals by the inverse transpose of the blended basis. On collapsed normals it
+uses the morphed/authored direction instead of producing a NaN.
+The deformation budget is 64 MiB total per mesh, further constrained by the
+device's per-binding limit, 256 bones, and 256 morphs. The same updated stream
+feeds color, depth and shadow draws. The motion-vector attachment still
+represents **object/camera motion**, not per-vertex deformation history.
+
+See the [real GPU leaf example and its measured oracle](../../games/skin-demo/).
+It builds the rig explicitly in Carrot; it is **not** a glTF animation importer.

@@ -154,3 +154,9 @@ wrong transform order. This does **not** claim the upstream GLB decoder can
 read the fixture. The Release metric probes for one vs 1,000 bound-pose,
 palette and deformation frames both used **20 heap requests / 1,782 bytes**
 including setup (buffer copies are not zero).
+
+
+To draw the resulting pose instead of sampling one point on the CPU, use
+[`MeshData.upload_skinned` and `ForwardRenderer.deform_mesh`](../render3d/README.md#gpu-deformation).
+The [leaf demo](../../games/skin-demo/) checks the GPU's actual drawable
+vertices against the reference above, then reads the rendered silhouettes.

@@ -98,6 +98,14 @@ class Report:
 
 OPEN = r"open (\d+)x(\d+) status=1"
 CUE = r"cue played frames=960"
+# One measured, non-silent clip per touch, not all([]) on missing output.
+PEAK = r"cue peak (-?[0-9]+(?:[.][0-9]+)?) dB"
+
+
+def require_ios_cue(records):
+    seen = [re.fullmatch(PEAK, line) for line in records if line.startswith("cue peak")]
+    if len(seen) != 1 or not seen[0] or not -40 < float(seen[0].group(1)) <= 0 or not any(re.fullmatch(CUE, l) for l in records):
+        raise SystemExit("Touch did not finish one non-silent 960-frame cue")
 
 
 def size(line):
@@ -215,13 +223,11 @@ def ios(args):
         if hand.returncode:
             raise SystemExit("The touch test failed:\n" + (args.out / "ios-touch.log").read_text(errors="replace")[-4000:])
         print("On screen:", story)
-        used = ("touch down", "draw pressed=1 status=1", CUE, "touch up", "draw pressed=0 status=1")
-        report.expect(*used, seconds=5)
+        used = ("touch down", "draw pressed=1 status=1", PEAK, CUE, "touch up", "draw pressed=0 status=1")
+        require_ios_cue(report.expect(*used, seconds=5))
         w, h = size(report.expect(OPEN, seconds=5)[0])
         assert w > h, f"expected a landscape surface, got {w}x{h}"
-        report.expect("surface closed", OPEN, "draw pressed=0 status=1", *used, seconds=5)
-        if not all(float(line.split()[2]) > -40 for line in report.lines() if line.startswith("cue peak")):
-            raise SystemExit("The cue was silent")
+        require_ios_cue(report.expect("surface closed", OPEN, "draw pressed=0 status=1", *used, seconds=5))
         order = iter(s for s in story if s)
         if not all(any(s == want for s in order) for want in ("green", "orange", "green", "orange", "green")):
             raise SystemExit(f"The triangle did not follow both touches on screen: {story}")

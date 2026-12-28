@@ -33,8 +33,21 @@ compares inside and outside pixels with a two-level per-channel tolerance.
 It checks that overlapping pointer/key presses and keyboard repeats do not
 retrigger the cue, a different pointer cannot release capture, cancel
 does not release a still-held key, and blur resets the state.
-It also renders the preloaded clip with a real `OfflineAudioContext` and
-checks its length, peak and silence at each endpoint. No adapter, timed-out
+Two different checks cover audio. A deterministic `OfflineAudioContext`
+checks all 960 PCM frames and the envelope. Then the page disposes the first
+app, mounts a fresh canvas, checks its triangle pixel and suspends a real
+48 kHz `AudioContext`. A Node 22+ test driver taps that canvas through
+Chrome’s input dispatcher using only the ephemeral loopback debugging port
+of its disposable profile. The DOM must see a trusted event and autoplay
+policy is **not** overridden. A pass-through AudioWorklet on the real
+destination graph checks peak, nonzero count and signal duration; an offline
+result or a scheduled-but-unplayed buffer cannot pass. The worklet and
+debugging driver are test inputs, not part of the shipped page.
+
+Pinned Chrome 159.0.8154.112 / SwiftShader, Debug and Release: 2,860 nonzero
+frames above 0.0001, a 2,875-frame span (2,880 nominal), peak 0.22954.
+This confirms realtime output at the browser sink, not sound heard through a
+speaker. No adapter, timed-out
 request, missing sound or failed GPU render is a failure, never a skip.
 Only if running these local fixtures in a disposable container that prevents
 nested user namespaces, add `--isolated-container`. Do not use those test

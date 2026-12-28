@@ -2,7 +2,8 @@ import {instantiate} from "./triangle.mjs";
 
 // Only these two capabilities cross the boundary: a named WebGPU canvas and
 // a copied, bounded PCM/WAVE clip. No microphone, network or filesystem.
-export async function mount(canvas, status, makeAudio = () => new AudioContext()) {
+// An optional output bus lets a host meter or mix the cue before the destination.
+export async function mount(canvas, status, makeAudio = () => new AudioContext(), outputBus = ctx => ctx.destination) {
     let wave, context, clip, audioReady, activeSource;
     let down = false, disposed = false, presses = 0;
     const session = await instantiate(undefined, {
@@ -30,7 +31,7 @@ export async function mount(canvas, status, makeAudio = () => new AudioContext()
             if (activeSource) { activeSource.stop(); activeSource.disconnect(); }
             const source = context.createBufferSource();
             source.buffer = clip;
-            source.connect(context.destination);
+            source.connect(outputBus(context));
             source.onended = () => { source.disconnect(); if (activeSource === source) activeSource = null; };
             source.start();
             activeSource = source;

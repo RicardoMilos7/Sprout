@@ -1,86 +1,70 @@
-# Native mobile platform spike
+# Native mobile triangle, touch and sound
 
-**Status: native triangle presentation is blocked, not shipped.** The same
-Carrot scene, WGSL pipelines and click as the working browser demo compile
-into mobile archives. Android and iOS hosts here pass actual window/touch
-events and play Carrot's WAVE data using OS audio. Neither uses a substitute
-renderer. If presentation cannot start, the host displays the failure, and
-the user can still test the independent input/PCM path.
+This is a runtime spike, not a shipping mobile editor. One Carrot scene defines
+the WGSL triangle and the 960-frame, 16 kHz click. Android gives it an
+`ANativeWindow` for Vulkan; iOS gives it a `CAMetalLayer` for Metal. The small
+native hosts own input, lifecycle and playback of Carrot’s PCM. A failed
+surface is reported; neither host draws a substitute triangle or requests a
+microphone.
 
-## What was observed
+## What ran
 
-| Target | Observed on the pinned compiler | Still required |
-|---|---|---|
-| Linux native host | C test linked against the real Carrot archive. WAVE layout, length, signal, short-buffer guards, null and invalid calls passed. | This is an ABI/PCM test, not a mobile display or speaker. |
-| Android ARM64 and x86_64 | ELF64 relocatable objects; five ABI exports; real NDK r27d/API 29 JNI shared objects with no undefined symbols at link; SDK 35 DEX, alignment, two-ABI APK and debug signature verified. | Install on an emulator/device, check touch, cancel and audible playback. Native presentation cannot pass until the Android GPU surface is implemented. |
-| iOS device ARM64 and Apple Silicon Simulator | Mach-O ARM64 objects checked for separate device/Simulator platform IDs, iOS 15 minimum and all five ABI exports. | Xcode link and simulator execution; actual device execution and sound. No physical iOS device or Apple SDK was used for this result. |
+Carrot 0.13.1 at `9a1bbdf13357`, LLVM 23.1, Release:
 
-C-level `sprout_mobile_open` returns typed status codes, writes zero to
-the output on failure and never accepts a synthetic window ID. The input
-layer retains the surface until after the Carrot renderer is closed, handles
-orientation/size change by replacing the renderer, and drops it on pause or
-view removal. The iOS and Android hosts never request microphone access.
-The scene and click are authored in Carrot; the Objective-C/JNI/Java code
-is OS hosting glue only, not a second implementation of the renderer or mixer.
+| Target | Observed, including after leaving and returning to the app |
+| --- | --- |
+| [Android 15/API 35 x86-64 emulator, SwiftShader](https://github.com/RicardoMilos7/Sprout/actions/runs/52395099388/job/162069174431) | The actual surface opened at 1080×2349, then 2400×1029 in landscape, and was recreated in portrait. Emulator touch input changed the triangle green → orange → green on screen. Android’s `AudioTrack` playback head reached exactly 960 frames on **both** taps. Host audio forwarding was disabled; this is in-device output instrumentation, not a listener’s report. |
+| [iPhone 17 / iOS 26.2, ARM64 Simulator on Apple Silicon](https://github.com/RicardoMilos7/Sprout/actions/runs/52395099388/job/162069174813) | The Metal surface opened at 1206×2622, rotated to 2622×1206, and reopened in portrait. XCTest held and released the triangle before and after the return; screenshots checked the color and shape. Each tap measured **−12.8 dB** in `AVAudioPlayer` and completed 960 frames. |
+| Linux native host / mobile archives | Independent C ABI tests exercise bounded PCM buffers, lengths and errors. The runnable APK contains both ARM64 and x86-64; building a device archive is not the same as running it on a physical device. |
 
-## Repeat the checks
+The logs (`android-report.log`, `ios-report.log`) and screenshot sequences are
+in the linked run’s **mobile-android** / **mobile-ios** artifacts. Physical
+Android/iOS devices, hardware-speaker audibility and hardware-GPU performance
+were **not** tested. This proves an instrumented OS sink, not the separate
+portable `audio.Player` API on a handset.
 
-Use the project's pinned Carrot toolchain and official packages. The archive
-gate also needs `llvm-ar` and `llvm-nm` on PATH (matched LLVM tools preferred).
+## Reproduce
+
+Use the [pinned compiler](../../../toolchain/carrot.json) and its official
+packages. The ABI gate also needs matching `llvm-ar` and `llvm-nm`.
 
 ```sh
 python3 spikes/platforms/mobile/build.py host
 python3 spikes/platforms/mobile/build.py archives
 ```
 
-Android packaging requires JDK 17+ (with javac), SDK Platform 35, SDK Build
-Tools 35.0.0 and an Android NDK. These commands do not install anything.
+**Android:** have JDK 17+, Android SDK platform/build tools 35 and NDK r27d
+installed. `CARROT_SOURCE` below is the pinned Carrot checkout. Provider
+downloads run only when explicitly requested.
 
 ```sh
-export ANDROID_SDK_ROOT=/path/to/sdk
-export ANDROID_NDK_HOME=/path/to/android-ndk-r27d
-python3 spikes/platforms/mobile/build.py android --out /tmp/sprout-unsigned.apk
-# For an explicitly local smoke only, make a throwaway debug signature:
-python3 spikes/platforms/mobile/build.py android --debug-sign --out /tmp/sprout-debug.apk
+export ANDROID_SDK_ROOT=/path/to/sdk ANDROID_NDK_HOME=/path/to/ndk
+for target in aarch64-linux-android x86_64-linux-android; do
+  python3 "$CARROT_SOURCE/packages/gpu/tools/provider.py" --target "$target" "/tmp/sprout-wgpu/$target"
+done
+python3 spikes/platforms/mobile/build.py android --release --debug-sign --wgpu /tmp/sprout-wgpu --out /tmp/sprout-probe.apk
+python3 spikes/platforms/mobile/drive.py android --device emulator-5554 --apk /tmp/sprout-probe.apk --out /tmp/android-receipt
 ```
 
-With a test device of your choice connected and selected, run
-`adb install /tmp/sprout-debug.apk` and
-`adb shell am start -n org.sprout.spike/.Probe`. The two bundled ABIs both
-target API 29+. On the pinned version, expect status **-2** and no triangle;
-tap the surface for the cue, background/resume, rotate, and tap again.
-A different ephemeral debug signature cannot update an older installation.
-No app store submission, network permission, distribution key or signing
-credential is part of the build.
+The automated driver uses a **disposable emulator**: it changes rotation and
+clears its log. To try the app manually on your own selected device instead,
+run `adb -s SERIAL install /tmp/sprout-probe.apk` then
+`adb -s SERIAL shell am start -n org.sprout.spike/.Probe`. Hold and release
+the green triangle, rotate, go Home, return and try again. A throwaway debug
+signature cannot update an older installation signed with another key. No
+distribution credentials or app store submission are involved.
 
-Apple Silicon macOS + Xcode are needed to build the unsigned-for-distribution
-simulator probe. It is locally ad-hoc signed for Simulator; this does not
-make a signed device app.
+**iOS:** Apple Silicon, Xcode with a booted iOS Simulator, XcodeGen, and
+Pillow for the screenshot verifier:
 
 ```sh
-python3 spikes/platforms/mobile/build.py ios-sim --out /tmp/SproutProbe.app
-xcrun simctl install booted /tmp/SproutProbe.app
-xcrun simctl launch booted org.sprout.spike
+python3 "$CARROT_SOURCE/packages/gpu/tools/provider.py" --target aarch64-apple-ios-sim /tmp/sprout-wgpu/aarch64-apple-ios-sim
+python3 spikes/platforms/mobile/build.py ios-sim --release --wgpu /tmp/sprout-wgpu --out /tmp/SproutProbe.app
+python3 spikes/platforms/mobile/drive.py ios --app /tmp/SproutProbe.app --device "$SIMULATOR_UDID" --out /tmp/ios-receipt
 ```
 
-Tap and release, rotate, and background/resume. A non-positive status is
-not a successful GPU frame. Render status `-3` means the provider could
-not open; `-4` means the retained CAMetalLayer could not be configured.
-A physical device requires an owner-provisioned Xcode/signing workflow.
-Never commit keys.
-
-## Upstream gates and replacement plan
-
-Carrot has since gained mobile GPU providers, Android presentation surfaces and
-native mobile audio ([#2116](https://github.com/RicardoMilos7/carrot/issues/2116),
-[#2118](https://github.com/RicardoMilos7/carrot/issues/2118)). The probe now opens
-an `ANativeWindow` with Vulkan or a `CAMetalLayer` with Metal, and its Carrot code
-type-checks for `aarch64-linux-android` and `aarch64-apple-ios`. **Nothing has
-run on a device or simulator yet.** To close the gate:
-
-1. Fetch a provider with `python3 packages/gpu/tools/provider.py --target
-   aarch64-linux-android /tmp/wgpu` in the pinned Carrot checkout (or
-   `aarch64-apple-ios` / `aarch64-apple-ios-sim`).
-2. Rebuild the apps, then require the green/orange triangle, working touch
-   cancel, background and resume, and audible cues.
-3. Replace the OS audio sinks with `audio.Player` once playback is heard.
+Use a non-positive surface status to diagnose a missing provider/drawable;
+it is **never** a successful GPU frame. The simulator app is ad-hoc signed
+locally, not a signed device build. Physical iOS deployment requires the
+owner’s Xcode signing setup. Detailed runner settings live in the
+[Mobile workflow](../../../.github/workflows/mobile.yml).

@@ -27,6 +27,9 @@ def build(dest, compiler, release):
 def browser_check(dest, browser, container, tmp, *, verifier=None, need_gpu=True):
     """Run a local ES-module verifier in an isolated real browser profile."""
     shutil.copyfile(verifier or HERE / "verify.mjs", dest / "verify.mjs")
+    live_audio = verifier is None
+    if live_audio:
+        shutil.copyfile(HERE / "live-meter.mjs", dest / "live-meter.mjs")
     token = "/result-" + secrets.token_hex(16)
     page = f"""<meta charset=utf-8><title>Sprout browser gate</title><script type=module>
       let answer; try {{const t = await import('./verify.mjs'); answer = {{ok:true,text:await t.verify()}};}}
@@ -57,24 +60,36 @@ def browser_check(dest, browser, container, tmp, *, verifier=None, need_gpu=True
         Thread(target=server.serve_forever, daemon=True).start()
         gpu = ["--use-angle=swiftshader", "--use-vulkan=swiftshader", "--enable-features=Vulkan",
                "--enable-unsafe-webgpu", "--enable-unsafe-swiftshader"] if need_gpu else []
+        profile = tmp / "profile"
+        address = f"http://127.0.0.1:{server.server_port}/check.html"
+        control = ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"] if live_audio else []
         cmd = [browser, "--headless", "--no-first-run", "--disable-background-networking", "--no-proxy-server",
-               "--user-data-dir=" + str(tmp / "profile"), *gpu,
-               *(["--no-sandbox"] if container else []), f"http://127.0.0.1:{server.server_port}/check.html"]
+               "--user-data-dir=" + str(profile), *gpu, *control,
+               *(["--no-sandbox"] if container else []), address]
         # The temporary page and the Carrot scene are local trusted test inputs.
         with (tmp / "browser.log").open("w+") as log:
             proc = subprocess.Popen(cmd, stdout=log, stderr=log)
+            driver = None
             try:
+                if live_audio:
+                    driver = subprocess.Popen(["node", str(HERE / "input-driver.mjs"), str(profile), address],
+                                              stdout=log, stderr=log)
                 deadline = time.monotonic() + 45
                 while not done.wait(timeout=0.25):
                     code = proc.poll()
-                    if code is not None or time.monotonic() >= deadline:
+                    driver_code = driver.poll() if driver else None
+                    if code is not None or driver_code not in (0, None) or time.monotonic() >= deadline:
                         log.seek(0)
-                        cause = f"browser exited {code}" if code is not None else "browser timed out"
+                        cause = f"browser exited {code}" if code is not None else f"trusted input driver exited {driver_code}" if driver_code not in (0, None) else "browser timed out"
                         raise RuntimeError(f"{cause} without a test result: " + log.read()[-2000:])
                 if result[0].get("ok") is not True:
                     raise RuntimeError(result[0].get("text", "invalid browser result"))
                 print(result[0]["text"])
             finally:
+                if driver is not None:
+                    driver.terminate()
+                    try: driver.wait(5)
+                    except subprocess.TimeoutExpired: driver.kill(); driver.wait()
                 proc.terminate()
                 try:
                     proc.wait(5)

@@ -7,11 +7,14 @@ feedback cue, no downloaded art/audio assets.
 - [Browser demo and real WebGPU test](web/README.md): actual
   `wasm32-browser` app; press and release changes its color and triggers
   Web Audio. Headless Chrome 159.0.8154.112 rendered the presented canvas
-  with SwiftShader and checked 960 audio samples in Debug and Release.
-- [Native host/ABI and platform status](mobile/README.md): real two-ABI
-  Android APK build, iOS device/Simulator cross archives, native C tests
-  and run instructions. Native device presentation is **not** claimed:
-  the code type-checks for both, but has not run on a device.
+  with SwiftShader in Debug and Release. A second canvas was recreated; a
+  trusted browser press resumed realtime Web Audio and delivered 2,860 nonzero
+  frames at 48 kHz. A separate offline reference checked the 960-frame cue.
+- [Native host/ABI and platform status](mobile/README.md): actual Android 15 x86-64
+  emulator and iOS 26.2 Apple Silicon Simulator screens, green/orange/green
+  touch transitions, 960-frame audio-device receipts, rotate and return from
+  background. Commands, job links and limitations are below. No physical
+  handset, speaker audibility or hardware-GPU timing is claimed.
 - [Shared scene](scene/src/lib.ct): Carrot official `gpu` pipelines and
   official `audio` oscillator/PCM. `carrot test spikes/platforms/scene`
   checks bounds, amplitude, signal length and envelope endpoints.
