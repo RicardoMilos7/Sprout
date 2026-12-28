@@ -12,6 +12,7 @@ priv use notes.Phase
 priv use params.Mail
 priv use parts.{Area, Entered, Input, Left, Look, Name, Random, Rang, Tags, Time, Timer, Transform}
 priv use poses.{all_poses, local_to, valid, world_pose}
+priv use states.{StateMoment, StateScope, StateValue}
 priv use vector.{Controls, Entity, Vec3}
 priv use wire.{
     Body,
@@ -43,6 +44,7 @@ priv struct SavedEntity : Clone, Serialize, Deserialize {
     id: u64,
     parent: u64,
     parts: List<Part>,
+    #[default] scope: Option<StateScope>,
 }
 priv struct Saved : Clone, Serialize, Deserialize {
     version: u32,
@@ -56,6 +58,7 @@ priv struct Saved : Clone, Serialize, Deserialize {
     blank_resources: List<Part>,
     off: List<String>,
     #[default] fixed: Option<ClockSave>,
+    #[default] states: List<StateValue>,
 }
 
 /// A running game.
@@ -119,7 +122,19 @@ Stage {
     priv fn empty(app: App): Result<Stage> {
         let mut app = app
         app.check()?
+        let mut states = List<StateValue>.new()
+        for def in app.states.iter() {
+            states.push(
+                StateValue {
+                    name: def.name.clone(),
+                    active: def.choices[0].clone(),
+                    next: Option.None,
+                    entered: false,
+                },
+            )
+        }
         let core = Core {
+            states,
             world: World.new(WORLD, MAX_ENTITIES as u32).unwrap(),
             queue: .new(),
             next_id: FIRST_SPAWNED_ID,
@@ -310,6 +325,7 @@ Stage {
         if first {
             self.run_phase(Phase.Startup)
         }
+        self.transition()
         self.run_phase(Phase.First)
         let batch = self.fixed.advance(seconds)
         let variable = *self.home.get_mut().world.resource_mut<Time>().unwrap()
@@ -343,10 +359,75 @@ Stage {
     }
     priv fn run_phase(&mut self, phase: Phase) {
         for i in 0..self.app.systems.len() {
-            if self.app.systems[i].note.phase == phase {
-                self.run_system(i)
+            let note = &self.app.systems[i].note
+            if note.phase != phase {
+                continue
+            }
+            if let Option.Some(gate) = note.gate {
+                if gate.moment != StateMoment.During
+                    || !self.home.get().states.iter().any(|s| s.name == gate.of && s.active == gate.choice) {
+                    continue
+                }
+            }
+            self.run_system(i)
+        }
+    }
+    /// Take requests once after Startup and before First, never while a frame's
+    /// gameplay systems run. Requests made by a transition hook wait a frame.
+    priv fn transition(&mut self) {
+        if !self.home.get().states.iter().any(|s| !s.entered || s.next.is_some()) {
+            return
+        }
+        let mut changes = List<(usize, String, String, bool)>.new()
+        for (i, slot) in self.home.get_mut().states.iter_mut().enumerate() {
+            let next = slot.next.take() orelse slot.active.clone()
+            if !slot.entered || next != slot.active {
+                changes.push((i, slot.active.clone(), next, slot.entered))
             }
         }
+        for (i, old, target, was_entered) in changes.into_iter() {
+            let name = self.home.get().states[i].name.clone()
+            if was_entered {
+                self.hooks(name.as_str(), old.as_str(), StateMoment.Exit)
+            }
+            // Startup may have scoped objects even before the initial entry.
+            if old != target {
+                for id in self.with<StateScope>().iter() {
+                    let core = self.home.get_mut()
+                    if let Option.Some(h) = core.handle(Entity { id }) {
+                        if let Option.Some(scope) = core.world.component_mut<StateScope>(h) {
+                            if scope.name == name && scope.choice == old {
+                                let _ = core.world.despawn_subtree(h)
+                            }
+                        }
+                    }
+                }
+            }
+            self.home.get_mut().states[i].active = target.clone()
+            self.home.get_mut().states[i].entered = true
+            self.hooks(name.as_str(), target.as_str(), StateMoment.Enter)
+        }
+    }
+    priv fn hooks(&mut self, of: str, choice: str, moment: StateMoment) {
+        for i in 0..self.app.systems.len() {
+            if let Option.Some(gate) = self.app.systems[i].note.gate {
+                if gate.moment == moment && gate.of.as_str() == of && gate.choice.as_str() == choice {
+                    self.run_system(i)
+                }
+            }
+        }
+    }
+    /// Request a state by its public names (editor, CLI or remote). An unknown
+    /// name leaves both the active state and any valid pending request alone.
+    fn request_state(&mut self, of: str, choice: str): Result<()> {
+        for i in 0..self.app.states.len() {
+            let def = &self.app.states[i]
+            if def.name.as_str() == of && def.choices.iter().any(|c| c.as_str() == choice) {
+                self.home.get_mut().states[i].next = Option.Some(choice.to_string())
+                return Result.Ok(())
+            }
+        }
+        refuse(StageError.Unknown(format("state {}.{}", of, choice)))
     }
     priv fn run_system(&mut self, i: usize) {
         let note = &self.app.systems[i].note
@@ -375,6 +456,11 @@ Stage {
     /// Change one field of a component or resource right now, or give or take a
     /// whole component.
     fn poke(&mut self, what: &Poke): Result<()> {
+        if what.entity == 0 && what.field.as_str() == "state" {
+            if let Option.Some(of) = what.part.strip_prefix("state:") {
+                return self.request_state(of, what.value.as_str())
+            }
+        }
         let done = if what.entity == 0 {
             let Option.Some(i) = self.app.shelf(what.part.as_str()) else {
                 return refuse(StageError.Unknown(format("resource {}", what.part)))
@@ -410,6 +496,7 @@ Stage {
             frame: self.home.get().frame,
             object: entity,
             systems: .new(),
+            states: self.home.get().states.clone(),
             resources: .new(),
             events: .new(),
             components: .new(),
@@ -492,7 +579,8 @@ Stage {
                     parts.push(part.clone())
                 }
             }
-            entities.push(SavedEntity { id, parent, parts })
+            let scope = self.home.get_mut().world.snapshot<StateScope>(h)
+            entities.push(SavedEntity { id, parent, parts, scope })
         }
         let mut resources = List<Part>.new()
         for shelf in self.app.shelves.iter() {
@@ -511,6 +599,7 @@ Stage {
                     blank_resources: blanks.resources,
                     off: self.off.clone(),
                     fixed: Option.Some(self.fixed.data),
+                    states: core.states.clone(),
                 },
             )?,
         )
@@ -526,6 +615,22 @@ Stage {
         }
         let mut stage = Stage.empty(app)?
         let now = stage.app.catalog()
+        let mut seen = List<String>.new()
+        for slot in saved.states.iter() {
+            let Option.Some(i) = now.states.iter().position(|d| d.name == slot.name) else {
+                return refuse(StageError.Save(format("build no longer declares state {}", slot.name)))
+            }
+            if seen.contains(&slot.name) || !now.states[i].choices.contains(&slot.active) {
+                return refuse(StageError.Save(format("invalid active state {}.{}", slot.name, slot.active)))
+            }
+            if let Option.Some(pending) = slot.next {
+                if !now.states[i].choices.contains(&pending) {
+                    return refuse(StageError.Save(format("invalid pending state {}.{}", slot.name, pending)))
+                }
+            }
+            seen.push(slot.name.clone())
+            stage.home.get_mut().states[i] = slot.clone()
+        }
         stage.home.get_mut().frame = saved.frame
         stage.off = saved.off.clone()
         if let Option.Some(clock) = saved.fixed {
@@ -540,6 +645,12 @@ Stage {
         }
         for e in saved.entities.iter() {
             let h = stage.born(e.id)?
+            if let Option.Some(scope) = e.scope {
+                if !stage.home.get().states.iter().any(|s| s.name == scope.name && s.active == scope.choice) {
+                    return refuse(StageError.Save(format("inactive state scope on entity {}", e.id)))
+                }
+                let _ = stage.home.get_mut().world.add(h, scope.clone())
+            }
             let mut whose = "an entity".to_string()
             if let Option.Some(i) = part_named(&e.parts, "Name") {
                 whose = field(&e.parts[i], "text") orelse whose
