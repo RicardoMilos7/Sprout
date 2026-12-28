@@ -14,7 +14,7 @@ with clean history when present. A malformed file or an invalid path is an
 error; it is never replaced with an empty level. Use `new_default()` explicitly
 to create a dirty in-memory 24×16 rectangular grid with four actual palette
 entries referencing a 4×1 32-pixel atlas, or `create(data)` with your own
-validated level. No external images are loaded automatically.
+validated level. A document knows only the size of its picture, not the pixels.
 
 `prepare_save()` captures only owned durable `LevelData` and the current
 revision; the worker's `publish()` validates and serializes that snapshot,
@@ -68,6 +68,18 @@ to edit locked layers.
   Pass a consistent captured start view for a pointer drag, not separately
   quantized subpixel deltas. `set_view` and `resize` are checked.
 
+## Tiles from a picture, and what is solid
+
+`LevelEdit.SetSheet(Sheet { width, height, blank })` follows a picture that was drawn on or
+made larger: it sets the size of the sheet and adds a tile for each part that no tile shows
+yet, but not for those in `blank`. Tiles keep their numbers. It is one undo step, and
+`set_sheet` on the command line and over RPC.
+
+`TileDef.solid(grid, atlas)` says how a tile stops others: `Open`, `Full`, `OneWay`,
+`RiseRight`, `RiseLeft`, or `Own` for any other outline. `TileDef.made(way, grid, atlas)`
+is the tile with that shape, to give to `LevelEdit.DefineTile`. An outline is in pixels of
+the tile's picture, and `one_way` makes it hold up only what comes from above.
+
 ## Brush commands and undo
 
 On press, `LevelStroke.begin(&doc, view, layer, tile, radius, point)` returns
@@ -104,5 +116,4 @@ carrot test editor --locked --release
 Tests use real temporary project files, owned worker saves, exact save
 acknowledgments, malformed/oversized/external file rejection, ordered gesture
 cancellation, grid and layer mapping, and one-command undo/redo. They do not
-claim physical desktop pointer/device testing or that atlas textures are
-loaded by a headless document.
+claim physical desktop pointer/device testing.

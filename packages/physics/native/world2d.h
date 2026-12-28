@@ -13,7 +13,7 @@ typedef struct sp2_handle {
 
 enum sp2_status { SP2_OK = 0, SP2_ARGUMENT = 1, SP2_STALE = 2,
     SP2_LIMIT = 3, SP2_NATIVE = 4 };
-enum sp2_shape { SP2_BOX = 0, SP2_CIRCLE = 1, SP2_CAPSULE = 2 };
+enum sp2_shape { SP2_BOX = 0, SP2_CIRCLE = 1, SP2_CAPSULE = 2, SP2_TILES = 3 };
 enum sp2_motion { SP2_STATIC = 0, SP2_DYNAMIC = 1, SP2_KINEMATIC = 2 };
 enum sp2_contact_phase { SP2_BEGIN = 0, SP2_STAY = 1, SP2_END = 2 };
 enum sp2_joint_kind { SP2_DISTANCE = 0, SP2_HINGE = 1 };
@@ -89,6 +89,17 @@ int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out);
    output handles remain untouched on invalid/capacity rejection, and keep
    original input order even though Jolt reorders its broadphase IDs. */
 int32_t sp2_spawn_batch(sp2_world *world,const sp2_body_desc *descs,uint32_t count,sp2_handle *out);
+/* One convex part of a tile map: `count` corners (3..32, either winding) from
+   the x,y pairs in `points`, starting at pair `first`, relative to the body.
+   A one-way tile only holds up what comes from above, along the body's +Y. */
+typedef struct sp2_tile { uint32_t first, count, one_way; } sp2_tile;
+/* A static body (desc: SP2_TILES, SP2_STATIC; half extents are ignored) of
+   1..1048576 tiles. sp2_set_tiles swaps them under the same handle and wakes
+   what lies on them. Both reject the whole call before changing the world. */
+int32_t sp2_spawn_tiles(sp2_world *world, const sp2_body_desc *desc, const sp2_tile *tiles, uint32_t tile_count,
+                        const float *points, uint32_t point_count, sp2_handle *out);
+int32_t sp2_set_tiles(sp2_world *world, const sp2_handle *body, const sp2_tile *tiles, uint32_t tile_count,
+                      const float *points, uint32_t point_count);
 int32_t sp2_remove(sp2_world *world, const sp2_handle *body);
 int32_t sp2_states(sp2_world *world, const sp2_handle *bodies, sp2_body_state *out, uint32_t count);
 int32_t sp2_velocity(sp2_world *world, const sp2_handle *body, float vx, float vy, float spin);
@@ -121,7 +132,7 @@ int32_t sp2_joint_remove(sp2_world *world, const sp2_handle *joint);
    found flag, leaving out unchanged. Sensors optionally participate. */
 int32_t sp2_cast(sp2_world *world, float x, float y, float dx, float dy,
                  float radius, uint32_t include_sensors, sp2_hit *out, uint32_t *found);
-/* Copies visible collider outlines; if capacity insufficient reports
+/* Copies visible collider outlines, except those of tiles; if capacity insufficient reports
    needed count and does not write a partial set. */
 int32_t sp2_debug_lines(sp2_world *world, sp2_line *out, uint32_t capacity, uint32_t *needed);
 #ifdef __cplusplus

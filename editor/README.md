@@ -370,16 +370,29 @@ for the code and Ctrl+4 for World.
 
 ### Paint a tile level
 
-![Actual Studio tile canvas showing an 18-by-11 garden, its four palette IDs and paint controls](studio-tiles.png)
+![The Tile map pane below the 2D scene: the level of Cliff hop, its tiles, the shape of the chosen one and the paint tools](studio-tiles.png)
 
-This 1180×760 reference is the native binary’s Radish software capture. The
-garden's swatches, layer name, dimensions and cursor value all come from the
-same level document the painting controls edit.
+This 1180×760 picture is the native binary's software capture.
 
-Right-click the tabs below the scene and turn on **Tile map**, then **Open level**. The sample project includes an
-original garden in `editor/demo/level.sprout.json`. In an empty project,
-**New level** creates a 24×16 document with four tile IDs; nothing is written
-until **Save level**. It never replaces a project file that already exists.
+A level is shown in the scene, and in the game, by a **TileMap** node:
+
+1. Add one with **Add → TileMap**, and choose the picture that holds the tiles.
+2. Right-click the tabs below the scene and turn on **Tile map**. Choose the size of a tile
+   and of the level, then **New level**. Its palette is every tile of the picture that has
+   something in it.
+3. Paint. The scene shows the level as it is being painted, before it is saved.
+4. **Shape** says how the chosen tile is solid: not at all, all of it, only from above, or
+   as a slope up to the right or left. The green outlines in the 2D scene show the result.
+5. Save the level, then press **Play**. The game reads the saved file; Studio warns when the
+   open level has changes that it will not see.
+
+When tiles were added to the picture, the button beside **Shape** brings them into the
+palette. Systems of the game change tiles with
+[`Tiles`](../packages/game/README.md#tile-maps).
+
+**Open level** opens `level.sprout.json`, the one file that this pane edits; a node can
+show any other level file of the project. Nothing is written until **Save level**, and
+**New level** never replaces a file that already exists.
 
 Choose an actual tile swatch, layer, tool and brush radius from the grouped
 tool rows. **Fit** recenters the whole finite level; zoom changes progressively
@@ -391,9 +404,9 @@ active layer. The cell arrows and **Apply** provide the same edits without a
 pointing device. After interacting with this pane, Ctrl/Cmd+S and
 Ctrl/Cmd+Z/Shift+Z apply to the level rather than the entity scene.
 
-The grid shows editable tile IDs as swatches and uses the level's actual
-rectangular, diamond or hex geometry and layer parallax. It is not a textured
-or animated atlas preview. Scene and level files have separate edit histories.
+The pane shows the active layer with the picture of the first tile map that shows
+the level, or of the selected one. Without a picture each tile is a colour. It uses the
+level's actual rectangular, diamond or hex geometry and layer parallax. Scene and level files have separate edit histories.
 **Save and close** waits for both dirty documents; a failed level write or an
 external file change leaves the editor open with its edits intact. Only entity
 scenes currently have a crash-recovery journal. See [Tile authoring](LEVELS.md)
@@ -421,7 +434,7 @@ carrot run editor/desktop --locked -- --export-icon editor/icon
 # Software Radish-only reference. It does NOT prove GPU scene submission.
 carrot run editor/desktop --locked -- --project editor/demo --capture studio-cpu.png
 # Project-local tile document loaded into the actual Radish pane; fails if absent or malformed.
-carrot run editor/desktop --locked -- --project editor/demo --tile-capture studio-tiles.png
+carrot run editor/desktop --locked -- --project games/hop-demo --tile-capture studio-tiles.png
 # Compact workspace and real filtered asset preview.
 carrot run editor/desktop --locked -- --project editor/demo --compact-capture studio-compact.png
 carrot run editor/desktop --locked -- --project editor/demo --asset-capture studio-assets.png

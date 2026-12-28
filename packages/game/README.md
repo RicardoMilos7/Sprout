@@ -347,7 +347,37 @@ The game's `carrot.toml` needs `sprout_game_physics` beside `sprout_game`; Studi
 with the first body. It links the native Jolt library, which has to be
 [built once](../physics/README.md); a game without bodies stays portable. The generated `app()` installs it, so a `Stage` in a test has it too.
 
-[Cliff hop](../../games/hop-demo/README.md) is a 2D platformer and
+### Tile maps
+
+A **TileMap** node shows a level painted in Studio's
+[Tile map pane](../../editor/README.md#paint-a-tile-level). Its place is the top left of
+the level, `cell` is the width of a cell in world units, and `layer` is where it is drawn:
+up to 0 it is behind shapes, above 0 in front of them. With physics the tiles are solid as
+each one says: full, sloped, or one-way, which only holds up what comes from above. Give
+the node a `Collider` to choose the layer and mask they are met on.
+
+Systems read and change the tiles with `Tiles`:
+
+```carrot
+#[system]
+fn dig(miners: Query<&Transform, With<Miner>>, tiles: Tiles, input: Res<Input>) {
+    for map in tiles.maps() {
+        for at in miners.iter() {
+            if let Option.Some((x, y)) = tiles.at(map, at.position) {
+                if input.value.pressed("dig") {
+                    let _ = tiles.set(map, x, y + 1, 0)
+                }
+            }
+        }
+    }
+}
+```
+
+Cells count from 0 at the top left and 0 is no tile. A change is drawn and solid from the
+same frame on, and saved games and newer code keep it. `TileMap.show(file)` changes to
+another level of the project. The level file itself is never written.
+
+[Cliff hop](../../games/hop-demo/README.md) is a 2D platformer on a tile map and
 [the room](../../games/room-demo/README.md) a 3D one, both without a line about collision.
 
 ## While it plays

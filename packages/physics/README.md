@@ -241,6 +241,14 @@ native constraints and ray/sphere casts. Carrot tests add serial/parallel
 trajectory parity, actual worker-function execution and event capacity
 regressions. Desktop runtime and mobile SDK claims require their own tests.
 
+### Tile bodies (2D)
+
+`World2D.spawn_tiles(desc, tiles)` makes one static body of convex `TileShape`
+parts, each with 3 to 32 corners in metres from the body. A part with `one_way`
+only holds up what comes from above, for rigid bodies and virtual characters
+alike. `set_tiles` gives the body other parts and wakes what lies on it. The body
+keeps its handle, layer and mask. `tests/native_tiles.c` covers both.
+
 ### Explicit solver memory budgets (2D and 3D)
 
 `World2D.new_with_limits(config, limits)` and `World3D.new_with_limits` let

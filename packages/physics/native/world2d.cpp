@@ -23,7 +23,10 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Constraints/DistanceConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
@@ -383,6 +386,25 @@ struct CharacterSlot {
 };
 class CharacterLayers final : public JPH::CharacterContactListener {
 public:
+    const JPH::PhysicsSystem *system = nullptr;
+    // A one-way tile carries whose feet are not under its top, straight below or
+    // above them. The feet are where the character was before this move.
+    bool OnContactValidate(const JPH::CharacterVirtual *who,const JPH::BodyID &id,const JPH::SubShapeID &leaf) override {
+        // Characters move between two steps, when nothing else uses a body.
+        const auto *body=system->GetBodyLockInterfaceNoLock().TryGetBody(id);
+        if (!body || !is_one_way(*body,leaf)) return true;
+        JPH::SubShapeID rest;
+        const auto shape=body->GetTransformedShape().GetSubShapeTransformedShape(leaf,rest);
+        const auto bounds=shape.GetWorldSpaceBounds();
+        const auto feet=who->GetPosition();
+        const float inset=std::min(.001f,bounds.GetExtent().GetX());
+        const float x=std::clamp(float(feet.GetX()),bounds.mMin.GetX()+inset,bounds.mMax.GetX()-inset);
+        const float height=bounds.mMax.GetY()-bounds.mMin.GetY()+2.0f;
+        JPH::RayCastResult top;
+        const JPH::RRayCast down(JPH::RVec3(x,bounds.mMax.GetY()+1.0f,0),JPH::Vec3(0,-height,0));
+        if (!shape.CastRay(down,top)) return true;
+        return float(feet.GetY())>=float(down.GetPointOnRay(top.mFraction).GetY())-who->GetCharacterPadding();
+    }
     bool OnCharacterContactValidate(const JPH::CharacterVirtual *a,const JPH::CharacterVirtual *b,const JPH::SubShapeID &) override {
         const uint64_t x=a->GetUserData(), y=b->GetUserData();
         return (uint32_t(x>>32) & uint32_t(y)) && (uint32_t(y>>32) & uint32_t(x));
@@ -455,6 +477,7 @@ struct NativeWorld {
         system.SetGravity(JPH::Vec3(c.gravity_x, c.gravity_y, gravity_z));
         retired_slots.reserve(c.bodies);
         system.SetContactListener(&contacts);
+        character_layers.system = &system;
     }
     ~NativeWorld() {
         for (auto &slot : characters) if (slot.character) {
@@ -574,6 +597,12 @@ void primitive_slot2d(BodySlot &slot,const sp2_body_desc &d) {
     slot.half_x=d.half_x;slot.half_y=d.half_y;
 }
 
+// Sleeping bodies do not notice that what they lie on went away.
+template<class World>
+void wake_around(World *world,JPH::AABox bounds) {
+    bounds.ExpandBy(JPH::Vec3::sReplicate(0.1f));
+    world->system.GetBodyInterface().ActivateBodiesInAABox(bounds, {}, {});
+}
 // Jolt can add a group of already-created bodies to its broadphase much
 // more efficiently than N independent additions. The logical handle table
 // is committed only after all recoverable admission checks and native bulk
@@ -632,6 +661,122 @@ int32_t spawn_primitive_batch(World *world,const Desc *descs,uint32_t count,sp2_
 }
 } // namespace sprout_jolt_detail
 
+namespace sprout_jolt_detail {
+// Give a created body a handle and put it into the world.
+int32_t admit_body2d(sp2_world *world,JPH::BodyInterface &api,JPH::Body *body,const sp2_body_desc &d,sp2_handle *out) {
+    const auto id = body->GetID();
+    const auto slot_index = id.GetIndex();
+    if (slot_index >= world->bodies.size()) {
+        api.DestroyBody(id);
+        return SP2_NATIVE;
+    }
+    auto &slot = world->bodies[slot_index];
+    if (slot.alive || slot.retired || slot.generation == std::numeric_limits<uint32_t>::max()) {
+        api.DestroyBody(id);
+        return SP2_LIMIT;
+    }
+    ++slot.generation;
+    slot.id = id;
+    slot.alive = true;
+    primitive_slot2d(slot,d);
+    body->SetUserData((uint64_t(slot.generation) << 32) | slot_index);
+    api.AddBody(id, d.motion == SP2_STATIC ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+    *out = {world->registration.id, slot_index, slot.generation};
+    return SP2_OK;
+}
+constexpr uint32_t max_tiles=1048576, max_corners=32;
+bool valid_tiles(const sp2_tile *tiles,uint32_t count,const float *points,uint32_t point_count) {
+    if (!tiles || !points || !count || count>max_tiles || point_count>max_tiles*max_corners) return false;
+    for (uint32_t i=0;i<count;++i) {
+        const auto &t=tiles[i];
+        if (t.count<3 || t.count>max_corners || !bit(t.one_way) || t.first>point_count || t.count>point_count-t.first) return false;
+    }
+    for (uint32_t i=0;i<point_count*2;++i) if (!bounded(points[i],100000)) return false;
+    return true;
+}
+// Every tile is one unit thick, like the other bodies of a plane. Null when a
+// tile has no area or Jolt refuses the shape.
+JPH::RefConst<JPH::Shape> tile_shape(const sp2_tile *tiles,uint32_t count,const float *points) {
+    JPH::StaticCompoundShapeSettings all;
+    JPH::RefConst<JPH::Shape> only;
+    JPH::Vec3 only_at=JPH::Vec3::sZero();
+    for (uint32_t i=0;i<count;++i) {
+        const auto &t=tiles[i];
+        const float *xy=points+size_t(t.first)*2;
+        float x0=xy[0],x1=xy[0],y0=xy[1],y1=xy[1];
+        for (uint32_t k=1;k<t.count;++k) {
+            x0=std::min(x0,xy[k*2]);x1=std::max(x1,xy[k*2]);y0=std::min(y0,xy[k*2+1]);y1=std::max(y1,xy[k*2+1]);
+        }
+        const JPH::Vec3 half((x1-x0)*0.5f,(y1-y0)*0.5f,0.5f);
+        if (half.GetX()<0.0005f || half.GetY()<0.0005f) return nullptr;
+        // Four corners that all lie in corners of the bounds are a rectangle.
+        bool box=t.count==4;
+        for (uint32_t k=0;box && k<4;++k) {
+            const uint32_t n=(k+1)%4;
+            box=(xy[k*2]==x0 || xy[k*2]==x1) && (xy[k*2+1]==y0 || xy[k*2+1]==y1)
+                && (xy[k*2]==xy[n*2])!=(xy[k*2+1]==xy[n*2+1]);
+        }
+        JPH::Shape::ShapeResult made;
+        JPH::Vec3 at=JPH::Vec3::sZero();
+        if (box) {
+            at=JPH::Vec3((x0+x1)*0.5f,(y0+y1)*0.5f,0);
+            JPH::BoxShapeSettings settings(half,std::min({0.025f,half.GetX()*0.1f,half.GetY()*0.1f}));
+            settings.SetEmbedded();settings.mUserData=t.one_way ? one_way_leaf : 0;made=settings.Create();
+        } else {
+            JPH::Array<JPH::Vec3> corners;corners.reserve(size_t(t.count)*2);
+            for (uint32_t k=0;k<t.count;++k) for (const float z : {-0.5f,0.5f}) corners.push_back(JPH::Vec3(xy[k*2],xy[k*2+1],z));
+            JPH::ConvexHullShapeSettings settings(corners,0.01f);
+            settings.SetEmbedded();settings.mUserData=t.one_way ? one_way_leaf : 0;made=settings.Create();
+        }
+        if (made.HasError()) return nullptr;
+        only=made.Get();only_at=at;
+        if (count>1) all.AddShape(at,JPH::Quat::sIdentity(),only);
+    }
+    all.SetEmbedded();
+    if (count>1) { const auto made=all.Create();return made.HasError() ? nullptr : made.Get(); }
+    JPH::RotatedTranslatedShapeSettings moved(only_at,JPH::Quat::sIdentity(),only);moved.SetEmbedded();
+    const auto made=moved.Create();return made.HasError() ? nullptr : made.Get();
+}
+} // namespace sprout_jolt_detail
+
+int32_t sp2_spawn_tiles(sp2_world *world,const sp2_body_desc *desc,const sp2_tile *tiles,uint32_t tile_count,
+                        const float *points,uint32_t point_count,sp2_handle *out) {
+    if (!world || !desc || !out || world->parallel_workers || desc->shape!=SP2_TILES || desc->motion!=SP2_STATIC
+        || !valid_tiles(tiles,tile_count,points,point_count)) return SP2_ARGUMENT;
+    auto d=*desc;d.shape=SP2_BOX;d.half_x=d.half_y=1;
+    if (!valid_body(d)) return SP2_ARGUMENT;
+    d.shape=SP2_TILES;d.half_x=d.half_y=0;
+    try {
+        const auto shape=tile_shape(tiles,tile_count,points);
+        if (!shape) return SP2_ARGUMENT;
+        JPH::BodyCreationSettings settings(shape,JPH::RVec3(d.x,d.y,0),JPH::Quat::sRotation(JPH::Vec3::sAxisZ(),d.angle),
+            JPH::EMotionType::Static,fixed_layer);
+        settings.mIsSensor=d.sensor!=0;settings.mFriction=d.friction;settings.mRestitution=d.restitution;
+        // What slides over the seam between two tiles does not trip on it.
+        settings.mEnhancedInternalEdgeRemoval=true;
+        auto &api=world->system.GetBodyInterface();
+        auto *body=api.CreateBody(settings);
+        return body ? admit_body2d(world,api,body,d,out) : int32_t(SP2_LIMIT);
+    } catch (...) { return SP2_NATIVE; }
+}
+int32_t sp2_set_tiles(sp2_world *world,const sp2_handle *handle,const sp2_tile *tiles,uint32_t tile_count,
+                      const float *points,uint32_t point_count) {
+    if (!world || !handle || world->parallel_workers || !valid_tiles(tiles,tile_count,points,point_count)) return SP2_ARGUMENT;
+    auto *slot=world->get(*handle);
+    if (!slot) return SP2_STALE;
+    if (slot->shape!=SP2_TILES) return SP2_ARGUMENT;
+    try {
+        const auto shape=tile_shape(tiles,tile_count,points);
+        if (!shape) return SP2_ARGUMENT;
+        auto &api=world->system.GetBodyInterface();
+        auto bounds=api.GetTransformedShape(slot->id).GetWorldSpaceBounds();
+        api.SetShape(slot->id,shape,false,JPH::EActivation::DontActivate);
+        bounds.Encapsulate(api.GetTransformedShape(slot->id).GetWorldSpaceBounds());
+        wake_around(world,bounds);
+        return SP2_OK;
+    } catch (...) { return SP2_NATIVE; }
+}
+
 int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out) {
     if (!world || !desc || !out || !valid_body(*desc)) return SP2_ARGUMENT;
     const auto &d = *desc;
@@ -639,29 +784,7 @@ int32_t sp2_spawn(sp2_world *world, const sp2_body_desc *desc, sp2_handle *out) 
         auto &api=world->system.GetBodyInterface();
         auto *body=make_body2d(api,d);
         if (!body) return SP2_LIMIT;
-        const auto id = body->GetID();
-        const auto slot_index = id.GetIndex();
-        if (slot_index >= world->bodies.size()) {
-            api.DestroyBody(id);
-            return SP2_NATIVE;
-        }
-        auto &slot = world->bodies[slot_index];
-        if (slot.alive || slot.retired || slot.generation == std::numeric_limits<uint32_t>::max()) {
-            api.DestroyBody(id);
-            return SP2_LIMIT;
-        }
-        ++slot.generation;
-        slot.id = id;
-        slot.alive = true;
-        slot.shape = d.shape;
-        slot.motion = d.motion;
-        slot.sensor = d.sensor;
-        slot.half_x = d.half_x;
-        slot.half_y = d.half_y;
-        body->SetUserData((uint64_t(slot.generation) << 32) | slot_index);
-        api.AddBody(id, d.motion == SP2_STATIC ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
-        *out = {world->registration.id, slot_index, slot.generation};
-        return SP2_OK;
+        return admit_body2d(world,api,body,d,out);
     } catch (...) { return SP2_NATIVE; }
 }
 
@@ -682,7 +805,9 @@ int32_t native_remove(World *world, const sp2_handle *body) {
         }
     }
     auto &api = world->system.GetBodyInterface();
+    const auto bounds = api.GetTransformedShape(slot->id).GetWorldSpaceBounds();
     api.RemoveBody(slot->id);
+    if (slot->motion == SP2_STATIC) wake_around(world, bounds);
     // Jolt delivers ContactRemoved during the next Update, which can still
     // refer to the old narrow-phase BodyID. Keep that ID assigned until one
     // successful update: it cannot wrap/reuse while cached contacts persist.
@@ -819,7 +944,7 @@ sp2_step_report update_world(World *world, uint32_t ticks, JPH::JobSystem &sched
     world->contacts.begin_batch();
     sp2_step_report report{};
     for (uint32_t n = 0; n < ticks; ++n) {
-        world->contacts.set_tick(++world->tick);
+        world->contacts.set_tick(++world->tick, seconds);
         const auto error = world->system.Update(seconds, 1, &world->scratch, &scheduler);
         world->scratch.retain_peak();
         ++report.ticks;
@@ -1087,14 +1212,14 @@ int32_t sp2_debug_lines(sp2_world *world, sp2_line *out, uint32_t capacity, uint
     constexpr uint32_t circle_segments = 24;
     uint32_t total = 0;
     for (const auto &slot : world->bodies)
-        if (slot.alive) total += slot.shape == SP2_BOX ? 4 : circle_segments + (slot.shape == SP2_CAPSULE && slot.half_y > 0 ? 2 : 0);
+        if (slot.alive && slot.shape != SP2_TILES) total += slot.shape == SP2_BOX ? 4 : circle_segments + (slot.shape == SP2_CAPSULE && slot.half_y > 0 ? 2 : 0);
     *needed = total;
     if (total > capacity) return SP2_LIMIT;
     auto &api = world->system.GetBodyInterface();
     uint32_t cursor = 0;
     for (uint32_t slot_index = 0; slot_index < world->bodies.size(); ++slot_index) {
         const auto &slot = world->bodies[slot_index];
-        if (!slot.alive) continue;
+        if (!slot.alive || slot.shape == SP2_TILES) continue;
         JPH::RVec3 p;
         JPH::Quat q;
         api.GetPositionAndRotation(slot.id, p, q);

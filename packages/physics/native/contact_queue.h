@@ -10,6 +10,19 @@ namespace sprout_jolt_detail {
 inline uint32_t float_key(float value) {
     uint32_t bits;std::memcpy(&bits,&value,sizeof(bits));return bits;
 }
+// The user data of a leaf shape that only holds up what comes from above.
+constexpr JPH::uint64 one_way_leaf = 1;
+inline bool is_one_way(const JPH::Body &body, const JPH::SubShapeID &leaf) {
+    return body.GetShape()->GetSubShapeUserData(leaf) == one_way_leaf;
+}
+// Whether `tile` lets `mover` pass. `out` points out of the tile, `depth` is how
+// far the mover is in it. What falls onto the top is at most as deep as it came
+// in one step; anything deeper was inside or below before.
+inline bool passes_one_way(const JPH::Body &tile, const JPH::Body &mover, JPH::Vec3 out, float depth, float seconds) {
+    const auto up = tile.GetRotation().RotateAxisY();
+    const float fall = up.Dot(tile.GetLinearVelocity() - mover.GetLinearVelocity());
+    return out.NormalizedOr(JPH::Vec3::sZero()).Dot(up) < 0.5f || depth > 0.03f + 1.5f * seconds * std::max(0.0f, fall);
+}
 template<class Event, class Geometry>
 class ContactQueue final : public JPH::ContactListener {
     struct Entry {
@@ -50,6 +63,7 @@ class ContactQueue final : public JPH::ContactListener {
     };
     uint64_t owner;
     uint64_t current_tick = 0;
+    float step_seconds = 1.0f / 60.0f;
     std::array<Shard,shard_count> shards;
     std::atomic<size_t> next{0};
     std::atomic<bool> overflow{false};
@@ -91,6 +105,13 @@ class ContactQueue final : public JPH::ContactListener {
         }
         emit(event);
     }
+    bool held(const JPH::SubShapeIDPair &key) {
+        const auto hash = key_hash(key);
+        auto &shard = shards[hash & (shard_count - 1)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        const size_t i = shard.locate(key, hash);
+        return i != shard.cache.size() && shard.cache[i].used;
+    }
 public:
     ContactQueue(uint64_t world, uint32_t event_cap, uint32_t contact_cap)
         : owner(world), events(event_cap), max_size(event_cap) {
@@ -104,7 +125,7 @@ public:
         overflow.store(false, std::memory_order_relaxed);
         next.store(0, std::memory_order_relaxed);
     }
-    void set_tick(uint64_t tick) { current_tick = tick; }
+    void set_tick(uint64_t tick, float seconds) { current_tick = tick; step_seconds = seconds; }
     void finish_batch() {
         std::sort(events.begin(), events.begin() + size(), [](const Event &a, const Event &b) {
             const auto ak=std::make_tuple(a.tick,handle_key(a.a),handle_key(a.b),a.phase,a.sensor);
@@ -121,6 +142,20 @@ public:
     }
     const Event *data() const { return events.data(); }
 
+    JPH::ValidateResult OnContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg,
+                                          const JPH::CollideShapeResult &hit) override {
+        // The axis moves the second shape out of the first.
+        const bool pass = (is_one_way(b, hit.mSubShapeID2)
+                              && passes_one_way(b, a, -hit.mPenetrationAxis, hit.mPenetrationDepth, step_seconds))
+            || (is_one_way(a, hit.mSubShapeID1)
+                && passes_one_way(a, b, hit.mPenetrationAxis, hit.mPenetrationDepth, step_seconds));
+        // What a tile has caught is still in it when its speed is gone already.
+        // Contacts are kept with the lower body first, unlike here.
+        const JPH::SubShapeIDPair key = a.GetID() < b.GetID()
+            ? JPH::SubShapeIDPair(a.GetID(), hit.mSubShapeID1, b.GetID(), hit.mSubShapeID2)
+            : JPH::SubShapeIDPair(b.GetID(), hit.mSubShapeID2, a.GetID(), hit.mSubShapeID1);
+        return pass && !held(key) ? JPH::ValidateResult::RejectContact : JPH::ValidateResult::AcceptContact;
+    }
     void OnContactAdded(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold,
                         JPH::ContactSettings &) override { contact(a, b, manifold, SP2_BEGIN); }
     void OnContactPersisted(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold,

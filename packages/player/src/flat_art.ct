@@ -5,13 +5,24 @@ priv use gpu.{BindGroup, BlendMode, Buffer, BufferUsage, Device, GpuError, Rende
 priv use sprout_math.Vec3f
 
 priv use art.Picture
-priv use fixtures.{Card, Cast, turned}
+priv use fixtures.{Card, Cast, Fixture, turned}
 priv use shapes.turn_of
+priv use tiles.{sheet_of, tile_uv, tiles_in}
 priv use world_view.{Lens, add}
 
 priv const QUADS: usize = 8192
 priv const WORDS: usize = 72
 priv const MAX_BOUND: usize = 128
+/// Tiles of one map in one picture. A level has no more cells than this.
+priv const MOST_TILES: usize = 262144
+
+/// One card or, without one, the tile map at `row`, and what it is drawn after.
+priv struct Turn : Copy, Clone {
+    layer: i32,
+    z: f32,
+    row: usize,
+    card: Option<usize>,
+}
 
 priv struct Bound {
     stamp: u64,
@@ -31,7 +42,8 @@ struct FlatArt {
 
 /// Which part of the cast to draw.
 enum FlatPart : Copy, Clone, Eq {
-    /// Pictures on negative layers, behind the shapes.
+    /// Pictures on negative layers, and tile maps up to layer 0: the ground that
+    /// the shapes stand on.
     Behind,
     /// Everything else.
     Front,
@@ -47,6 +59,9 @@ priv fn channels(color: u32): [f32; 3] {
 
 /// Texture rectangle of a frame: left, top, right, bottom.
 fn frame_uv(card: &Card): [f32; 4] {
+    if let Option.Some(part) = card.part {
+        return part
+    }
     let (columns, rows, frame) = card.sheet
     let (x, y) = ((frame % columns) as f32, (frame / columns) as f32)
     let (w, h) = (1.0 / columns as f32, 1.0 / rows as f32)
@@ -124,9 +139,6 @@ FlatArt {
         w: f64,
         h: f64,
     ) {
-        if self.words.len() >= QUADS * WORDS {
-            return
-        }
         let same = match self.runs.last() {
             Option.Some(run) => run.0.as_str() == picture,
             Option.None => false,
@@ -163,27 +175,45 @@ FlatArt {
         self.words.clear()
         self.runs.clear()
         let (w, h) = (target.width() as f64, target.height() as f64)
-        let mut cards = cast.cards()
-        cards.retain(|c: &Card| { (c.layer < 0) == (part == FlatPart.Behind) })
-        // Stable, so equal layers and depths keep the order of the scene.
-        cards.sort_by(
-            |a: &Card, b: &Card|: Ordering {
+        let cards = cast.cards()
+        let mut order = List<Turn>.new()
+        for (i, c) in cards.iter().enumerate() {
+            order.push(Turn { layer: c.layer, z: c.at.z, row: c.row, card: Option.Some(i) })
+        }
+        for (row, f) in cast.all.iter().enumerate() {
+            if f.tiles.is_some() {
+                order.push(Turn { layer: f.node.whole("layer"), z: f.at.z, row, card: Option.None })
+            }
+        }
+        order.retain(|t: &Turn| {
+            let behind = t.layer < 0 || (t.layer == 0 && t.card.is_none())
+            behind == (part == FlatPart.Behind)
+        })
+        // Equal layers and depths keep the order of the scene.
+        order.sort_by(
+            |a: &Turn, b: &Turn|: Ordering {
                 if a.layer != b.layer {
                     a.layer.cmp(&b.layer)
-                } else if a.at.z < b.at.z {
+                } else if a.z < b.z {
                     Ordering.Less
-                } else if a.at.z > b.at.z {
+                } else if a.z > b.z {
                     Ordering.Greater
                 } else {
-                    Ordering.Equal
+                    a.row.cmp(&b.row)
                 }
             },
         )
-        for card in cards.iter() {
+        for turn in order.iter() {
+            let Option.Some(i) = turn.card else {
+                self.tiles(device, target, cast, &cast.all[turn.row], lens, w, h)?
+                continue
+            }
+            let card = &cards[i]
+            self.room(device, target)?
             let key = self.bind(device, &card.picture, card.sharp)?
             let mut at: [(f64, f64); 4] = [(0.0, 0.0); 4]
             let mut seen = true
-            let corners = card_corners(&card)
+            let corners = card_corners(card)
             for (i, corner) in corners.iter().enumerate() {
                 match lens.project(corner) {
                     Option.Some(p) => at[i] = p,
@@ -191,15 +221,71 @@ FlatArt {
                 }
             }
             if seen {
-                self.quad(key.as_str(), at, frame_uv(&card), card.color, 1.0, false, w, h)
+                self.quad(key.as_str(), at, frame_uv(card), card.color, 1.0, false, w, h)
             }
         }
         if part == FlatPart.Front {
-            self.lights(device, cast, lens, w, h)?
+            self.lights(device, target, cast, lens, w, h)?
         }
         self.submit(device, target)
     }
-    priv fn lights(&mut self, device: &Device, cast: &Cast, lens: &Lens, w: f64, h: f64): Result<(), GpuError> {
+    // Make room for one more quad, by drawing what there is.
+    priv fn room(&mut self, device: &Device, target: &Texture): Result<(), GpuError> {
+        if self.words.len() >= QUADS * WORDS {
+            self.submit(device, target)?
+            self.words.clear()
+            self.runs.clear()
+        }
+        Result.Ok(())
+    }
+    /// The tiles of a map that the picture shows.
+    priv fn tiles(
+        &mut self,
+        device: &Device,
+        target: &Texture,
+        cast: &Cast,
+        f: &Fixture,
+        lens: &Lens,
+        w: f64,
+        h: f64,
+    ): Result<(), GpuError> {
+        let Option.Some(shared) = f.tiles.clone() else {
+            return Result.Ok(())
+        }
+        let level = shared.get()
+        let sheet = sheet_of(f, level)
+        let Option.Some(glance) = sheet.glance(lens, w, h, cast.time) else {
+            return Result.Ok(())
+        }
+        let picture = cast.art.picture(f.node.text("texture").as_str())
+        let key = self.bind(device, &picture, picture.missing || f.node.on("pixelated"))?
+        // Where pixels of the level come to lie is the same sum for all of them,
+        // so neighbours share their edge to the last bit.
+        let start = lens.project(sheet.at) orelse return Result.Ok(())
+        let right = lens.project(add(sheet.at, sheet.right)) orelse return Result.Ok(())
+        let down = lens.project(add(sheet.at, sheet.down)) orelse return Result.Ok(())
+        let spot = |x: f64, y: f64|: (f64, f64) {
+            (
+                start.0 + x * (right.0 - start.0) + y * (down.0 - start.0),
+                start.1 + x * (right.1 - start.1) + y * (down.1 - start.1),
+            )
+        }
+        for t in tiles_in(level, &glance, MOST_TILES).iter() {
+            self.room(device, target)?
+            let at = [spot(t.left, t.top), spot(t.right, t.top), spot(t.right, t.bottom), spot(t.left, t.bottom)]
+            self.quad(key.as_str(), at, tile_uv(level, t.frame, &picture), f.color, t.ink, false, w, h)
+        }
+        Result.Ok(())
+    }
+    priv fn lights(
+        &mut self,
+        device: &Device,
+        target: &Texture,
+        cast: &Cast,
+        lens: &Lens,
+        w: f64,
+        h: f64,
+    ): Result<(), GpuError> {
         let square = |x: f64, y: f64, r: f64|: [(f64, f64); 4] {
             [(x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r)]
         }
@@ -212,6 +298,7 @@ FlatArt {
         let white = self.bind(device, &cast.art.dot(), false)?
         for s in sparks.iter() {
             if let Option.Some((x, y)) = lens.project(s.at) {
+                self.room(device, target)?
                 let r = s.size as f64 * lens.scale * 0.5
                 self.quad(white.as_str(), square(x, y, r), all, s.color, s.fade, false, w, h)
             }
@@ -221,6 +308,7 @@ FlatArt {
                 continue
             }
             if let Option.Some((x, y)) = lens.project(f.at) {
+                self.room(device, target)?
                 let r = (f.node.number("radius") * f.size.x.abs()) as f64 * lens.scale
                 let energy = f.node.number("energy")
                 self.quad(white.as_str(), square(x, y, r), all, f.color, energy, true, w, h)

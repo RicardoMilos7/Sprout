@@ -1,0 +1,502 @@
+//! Painted levels in a running game: how systems read and change the tiles of a
+//! `TileMap`, and which outlines of them physics meets.
+
+priv use sprout_core.RuntimeHandle
+priv use sprout_level2d.{Grid, GridKind, LevelData, LevelLayer, Pixel, TileDef}
+
+priv use core.{Access, Cell, Core, SystemParam}
+priv use nodes.TileMap
+priv use parts.Transform
+priv use poses.{local_to, under, world_pose}
+priv use vector.{Entity, Vec3}
+priv use wire.{LogLevel, Param}
+
+/// A level of the project by the name of its file.
+struct NamedLevel : Clone, Debug, Serialize, Deserialize {
+    file: String,
+    data: LevelData,
+}
+NamedLevel {
+    fn new(file: str, data: LevelData): NamedLevel {
+        NamedLevel { file: file.to_string(), data }
+    }
+}
+
+/// One convex part of the solid tiles of a map, with its corners in metres from
+/// the map. A one-way part only holds up what comes from above.
+struct TilePiece : Clone, Debug {
+    corners: List<(f32, f32)>,
+    one_way: bool,
+}
+
+/// Give a game its levels, but none that is not sound.
+fn take_levels(core: &mut Core, levels: List<NamedLevel>, faults: List<Param>) {
+    core.levels.clear()
+    core.level_faults = faults
+    for one in levels.into_iter() {
+        match one.data.validate() {
+            Result.Ok(()) => core.levels.push(one),
+            Result.Err(why) => core.level_faults.push(Param { name: one.file, value: format("{}", why) }),
+        }
+    }
+}
+/// Say once about each level that a tile map shows and that is not there.
+fn tell_lacking(core: &mut Core) {
+    for (_, h) in map_handles(&*core).into_iter() {
+        let name = core.world.component_ref<TileMap>(h).map(|m| m.level.clone()) orelse continue
+        if name.is_empty() || level_of(&*core, name.as_str()).is_some() || core.lacking.contains(&name) {
+            continue
+        }
+        let mut why = "no tile map of the project's scenes names it, or the file is missing".to_string()
+        for fault in core.level_faults.iter() {
+            if fault.name == name {
+                why = fault.value.clone()
+            }
+        }
+        core.write(LogLevel.Warning, format("a TileMap shows nothing: level {:?}: {}", name, why).as_str())
+        core.lacking.push(name)
+    }
+}
+
+fn level_of(core: &Core, file: str): Option<&LevelData> {
+    for level in core.levels.iter() {
+        if level.file.as_str() == file {
+            return Option.Some(&level.data)
+        }
+    }
+    Option.None
+}
+
+// A level has at most 256 × 256 cells and layers up to 65535, so this is exact.
+priv fn key_of(layer: u32, x: i32, y: i32): u32 {
+    (layer << 16) | ((y as u32) << 8) | x as u32
+}
+/// Where the change of a cell is among pairs of cell and tile, or belongs.
+priv fn find(changed: [u32], key: u32): Result<usize, usize> {
+    let (mut low, mut high): (usize, usize) = (0, changed.len() / 2)
+    while low < high {
+        let mid = low + (high - low) / 2
+        if changed[mid * 2] == key {
+            return Result.Ok(mid * 2)
+        }
+        if changed[mid * 2] < key {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    Result.Err(low * 2)
+}
+/// Every cell of a layer, with what the game changed.
+fn painted(level: &LevelData, layer: &LevelLayer, changed: [u32]): List<u32> {
+    let mut cells = layer.cells.clone()
+    let mut i = find(changed, key_of(layer.style.id, 0, 0)).unwrap_or_else(|at| at)
+    while i + 1 < changed.len() && changed[i] >> 16 == layer.style.id {
+        let cell = Pixel.at((changed[i] & 255) as i32, (changed[i] >> 8 & 255) as i32)
+        // The level may have become smaller, or lost a tile, since.
+        if let Option.Some(at) = level.index(cell) {
+            if changed[i + 1] == 0 || level.tile_index(changed[i + 1]).is_some() {
+                cells[at] = changed[i + 1]
+            }
+        }
+        i += 2
+    }
+    cells
+}
+
+/// Metres of the map from its corner for pixels of the level, whose (0, 0) is
+/// the middle of the first cell.
+fn local_place(grid: Grid, cell: f32, x: f32, y: f32): Vec3 {
+    let k = cell / grid.width as f32
+    Vec3.new((x + grid.width as f32 * 0.5) * k, -(y + grid.height as f32 * 0.5) * k)
+}
+priv fn cell_at(level: &LevelData, cell: f32, at: Vec3): Option<(i32, i32)> {
+    let grid = level.grid
+    let k = grid.width as f32 / cell
+    let (x, y) = (at.x * k, -at.y * k)
+    if !x.is_finite() || !y.is_finite() || x.abs() > 1000000.0 || y.abs() > 1000000.0 {
+        return Option.None
+    }
+    let found = if grid.kind == GridKind.Rect {
+        Pixel.at((x / grid.width as f32).floor() as i32, (y / grid.height as f32).floor() as i32)
+    } else {
+        grid
+            .pick(
+                Pixel.at((x.floor() as i32) - grid.width / 2, (y.floor() as i32) - grid.height / 2),
+            )
+            .ok()?
+    }
+    let _ = level.index(found)?
+    Option.Some((found.x, found.y))
+}
+
+/// The tiles of every `TileMap`. Cells count from 0 at the top left, tiles by
+/// the numbers of the level's palette, and 0 is an empty cell. A layer goes by
+/// its name; without one it is the first.
+///
+/// ```ignore
+/// #[system]
+/// fn dig(feet: Query<&Transform, With<Miner>>, tiles: Tiles, input: Res<Input>) {
+///     for map in tiles.maps() {
+///         for at in feet.iter() {
+///             if let Option.Some((x, y)) = tiles.at(map, at.position) {
+///                 if input.value.pressed("dig") { tiles.set(map, x, y + 1, 0) }
+///             }
+///         }
+///     }
+/// }
+/// ```
+///
+/// What `set` changes is seen at once by every later read, is drawn and solid
+/// from this frame on, and is part of saved games. The places of maps are those
+/// at the start of the system.
+struct Tiles {
+    priv cell: Cell,
+    priv found: List<(u64, Transform)>,
+}
+Tiles : SystemParam {
+    fn access(out: &mut Access) {
+        out.component<TileMap>(true, false)
+    }
+    fn fetch(cell: &Cell): Tiles {
+        // No query of this system lends anything yet, so places can be read here.
+        let core = cell.core()
+        let mut found = List<(u64, Transform)>.new()
+        for (id, h) in map_handles(&*core).into_iter() {
+            if let Option.Some(at) = world_pose(&*core, h) {
+                found.push((id, at))
+            }
+        }
+        Tiles { cell: cell.share(), found }
+    }
+}
+fn map_handles(core: &Core): List<(u64, RuntimeHandle)> {
+    let mut out = List<(u64, RuntimeHandle)>.new()
+    let key = core.world.component_key<TileMap>() orelse return out
+    for table in 0..core.world.archetype_count() {
+        if core.world.table_has(table, key) {
+            for row in 0..core.world.table_len(table) {
+                let id = core.world.row_id(table, row)
+                if let Option.Some(h) = core.world.find(id) {
+                    out.push((id.object(), h))
+                }
+            }
+        }
+    }
+    out.sort_by_key(|v| v.0)
+    out
+}
+Tiles {
+    /// Every entity with a `TileMap`.
+    fn maps(&self): List<Entity> {
+        self.found.iter().map(|f| Entity { id: f.0 }).collect()
+    }
+    priv fn map(&self, map: Entity): Option<TileMap> {
+        let core = self.cell.core()
+        core.world.snapshot<TileMap>(core.handle(map)?)
+    }
+    priv fn pose(&self, map: Entity): Option<Transform> {
+        for (id, at) in self.found.iter() {
+            if id == map.id {
+                return Option.Some(at)
+            }
+        }
+        Option.None
+    }
+    /// How many cells a map has across and down.
+    fn size(&self, map: Entity): Option<(i32, i32)> {
+        let one = self.map(map)?
+        let core = self.cell.core()
+        let level = level_of(&*core, one.level.as_str())?
+        Option.Some((level.width as i32, level.height as i32))
+    }
+    /// The cell at a place in the world, unless that is beside the map.
+    fn at(&self, map: Entity, place: Vec3): Option<(i32, i32)> {
+        let one = self.map(map)?
+        let core = self.cell.core()
+        let level = level_of(&*core, one.level.as_str())?
+        cell_at(level, one.cell, local_to(Transform.at(place), self.pose(map)?)?.position)
+    }
+    /// The middle of a cell in the world.
+    fn place(&self, map: Entity, x: i32, y: i32): Option<Vec3> {
+        let one = self.map(map)?
+        let core = self.cell.core()
+        let level = level_of(&*core, one.level.as_str())?
+        let at = level.grid.center(Pixel.at(x, y)).ok()?
+        let local = local_place(level.grid, one.cell, at.x as f32, at.y as f32)
+        Option.Some(under(self.pose(map)?, Transform.at(local))?.position)
+    }
+    /// The tile in a cell, or 0 for none.
+    fn get(&self, map: Entity, x: i32, y: i32, layer: str = ""): u32 {
+        self.look(map, x, y, layer) orelse 0
+    }
+    priv fn look(&self, map: Entity, x: i32, y: i32, layer: str): Option<u32> {
+        let core = self.cell.core()
+        let one = core.world.component_ref<TileMap>(core.handle(map)?)?
+        let level = level_of(&*core, one.level.as_str())?
+        let at = level.index(Pixel.at(x, y))?
+        let sheet = &level.layers[layer_named(level, layer)?]
+        Option.Some(tile_in(one, sheet, at, x, y))
+    }
+    /// Whether any layer has a tile in this cell that stops something, from every
+    /// side or only from above.
+    fn solid(&self, map: Entity, x: i32, y: i32): bool {
+        let core = self.cell.core()
+        let h = core.handle(map) orelse return false
+        let one = core.world.component_ref<TileMap>(h) orelse return false
+        let level = level_of(&*core, one.level.as_str()) orelse return false
+        let at = level.index(Pixel.at(x, y)) orelse return false
+        level.layers.iter().any(|sheet| {
+                let tile = tile_in(one, sheet, at, x, y)
+                sheet.style.still() && level.tile_index(tile).is_some_and(|i| !level.palette[*i].collision.is_empty())
+            })
+    }
+    /// Put a tile into a cell, or 0 to empty it. A map, cell, layer or tile that
+    /// does not exist changes nothing, is logged and gives false.
+    fn set(&self, map: Entity, x: i32, y: i32, tile: u32, layer: str = ""): bool {
+        let core = self.cell.core()
+        match change(core, map, x, y, tile, layer) {
+            Result.Ok(()) => true,
+            Result.Err(why) => {
+                core.write(LogLevel.Warning, format("tile {} at {}, {}: {}", tile, x, y, why).as_str())
+                false
+            }
+        }
+    }
+}
+priv fn layer_named(level: &LevelData, name: str): Option<usize> {
+    if name.is_empty() {
+        return Option.Some(0)
+    }
+    level.layers.iter().position(|l| l.style.name.as_str() == name)
+}
+priv fn tile_in(map: &TileMap, layer: &LevelLayer, at: usize, x: i32, y: i32): u32 {
+    match find(map.changed.as_slice(), key_of(layer.style.id, x, y)) {
+        Result.Ok(i) => map.changed[i + 1],
+        Result.Err(_) => layer.cells[at],
+    }
+}
+priv fn change(core: &mut Core, map: Entity, x: i32, y: i32, tile: u32, layer: str): Result<(), String> {
+    let h = core.handle(map).ok_or("there is no such entity".to_string())?
+    let one = core.world.component_ref<TileMap>(h).ok_or("the entity has no TileMap".to_string())?
+    let level = level_of(&*core, one.level.as_str()).ok_or(format("the level {:?} is not in this game", one.level))?
+    let at = level.index(Pixel.at(x, y)).ok_or("the map has no such cell".to_string())?
+    let sheet = &level.layers[layer_named(level, layer).ok_or(format("there is no layer {:?}", layer))?]
+    if tile != 0 && level.tile_index(tile).is_none() {
+        return Result.Err("the level has no such tile".to_string())
+    }
+    if tile_in(one, sheet, at, x, y) == tile {
+        return Result.Ok(())
+    }
+    let key = key_of(sheet.style.id, x, y)
+    let same = sheet.cells[at] == tile
+    let Option.Some(now) = core.world.component_mut<TileMap>(h) else {
+        return Result.Err("the entity has no TileMap".to_string())
+    }
+    match find(now.changed.as_slice(), key) {
+        // Back to what was painted is no change any more.
+        Result.Ok(i) if same => {
+            let _ = now.changed.remove(i + 1)
+            let _ = now.changed.remove(i)
+        }
+        Result.Ok(i) => now.changed[i + 1] = tile,
+        Result.Err(i) => {
+            now.changed.insert(i, key)
+            now.changed.insert(i + 1, tile)
+        }
+    }
+    Result.Ok(())
+}
+
+/// Pixels right of and below the top left of the cell.
+priv struct Slab : Copy, Clone, Eq {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    one_way: bool,
+}
+/// The outline of a tile in its cell. A picture is centred on the cell.
+priv fn outline(level: &LevelData, tile: &TileDef): List<(f32, f32)> {
+    let left = (level.grid.width as f32 - level.atlas.tile_w as f32) * 0.5 - tile.pivot.x as f32
+    let top = (level.grid.height as f32 - level.atlas.tile_h as f32) * 0.5 - tile.pivot.y as f32
+    tile.collision.iter().map(|p| (left + p.x as f32, top + p.y as f32)).collect()
+}
+priv fn slab(points: [(f32, f32)], one_way: bool): Option<Slab> {
+    if points.len() != 4 {
+        return Option.None
+    }
+    let mut s = Slab { left: points[0].0, top: points[0].1, right: points[0].0, bottom: points[0].1, one_way }
+    for i in 0..4 as usize {
+        let (a, b) = (points[i], points[(i + 1) % 4])
+        // Each side goes along one axis.
+        if (a.0 == b.0) == (a.1 == b.1) {
+            return Option.None
+        }
+        s.left = s.left.min(a.0)
+        s.top = s.top.min(a.1)
+        s.right = s.right.max(a.0)
+        s.bottom = s.bottom.max(a.1)
+    }
+    Option.Some(s)
+}
+priv fn turn(a: (f32, f32), b: (f32, f32), c: (f32, f32)): f32 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+/// A simple polygon as convex ones: itself, or else triangles.
+priv fn convex(points: List<(f32, f32)>): List<List<(f32, f32)>> {
+    let n = points.len()
+    let mut area: f32 = 0.0
+    for i in 0..n {
+        area += turn((0.0, 0.0), points[i], points[(i + 1) % n])
+    }
+    let way: f32 = if area < 0.0 { -1.0 } else { 1.0 }
+    let bulges = |a: (f32, f32), b: (f32, f32), c: (f32, f32)|: bool { turn(a, b, c) * way > 0.0 }
+    let mut out = List<List<(f32, f32)>>.new()
+    if (0..n).all(|i| bulges(points[i], points[(i + 1) % n], points[(i + 2) % n])) {
+        out.push(points)
+        return out
+    }
+    // Cut off corners with no other corner inside, until a triangle is left.
+    let mut rest = points
+    while rest.len() > 3 {
+        let count = rest.len()
+        let mut cut = count
+        for i in 0..count {
+            let (a, b, c) = (rest[(i + count - 1) % count], rest[i], rest[(i + 1) % count])
+            if !bulges(a, b, c) {
+                continue
+            }
+            let clear = rest
+                .iter()
+                .all(|p| { p == a || p == b || p == c || !(bulges(a, b, p) && bulges(b, c, p) && bulges(c, a, p)) })
+            if clear {
+                cut = i
+                break
+            }
+        }
+        if cut == count {
+            // Only corners in one line are left.
+            return out
+        }
+        out.push([rest[(cut + count - 1) % count], rest[cut], rest[(cut + 1) % count]].to_list())
+        let _ = rest.remove(cut)
+    }
+    out.push(rest)
+    out
+}
+
+/// What physics meets of a map: neighbours in one piece where they make a
+/// rectangle, so that nothing trips over the seam between two tiles.
+fn tile_pieces(level: &LevelData, map: &TileMap, scale: Vec3): List<TilePiece> {
+    let mut out = List<TilePiece>.new()
+    if !(map.cell > 0.0) || !map.cell.is_finite() || !scale.is_finite() {
+        return out
+    }
+    let (w, h) = (level.width as usize, level.height as usize)
+    let (across, down) = (level.grid.width as f32, level.grid.height as f32)
+    let whole = level.grid.kind == GridKind.Rect
+    let k = map.cell / across
+    let size = (k * scale.x, -k * scale.y)
+    let place = |x: f32, y: f32|: (f32, f32) { (x * size.0, y * size.1) }
+    // Every tile once, not once a cell.
+    let mut slabs = List<Option<Slab>>.with_capacity(level.palette.len())
+    let mut others = List<List<List<(f32, f32)>>>.with_capacity(level.palette.len())
+    for tile in level.palette.iter() {
+        let points = outline(level, &tile)
+        let flat = if whole { slab(points.as_slice(), tile.one_way) } else { Option.None }
+        others.push(if points.is_empty() || flat.is_some() { .new() } else { convex(points) })
+        slabs.push(flat)
+    }
+    for layer in level.layers.iter() {
+        if !layer.style.still() {
+            continue
+        }
+        let cells = painted(level, &layer, map.changed.as_slice())
+        // Rectangles that may still grow down: first and last column, and the slab.
+        let mut open = List<(usize, usize, Slab)>.new()
+        for y in 0..h {
+            let mut row = List<(usize, usize, Slab)>.new()
+            for x in 0..w {
+                let tile = cells[y * w + x]
+                if tile == 0 {
+                    continue
+                }
+                let i = level.tile_index(tile) orelse continue
+                for shape in others[i].iter() {
+                    let at = level.grid.center(Pixel.at(x as i32, y as i32)) orelse continue
+                    out.push(
+                        TilePiece {
+                            corners: shape.iter().map(|p| place(p.0 + at.x as f32, p.1 + at.y as f32)).collect(),
+                            one_way: level.palette[i].one_way,
+                        },
+                    )
+                }
+                let one = slabs[i] orelse continue
+                if let Option.Some(last) = row.last_mut() {
+                    let joined = last.1 + 1 == x && one.left <= 0.0 && last.2.right >= across
+                    if joined && (last.2.top, last.2.bottom, last.2.one_way) == (one.top, one.bottom, one.one_way) {
+                        last.1 = x
+                        last.2.right = one.right
+                        continue
+                    }
+                }
+                row.push((x, x, one))
+            }
+            // Heights count from the top of the map from here on.
+            let top = y as f32 * down
+            let mut next = List<(usize, usize, Slab)>.new()
+            for (a, b, one) in row.iter() {
+                let mut grown = one
+                grown.top += top
+                grown.bottom += top
+                let above = open
+                    .iter()
+                    .position(|(c, d, old)| {
+                        c == a
+                            && d == b
+                            && !one.one_way
+                            && !old.one_way
+                            && (old.left, old.right) == (one.left, one.right)
+                            && old.bottom >= grown.top
+                    })
+                if let Option.Some(i) = above {
+                    grown.top = open.swap_remove(i).2.top
+                }
+                next.push((a, b, grown))
+            }
+            close(&mut out, open, across, size)
+            open = next
+        }
+        close(&mut out, open, across, size)
+    }
+    // Nothing touches a sliver, and a solver refuses one.
+    out.retain(|p| {
+        let mut low = p.corners[0]
+        let mut high = low
+        for (x, y) in p.corners.iter() {
+            low = (low.0.min(x), low.1.min(y))
+            high = (high.0.max(x), high.1.max(y))
+        }
+        let (w, h) = (high.0 - low.0, high.1 - low.1)
+        w >= 0.001 && h >= 0.001 && low.0.abs().max(low.1.abs()).max(high.0.abs()).max(high.1.abs()) <= 100000.0
+    })
+    out
+}
+priv fn close(out: &mut List<TilePiece>, done: List<(usize, usize, Slab)>, across: f32, size: (f32, f32)) {
+    let place = |x: f32, y: f32|: (f32, f32) { (x * size.0, y * size.1) }
+    for (a, b, s) in done.iter() {
+        let (left, right) = (a as f32 * across + s.left, b as f32 * across + s.right)
+        out.push(
+            TilePiece {
+                corners: [
+                    place(left, s.top),
+                    place(right, s.top),
+                    place(right, s.bottom),
+                    place(left, s.bottom),
+                ].to_list(),
+                one_way: s.one_way,
+            },
+        )
+    }
+}
