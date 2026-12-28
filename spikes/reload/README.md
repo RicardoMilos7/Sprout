@@ -140,6 +140,11 @@ against 16 KiB for the C control. The curves were flattening, not climbing. On a
 gate therefore makes 10,000 swaps after 1,000 of warmup with the limit still at 32 KiB, which
 finds a leak a tenth as large and does not count settling allocators.
 
+The first such [macOS run](https://github.com/RicardoMilos7/Sprout/actions/runs/52211667096) failed:
+the host grew by 720 KiB and the control by 336 KiB, both in a straight line. The host loads an image
+twice per swap, once to try it and once to keep it, and the control loaded it only once. dyld keeps
+about 45 bytes for every load, so the control now makes the same two loads in the same order.
+
 ## The three-OS gate
 
 A green Linux soak, a cross-compiled object, or an artifact uploaded from a cancelled job is **not** the three-native-OS result required before M4. For one successful [M0 Actions run](https://github.com/RicardoMilos7/Sprout/actions/workflows/spikes.yml), download and unzip its three `reload-*` artifacts preserving their directory names:

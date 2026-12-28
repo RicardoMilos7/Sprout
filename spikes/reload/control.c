@@ -1,4 +1,6 @@
-// The smallest program that loads, runs and unloads the same images as the host.
+// The smallest program that loads, runs and unloads the same images as the host,
+// in the same order: a swap tries the new image, lets it go, and loads it again
+// once the old one is gone. dyld keeps a little for every load, not every path.
 // What its memory does over a thousand swaps is the system loader's doing, not
 // Sprout's: soak.py holds the Carrot host to the growth beyond this on macOS.
 #include <dlfcn.h>
@@ -49,8 +51,9 @@ int main(int argc, char **argv) {
             int32_t (*tick)(void) = (int32_t (*)(void))dlsym(active, "sprout_tick");
             printf("TICK %d\n", tick());
         } else {
-            void *next = load(line);
-            if (!next || dlclose(active)) {
+            void *probe = load(line);
+            void *next = probe && !dlclose(probe) && !dlclose(active) ? load(line) : NULL;
+            if (!next) {
                 fprintf(stderr, "swap failed: %s\n", dlerror());
                 return 2;
             }
