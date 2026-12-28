@@ -113,7 +113,11 @@ int32_t sprout_jolt_drop(uint32_t count, uint32_t ticks, float initial_y, sprout
     if (!out || count == 0 || count > max_boxes || ticks > 600 ||
         !std::isfinite(initial_y) || initial_y < 1.0f || initial_y > 32.0f)
         return SPROUT_DROP_ARGUMENT;
+#ifdef __cpp_exceptions
     // Never propagate an exception across the C ABI.
     try { return simulate(count, ticks, initial_y, *out); }
     catch (...) { return SPROUT_DROP_ENGINE; }
+#else // The browser build has none.
+    return simulate(count, ticks, initial_y, *out);
+#endif
 }

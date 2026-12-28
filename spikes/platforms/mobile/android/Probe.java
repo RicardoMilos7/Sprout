@@ -39,12 +39,14 @@ public final class Probe extends Activity implements SurfaceHolder.Callback, Vie
         if (code < 0) status.setText("Native GPU draw failed (" + code + ")");
     }
     // The device's own count of frames it has played, not the call that asked for them.
-    private void watchCue(AudioTrack track, int tries) {
+    private void watchCue(final AudioTrack track, final int tries) {
         if (track != sound) return;
         int played = track.getPlaybackHeadPosition();
         if (played >= CUE) report("cue played frames=" + played);
         else if (tries == 0) report("FAIL cue stopped at " + played);
-        else later.postDelayed(() -> watchCue(track, tries - 1), 50);
+        else later.postDelayed(new Runnable() {
+            @Override public void run() { watchCue(track, tries - 1); }
+        }, 50);
     }
     private static final int CUE = 960;
     @Override public void onCreate(Bundle state) {
