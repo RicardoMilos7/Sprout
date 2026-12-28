@@ -186,11 +186,28 @@ routes and reusable value storage; no JSON, scene edit strings, or unsafe
 offsets. `f32` / `f64`, `Vec3f` / `[f32; 3]`, and `Quatf` / XYZW
 `[f32; 4]` have built-in adapters. Implement `TimelineScalar`, `TimelineVec3`
 or `TimelineQuat` on your own value type for units or constrained properties.
-Setters receive a validated value and must be infallible. Dynamic list indices
-and optional-object paths are not assumed stable in a bound component shape.
+Setters receive a validated value and must be infallible. List indices and
+optional fields are resolved against each live component before **any** write.
+For example, `lights.1.energy` addresses the second element of a
+`List<Option<Lamp>>`; None or a shorter list returns `MissingValue` without
+growing the list or installing defaults. Only such dynamic routes need this
+per-component check. Use `timeline.sample(t)?` once then
+`timeline.apply_sample(target)?` for each entity. Equal wrapped or clamped
+times reuse the sampled channels. A bad target does not invalidate the sample
+for other entities; a bad curve or non-finite time does.
 
 Keep `timeline.clip()` for `ClipPlayer` event delivery and sprite-frame
 selection. Events remain separate from field assignments so applying one
 sample to multiple entities need not deliver the event more than once.
 
 See [the runnable camera timeline](../../games/timeline-demo/) for a real ECS system, inspector readback and event callback.
+
+Two-target allocation probe (Linux x64, pinned Carrot 9a1bbdf1, Release):
+one versus 1,000 varying samples applied to two components with nested
+list/optional fields both made **10 heap requests / 936 bytes** including
+setup. Buffer copies were 33 versus 2,031; this is a no-additional-heap result,
+not a zero-copy claim. To repeat:
+
+```sh
+carrot test packages/animation --lib --release --metrics --format json --filter 'two target timeline allocation probe' --locked
+```

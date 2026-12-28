@@ -30,6 +30,23 @@ ownership workaround is tracked in [blocked.md](blocked.md). Do not use
 older results to assert that the current head passed. Intel macOS is not
 a supported target.
 
+The subsequent [full Linux ASan/UBSan result at
+`4cceb45`](https://github.com/RicardoMilos7/Sprout/actions/runs/52391999808/job/162065228882)
+was green: all 93 workspace packages passed, including 178 native Studio
+and 32 script-host tests. That commit contains the ownership correction
+`cc0c6fc`. On this same revision [Apple Silicon Debug](https://github.com/RicardoMilos7/Sprout/actions/runs/52391999808/job/162065228788)
+and [Windows Debug](https://github.com/RicardoMilos7/Sprout/actions/runs/52391999808/job/162065229167)
+also passed. The [Linux Release native step passed but the later CLI
+hot-reload walkthrough failed](https://github.com/RicardoMilos7/Sprout/actions/runs/52391999808/job/162065228406),
+so this is **not** a green full Desktop run. Native Linux checks at
+`7a79c7d` passed the exact nested-schema default in Debug and Release,
+UBSan, and address/undefined instrumentation without leak collection
+(this local VM denies the leak checker's ptrace). Four Inspector UI
+regressions for nested, multi-object, picker and live values all passed in
+a native Debug build. The hosted full sanitizer result above includes the
+normal leak gate; the separate local address/undefined diagnostic
+must not be treated as a leak test.
+
 ## Repeat from a checkout
 
 Set up the exact compiler, official packages and native Jolt dependency per

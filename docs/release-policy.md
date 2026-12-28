@@ -99,6 +99,17 @@ compiler, actual native Play receipts and which source/backup checks ran. If
 a later sample fails, CI keeps the earlier receipts and names the failing
 project and step; an incomplete run is never a compatibility pass.
 
+**Before the first published tag:** a [native Linux rehearsal receipt](../packaging/studio/evidence/prior-projects-linux-fixture.json)
+records an actual Studio build at `7a79c7d` running unchanged project files
+from `c59b837`. The two tags, `v0.0.9` and `v0.1.0`, existed **only in a
+temporary local repository**. Garden (6 tracked files, 53 live objects) and
+Seed Run (20 tracked files, 7 live objects) both survived backup and the full
+Play/pause/step/resume/restart/stop cycle. The exact pinned Carrot compiler
+also linked Seed Run separately. No authored file changed. This proves the
+migration workflow on this Linux build; it is not a test of a published
+predecessor, a signed installer, or another OS. The first release without a
+real predecessor is explicitly reported as `no-previous-stable-release`.
+
 A complete tag history is required. With no previous stable release, the
 receipt says `no-previous-stable-release` and lists **zero** tested projects.
 That is not a compatibility pass. This Linux gate does not qualify every
