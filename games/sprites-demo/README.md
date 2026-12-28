@@ -11,6 +11,22 @@ The first run compares every pixel of a small scene: opaque colors and nearest a
 
 Each sample includes rebuilding all instances, one GPU draw, submission and a queue-completion fence. No pixels are read during measurement. CPU preparation is also reported separately. These are offscreen, CPU-observed completed-frame times, **not** shader timestamps, GPU-only times, presentation or monitor refresh. The frame reports known Carrot payload/target bytes separately; it does not claim exact driver VRAM. Use 100–2,000 measured frames on a dedicated hardware runner (12 warmup frames precede either). CPU fallback, driver, worker count and process RSS must be reported with the results.
 
+### On a graphics card, in a window
+
+```sh
+SPROUT_SPRITES_WINDOW=1200 carrot run games/sprites-demo --release --locked
+```
+
+This rebuilds and shows the same 100,000 sprites in a real window that waits for the display, and times one shown frame to the next. Radeon RX 7800 XT, Dx12, 165 Hz, Windows 11, a 1600×1000 window, December 28, 2026:
+
+| 100,000 sprites, all rebuilt each frame | Median | p99 | Worst | Over 16.7 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Shown in the window, three runs of 1,200 frames | 6.07 ms | 6.18–6.33 ms | 8.2 ms | 0 of 3,600 |
+| Offscreen until the GPU is done, three runs of 1,000 | 3.78–4.25 ms | 5.1–7.4 ms | 35.4 ms | 1 of 3,000 |
+| Offscreen, retained layer, all colors change | 0.84–0.85 ms | 1.5–1.7 ms | 5.1 ms | 0 of 3,000 |
+
+So the window keeps the display's 165 frames a second, and the display sets the pace. The process used at most 178 MiB of memory. These runs had the PC to themselves, except for a browser and a recorder. While another build kept 13 of its 16 processors busy, the median stayed the same but up to 208 of 1,200 frames took longer than 16.7 ms. [Every run](benchmarks/radeon-windows.json).
+
 ### Linux software diagnostic, not a shipping performance baseline
 
 Debian 13, AMD EPYC 9V74, 9 logical CPUs available, Carrot dev `831b822ad5d1` release profile, wgpu-native v29.0.1.1 + Mesa lavapipe 25.0.7 LLVM 19.1.7 Vulkan, `LP_NUM_THREADS=4`. A diagnostics run on the shared machine (12 warmup + 100 completed frames) produced:

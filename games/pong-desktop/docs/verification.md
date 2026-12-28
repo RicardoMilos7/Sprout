@@ -16,4 +16,12 @@ The counters below refer to different things; a presentable physical window was 
 | Linux real offscreen GPU readback | wgpu-native with Mesa llvmpipe (software). Checked two frames, 7,200 letterbox pixels, paddles, score, ball, one draw. Captured raw `360×180×4` image SHA-256: `6cd71afecc3f798085240ab7caa9038c1c7be11817db9306748cd2cf1163b0ac`. |
 | Linux `--smoke` with no display | Exit 1: no desktop display. Interactive play, scanout and physical hardware need a desktop session. |
 
-See the [launch guide](../README.md) for reproduction. The [separate renderer probe](../../sprites-demo/README.md) measured 100,000 visible sprites; the software adapter did **not** meet its 60 FPS gate.
+On December 28, 2026 the game was also played in its real window on Windows 11
+(Radeon RX 7800 XT, Dx12), from a new clone, with the CLI built from the same clone:
+`sprout run --release` in `games/pong-desktop`. A script sent key messages to the
+window and took pictures of it. **W** moved the left paddle up, **↓** moved the right one
+down, both sides scored until the match ended 7:4, **Esc** and the close button each ended
+the program with exit 0, and the match stood still while another window had the focus.
+`sprout run` in `games/pong` ended at tick 487 with 3:1. No person held the keyboard.
+
+See the [launch guide](../README.md) for reproduction. The [separate renderer probe](../../sprites-demo/README.md) measured 100,000 visible sprites; a software adapter does **not** meet 60 FPS, a Radeon RX 7800 XT does.

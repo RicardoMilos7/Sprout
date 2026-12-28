@@ -172,6 +172,7 @@ def ios(args):
     run(*sim, "bootstatus", args.device, "-b", timeout=300)
     run(*sim, "install", args.device, args.app, timeout=300)
     touch = args.out / "touch"
+    touch.mkdir(exist_ok=True)
     run("xcodegen", "generate", "--spec", HERE / "ios/uitest/project.yml", "--project", touch, timeout=120)
     build = ("xcodebuild", "-project", touch / "ProbeTouch.xcodeproj", "-scheme", "ProbeTouch",
              "-destination", f"id={args.device}", "-derivedDataPath", touch / "build")
