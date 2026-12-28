@@ -16,6 +16,9 @@ select deterministic ordering. Matching is an in-memory operation over the
 scan; it returns backing-row indices for the UI's bounded pagination, and
 `resolve(id)` preserves a stable identity across a reordered scan.
 
+GLB files of the project without a sidecar are listed too, by their path. They have
+no stable ID and no preview here, but they can be put into a scene like the others.
+
 Selecting an asset does not decode it. An explicit preview launches one owned
 worker; the selected ID and kind are rechecked before and after the source
 read. Stale selections cannot publish a previous worker's image into the new

@@ -14,6 +14,11 @@ something lies on it.
 | Door | `RigidBody` (kinematic), `Collider` | Gives it a velocity |
 | Pendulum | `RigidBody` (dynamic), `Collider`, `PhysicsJoint` | Nothing |
 | Way out | `Area` | Hears `Entered` |
+| Crates | `Model3D` with [crate.glb](art/crate.glb) | Nothing |
+| North walls | `Material` with colour, surface and normal maps | Nothing |
+| Lamps, prize | `Model3D`, and a `Material` for the prize | `furnish` spawns them |
+
+Everything in [art](art) is drawn by [make_sample_models.py](../../scripts/make_sample_models.py).
 
 **Picture and window → Colliders** in the game window shows what is solid. This plays the
 scene to its end without a window, and swaps in a second build of the code while the ball

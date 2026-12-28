@@ -1,0 +1,475 @@
+//! Models and the pictures of materials, read and prepared on a thread of their
+//! own, because a large file would hold up the game. Until one is there its
+//! `Ware` is empty; when the file changes, the old version stays until the new
+//! one is ready.
+priv use std.sync.Mutex
+
+priv use images.{Limits, decode_with_limits}
+priv use math.Mat4f
+priv use sprout_asset_import.import_model
+priv use sprout_assets.{ModelAlpha, ModelData, ModelMap, ModelWrap}
+priv use sprout_math.Vec3f
+priv use sprout_render3d.{AlphaMode, Bounds3, MapOptions, MeshData, MeshVertex, MipChain, PbrMaterial, PickRay}
+
+/// How often a file is checked for a newer version.
+priv const CHECK_MS: u64 = 1000
+priv const MAX_FILE: u64 = 67108864
+/// Decoded pictures of one model.
+priv const MAX_PIXELS: usize = 268435456
+priv const MAX_SIDE: u32 = 4096
+priv const MAX_KEPT: usize = 512
+
+/// One map of a material: its picture and how to read it.
+struct MapUse : Clone {
+    /// Equal for the same pixels, different for every new version of them.
+    key: String,
+    chain: Shared<MipChain>,
+    options: MapOptions,
+    strength: f32,
+}
+/// A material that is ready for the graphics card. The maps are in the order of
+/// `MAPS`: colour, metal and roughness, normal, occlusion, emissive.
+struct Coat : Clone {
+    look: PbrMaterial,
+    maps: List<Option<MapUse>>,
+}
+struct Piece {
+    mesh: MeshData,
+    coat: usize,
+}
+/// An imported model in its own space.
+struct ModelGoods {
+    pieces: List<Piece>,
+    coats: List<Coat>,
+    lo: Vec3f,
+    hi: Vec3f,
+}
+ModelGoods {
+    fn middle(&self): Vec3f {
+        Vec3f.new((self.lo.x + self.hi.x) * 0.5, (self.lo.y + self.hi.y) * 0.5, (self.lo.z + self.hi.z) * 0.5)
+    }
+    /// Its sides. Even a flat model is thick enough to be clicked.
+    fn sides(&self): Vec3f {
+        Vec3f.new(
+            (self.hi.x - self.lo.x).max(0.001),
+            (self.hi.y - self.lo.y).max(0.001),
+            (self.hi.z - self.lo.z).max(0.001),
+        )
+    }
+    /// How far along a ray in the world its surface is, when `back` leads from
+    /// there to its own space.
+    fn hit(&self, ray: PickRay, back: &Mat4f): Option<f64> {
+        let m = back.column_major()
+        let (o, d) = (ray.origin, ray.direction)
+        let mut from: [f64; 3] = [0.0; 3]
+        let mut along: [f64; 3] = [0.0; 3]
+        for i in 0..3 as usize {
+            let (a, b, c, t) = (m[i] as f64, m[i + 4] as f64, m[i + 8] as f64, m[i + 12] as f64)
+            from[i] = a * o.x as f64 + b * o.y as f64 + c * o.z as f64 + t
+            along[i] = a * d.x as f64 + b * d.y as f64 + c * d.z as f64
+        }
+        let mut best: Option<f64> = Option.None
+        for piece in self.pieces.iter() {
+            if let Option.Some(at) = piece.mesh.hit(from, along) {
+                if best.is_none_or(|b| at < b) {
+                    best = Option.Some(at)
+                }
+            }
+        }
+        best
+    }
+}
+
+/// What is known about a file right now.
+struct Ware<T> {
+    /// Differs for every new version.
+    stamp: u64,
+    item: Option<Shared<T>>,
+    /// Why there is no version of the file as it is now.
+    why: String,
+    /// It is being read.
+    busy: bool,
+}
+Ware<T> {
+    /// There is nothing to show and nothing will come.
+    fn missing(&self): bool {
+        self.item.is_none() && !self.busy
+    }
+}
+
+priv enum Kind : Copy, Clone, Eq {
+    Model,
+    /// A picture of colours.
+    Color,
+    /// A picture of numbers, such as a normal map.
+    Data,
+}
+priv enum Goods : Clone {
+    Model(Shared<ModelGoods>),
+    Map(Shared<MipChain>),
+}
+priv struct Slot {
+    kind: Kind,
+    file: String,
+    stamp: u64,
+    goods: Option<Goods>,
+    why: String,
+    busy: bool,
+    /// The version of the file that was read last, or is being read.
+    seen: String,
+}
+priv struct Job {
+    key: String,
+    kind: Kind,
+    file: String,
+    seen: String,
+}
+priv struct Shelves {
+    root: String,
+    slots: Map<String, Slot>,
+    queue: List<Job>,
+    working: bool,
+    worker: Option<thread.Thread<()>>,
+    next: u64,
+    swept: time.Instant,
+    troubles: List<String>,
+}
+struct Stock : Clone {
+    priv shelves: Shared<Mutex<Shelves>>,
+}
+
+priv fn stamp_of(root: str, file: str): String {
+    match fs.metadata(path.Path.new(root).join(file).as_str()) {
+        Result.Ok(m) => format("{}|{}", m.modified, m.size),
+        Result.Err(_) => String.new(),
+    }
+}
+
+priv fn options(map: &ModelMap): MapOptions {
+    let side = |w: ModelWrap| match w {
+        ModelWrap.Repeat => gpu.SamplerAddress.Repeat,
+        ModelWrap.Mirror => gpu.SamplerAddress.MirrorRepeat,
+        ModelWrap.Clamp => gpu.SamplerAddress.ClampToEdge,
+    }
+    MapOptions { u: side(map.wrap_u), v: side(map.wrap_v), filter: if map.linear { .Linear } else { .Nearest } }
+}
+
+/// Everything that can be done to a model without a graphics card. `key` starts
+/// the keys of its pictures.
+priv fn prepare(source: &ModelData, key: str): Result<ModelGoods, String> {
+    let mut coats = List<Coat>.with_capacity(source.materials.len())
+    // One picture can be read as colour, as numbers and without smoothing.
+    let mut chains = Map<String, Shared<MipChain>>.new()
+    for m in source.materials.iter() {
+        let mode = match m.alpha {
+            ModelAlpha.Opaque => AlphaMode.Opaque,
+            ModelAlpha.Mask => AlphaMode.Mask,
+            ModelAlpha.Blend => AlphaMode.Blend,
+        }
+        let look = PbrMaterial
+            .new(m.base_color, m.metallic, m.roughness, m.emissive, m.alpha_cutoff.min(1.0), mode, m.double_sided)
+            .map_err(|e| format("{}", e))?
+        let mut maps = List<Option<MapUse>>.with_capacity(5)
+        let all = m.maps()
+        for (at, slot) in all.iter().enumerate() {
+            let Option.Some(map) = slot else {
+                maps.push(Option.None)
+                continue
+            }
+            let color = at == 0 || at == 4
+            let name = format("{}/{}/{}/{}", key, map.image, color, map.linear)
+            if !chains.contains_key(&name) {
+                let image = &source.images[map.image as usize]
+                let chain =
+                    MipChain.new(image.width, image.height, image.pixels.clone(), color, map.linear)
+                    orelse return Result.Err("a picture in it is damaged".to_string())
+                let _ = chains.insert(name.clone(), Shared.new(chain))
+            }
+            let strength = match at {
+                2 => m.normal_scale,
+                3 => m.occlusion_strength,
+                _ => 1.0,
+            }
+            let chain = (*chains.get(&name).unwrap()).clone()
+            maps.push(Option.Some(MapUse { key: name, chain, options: options(&map), strength }))
+        }
+        coats.push(Coat { look, maps })
+    }
+    let mut pieces = List<Piece>.with_capacity(source.parts.len())
+    let mut lo: [f32; 3] = [f32.MAX; 3]
+    let mut hi: [f32; 3] = [-f32.MAX; 3]
+    for part in source.parts.iter() {
+        let first = part.first_index as usize
+        let mut corners = List<MeshVertex>.with_capacity(part.index_count as usize)
+        for id in source.indices.as_slice()[first..first + part.index_count as usize] {
+            let v = source.vertices[id as usize]
+            corners.push(MeshVertex { position: v.position, normal: v.normal, color: [1.0; 4], uv: v.uv })
+        }
+        // A part of nothing but slivers shows nothing.
+        let mesh = match MeshData.from_vertices(corners.as_slice()) {
+            Result.Ok(mesh) => mesh,
+            Result.Err(sprout_render3d.MeshError.Empty) => continue,
+            Result.Err(e) => return Result.Err(format("{}", e)),
+        }
+        let b: Bounds3 = mesh.bounds()
+        let (low, high) = (b.min(), b.max())
+        lo = [lo[0].min(low.x), lo[1].min(low.y), lo[2].min(low.z)]
+        hi = [hi[0].max(high.x), hi[1].max(high.y), hi[2].max(high.z)]
+        pieces.push(Piece { mesh, coat: part.material as usize })
+    }
+    if pieces.is_empty() {
+        return Result.Err("it holds no surfaces".to_string())
+    }
+    Result.Ok(
+        ModelGoods { pieces, coats, lo: Vec3f.new(lo[0], lo[1], lo[2]), hi: Vec3f.new(hi[0], hi[1], hi[2]) },
+    )
+}
+
+priv fn fetch(root: str, job: &Job): Result<Goods, String> {
+    let at = path.Path.new(root).join(job.file.as_str()).as_str().to_string()
+    let about = fs.metadata(at.as_str()).map_err(|_| "there is no such file".to_string())?
+    if about.size > MAX_FILE {
+        return Result.Err("it is larger than 64 MB".to_string())
+    }
+    let bytes = fs.read(at.as_str()).map_err(|e| format("{}", e))?
+    if job.kind == Kind.Model {
+        let data = import_model(bytes.as_slice(), MAX_PIXELS)?
+        return Result.Ok(Goods.Model(Shared.new(prepare(&data, format("{}|{}", job.file, job.seen).as_str())?)))
+    }
+    let limits = Limits { max_width: MAX_SIDE, max_height: MAX_SIDE, max_decoded_bytes: MAX_PIXELS }
+    let rgba = decode_with_limits(bytes.as_slice(), limits).map_err(|e| format("{}", e))?.to_rgba8()
+    let chain =
+        MipChain.new(rgba.width(), rgba.height(), rgba.as_bytes().to_list(), job.kind == Kind.Color)
+        orelse return Result.Err("it is empty".to_string())
+    Result.Ok(Goods.Map(Shared.new(chain)))
+}
+
+/// Reads what is asked for and ends when nothing is left.
+priv fn work(shelves: Shared<Mutex<Shelves>>) {
+    loop {
+        let next = shelves.get().lock(|all|: Option<(String, Job)> {
+                if all.queue.is_empty() {
+                    all.working = false
+                    return Option.None
+                }
+                Option.Some((all.root.clone(), all.queue.remove(0)))
+            })
+        let Option.Some((root, job)) = next else {
+            return
+        }
+        let found = fetch(root.as_str(), &job)
+        shelves.get().lock(|all| all.arrive(&job, found))
+    }
+}
+
+Shelves {
+    priv fn arrive(&mut self, job: &Job, found: Result<Goods, String>) {
+        let stamp = self.next
+        let mut line = String.new()
+        if let Option.Some(slot) = self.slots.get_mut(&job.key) {
+            // The file changed again while this version was read.
+            if slot.seen != job.seen {
+                return
+            }
+            slot.busy = false
+            slot.stamp = stamp
+            match found {
+                Result.Ok(goods) => {
+                    slot.goods = Option.Some(goods)
+                    slot.why.clear()
+                }
+                Result.Err(why) => {
+                    line = tale(slot.kind, slot.file.as_str(), why.as_str())
+                    slot.why = why
+                }
+            }
+            self.next += 1
+        }
+        if !line.is_empty() {
+            self.complain(line)
+        }
+    }
+    priv fn complain(&mut self, line: String) {
+        if self.troubles.len() < 100 && !self.troubles.contains(&line) {
+            self.troubles.push(line)
+        }
+    }
+    /// Ask for the version of a file that is there now.
+    priv fn renew(&mut self, key: String) {
+        let root = self.root.clone()
+        let slot = self.slots.get_mut(&key) orelse return
+        let seen = stamp_of(root.as_str(), slot.file.as_str())
+        if seen == slot.seen && slot.stamp > 0 {
+            return
+        }
+        if seen.is_empty() {
+            let line = tale(slot.kind, slot.file.as_str(), "there is no such file")
+            slot.seen = seen
+            slot.goods = Option.None
+            slot.busy = false
+            slot.why = "there is no such file".to_string()
+            slot.stamp = self.next
+            self.next += 1
+            self.complain(line)
+            return
+        }
+        slot.busy = true
+        slot.seen = seen.clone()
+        let job = Job { key: key.clone(), kind: slot.kind, file: slot.file.clone(), seen }
+        self.queue.retain(|j: &Job| { j.key != key })
+        self.queue.push(job)
+    }
+}
+priv fn tale(kind: Kind, file: str, why: str): String {
+    format("The {} {} cannot be shown: {}.", if kind == Kind.Model { "model" } else { "picture" }, file, why)
+}
+
+Stock {
+    fn new(root: str): Stock {
+        Stock {
+            shelves: Shared.new(
+                Mutex.new(
+                    Shelves {
+                        root: root.to_string(),
+                        slots: .new(),
+                        queue: .new(),
+                        working: false,
+                        worker: Option.None,
+                        next: 1,
+                        swept: time.Instant.now(),
+                        troubles: .new(),
+                    },
+                ),
+            ),
+        }
+    }
+    // Start the thread if there is something for it to do.
+    priv fn hire(&self, all: &mut Shelves) {
+        if all.queue.is_empty() || all.working {
+            return
+        }
+        all.working = true
+        let shelves = self.shelves.clone()
+        // An earlier one has nothing more to do and ends by itself.
+        all.worker = Option.Some(thread.spawn(|| work(shelves)))
+    }
+    priv fn ask(&self, kind: Kind, file: str): (u64, Option<Goods>, String, bool) {
+        if file.is_empty() {
+            return (0, Option.None, "no file is chosen".to_string(), false)
+        }
+        self.shelves.get().lock(|all| {
+                let letter = match kind {
+                    Kind.Model => "model",
+                    Kind.Color => "color",
+                    Kind.Data => "data",
+                }
+                let key = format("{}:{}", letter, file)
+                if !all.slots.contains_key(&key) {
+                    if all.slots.len() >= MAX_KEPT {
+                        all.slots.clear()
+                        all.queue.clear()
+                    }
+                    let fresh = Slot {
+                        kind,
+                        file: file.to_string(),
+                        stamp: 0,
+                        goods: Option.None,
+                        why: String.new(),
+                        busy: false,
+                        seen: String.new(),
+                    }
+                    let _ = all.slots.insert(key.clone(), fresh)
+                    all.renew(key.clone())
+                    self.hire(&mut *all)
+                }
+                let slot = all.slots.get(&key).unwrap()
+                (slot.stamp, slot.goods.clone(), slot.why.clone(), slot.busy)
+            })
+    }
+    fn model(&self, file: str): Ware<ModelGoods> {
+        let (stamp, goods, why, busy) = self.ask(Kind.Model, file)
+        let item = match goods {
+            Option.Some(Goods.Model(item)) => Option.Some(item),
+            _ => Option.None,
+        }
+        Ware<ModelGoods> { stamp, item, why, busy }
+    }
+    /// A picture for a material. `color` is false for one that holds numbers.
+    fn map(&self, file: str, color: bool): Ware<MipChain> {
+        let (stamp, goods, why, busy) = self.ask(if color { Kind.Color } else { Kind.Data }, file)
+        let item = match goods {
+            Option.Some(Goods.Map(item)) => Option.Some(item),
+            _ => Option.None,
+        }
+        Ware<MipChain> { stamp, item, why, busy }
+    }
+    /// Look whether files changed, once a second at most. The number changes
+    /// whenever something else can be shown than before.
+    fn refresh(&self): u64 {
+        self.shelves.get().lock(|all| {
+                if all.swept.elapsed().as_millis() >= CHECK_MS {
+                    all.swept = time.Instant.now()
+                    let mut keys = List<String>.new()
+                    for (key, _) in all.slots.iter() {
+                        keys.push((*key).clone())
+                    }
+                    for key in keys.iter() {
+                        all.renew(key.clone())
+                    }
+                    self.hire(&mut *all)
+                }
+                all.next
+            })
+    }
+    /// What could not be shown since the last call, in words for the user.
+    fn troubles(&self): List<String> {
+        self.shelves.get().lock(|all| std.mem.replace(&mut all.troubles, List<String>.new()))
+    }
+    /// Wait until everything that was asked for is there.
+    fn settle(&self) {
+        while let Option.Some(worker) = self.shelves.get().lock(|all| all.worker.take()) {
+            let _ = worker.join()
+        }
+    }
+}
+
+priv fn cube_file(at: str) {
+    fs.write(at, embed("fixtures/crate.glb")).unwrap()
+}
+
+test "a model is read apart, read again when it changes, and says why it cannot be shown" {
+    let stock = Stock.new(".")
+    cube_file("a.glb")
+    let _ = stock.model("a.glb")
+    stock.settle()
+    let first = stock.model("a.glb")
+    assert(!first.busy && !first.missing())?
+    let goods = first.item.clone().unwrap()
+    let sides = goods.get().sides()
+    assert_eq((sides.x, sides.y, sides.z), (1.0 as f32, 1.0 as f32, 1.0 as f32))?
+    assert(goods.get().coats[0].maps[0].is_some())?
+    let ray = PickRay { origin: Vec3f.new(0.1, 0.2, 5.0), direction: Vec3f.new(0.0, 0.0, -1.0) }
+    assert((goods.get().hit(ray, &Mat4f.identity()).unwrap() - 4.5).abs() < 0.0001)?
+    // Nobody is called.
+    assert(stock.model("").missing())?
+    let lost = stock.model("lost.glb")
+    assert(lost.missing() && lost.why.as_str() == "there is no such file")?
+    assert_eq(stock.troubles().len(), 1)?
+    assert(stock.troubles().is_empty())?
+    let before = stock.refresh()
+    fs.write("a.glb", "not a model".as_bytes()).unwrap()
+    time.sleep(time.Duration.from_millis(CHECK_MS + 50))
+    let _ = stock.refresh()
+    stock.settle()
+    assert(stock.refresh() != before)?
+    let broken = stock.model("a.glb")
+    // The last good version stays, and the reason is told.
+    assert(broken.item.is_some() && !broken.why.is_empty())?
+    assert(stock.troubles()[0].contains("a.glb"))?
+    fs.remove_file("a.glb").unwrap()
+    cube_file("lost.glb")
+    time.sleep(time.Duration.from_millis(CHECK_MS + 50))
+    let _ = stock.refresh()
+    stock.settle()
+    assert(stock.model("a.glb").missing() && !stock.model("lost.glb").missing())?
+}

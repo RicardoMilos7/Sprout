@@ -151,7 +151,7 @@ Inspector.
 | Where | Kinds |
 | --- | --- |
 | 2D | `Node2D`, `Camera2D`, `Sprite2D`, `AnimatedSprite2D`, `Label`, `PointLight2D`, `Particles2D` |
-| 3D | `Node3D`, `Camera3D`, `DirectionalLight3D`, `OmniLight3D`, `SpotLight3D`, `WorldEnvironment`, `Sprite3D`, `Particles3D` |
+| 3D | `Node3D`, `Camera3D`, `DirectionalLight3D`, `OmniLight3D`, `SpotLight3D`, `WorldEnvironment`, `Sprite3D`, `Particles3D`, `Model3D` |
 | Both | `Area`, `Timer`, `AudioPlayer`, `AudioListener` |
 
 The scene views and the game window draw them with the same code. A marker stands
@@ -161,10 +161,28 @@ every node as a [component](../packages/game/README.md#nodes-from-code) that it 
 add and remove. While the game plays, the node's card shows the values the game has now, and
 a change there goes to the game and not to the scene.
 
-Pictures and sounds are files of the project; pick one in the node's card. While you
+Pictures, sounds and models are files of the project; pick one in the node's card. While you
 edit, animations and particles stand still, and sounds are played only in the game.
 There are no animation tracks. Physics bodies are [components](#physics), not nodes. A child
 follows the position of its parent, but not its rotation or scale.
+
+### Models and materials
+
+![The brick wall's Material in the Inspector, crates that are models, and the list of Assets](studio-models.png)
+
+Put a GLB file anywhere in the project and choose **Refresh** in **Assets**. Drag it from
+there into a scene view, where it stands on what is under the pointer, or select it and
+choose **Add to scene**. It becomes a `Model3D` node; the folder button in the node's card
+chooses another file. A click in the 3D view picks a model by its triangles. The 2D view
+shows its outline only.
+
+A model brings its own materials. For a shape, or to replace those of a model, choose
+**Add component → Material**: colour, metal and roughness, normal and emissive maps, glow
+and opacity. The colour itself is that of the object.
+
+A file that another program saves again is read again within a second or two. When a file is missing or
+cannot be used, the card and the **Console** say why. The 3D view shows a checkered cube,
+or the last version that worked. [What a file may hold](../packages/game/README.md#models-and-materials).
 
 ### Scenes and prefabs
 

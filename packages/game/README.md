@@ -207,7 +207,8 @@ away, or gives it to an entity it spawns. The game window shows it in the same f
 | | |
 | --- | --- |
 | 2D | `Node2D`, `Camera2D`, `Sprite2D`, `AnimatedSprite2D`, `Label`, `PointLight2D`, `Particles2D` |
-| 3D | `Node3D`, `Camera3D`, `Sprite3D`, `DirectionalLight3D`, `OmniLight3D`, `SpotLight3D`, `WorldEnvironment`, `Particles3D` |
+| 3D | `Node3D`, `Camera3D`, `Sprite3D`, `DirectionalLight3D`, `OmniLight3D`, `SpotLight3D`, `WorldEnvironment`, `Particles3D`, `Model3D` |
+| Surface | [`Material`](#models-and-materials) |
 | Screen | `ScreenText`, `ScreenImage`, `ScreenButton`, `ScreenSlider`, `ScreenBar`, `ScreenRow`, `ScreenColumn` |
 | Sound | `AudioPlayer`, `AudioListener` |
 
@@ -238,6 +239,49 @@ are `current`, the first one counts.
 [Lamplighter](../../games/nodes-demo/README.md) uses a label, a light, an animated
 sprite, particles and a camera from code. Controls of the screen are in
 [game menus and HUDs](../../docs/game-hud.md).
+
+## Models and materials
+
+`Model3D` shows a GLB file of the project with its own textures and materials.
+`Material` says what the surface of a shape is like, and replaces the materials of a
+model. Both can be given to a new entity, changed and taken away while the game plays:
+
+```carrot
+#[system(Phase.Startup)]
+fn furnish(commands: Commands) {
+    let _ = commands.spawn("Lamp").at(Vec3.new(2.4, 0.5, -6.4)).with(Model3D.new("art/lamp.glb"))
+    let _ = commands
+        .spawn("Prize")
+        .with(Model3D.new("art/crate.glb"))
+        .with(Look.new("", 0xffc64a))
+        .with(Material { metallic: 0.4, roughness: 0.3, ..Material.default() })
+}
+```
+
+| Field of `Material` | |
+| --- | --- |
+| `color_map` | A picture, multiplied with the colour of `Look` |
+| `metallic`, `roughness` | 0 to 1 |
+| `metal_rough_map` | Its green is multiplied with `roughness`, its blue with `metallic`, as in glTF |
+| `normal_map`, `normal_strength` | Bumps, +Y towards the top of the picture |
+| `emissive`, `emissive_strength`, `emissive_map` | The light it gives off, `0xrrggbb` |
+| `opacity` | Below 1 it is see-through |
+| `pixelated` | Hard pixel edges |
+
+A model is as large as in its file, times the scale of the entity. Files are read in the
+background and appear when they are ready. A changed file is read again while the game
+plays. In place of a missing one there is a checkered cube, and the log says why.
+
+What a file may hold:
+
+- GLB (glTF 2.0 binary) with its buffers and PNG or JPEG pictures inside. No `.gltf` with
+  files beside it, no Draco, Meshopt or KTX2, and no glTF extensions or `extras`.
+- Triangles that stand still: no skeletons, morph targets, animations or vertex colours.
+- At most 100,000 triangles, 300,000 vertices, 64 MB, and pictures of 4096 pixels a side.
+
+Models and materials are drawn in 3D scenes only. Metal reflects lights but not its
+surroundings, so a `metallic` of 1 looks dark. [Crate room](../../games/room-demo/README.md)
+uses all of this.
 
 ## Sound from code
 

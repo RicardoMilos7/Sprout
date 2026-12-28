@@ -1,0 +1,402 @@
+//! Models and materials on the graphics card. What a scene needs is put there
+//! once, however many objects share it, and taken away when its file changed or
+//! nothing uses it any more.
+priv use gpu.{Device, GpuError, Texture}
+priv use sprout_game.Material
+priv use sprout_math.{Transform3, Vec3f}
+priv use sprout_render3d.{
+    AlphaMode,
+    Bounds3,
+    DrawInstance,
+    ForwardRenderer,
+    MapOptions,
+    MaterialMap,
+    MeshData,
+    MeshVertex,
+    MipChain,
+    PbrMaterial,
+}
+
+priv use art.{Art, placeholder}
+priv use fixtures.{Cast, Fixture}
+priv use painter.linear
+priv use shapes.turn_of
+priv use stock.{Coat, MapUse, ModelGoods}
+
+/// Different materials shown at once. Later ones look like the last of these.
+const COATS: usize = 1024
+/// Surfaces of all models in one picture; more are left out.
+const MODEL_INSTANCES: usize = 8192
+
+priv const MAPS: [MaterialMap; 5] = [
+    MaterialMap.BaseColor,
+    MaterialMap.MetallicRoughness,
+    MaterialMap.Normal,
+    MaterialMap.Occlusion,
+    MaterialMap.Emissive,
+]
+
+priv struct Hung {
+    /// Which pictures it has, and those with its numbers.
+    maps: String,
+    key: String,
+    id: u32,
+    mode: AlphaMode,
+    /// The last round that needed it.
+    used: u64,
+}
+priv struct Worn {
+    stamp: u64,
+    meshes: List<u32>,
+    bounds: List<Bounds3>,
+    used: u64,
+}
+struct Wardrobe {
+    priv coats: List<Hung>,
+    priv places: Map<String, usize>,
+    priv sheets: Map<String, Texture>,
+    priv models: Map<String, Worn>,
+    // Places of the mesh table whose mesh is gone.
+    priv spare: List<u32>,
+    priv round: u64,
+    priv checker: Option<Shared<MipChain>>,
+}
+
+priv fn trouble(why: str): GpuError {
+    GpuError { operation: "Sprout model".to_string(), message: why.to_string() }
+}
+priv fn unit(v: f32): f32 {
+    if v.is_finite() {
+        v.max(0.0).min(1.0)
+    } else {
+        0.0
+    }
+}
+priv fn tinted(coat: &Coat, color: u32): Coat {
+    let mut out = (*coat).clone()
+    let c = linear(color)
+    for i in 0..3 as usize {
+        out.look.base_color[i] = out.look.base_color[i] * c[i]
+    }
+    out
+}
+
+Wardrobe {
+    fn new(): Wardrobe {
+        Wardrobe {
+            coats: .new(),
+            places: .new(),
+            sheets: .new(),
+            models: .new(),
+            spare: .new(),
+            round: 0,
+            checker: Option.None,
+        }
+    }
+    /// Start to put together a picture.
+    fn begin(&mut self) {
+        self.round += 1
+    }
+    priv fn missing(&mut self): MapUse {
+        if self.checker.is_none() {
+            let image = placeholder()
+            let chain = MipChain.new(image.width(), image.height(), image.as_bytes().to_list(), true, false)
+            self.checker = Option.Some(Shared.new(chain.unwrap()))
+        }
+        let chain = self.checker.clone().unwrap()
+        let mut options = MapOptions.nearest()
+        options.u = .Repeat
+        options.v = .Repeat
+        MapUse { key: "missing".to_string(), chain, options, strength: 1.0 }
+    }
+    /// A `Material` on something of this colour, 0xrrggbbaa. A picture that is
+    /// still being read is left out until it is there.
+    fn coat_of(&mut self, art: &Art, m: &Material, color: u32): Coat {
+        let mut maps = List<Option<MapUse>>.with_capacity(5)
+        let mut cut = false
+        let files = [
+            m.color_map.as_str(),
+            m.metal_rough_map.as_str(),
+            m.normal_map.as_str(),
+            "",
+            m.emissive_map.as_str(),
+        ]
+        for (at, file) in files.iter().enumerate() {
+            if file.is_empty() {
+                maps.push(Option.None)
+                continue
+            }
+            let colored = at == 0 || at == 4
+            let ware = art.stock.map(file, colored)
+            let strength = if at == 2 && m.normal_strength.is_finite() { m.normal_strength } else { 1.0 }
+            maps.push(
+                match ware.item.clone() {
+                    Option.Some(chain) => {
+                        let mut options = MapOptions.linear()
+                        if m.pixelated {
+                            options.filter = .Nearest
+                        }
+                        cut = cut || (at == 0 && chain.get().cut())
+                        Option.Some(
+                            MapUse { key: format("{}|{}|{}", file, ware.stamp, colored), chain, options, strength },
+                        )
+                    }
+                    // Only a colour can say that it is missing.
+                    Option.None if at == 0 && ware.missing() => Option.Some(self.missing()),
+                    Option.None => Option.None,
+                },
+            )
+        }
+        let base = linear(color)
+        let mut glow = linear(m.emissive << 8)
+        let power = if m.emissive_strength.is_finite() { m.emissive_strength.max(0.0).min(1000.0) } else { 0.0 }
+        for i in 0..3 as usize {
+            glow[i] = glow[i] * power
+        }
+        let opacity = unit(m.opacity)
+        let look = PbrMaterial {
+            base_color: [base[0], base[1], base[2], opacity],
+            metallic: unit(m.metallic),
+            roughness: unit(m.roughness),
+            emissive: glow,
+            alpha_cutoff: 0.5,
+            // Holes in a picture are holes in the object.
+            alpha_mode: if opacity < 1.0 { .Blend } else if cut { .Mask } else { .Opaque },
+            double_sided: cut,
+        }
+        Coat { look, maps }
+    }
+    /// The number of a material like `coat`, and how it is drawn.
+    fn hang(&mut self, renderer: &mut ForwardRenderer, device: &Device, coat: &Coat): Result<
+        (u32, AlphaMode),
+        GpuError,
+    > {
+        let mut maps = String.new()
+        for slot in coat.maps.iter() {
+            maps.push_str("/")
+            if let Option.Some(map) = slot {
+                maps.push_str(format("{}|{:?}|{}", map.key, map.options, map.strength).as_str())
+            }
+        }
+        let l = &coat.look
+        let numbers = format(
+            "{} {} {} {}|{}|{}|{} {} {}|{}|{:?}|{}",
+            l.base_color[0],
+            l.base_color[1],
+            l.base_color[2],
+            l.base_color[3],
+            l.metallic,
+            l.roughness,
+            l.emissive[0],
+            l.emissive[1],
+            l.emissive[2],
+            l.alpha_cutoff,
+            l.alpha_mode,
+            l.double_sided,
+        )
+        let key = format("{}#{}", maps, numbers)
+        if let Option.Some(i) = self.places.get(&key) {
+            let at = *i
+            self.coats[at].used = self.round
+            return Result.Ok((self.coats[at].id, self.coats[at].mode))
+        }
+        let look = coat.look
+        let mode = look.alpha_mode
+        // One with the same pictures that nothing needs now only gets other
+        // numbers, so a colour that changes all the time costs little.
+        let same = self.coats.iter().position(|c| c.used != self.round && c.maps == maps)
+        if let Option.Some(at) = same {
+            let old = self.coats[at].key.clone()
+            let _ = self.places.remove(&old)
+            renderer.set_material(self.coats[at].id, look)?
+            self.coats[at].mode = mode
+            self.coats[at].used = self.round
+            self.coats[at].key = key.clone()
+            let _ = self.places.insert(key, at)
+            return Result.Ok((self.coats[at].id, mode))
+        }
+        let at = if self.coats.len() < COATS {
+            let id = renderer.add_material(look)?
+            self.coats.push(Hung { maps: String.new(), key: String.new(), id, mode, used: 0 })
+            self.coats.len() - 1
+        } else {
+            let mut i: usize = 0
+            for n in 1..COATS {
+                if self.coats[n].used < self.coats[i].used {
+                    i = n
+                }
+            }
+            if self.coats[i].used == self.round {
+                let last = &self.coats[COATS - 1]
+                return Result.Ok((last.id, last.mode))
+            }
+            self.strip(renderer, i)?
+            renderer.set_material(self.coats[i].id, look)?
+            i
+        }
+        let id = self.coats[at].id
+        for (n, slot) in coat.maps.iter().enumerate() {
+            let map = (*slot).clone() orelse continue
+            if !self.sheets.contains_key(&map.key) {
+                let _ = self.sheets.insert(map.key.clone(), map.chain.get().upload(device)?)
+            }
+            let sheet = self.sheets.get(&map.key).unwrap()
+            renderer.set_material_map(device, id, MAPS[n], sheet, map.options, map.strength)?
+        }
+        self.coats[at].maps = maps
+        self.coats[at].mode = mode
+        self.coats[at].used = self.round
+        self.coats[at].key = key.clone()
+        let _ = self.places.insert(key, at)
+        Result.Ok((id, mode))
+    }
+    // Let go of the pictures of a material.
+    priv fn strip(&mut self, renderer: &mut ForwardRenderer, at: usize): Result<(), GpuError> {
+        for kind in MAPS {
+            renderer.clear_material_map(self.coats[at].id, kind)?
+        }
+        let old = self.coats[at].key.clone()
+        let _ = self.places.remove(&old)
+        self.coats[at].maps.clear()
+        self.coats[at].key.clear()
+        self.coats[at].used = 0
+        Result.Ok(())
+    }
+    /// Files changed: take away what the picture just put together does without.
+    fn tidy(&mut self, renderer: &mut ForwardRenderer, device: &Device): Result<(), GpuError> {
+        for at in 0..self.coats.len() {
+            if self.coats[at].used != self.round && !self.coats[at].key.is_empty() {
+                self.strip(renderer, at)?
+            }
+        }
+        let mut gone = List<String>.new()
+        for (key, _) in self.sheets.iter() {
+            let worn = format("/{}|", *key)
+            if !self.coats.iter().any(|c| c.maps.contains(worn.as_str())) {
+                gone.push((*key).clone())
+            }
+        }
+        for key in gone.iter() {
+            let _ = self.sheets.remove(&key)
+        }
+        let mut idle = List<String>.new()
+        for (file, worn) in self.models.iter() {
+            if worn.used != self.round {
+                idle.push((*file).clone())
+            }
+        }
+        for file in idle.iter() {
+            if let Option.Some(worn) = self.models.remove(&file) {
+                for id in worn.meshes.iter() {
+                    self.free(renderer, device, id)?
+                }
+            }
+        }
+        Result.Ok(())
+    }
+    priv fn free(&mut self, renderer: &mut ForwardRenderer, device: &Device, id: u32): Result<(), GpuError> {
+        let corner = |x: f32, y: f32| MeshVertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 4],
+            uv: [0.0; 2],
+        }
+        let speck = [corner(0.0, 0.0), corner(1.0, 0.0), corner(0.0, 1.0)]
+        let data = MeshData.from_vertices(speck[0..3]).map_err(|_| trouble("invalid mesh"))?
+        renderer.set_mesh(id, data.upload(device).map_err(|e| trouble(format("{}", e).as_str()))?)?
+        self.spare.push(id)
+        Result.Ok(())
+    }
+    // Have the meshes of this version of a model on the card.
+    priv fn load(
+        &mut self,
+        renderer: &mut ForwardRenderer,
+        device: &Device,
+        file: &String,
+        stamp: u64,
+        goods: &ModelGoods,
+    ): Result<
+        (),
+        GpuError,
+    > {
+        if let Option.Some(old) = self.models.get_mut(file) {
+            if old.stamp == stamp {
+                old.used = self.round
+                return Result.Ok(())
+            }
+        }
+        if let Option.Some(old) = self.models.remove(file) {
+            for id in old.meshes.iter() {
+                self.free(renderer, device, id)?
+            }
+        }
+        let mut worn = Worn { stamp, meshes: .new(), bounds: .new(), used: self.round }
+        for piece in goods.pieces.iter() {
+            let mesh = piece.mesh.upload(device).map_err(|e| trouble(format("{}", e).as_str()))?
+            worn.bounds.push(piece.mesh.bounds())
+            worn.meshes.push(
+                match self.spare.pop() {
+                    Option.Some(id) => {
+                        renderer.set_mesh(id, mesh)?
+                        id
+                    }
+                    Option.None => renderer.add_mesh(mesh)?,
+                },
+            )
+        }
+        let _ = self.models.insert((*file).clone(), worn)
+        Result.Ok(())
+    }
+    /// Add the surfaces of one `Model3D`, or a checkered box in place of a model
+    /// that cannot be shown. `cube` is a mesh with sides of length one.
+    fn show(
+        &mut self,
+        renderer: &mut ForwardRenderer,
+        device: &Device,
+        cast: &Cast,
+        f: &Fixture,
+        cube: (u32, Bounds3),
+        out: &mut List<DrawInstance>,
+    ): Result<
+        (),
+        GpuError,
+    > {
+        let file = f.node.text("model")
+        let ware = cast.art.stock.model(file.as_str())
+        let world =
+            Transform3.trs(f.at, turn_of(f.turn), Vec3f.new(f.size.x, f.size.y, f.size.z)) orelse return Result.Ok(())
+        let own = cast.materials.get(&f.paint).map(|m| (*m).clone())
+        let Option.Some(shared) = ware.item.clone() else {
+            if ware.missing() {
+                let mut blank = Material.default()
+                blank.roughness = 1.0
+                let mut coat = self.coat_of(&cast.art, &blank, 0xffffffff)
+                coat.maps[0] = Option.Some(self.missing())
+                let (paint, mode) = self.hang(renderer, device, &coat)?
+                out.push(DrawInstance.new(cube.0, paint, world, cube.1, mode))
+            }
+            return Result.Ok(())
+        }
+        let goods = shared.get()
+        self.load(renderer, device, &file, ware.stamp, goods)?
+        let mut paints = List<(u32, AlphaMode)>.with_capacity(goods.coats.len())
+        if let Option.Some(m) = own {
+            let coat = self.coat_of(&cast.art, m.get(), f.color)
+            let paint = self.hang(renderer, device, &coat)?
+            for _ in 0..goods.coats.len() {
+                paints.push(paint)
+            }
+        } else {
+            for coat in goods.coats.iter() {
+                paints.push(self.hang(renderer, device, &tinted(&coat, f.color))?)
+            }
+        }
+        let worn = self.models.get(&file).unwrap()
+        for (i, piece) in goods.pieces.iter().enumerate() {
+            let (paint, mode) = paints[piece.coat]
+            // lint: expect(large_copy_in_loop, reason = "one DrawInstance per surface, stored directly in the reused list")
+            out.push(DrawInstance.new(worn.meshes[i], paint, world, worn.bounds[i], mode))
+        }
+        Result.Ok(())
+    }
+}
