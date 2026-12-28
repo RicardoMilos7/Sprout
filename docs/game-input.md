@@ -30,6 +30,8 @@ This complete, versioned file is suitable for source control:
 It replaces the built-in profile. Controls reference Carrot's physical
 `KeyCode`, `MouseButton`, `GamepadButton` or `GamepadAxis` names, prefixed
 with `key.`, `mouse.`, `pad.` or `axis.`. Use `touch` for any active contact.
+Numbered controls such as `mouse.Other(6)` or `pad.Unknown(19)` round-trip
+from capture; they are specific to what the device/driver reports.
 Scale is nonzero in [-1,1]. A dead zone in [0,1) rescales the remaining travel.
 Multiple inputs sum and clamp to [-1,1]. The special actions `move_x` and
 `move_y` feed the legacy `Input.stick()`; all other names are yours.
@@ -66,7 +68,10 @@ against your scene. Toolbar and letterbox points have no scene hit. Wheel
 lines and pixels are distinct and never mixed. The five `mouse_buttons` bits
 are left, right, middle, back and forward. Touch IDs, optional pressure,
 started/ended/cancelled and active flags survive through the final tick.
-A catch-up update consumes wheel/touch transitions once, not once per substep.
+A tap that both starts and ends before a fixed step makes `player_pressed`
+and `player_released` true on that step even though the action is no longer
+held. Holding a second binding for the same action does not retrigger it.
+Catch-up updates consume action, wheel and touch transitions only once.
 Use **Picture and window → Navigate camera** when you want mouse input to
 move the inspector camera instead of playing.
 
@@ -101,6 +106,7 @@ with an explicit project map and user configuration file. The portable
 
 ```sh
 carrot test packages/input --offline
+carrot test games/input-demo "named four pad sampling" --release --metrics --offline
 carrot test packages/game "game systems request" --offline
 carrot test packages/input_io --offline
 carrot test editor/desktop "the real runner supplies" --offline

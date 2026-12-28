@@ -56,6 +56,9 @@ def check():
     check_case(exe, ["packages/input", "input allocation probe", "--lib"],
                "input allocation probe one frame", "input allocation probe one thousand frames",
                max_allocs=5, max_bytes=25504, rounds="1000 frames")
+    check_case(exe, ["packages/input", "named input edge allocation probe", "--lib"],
+               "named input edge allocation probe one tick", "named input edge allocation probe one thousand ticks",
+               rounds="1000 ticks")
     check_case(exe, ["packages/audio", "audio allocation probe", "--lib"],
                "audio allocation probe one block", "audio allocation probe one thousand blocks",
                max_allocs=24, max_bytes=5217, rounds="1000 blocks")

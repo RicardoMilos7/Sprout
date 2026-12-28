@@ -110,6 +110,8 @@ Physical {
 /// A label is derived from the binding that actually triggered the action.
 /// At rest it shows the first binding for that device.
 struct NamedValue : Clone, Debug {
+    /// Stable within the compiled profile; used by ActionEdges.
+    index: usize,
     name: String,
     value: f32,
     label: String,
@@ -127,6 +129,9 @@ priv struct Entry {
 struct BoundProfile {
     priv names: List<String>,
     priv entries: List<Entry>,
+    priv groups: List<List<usize>>,
+    priv keyboard_names: usize,
+    priv pad_names: usize,
 }
 
 priv fn binding_label(code: str): String {
@@ -157,6 +162,7 @@ ActionProfile {
         }
         let mut names = List<String>.new()
         let mut entries = List<Entry>.new()
+        let mut groups = List<List<usize>>.new()
         for (i, row) in self.bindings.iter().enumerate() {
             if row.action.is_empty()
                 || row.action.len() > 64
@@ -186,7 +192,9 @@ ActionProfile {
             }
             if action == names.len() {
                 names.push(row.action.clone())
+                groups.push(List<usize>.new())
             }
+            groups[action].push(entries.len())
             entries.push(
                 Entry {
                     action,
@@ -198,7 +206,23 @@ ActionProfile {
                 },
             )
         }
-        Result.Ok(BoundProfile { names, entries })
+        let (mut keyboard_names, mut pad_names): (usize, usize) = (0, 0)
+        for group in groups.iter() {
+            let (mut keys, mut pad) = (false, false)
+            for i in group.iter() {
+                match entries[i].source {
+                    Physical.Button(_) | Physical.Axis(_) => pad = true,
+                    _ => keys = true,
+                }
+            }
+            if keys {
+                keyboard_names += 1
+            }
+            if pad {
+                pad_names += 1
+            }
+        }
+        Result.Ok(BoundProfile { names, entries, groups, keyboard_names, pad_names })
     }
 
     /// Parse explicitly bounded JSON. A rejected edit never replaces live bindings.
@@ -224,31 +248,135 @@ ActionProfile {
     }
 }
 
+priv struct Edge : Clone {
+    down: bool,
+    pressed: bool,
+    released: bool,
+}
+
+/// Storage for one player's event-to-tick transitions. Two taps between fixed
+/// steps do not get lost; holding a second binding does not retrigger an
+/// action that was already down. Allocate only when a profile is installed.
+struct ActionEdges : Clone {
+    priv rows: List<Edge>,
+}
+ActionEdges {
+    fn pressed(&self, index: usize): bool {
+        index < self.rows.len() && self.rows[index].pressed
+    }
+    fn released(&self, index: usize): bool {
+        index < self.rows.len() && self.rows[index].released
+    }
+    fn begin_tick(&mut self) {
+        for row in self.rows.iter_mut() {
+            row.pressed = false
+            row.released = false
+        }
+    }
+}
+Entry {
+    priv fn value(&self, raw: f64): f32 {
+        let abs = raw.abs()
+        if abs <= self.dead {
+            return 0.0
+        }
+        let v = (abs - self.dead) / (1.0 - self.dead) * self.scale
+        (if raw < 0.0 { -v } else { v }) as f32
+    }
+}
+BoundProfile {
+    /// Start tracking without manufacturing a press if a mapping changes
+    /// while one of its physical inputs is already held.
+    fn track(&self, state: &InputState, player: Option<GamepadId>): ActionEdges {
+        let mut rows = List<Edge>.with_capacity(self.names.len())
+        for _ in 0..self.names.len() {
+            rows.push(Edge { down: false, pressed: false, released: false })
+        }
+        let mut edges = ActionEdges { rows }
+        self.observe(state, player, Option.None, &mut edges)
+        edges.begin_tick()
+        edges
+    }
+
+    /// Call after accepting a physical change. None reconciles all actions
+    /// (focus loss); a specific control only visits actions bound to it.
+    fn observe(
+        &self,
+        state: &InputState,
+        player: Option<GamepadId>,
+        changed: Option<Control>,
+        edges: &mut ActionEdges,
+    ) {
+        if edges.rows.len() != self.names.len() {
+            return
+        }
+        if let Option.Some(source) = changed {
+            for e in self.entries.iter() {
+                if e.source.resolve(player) == Option.Some(source) {
+                    self.mark(state, player, e.action, edges)
+                }
+            }
+        } else {
+            for i in 0..self.names.len() {
+                self.mark(state, player, i, edges)
+            }
+        }
+    }
+    priv fn mark(&self, state: &InputState, player: Option<GamepadId>, index: usize, edges: &mut ActionEdges) {
+        let mut sum: f32 = 0.0
+        for binding in self.groups[index].iter() {
+            let e = &self.entries[binding]
+            if let Option.Some(code) = e.source.resolve(player) {
+                sum += e.value(state.control(code).value)
+            }
+        }
+        let down = sum.abs() >= 0.5
+        let r = &mut edges.rows[index]
+        if down != r.down {
+            if down {
+                r.pressed = true
+            } else {
+                r.released = true
+            }
+            r.down = down
+        }
+    }
+}
+
 BoundProfile {
     /// Resolve against one player's physical state only. The caller may reuse
     /// the returned values during display and all fixed-update substeps.
     fn sample(&self, state: &InputState, player: Option<GamepadId>): List<NamedValue> {
-        let mut out = List<NamedValue>.with_capacity(self.names.len())
-        for name in self.names.iter() {
-            out.push(NamedValue { name: name.clone(), value: 0.0, label: String.new(), control: String.new() })
-        }
-        for e in self.entries.iter() {
-            let Option.Some(code) = e.source.resolve(player) else {
-                continue
+        let mut out = List<NamedValue>.with_capacity(
+            if player.is_some() { self.pad_names } else { self.keyboard_names },
+        )
+        // Don't clone all keyboard names/labels only to discard them for
+        // every controller. Choose the active binding first, then own one row.
+        for index in 0..self.groups.len() {
+            let mut shown: Option<usize> = Option.None
+            let mut value: f32 = 0.0
+            for binding in self.groups[index].iter() {
+                let e = &self.entries[binding]
+                if let Option.Some(code) = e.source.resolve(player) {
+                    let v = e.value(state.control(code).value)
+                    if shown.is_none() || v != 0.0 {
+                        shown = Option.Some(binding)
+                    }
+                    value += v
+                }
             }
-            let raw = state.control(code).value
-            let absolute = raw.abs()
-            let v = if absolute > e.dead { (absolute - e.dead) / (1.0 - e.dead) * e.scale } else { 0.0 }
-            let row = &mut out[e.action]
-            if row.label.is_empty() || v != 0.0 {
-                row.label = e.label.clone()
-                row.control = e.code.clone()
+            if let Option.Some(binding) = shown {
+                let e = &self.entries[binding]
+                out.push(
+                    NamedValue {
+                        index,
+                        name: self.names[index].clone(),
+                        value: value.clamp(-1.0, 1.0),
+                        label: e.label.clone(),
+                        control: e.code.clone(),
+                    },
+                )
             }
-            row.value += (if raw < 0.0 { -v } else { v }) as f32
-        }
-        out.retain(|v: &NamedValue| !v.label.is_empty())
-        for v in out.iter_mut() {
-            v.value = v.value.clamp(-1.0, 1.0)
         }
         out
     }
@@ -381,4 +509,67 @@ test "capture round trips nonstandard numbered controls without truncating or ac
     assert(profile.rebind(0, "pad.Unknown(65536)").is_err())?
     assert(profile.rebind(0, "pad.Unknown(00513)").is_err())?
     assert(profile.rebind(0, "axis.Unknown(-1)").is_err())?
+}
+
+test "named edges survive short taps, avoid alias retriggers, and reconcile focus/rebind without fake events" {
+    let mut profile = ActionProfile.empty()
+    profile.bindings.push(NamedBinding.new("jump", "key.Space"))
+    profile.bindings.push(NamedBinding.new("jump", "key.Enter"))
+    let map = profile.compile().unwrap()
+    let mut state = InputState.new(state.InputConfig.standard()).unwrap()
+    let mut edges = map.track(&state, Option.None)
+    let space = Control.Key(KeyCode.Space)
+    let enter = Control.Key(KeyCode.Enter)
+    for (code, v) in [(space, 1.0), (space, 0.0)] {
+        state.set_control(code, v).unwrap()
+        map.observe(&state, Option.None, Option.Some(code), &mut edges)
+    }
+    assert(edges.pressed(0) && edges.released(0))?
+    state.set_control(space, 1.0).unwrap()
+    map.observe(&state, Option.None, Option.Some(space), &mut edges)
+    edges.begin_tick()
+    for (code, v) in [(enter, 1.0), (space, 0.0)] {
+        state.set_control(code, v).unwrap()
+        map.observe(&state, Option.None, Option.Some(code), &mut edges)
+    }
+    assert(!edges.pressed(0) && !edges.released(0))?
+    let mut replaced = map.track(&state, Option.None)
+    assert(!replaced.pressed(0))?
+    state.set_focus(false)
+    map.observe(&state, Option.None, Option.None, &mut replaced)
+    assert(replaced.released(0) && !replaced.pressed(0))?
+}
+
+/// Includes setup in both counters: no per-event allocation after installation.
+priv fn edge_trace(n: usize): usize {
+    let map = standard_profile().compile().unwrap()
+    let mut state = InputState.new(state.InputConfig.standard()).unwrap()
+    let mut edges = map.track(&state, Option.None)
+    let key = Control.Key(KeyCode.Space)
+    let names = map.sample(&state, Option.None)
+    let mut selected = usize.MAX
+    for n in names.iter() {
+        if n.name.as_str() == "jump" {
+            selected = n.index
+        }
+    }
+    let mut events: usize = 0
+    for _ in 0..n {
+        state.begin_frame()
+        edges.begin_tick()
+        state.set_control(key, 1.0).unwrap()
+        map.observe(&state, Option.None, Option.Some(key), &mut edges)
+        state.set_control(key, 0.0).unwrap()
+        map.observe(&state, Option.None, Option.Some(key), &mut edges)
+        if edges.pressed(selected) && edges.released(selected) {
+            events += 1
+        }
+    }
+    events
+}
+test "named input edge allocation probe one tick" {
+    assert_eq(edge_trace(1), 1 as usize)?
+}
+test "named input edge allocation probe one thousand ticks" {
+    assert_eq(edge_trace(1000), 1000 as usize)?
 }
