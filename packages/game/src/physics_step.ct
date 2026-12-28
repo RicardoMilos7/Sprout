@@ -1,0 +1,208 @@
+//! Runs after authored Fixed systems. State entering and leaving the solver
+//! is ordinary game data; an empty world does not allocate or call a provider.
+priv use core.Core
+priv use dynamics.{
+    CharacterController,
+    CharacterObject,
+    Collider,
+    ContactEnded,
+    ContactStarted,
+    Physics,
+    PhysicsJoint,
+    PhysicsObject,
+    RigidBody,
+}
+priv use params.{MAX_EVENTS, Mail}
+priv use parts.Transform
+priv use poses.{local_to, valid, world_pose}
+priv use vector.Entity
+priv use wire.{StageError, refuse}
+
+/// Canonical durable pair, persisted independently of backend slot/generation.
+struct Touch : Copy, Clone, Serialize, Deserialize {
+    a: u64,
+    b: u64,
+    sensor: bool,
+}
+Touch {
+    fn key(&self): u128 {
+        ((self.a.min(self.b) as u128) << 64) | self.a.max(self.b) as u128
+    }
+}
+fn holds<T>(core: &Core): List<u64> {
+    let mut ids = List<u64>.new()
+    if let Option.Some(key) = core.world.component_key<T>() {
+        for table in 0..core.world.archetype_count() {
+            if core.world.table_has(table, key) {
+                for row in 0..core.world.table_len(table) {
+                    ids.push(core.world.row_id(table, row).object())
+                }
+            }
+        }
+        ids.sort()
+    }
+    ids
+}
+fn physics_tick(core: &mut Core, delta: f32): Result<()> {
+    let bodies = holds<RigidBody>(&*core)
+    let actors = holds<CharacterController>(&*core)
+    if bodies.is_empty() && actors.is_empty() && !core.had_physics {
+        return Result.Ok(())
+    }
+    if core.physics_backend.is_empty() {
+        return refuse(
+            StageError.Field(
+                "physics components need a provider: add sprout_game_physics to the game’s [dependencies] or call install_physics in your app".to_string(),
+            ),
+        )
+    }
+    let settings = *core.world.resource_ref<Physics>().unwrap()
+    if !settings.gravity.is_finite() {
+        return refuse(StageError.Field("physics gravity must be finite".to_string()))
+    }
+    let mut objects = List<PhysicsObject>.with_capacity(bodies.len())
+    for id in bodies.iter() {
+        let entity = Entity { id: id }
+        let h = core.handle(entity).unwrap()
+        let body = core.world.snapshot<RigidBody>(h).unwrap()
+        let collider =
+            core.world.snapshot<Collider>(h)
+            orelse return refuse(StageError.Field(format("rigid body {} needs a Collider", id)))
+        let pose =
+            world_pose(&*core, h) orelse return refuse(StageError.Field(format("invalid rigid body pose {}", id)))
+        if collider.layer >= 32 {
+            return refuse(StageError.Field(format("collider {} layer must be in 0..31", id)))
+        }
+        if !body.velocity.is_finite() || !body.angular_velocity.is_finite() || !body.gravity_scale.is_finite() {
+            return refuse(StageError.Field(format("non-finite rigid body {}", id)))
+        }
+        objects.push(PhysicsObject { entity, pose, body, collider, joint: core.world.snapshot<PhysicsJoint>(h) })
+    }
+    let mut characters = List<CharacterObject>.with_capacity(actors.len())
+    for id in actors.iter() {
+        let entity = Entity { id: id }
+        let h = core.handle(entity).unwrap()
+        if core.world.has<RigidBody>(h) {
+            return refuse(
+                StageError.Field(format("entity {} cannot own both a rigid body and a virtual character", id)),
+            )
+        }
+        let pose = world_pose(&*core, h) orelse return refuse(StageError.Field(format("invalid character pose {}", id)))
+        characters.push(
+            CharacterObject { entity, pose, controller: core.world.snapshot<CharacterController>(h).unwrap() },
+        )
+    }
+    let step = core
+        .physics_backend[0]
+        .step(settings, objects.as_slice(), characters.as_slice(), delta)
+        .map_err(|why| StageError.Field(format("physics: {}", why)))?
+    core.had_physics = !objects.is_empty() || !characters.is_empty()
+
+    // Apply parents before children even when the solver or authored IDs run
+    // in the opposite order. Non-physics grouping parents inherit normally.
+    let mut writes = List<(usize, usize)>.with_capacity(step.poses.len())
+    let mut seen = Map<u64, bool>.new()
+    for (index, row) in step.poses.iter().enumerate() {
+        let h =
+            core.handle(row.entity)
+            orelse return refuse(StageError.Field("physics returned an unknown entity".to_string()))
+        if !valid(row.pose)
+            || !row.velocity.is_finite()
+            || !row.spin.is_finite()
+            || seen.contains_key(&row.entity.id)
+            || (!core.world.has<RigidBody>(h) && !core.world.has<CharacterController>(h)) {
+            return refuse(StageError.Field(format("invalid or duplicate physics pose for {}", row.entity.id)))
+        }
+        seen.insert(row.entity.id, true)
+        let mut depth: usize = 0
+        let mut next = core.world.parent(h)
+        while let Option.Some(parent) = next {
+            depth += 1
+            next = core.world.parent(parent)
+        }
+        writes.push((depth, index))
+    }
+    writes.sort()
+    for (_, index) in writes.into_iter() {
+        let row = step.poses[index]
+        let h = core.handle(row.entity).unwrap()
+        let mut local = row.pose
+        if let Option.Some(p) = core.world.parent(h) {
+            let parent =
+                world_pose(&*core, p)
+                orelse return refuse(StageError.Field("physics parent has no valid world pose".to_string()))
+            local =
+                local_to(row.pose, parent)
+                orelse return refuse(StageError.Field("physics body has a singular parent transform".to_string()))
+        }
+        if core.world.snapshot<Transform>(h) != Option.Some(local) {
+            if core.world.has<Transform>(h) {
+                let _ = core.world.replace(h, local)
+            } else {
+                let _ = core.world.add(h, local)
+            }
+        }
+        if let Option.Some(old) = core.world.snapshot<RigidBody>(h) {
+            let mut now = old
+            now.velocity = row.velocity
+            now.angular_velocity = row.spin
+            now.sleeping = row.sleeping
+            if now != old {
+                let _ = core.world.replace(h, now)
+            }
+        } else if let Option.Some(old) = core.world.snapshot<CharacterController>(h) {
+            let mut now = old
+            now.velocity = row.velocity
+            now.grounded = row.grounded
+            now.jump = 0.0
+            if now != old {
+                let _ = core.world.replace(h, now)
+            }
+        }
+    }
+    let mut restored = Map<u128, bool>.new()
+    let mut started = List<ContactStarted>.new()
+    let mut ended = List<ContactEnded>.new()
+    for event in step.started.into_iter() {
+        let pair = Touch { a: event.a.id, b: event.b.id, sensor: event.sensor }
+        let key = pair.key()
+        if core.recheck_contacts {
+            restored.insert(key, true)
+        }
+        if !core.physics_contacts.contains_key(&key) {
+            started.push(event)
+        }
+        core.physics_contacts.insert(key, pair)
+    }
+    for event in step.ended.into_iter() {
+        let key = Touch { a: event.a.id, b: event.b.id, sensor: event.sensor }.key()
+        if core.physics_contacts.remove(&key).is_some() {
+            ended.push(event)
+        }
+    }
+    if core.recheck_contacts {
+        let mut missing = List<u128>.new()
+        for (key, _) in core.physics_contacts.iter() {
+            if !restored.contains_key(key) {
+                missing.push(*key)
+            }
+        }
+        missing.sort()
+        for key in missing.into_iter() {
+            let pair = core.physics_contacts.remove(&key).unwrap()
+            ended.push(ContactEnded { a: Entity { id: pair.a }, b: Entity { id: pair.b }, sensor: pair.sensor })
+        }
+        core.recheck_contacts = false
+    }
+    let start_mail = core.world.resource_mut<Mail<ContactStarted>>().unwrap()
+    if started.len() > MAX_EVENTS - start_mail.items.len() {
+        return refuse(StageError.Field("started contact event capacity exceeded".to_string()))
+    }
+    start_mail.items.append(started)
+    let end_mail = core.world.resource_mut<Mail<ContactEnded>>().unwrap()
+    if ended.len() > MAX_EVENTS - end_mail.items.len() {
+        return refuse(StageError.Field("ended contact event capacity exceeded".to_string()))
+    }
+    end_mail.items.append(ended)
+    Result.Ok(())
+}
