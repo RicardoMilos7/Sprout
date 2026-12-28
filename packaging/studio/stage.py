@@ -28,7 +28,11 @@ ENGINE = ["carrot.toml", "carrot.lock", "toolchain/carrot.json", "packages", "cl
 
 
 def version(text):
-    if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?", text, re.ASCII):
+    # One portable public asset identity: build metadata is intentionally
+    # excluded; different labels must not describe a tied SemVer release.
+    m = re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?", text, re.ASCII)
+    if len(text)>127 or not m or (m.group(1) and any(
+            x.isdigit() and len(x)>1 and x.startswith('0') for x in m.group(1).split('.'))):
         raise ValueError(f"invalid release version: {text!r}")
     return text
 

@@ -126,3 +126,25 @@ hosts that perform save/load operations between the two phases. Flat pictures
 retain a byte of scratch per entity and only copy changed names/meshes. New
 bodies, hierarchy recomposition, arbitrary game allocations and optional
 profiler/IO output are not claimed to be allocation-free.
+
+### Measured game Stage costs
+
+[Raw samples, source Git objects and compiler identity](../benches/baselines/game-stage-linux-diagnostic.json)
+from a shared Linux x86-64 CPU, pinned Carrot 0.13.1 (LLVM 23.1.9). Three fresh
+Release processes per size, nine measured moving frames per process; a separate
+native allocator-instrumented process checked nine frames per size. Each cell
+below is p50 / p99 in milliseconds. **These numbers are diagnostic**, not a
+fixed threshold for unrelated GitHub runners or a device rendering claim.
+
+| Real entities | Idle frame | Iterate all moving rows | Compare and write all moved IDs |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 0.045 / 0.052 | 0.015 / 0.060 | 0.051 / 0.082 |
+| 10,000 | 0.440 / 0.516 | 0.139 / 0.170 | 0.520 / 10.642 |
+| 100,000 | 4.528 / 15.025 | 1.363 / 4.814 | 5.038 / 19.553 |
+
+No warm idle, moving iteration or moving comparison sample made a heap
+request at any size. At 100K the one-off deferred spawn and remove medians
+were 33.376 and 32.017 ms; creating/destructing objects **does** allocate.
+Event timings in the receipt are for one bounded burst, not 100K events
+delivered in one frame. CI reruns a matching base on the same host rather
+than comparing different machine types against this diagnostic sample.

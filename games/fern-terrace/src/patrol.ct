@@ -1,0 +1,253 @@
+//! Two original beetles walk the same terraces you see in the game. Plan a
+//! detour only on departure, then steer at 60 Hz. The renderer consumes a copy
+//! of the two animation samples; it never drives the simulation.
+use sprout_animation.{AnimState, AnimStateMachine, AnimTransition, AnimationClip, ScalarKeyframe, ScalarTrack}
+use sprout_math.Vec2f
+use sprout_nav.{CrowdConfig, NavAgent, NavGridBuilder, NavMesh, find_path, step_crowd, validate_path}
+
+use course.terraces
+
+priv const DT: f32 = 1.0 / 60.0
+priv const RADIUS: f32 = 0.22
+priv const REST: u32 = 42
+
+/// World X/Z, render samples and path/animation diagnostics from one fixed tick.
+struct BeetlePose : Copy, Clone, Debug {
+    x: f32,
+    z: f32,
+    yaw: f32,
+    lift: f32,
+    stride: f32,
+    walking: bool,
+    mixing: bool,
+    legs_done: u32,
+    path_points: usize,
+}
+
+priv fn endpoint(id: usize, far_side: bool): Vec2f {
+    let plus = (id == 0) == far_side
+    Vec2f.new(if plus { 3.5 } else { -3.5 }, if id == 0 { 2.5 } else { -3.5 })
+}
+
+priv fn state_machine(): Result<AnimStateMachine> {
+    let mut machine = AnimStateMachine.new(AnimState.new("Rest".to_string(), 0)?)
+    let walk = machine.add_state(AnimState.new("Scuttle".to_string(), 1)?)?
+    machine.add_transition(AnimTransition.new(0, walk, "leave".to_string(), 0.18)?)?
+    machine.add_transition(AnimTransition.new(walk, 0, "arrive".to_string(), 0.25)?)?
+    Result.Ok(machine)
+}
+
+/// Named translation and step tracks for a hand-authored looping cutout rig.
+/// Alternating feet use opposite signs of the same sampled stride.
+priv fn clip(walk: bool): Result<AnimationClip> {
+    let duration: f32 = if walk { 0.40 } else { 1.4 }
+    let peak: f32 = if walk { 0.14 } else { 0.035 }
+    let step: f32 = if walk { 0.13 } else { 0.0 }
+    let mut out = AnimationClip.new((if walk { "Scuttle" } else { "Rest" }).to_string(), duration, true)?
+    out.add_scalar_track("body.lift".to_string(), ScalarTrack.new(List.from([
+                ScalarKeyframe.new(0.0, 0.0),
+                ScalarKeyframe.new(duration * 0.5, peak),
+                ScalarKeyframe.new(duration, 0.0),
+            ]), .CubicHermite, duration)?)?
+    out.add_scalar_track("leg.stride".to_string(), ScalarTrack.new(List.from([
+                ScalarKeyframe.new(0.0, -step),
+                ScalarKeyframe.new(duration * 0.5, step),
+                ScalarKeyframe.new(duration, -step),
+            ]), .CubicHermite, duration)?)?
+    Result.Ok(out)
+}
+
+struct Patrol {
+    priv mesh: NavMesh,
+    priv agents: List<NavAgent>,
+    priv machines: List<AnimStateMachine>,
+    priv clips: List<AnimationClip>,
+    priv states: List<BeetlePose>,
+    priv waiting: [u32; 2],
+    priv outbound: [bool; 2],
+}
+
+Patrol {
+    fn new(): Result<Patrol> {
+        // The entire floor is the same 14 x 20 m rectangle as the Jolt mesh.
+        // Inflate real level obstacles by our actor radius, not just its center.
+        let mut builder = NavGridBuilder.new(14, 20, 1.0, Vec2f.new(-7.0, -10.0))?
+        for t in terraces() {
+            let _ = builder.patch_world_rect(
+                Vec2f.new(t.center.x - t.half.x - RADIUS, t.center.z - t.half.z - RADIUS),
+                Vec2f.new(t.center.x + t.half.x + RADIUS, t.center.z + t.half.z + RADIUS),
+                true,
+            )?
+        }
+        let mesh = builder.build()?
+        let mut agents = List<NavAgent>.with_capacity(2)
+        let mut states = List<BeetlePose>.with_capacity(2)
+        for i in 0..2 as usize {
+            let start = endpoint(i, false)
+            agents.push(NavAgent.new(i as u32, start, RADIUS, 2.3))
+            states.push(
+                BeetlePose {
+                    x: start.x,
+                    z: start.y,
+                    yaw: 0.0,
+                    lift: 0.0,
+                    stride: 0.0,
+                    walking: false,
+                    mixing: false,
+                    legs_done: 0,
+                    path_points: 0,
+                },
+            )
+        }
+        Result.Ok(
+            Patrol {
+                mesh,
+                agents,
+                machines: List.from([state_machine()?, state_machine()?]),
+                clips: List.from([clip(false)?, clip(true)?]),
+                states,
+                waiting: [12, 32],
+                outbound: [true, true],
+            },
+        )
+    }
+
+    fn poses(&self): [BeetlePose; 2] {
+        [self.states[0], self.states[1]]
+    }
+
+    fn tick(&mut self): Result<()> {
+        for i in 0..2 as usize {
+            if self.waiting[i] > 0 {
+                self.waiting[i] -= 1
+                if self.waiting[i] == 0 {
+                    let start = self.agents[i].position
+                    let goal = endpoint(i, self.outbound[i])
+                    let path = match find_path(&self.mesh, start, goal) {
+                        .Found(p) => p,
+                        _ => return Result.Err(PatrolError.NoRoute),
+                    }
+                    if !validate_path(&self.mesh, path.as_slice()) {
+                        return Result.Err(PatrolError.NoRoute)
+                    }
+                    self.states[i].path_points = path.len()
+                    self.agents[i].set_path(path)
+                    self.machines[i].queue_trigger("leave")
+                }
+            }
+        }
+        step_crowd(&self.mesh, &mut self.agents, CrowdConfig.default(), DT)
+        for i in 0..2 as usize {
+            let position = self.agents[i].position
+            let velocity = self.agents[i].velocity
+            if self.waiting[i] == 0 && self.agents[i].has_arrived() {
+                self.waiting[i] = REST
+                self.outbound[i] = !self.outbound[i]
+                self.states[i].legs_done = self.states[i].legs_done.saturating_add(1)
+                self.machines[i].queue_trigger("arrive")
+            }
+            let pose = self.machines[i].advance(DT)?
+            let walk = pose.active_state == 1
+            let active = &self.clips[pose.active_state]
+            let mut height = active.sample_scalar("body.lift", pose.active_time).unwrap()
+            let mut stride = active.sample_scalar("leg.stride", pose.active_time).unwrap()
+            if let .Some(prev) = pose.previous_state {
+                let previous = &self.clips[prev]
+                let h = previous.sample_scalar("body.lift", pose.previous_time).unwrap()
+                let s = previous.sample_scalar("leg.stride", pose.previous_time).unwrap()
+                height = h + (height - h) * pose.blend_weight
+                stride = s + (stride - s) * pose.blend_weight
+            }
+            let state = &mut self.states[i]
+            state.x = position.x
+            state.z = position.y
+            state.lift = height
+            state.stride = stride
+            state.walking = walk
+            state.mixing = pose.previous_state.is_some()
+            if velocity.x.abs() + velocity.y.abs() > 0.001 {
+                state.yaw = (-velocity.x).atan2(-velocity.y)
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+error enum PatrolError {
+    NoRoute "garden patrol could not route around the authored terraces",
+}
+
+/// Replay the paths of the agents used by the game. Compare motion to the
+/// physical terrace boxes independently of the navmesh, and return a digest
+/// over every fixed pose so two executions can be compared on the same host.
+struct PatrolReceipt : Copy, Clone, Debug {
+    ticks: u32,
+    legs: u32,
+    transitions: u32,
+    blended: u32,
+    digest: u64,
+}
+
+fn patrol_replay(ticks: u32): Result<PatrolReceipt> {
+    let mut system = Patrol.new()?
+    let mut stats = PatrolReceipt { ticks, legs: 0, transitions: 0, blended: 0, digest: 1 }
+    let mut last = system.poses()
+    let mut changed_z: [bool; 2] = [false; 2]
+    for _ in 0..ticks {
+        system.tick()?
+        let poses = system.poses()
+        for i in 0..2 as usize {
+            let b = poses[i]
+            let a = last[i]
+            // Every continuous segment between fixed ticks must stay in the
+            // walkable mesh. Also compare the body independently to source
+            // terrace geometry, rather than asking the pathfinder twice.
+            if !system.mesh.segment_clear(Vec2f.new(a.x, a.z), Vec2f.new(b.x, b.z)) {
+                return Result.Err(PatrolError.NoRoute)
+            }
+            for t in terraces() {
+                let dx = ((b.x - t.center.x).abs() - t.half.x).max(0.0)
+                let dz = ((b.z - t.center.z).abs() - t.half.z).max(0.0)
+                if dx * dx + dz * dz < RADIUS * RADIUS {
+                    return Result.Err(PatrolError.NoRoute)
+                }
+            }
+            if (b.z - endpoint(i, false).y).abs() > 1.0 {
+                changed_z[i] = true
+            }
+            if b.legs_done != a.legs_done {
+                if !changed_z[i] || b.path_points < 3 {
+                    return Result.Err(PatrolError.NoRoute)
+                }
+                stats.legs += 1
+                changed_z[i] = false
+            }
+            if b.walking != a.walking {
+                stats.transitions += 1
+            }
+            if b.mixing {
+                stats.blended += 1
+            }
+            for n in [b.x, b.z, b.lift, b.stride] {
+                stats.digest = stats.digest.wrapping_mul(16777619) ^ n.to_bits() as u64
+            }
+        }
+        last = poses
+    }
+    Result.Ok(stats)
+}
+
+test "two beetles detour around their actual terraces and blend gait on every return" {
+    let first = patrol_replay(1200)?
+    let repeat = patrol_replay(1200)?
+    assert_eq(first.digest, repeat.digest)?
+    assert(first.legs >= 4 && first.transitions >= 8 && first.blended > 60)?
+    assert_eq(first.transitions, repeat.transitions)?
+    let mut patrol = Patrol.new()?
+    for _ in 0..23 {
+        patrol.tick()?
+    }
+    let b = patrol.poses()
+    assert(b[0].walking && !b[1].walking)?
+    assert(b[0].lift > 0.02 && b[0].stride.abs() > 0.01)?
+}

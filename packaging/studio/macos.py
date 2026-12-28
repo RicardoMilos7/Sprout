@@ -25,42 +25,51 @@ def dependencies(binary):
     return [s.strip().split(' (compatibility version',1)[0] for s in lines]
 
 
+def resolve_import(ref,origin,executable,rpaths):
+    """Use dyld's explicit origin/loader search; never Apple's fallback cwd."""
+    def expand(v):
+        if v=='@loader_path': return origin.parent
+        if v.startswith('@loader_path/'): return origin.parent/v.removeprefix('@loader_path/')
+        if v=='@executable_path': return executable.parent
+        if v.startswith('@executable_path/'): return executable.parent/v.removeprefix('@executable_path/')
+        if v.startswith('/'): return Path(v)
+        return None
+    if ref.startswith('@rpath/'):
+        possibles={p.resolve() for base in rpaths if (p:=base/ref.removeprefix('@rpath/')).is_file()}
+        if len(possibles)!=1: raise ValueError(f'cannot uniquely resolve {ref} of {origin}: {possibles}')
+        return possibles.pop()
+    p=expand(ref)
+    if p is None: raise ValueError(f'unknown reference {ref} in {origin}')
+    return p.resolve()
+
+
 def link_closure(binaries,lib):
-    """Replace build-machine absolute dependencies before signing. Missing or
-    ambiguous non-system libraries fail; none are fetched from the network."""
+    """Replace build-machine absolute dependencies before signing. The original
+    loader position and its parent's rpaths follow each copied library, so a
+    nested Homebrew @loader_path resolves BEFORE it is moved into the app."""
     brew=Path(read(['brew','--prefix'])).resolve()
-    selected={}; queue=list(binaries); done=set()
-    for binary in queue:
+    selected={}; queue=[(b,b,b,()) for b in binaries]; done=set()
+    for binary,origin,exe,parent_rpaths in queue:
         if binary in done: continue
         done.add(binary)
-        ids=read(['otool','-D',binary]).splitlines()[1:] if binary.suffix=='.dylib' else []
-        for ref in dependencies(binary):
+        ids=read(['otool','-D',origin]).splitlines()[1:] if binary.suffix=='.dylib' else []
+        rpaths=list(parent_rpaths)
+        for r in re.findall(r'cmd LC_RPATH\s+cmdsize \d+\s+path (.+?) \(offset',read(['otool','-l',origin])):
+            if r.startswith(('/','@loader_path','@executable_path')):
+                rpaths.append(resolve_import(r,origin,exe,()))
+        for ref in dependencies(origin):
             if system(ref) or ref in ids: continue
-            if ref.startswith('@loader_path/'):
-                source=(binary.parent/ref.removeprefix('@loader_path/')).resolve()
-            elif ref.startswith('@rpath/'):
-                # Resolve only the declared paths, never search the user's cwd.
-                rpaths=re.findall(r'cmd LC_RPATH\s+cmdsize \d+\s+path (.+?) \(offset',read(['otool','-l',binary]))
-                candidates={(Path(r.replace('@loader_path',str(binary.parent)))/ref.removeprefix('@rpath/')).resolve()
-                            for r in rpaths if r.startswith(('/','@loader_path/'))}
-                candidates={p for p in candidates if p.is_file()}
-                if len(candidates)!=1: raise ValueError(f'cannot uniquely resolve {ref} of {binary}: {candidates}')
-                source=candidates.pop()
-            elif ref.startswith('/'): source=Path(ref).resolve()
-            else: raise ValueError(f'unknown reference {ref} in {binary}')
+            source=resolve_import(ref,origin,exe,rpaths)
             if not (source.is_relative_to(brew) or source.is_relative_to(lib)) or not source.is_file():
                 raise ValueError(f'unapproved build-machine library {source}')
             homebrew_notices(source,brew,lib.parent)
-            name=Path(ref).name
-            dest=lib/name
-            if dest not in done and dest not in queue:
-                # A pre-existing packaged artifact cannot be silently replaced.
+            name=Path(ref).name; dest=lib/name
+            if name in selected and selected[name]!=source: raise ValueError(f'conflicting {name}')
+            if name not in selected:
                 if dest.exists() and dest.resolve()!=source and hashlib.sha256(dest.read_bytes()).digest()!=hashlib.sha256(source.read_bytes()).digest():
                     raise ValueError(f'different libraries named {name}')
                 if not dest.exists(): shutil.copy2(source,dest);dest.chmod(0o755)
-                queue.append(dest)
-            if name in selected and selected[name]!=source: raise ValueError(f'conflicting {name}')
-            selected[name]=source
+                queue.append((dest,source,exe,tuple(rpaths)));selected[name]=source
             new='@loader_path/'+os.path.relpath(dest,binary.parent)
             if new!=ref: run(['install_name_tool','-change',ref,new,binary])
         if ids: run(['install_name_tool','-id','@rpath/'+binary.name,binary])

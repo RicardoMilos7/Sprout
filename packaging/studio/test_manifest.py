@@ -40,3 +40,25 @@ class ReceiptTests(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
+
+
+class MacOriginTests(unittest.TestCase):
+    def test_nested_loader_uses_original_keg_not_new_bundle_directory(self):
+        from macos import resolve_import
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);lib=root/'Cellar/formula/1.2/lib';lib.mkdir(parents=True)
+            original=lib/'first.dylib'; next_=lib/'nested/second.dylib'
+            next_.parent.mkdir();next_.write_bytes(b'original')
+            exe=root/'Studio.app/Contents/MacOS/Studio'
+            self.assertEqual(resolve_import('@loader_path/nested/second.dylib',original,exe,()),next_.resolve())
+            self.assertEqual(resolve_import('@executable_path/next',original,exe,()),(exe.parent/'next').resolve())
+
+    def test_rpath_ambiguity_fails_closed_even_if_dylib_names_match(self):
+        from macos import resolve_import
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);one=root/'one';two=root/'two';one.mkdir();two.mkdir()
+            (one/'lib.dylib').write_bytes(b'v1')
+            self.assertEqual(resolve_import('@rpath/lib.dylib',root/'origin',root/'exe',(one,two)),(one/'lib.dylib').resolve())
+            (two/'lib.dylib').write_bytes(b'v2')
+            with self.assertRaisesRegex(ValueError,'uniquely'):
+                resolve_import('@rpath/lib.dylib',root/'origin',root/'exe',(one,two))

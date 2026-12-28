@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath $Payload).Path
 $m=Get-Content -Raw -LiteralPath (Join-Path $root 'sprout-install.json') | ConvertFrom-Json
 $v=$m.version
-if ($m.platform -ne 'windows-x64' -or $v -cnotmatch '^([0-9]+\.){2}[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$') {throw 'Expected a versioned Windows x64 SDK'}
+if ($m.platform -ne 'windows-x64' -or $v -cnotmatch '^([0-9]+\.){2}[0-9]+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$') {throw 'Expected a versioned Windows x64 SDK'}
 $thumb=$env:SPROUT_WIN_THUMBPRINT
 if ($thumb -notmatch '^[0-9A-Fa-f]{40}$') {throw 'A pinned publisher certificate fingerprint is required'}
 if (!(Test-Path "Cert:\CurrentUser\My\$thumb")) {throw 'Configured publisher signing certificate not installed'}

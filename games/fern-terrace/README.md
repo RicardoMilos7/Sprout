@@ -64,12 +64,37 @@ no fallback that pretends a window opened or presented successfully.
   [`host.ct`](src/host.ct) uses `DesktopWindows`, `FixedClock` and the real
   GPU target/present lifecycle, without accessing renderer or physics FFI.
 
+## The beetles: authored obstacles, paths and animation
+
+Two jewel beetles patrol the opposite sides of the playable island. Each asks
+`sprout_nav` for a new path only when leaving a rest stop. The baked obstacle
+rectangles come from the same three terraces used by the Jolt bodies and are
+inflated by the actor radius. The beetles use crowd steering (non-damaging;
+they aren't separate Jolt bodies). In [patrol.ct](src/patrol.ct), each
+`AnimStateMachine` crossfades the original *Rest* and *Scuttle* tracks. Try
+tweaking `body.lift` or `leg.stride`: the body and opposing pairs of feet in
+the game use those exact sampled values. All motion is fixed-step, independent
+of display refresh rate.
+
+```sh
+carrot run games/fern-terrace --locked -- --patrol-replay
+```
+
+On Linux x64, pinned Carrot `9a1bbdf13357`: **1,200 ticks, 6 completed
+detours, 14 animation transitions and 164 blended agent-frames** across both
+beetles. The pose digest was **6865643865913293276** on repeat runs. Every
+movement segment is checked against the navmesh; a separate distance test
+uses the original physical terrace boxes. Each completed route must visit a
+different Z and use multiple waypoints, so walking straight through the wall
+would fail. These are replay checks, not CPU/GPU timings.
+
 ## Separate verification gates
 
 ```sh
 # Native Jolt replay and logical input tests, no GPU/display needed:
 carrot test games/fern-terrace --locked
 carrot run games/fern-terrace --locked --release -- --replay
+carrot run games/fern-terrace --locked -- --patrol-replay
 
 # Actual software or hardware GPU pixel oracle, no native surface needed:
 carrot run games/fern-terrace --locked --release -- --offscreen
@@ -103,7 +128,7 @@ The actual projected gold seed neighborhoods contain **117 / 77 / 51**
 gold-material pixels, and the final victory gate contains **158**. The
 projected avatar neighborhoods contain **936 / 936** mint and **398 / 400**
 coral pixels across the two rendered frames. Exact empty/collected HUD icon
-samples and victory lettering pass. **112,776** scene pixels (outside the
+samples and victory lettering pass. **112,776** scene pixels in the original sample (outside the
 HUD) differ between the native replay states. Pixel-class thresholds are
 purposefully semantic rather than a claim of identical whole-screen bytes
 on different GPU drivers; the committed images are the observed software
@@ -117,3 +142,14 @@ the identical semantic pixel counts above. Native `--smoke` was attempted
 on the headless host and correctly exited 1 with `No desktop display found`;
 this is a desktop-environment requirement, not an offscreen success or a
 physical-display result.
+
+
+On the current pin (`9a1bbdf13357`), all **5 native Debug tests** passed and
+the original 300-tick player replay still wins with three seeds, one jump and
+zero deaths. The updated PNGs are the actual 640×360 GPU readbacks with the
+patrol present. Vulkan llvmpipe reproduced the seed, avatar and gate counts;
+**112,794** scene pixels changed between start and victory. With scene,
+lighting, tick and camera held fixed, removing the south beetle changed
+**310** pixels in its projected neighborhood; changing only its sampled
+body/feet pose changed **307**. No physical display or hardware GPU result is
+implied.

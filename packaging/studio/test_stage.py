@@ -40,7 +40,7 @@ class StageTests(unittest.TestCase):
         self.assertFalse(any(self.out.iterdir()))
 
     def test_rejects_bad_versions(self):
-        for v in ['v0.1.0','01.1.0','0.1','0.1.0/escape','0.1.0\n','0.１.0','latest']:
+        for v in ['v0.1.0','01.1.0','0.1','0.1.0/escape','0.1.0\n','0.１.0','latest','0.1.0-rc.01','0.1.0+build','0.1.0-rc..2','0.1.0-'+('a'*128)]:
             with self.subTest(v=v), self.assertRaises(ValueError):
                 stage.version(v)
         self.assertEqual(stage.version('1.2.3-rc.1'), '1.2.3-rc.1')
