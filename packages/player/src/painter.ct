@@ -1,0 +1,466 @@
+//! Draws a scene on the GPU: `Flat` for 2D and `Spatial` for 3D. Studio's
+//! panes, its game window and an exported game show the same picture because
+//! they share these two.
+priv use gpu.{Device, GpuError, QuadBatch, Texture}
+priv use math.Quatf
+priv use radish.Rect
+priv use sprout_math.{Transform3, Vec3f}
+priv use sprout_render3d.{
+    AlphaMode,
+    Bounds3,
+    Camera3d,
+    CascadeConfig,
+    DirectionalLight,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    PbrMaterial,
+    Render3dConfig,
+    RenderQueue,
+    SkyEnvironment,
+    SsaoConfig,
+    ToneMapMode,
+}
+
+priv use deep_art.{CARD_MATERIALS, CAST_INSTANCES, DeepArt, bloom_of, weather}
+priv use fixtures.Cast
+priv use flat_art.{FlatArt, FlatPart}
+priv use ground.{GroundColors, grid_plane, grid_step, ground_mesh}
+priv use shapes.{Body, Role, SHAPES, shape_mesh}
+priv use world_view.{AXES, Lens, PICKED, Page, Patch, Shot, add, blend, body_color, flat_plan}
+
+priv fn problem(why: str): GpuError {
+    GpuError { operation: "Sprout scene picture".to_string(), message: why.to_string() }
+}
+
+struct Flat {
+    target: Texture,
+    blank: Texture,
+    batch: QuadBatch,
+    // Made with the first picture; most scenes have none.
+    priv art: List<FlatArt>,
+}
+Flat {
+    fn new(device: &Device, w: u32, h: u32): Result<Flat, GpuError> {
+        let white = [255 as u8; 4]
+        Result.Ok(
+            Flat {
+                target: device.render_target(w, h)?,
+                blank: device.rgba_texture(1, 1, white[0..4])?,
+                batch: QuadBatch.new(4096),
+                art: .new(),
+            },
+        )
+    }
+    priv fn fill(&mut self, patches: List<Patch>) {
+        self.batch.clear()
+        for p in patches {
+            self.batch.rect(p.x as f32, p.y as f32, p.w as f32, p.h as f32, p.r as f32, p.color)
+        }
+    }
+    fn paint(
+        &mut self,
+        device: &mut Device,
+        shot: &Shot,
+        all: [Body],
+        cast: &Cast,
+        w: u32,
+        h: u32,
+        scale: f64,
+        finer: u32,
+    ): Result<(), GpuError> {
+        if self.target.width() != w || self.target.height() != h {
+            self.target = device.render_target(w, h)?
+        }
+        let (width, height) = (w as f64, h as f64)
+        let fine = finer as f64
+        if cast.all.is_empty() {
+            self.fill(flat_plan(shot, all, width, height, scale, fine))
+            return device.draw_batch(&self.target, &self.batch, &self.blank, shot.page.backdrop)
+        }
+        if self.art.is_empty() {
+            self.art.push(FlatArt.new(&*device)?)
+        }
+        let lens = shot.flat_lens(width, height)
+        // Grid, pictures behind, shapes, everything in front.
+        self.fill(flat_plan(shot, all[0..0], width, height, scale, fine))
+        device.draw_batch(&self.target, &self.batch, &self.blank, shot.page.backdrop)?
+        {
+            let (art, target) = (&mut self.art, &self.target)
+            art[0].paint(&*device, target, cast, &lens, FlatPart.Behind)?
+        }
+        let mut plain = *shot
+        plain.grid = false
+        self.fill(flat_plan(&plain, all, width, height, scale, fine))
+        if self.batch.len() > 0 {
+            device.append_batch(&self.target, &self.batch, &self.blank)?
+        }
+        let (art, target) = (&mut self.art, &self.target)
+        art[0].paint(&*device, target, cast, &lens, FlatPart.Front)
+    }
+}
+
+/// Distinct authored colours that get their own material. Later ones share
+/// the last slot, which only a scene with a thousand colours can reach.
+priv const COLORS: usize = 1024
+
+fn linear(color: u32): [f32; 3] {
+    let mut out: [f32; 3] = [0.0; 3]
+    for i in 0..3 as usize {
+        let c = ((color >> (24 - 8 * i as u32)) & 255) as f32 / 255.0
+        out[i] = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+    out
+}
+/// Radiance that the neutral tone curve shows as `color`. The curve darkens
+/// the toe, which would otherwise swallow the quiet floor and grid colours.
+priv fn radiance(color: u32): [f32; 3] {
+    let mut out = linear(color)
+    let low = out[0].min(out[1]).min(out[2])
+    let lift = if low < 0.04 { (low / 6.25).sqrt() - low } else { 0.04 }
+    for i in 0..3 as usize {
+        out[i] += lift
+    }
+    out
+}
+
+/// Key light, fill and sky. `floor` is how much of its base colour an
+/// upward-facing surface reflects, used to give the grid its exact skin colour.
+priv struct Mood {
+    rig: LightRig,
+    floor: [f32; 3],
+}
+priv fn mood(daylight: bool, shadows: bool): Result<Mood, GpuError> {
+    let mut rig = LightRig.new()
+    let down = Vec3f.new(-0.48, -1.0, -0.62)
+    let warm: [f32; 3] = if daylight { [1.0, 0.95, 0.86] } else { [1.0, 0.98, 0.95] }
+    let power: f32 = if daylight { 3.0 } else { 2.5 }
+    let _ = rig
+        .add_directional(DirectionalLight.new(down, warm, power, shadows).map_err(|_| problem("invalid key light"))?)
+        .map_err(|_| problem("cannot add key light"))?
+    let cool: [f32; 3] = [0.72, 0.82, 1.0]
+    let side = Vec3f.new(0.85, -0.35, 0.45)
+    let _ = rig
+        .add_directional(DirectionalLight.new(side, cool, 0.55).map_err(|_| problem("invalid fill light"))?)
+        .map_err(|_| problem("cannot add fill light"))?
+    let sky = SkyEnvironment {
+        zenith_color: if daylight { [0.22, 0.42, 0.82] } else { [0.86, 0.92, 1.0] },
+        horizon_color: if daylight { [0.72, 0.82, 0.92] } else { [0.72, 0.74, 0.78] },
+        ground_color: if daylight { [0.30, 0.30, 0.28] } else { [0.34, 0.33, 0.32] },
+        ambient_intensity: if daylight { 0.75 } else { 0.38 },
+        sun_direction: Vec3f.new(0.48, 1.0, 0.62).normalized().unwrap(),
+        sun_intensity: 0.0,
+    }
+    rig.set_sky(sky).map_err(|_| problem("invalid sky"))?
+    let mut floor: [f32; 3] = [0.0; 3]
+    let key = 1.0 / (0.48 * 0.48 + 1.0 + 0.62 * 0.62 as f32).sqrt() * power * 0.96 / 3.1415927
+    let fill = 0.35 / (0.85 * 0.85 + 0.35 * 0.35 + 0.45 * 0.45 as f32).sqrt() * 0.55 * 0.96 / 3.1415927
+    for i in 0..3 as usize {
+        floor[i] = key * warm[i] + fill * cool[i] + sky.zenith_color[i] * sky.ambient_intensity
+    }
+    Result.Ok(Mood { rig, floor })
+}
+priv fn ground_colors(page: &Page, floor: [f32; 3], daylight: bool, shadows: bool): GroundColors {
+    let fit = |color: u32|: [f32; 3] {
+        let c = radiance(color)
+        [c[0] / floor[0], c[1] / floor[1], c[2] / floor[2]]
+    }
+    // Under a sky the floor is a plain matte surface; in the studio it is
+    // a slightly raised version of the backdrop.
+    let contrast: u32 = if page.dark { 0xffffffff } else { 0x000000ff }
+    let base: u32 = if daylight { 0x8c9196ff } else { blend(page.backdrop, contrast, 0.07) }
+    let plate = fit(base)
+    let mix = |color: u32, amount: f64|: u32 { blend(base, color, amount) }
+    let ink: u32 = if daylight || !page.dark { 0x20242aff } else { 0xffffffff }
+    GroundColors {
+        floor: [plate[0], plate[1], plate[2], if daylight { 0.96 } else if shadows { 0.8 } else { 0.0 }],
+        minor: fit(mix(ink, 0.09)),
+        major: fit(mix(ink, 0.2)),
+        axes: [fit(mix(AXES[0], 0.8)), fit(mix(AXES[1], 0.8)), fit(mix(AXES[2], 0.8))],
+    }
+}
+
+/// What stays in force between frames of a scene with its own light.
+priv struct Air : Copy, Clone {
+    shadow: bool,
+    sky: bool,
+    clear: Option<u32>,
+    glow: f32,
+}
+
+struct Spatial {
+    renderer: ForwardRenderer,
+    meshes: [(u32, Bounds3); 6],
+    hulls: [(u32, Bounds3); 6],
+    palette: Map<u32, u32>,
+    // The material later colours share once the palette is full.
+    last_color: u32,
+    art: DeepArt,
+    // Set while the scene brings its own light.
+    priv weather: Option<Air>,
+    rim: u32,
+    ground: [DrawInstance; 3],
+    bodies: List<Body>,
+    instances: List<DrawInstance>,
+    built: Option<(u64, u64, Vec3f)>,
+    daylight: bool,
+    shadows: bool,
+    // Keeps light brighter than the screen, which glow needs.
+    bright: bool,
+    w: u32,
+    h: u32,
+}
+Spatial {
+    fn new(device: &Device, shot: &Shot, w: u32, h: u32, bright: bool): Result<Spatial, GpuError> {
+        let mut config = if bright { Render3dConfig.hdr(w, h) } else { Render3dConfig.portable(w, h) }
+        config.tonemap = ToneMapMode.Neutral
+        // Studio composites the colour target, never the temporal motion texture.
+        config.motion_vectors_enabled = false
+        // Every entity, the ground and an outline per selected entity.
+        let mut renderer = ForwardRenderer.new(device, config, 32800 + CAST_INSTANCES, COLORS + 2 + CARD_MATERIALS)?
+        let nothing = Bounds3.new(Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(1.0, 1.0, 1.0)).unwrap()
+        let mut meshes: [(u32, Bounds3); 6] = [(0, nothing); 6]
+        let mut hulls = meshes
+        for i in 0..SHAPES {
+            for hull in [false, true] {
+                let data = shape_mesh(i, hull) orelse return Result.Err(problem("invalid built-in shape"))
+                let bounds = data.bounds()
+                let id = renderer.add_mesh(data.upload(device).map_err(|e| problem(format("upload: {}", e).as_str()))?)?
+                if hull {
+                    hulls[i] = (id, bounds)
+                } else {
+                    meshes[i] = (id, bounds)
+                }
+            }
+        }
+        let glow = radiance(PICKED)
+        let rim = renderer.add_material(
+            PbrMaterial
+                .new([0.0, 0.0, 0.0, 1.0], 0.0, 1.0, glow, 0.5, AlphaMode.Opaque, false)
+                .map_err(|_| problem("invalid outline material"))?,
+        )?
+        let sheet = renderer.add_material(
+            PbrMaterial
+                .new([1.0; 4], 0.0, 1.0, [0.0; 3], 0.5, AlphaMode.Blend, true)
+                .map_err(|_| problem("invalid ground material"))?,
+        )?
+        let (daylight, shadows) = (shot.daylight, shot.shadows)
+        let light = mood(daylight, shadows)?
+        let colors = ground_colors(&shot.page, light.floor, daylight, shadows)
+        let seed = DrawInstance.new(0, sheet, Transform3.identity(), nothing, AlphaMode.Blend)
+        let mut grids: [DrawInstance; 3] = [seed; 3]
+        for i in 0..3 as usize {
+            let data = ground_mesh(i, &colors)?
+            let bounds = data.bounds()
+            let id = renderer.add_mesh(
+                data.upload(device).map_err(|why| problem(format("grid upload: {}", why).as_str()))?,
+            )?
+            grids[i] = DrawInstance.new(id, sheet, Transform3.identity(), bounds, AlphaMode.Blend)
+        }
+        renderer.set_lights(&light.rig)?
+        if daylight {
+            renderer.set_procedural_sky(device)?
+        }
+        if shadows {
+            renderer.set_ssao(device, SsaoConfig { radius: 0.5, bias: 0.02, strength: 0.7, samples: 16 })?
+        }
+        Result.Ok(
+            Spatial {
+                renderer,
+                meshes,
+                hulls,
+                palette: .new(),
+                last_color: rim,
+                art: DeepArt.new(),
+                weather: Option.None,
+                rim,
+                ground: grids,
+                bodies: .new(),
+                instances: .new(),
+                built: Option.None,
+                daylight,
+                shadows,
+                bright,
+                w,
+                h,
+            },
+        )
+    }
+    /// Whether it can draw what `cast` asks for. A scene that starts to glow
+    /// needs a new one.
+    fn fits(&self, cast: &Cast): bool {
+        self.bright || !cast.glows()
+    }
+    priv fn material(&mut self, color: u32): Result<u32, GpuError> {
+        if let Option.Some(id) = self.palette.get(&color) {
+            return Result.Ok(*id)
+        }
+        let c = linear(color)
+        let look = PbrMaterial
+            .new([c[0], c[1], c[2], 1.0], 0.0, 0.62, [0.0; 3], 0.5, AlphaMode.Opaque, false)
+            .map_err(|_| problem("invalid object colour"))?
+        if self.palette.len() < COLORS {
+            let id = self.renderer.add_material(look)?
+            let _ = self.palette.insert(color, id)
+            self.last_color = id
+            return Result.Ok(id)
+        }
+        Result.Ok(self.last_color)
+    }
+    /// Light the scene with its own lights, or go back to the default ones.
+    priv fn relight(&mut self, device: &Device, cast: &Cast): Result<(), GpuError> {
+        let next = weather(cast.all.as_slice(), self.shadows)
+        let was = self.weather
+        let had_sky = was.map(|a| a.sky) orelse self.daylight
+        let own = next.is_some()
+        let mut sky = self.daylight
+        let mut glow: f32 = 0.0
+        if let Option.Some(w) = next.clone() {
+            sky = w.sky
+            glow = w.glow
+        }
+        if !own && was.is_none() {
+            return Result.Ok(())
+        }
+        if sky && !had_sky {
+            self.renderer.set_procedural_sky(device)?
+        } else if !sky && had_sky {
+            self.renderer.clear_sky_background()
+        }
+        if glow != (was.map(|a| a.glow) orelse 0.0) {
+            self.renderer.set_bloom(device, bloom_of(glow))?
+        }
+        match next {
+            Option.Some(w) => {
+                self.renderer.set_lights(&w.rig)?
+                self.renderer.set_exposure(-w.exposure.max(0.001).log2())?
+                self.weather = Option.Some(Air { shadow: w.shadow, sky, clear: w.clear, glow })
+            }
+            Option.None => {
+                self.renderer.set_lights(&mood(self.daylight, self.shadows)?.rig)?
+                self.renderer.set_exposure(0.0)?
+                self.weather = Option.None
+            }
+        }
+        Result.Ok(())
+    }
+    /// `version` identifies the bodies; unchanged ones are not looked at again.
+    fn paint<F: FnOnce(): List<Body>>(
+        &mut self,
+        device: &Device,
+        shot: &Shot,
+        version: (u64, u64, Vec3f),
+        all: F,
+        cast: &Cast,
+        w: u32,
+        h: u32,
+        scale: f64,
+    ): Result<(), GpuError> {
+        if self.w != w || self.h != h {
+            self.renderer.resize(device, w, h)?
+            self.w = w
+            self.h = h
+        }
+        let mut orbit = shot.camera.spatial
+        orbit.set_aspect(w as f32 / h as f32)
+        let cam = match shot.eye {
+            Option.Some(eye) => Camera3d
+                .perspective(
+                    eye.at,
+                    add(eye.at, eye.forward),
+                    eye.up,
+                    eye.fov,
+                    w as f32 / h as f32,
+                    eye.near,
+                    eye.far,
+                )
+                .map_err(|_| problem("invalid scene camera"))?,
+            Option.None => orbit.to_camera().map_err(|_| problem("invalid orbit camera"))?,
+        }
+        let fresh = match self.built {
+            Option.Some(old) =>
+                old.0 == version.0
+                && old.1 == version.1
+                && old.2.x == version.2.x
+                && old.2.y == version.2.y
+                && old.2.z == version.2.z,
+            Option.None => false,
+        }
+        if !fresh {
+            self.bodies = all()
+            self.bodies.retain(|b: &Body| { b.role == Role.Shape })
+            self.relight(device, cast)?
+            self.instances.clear()
+            for i in 0..self.bodies.len() {
+                let body = self.bodies[i]
+                let world = body.world() orelse return Result.Err(problem("invalid authored transform"))
+                let paint = self.material(body_color(&body))?
+                let (mesh, bounds) = self.meshes[body.shape]
+
+                self.instances.push(DrawInstance.new(mesh, paint, world, bounds, AlphaMode.Opaque))
+            }
+            self.built = Option.Some(version)
+        }
+        // Outlines keep a constant width on screen, so they follow the camera.
+        let solid = self.bodies.len()
+        self.instances.truncate(solid)
+        let lens = Lens.deep(orbit, Rect.new(0.0, 0.0, w as f64, h as f64))
+        for i in 0..solid {
+            let body = self.bodies[i]
+            if !body.chosen {
+                continue
+            }
+            let k = lens.density(body.at) orelse continue
+            let world = body.world((2.4 * scale / k) as f32) orelse continue
+            let (mesh, bounds) = self.hulls[body.shape]
+
+            self.instances.push(DrawInstance.new(mesh, self.rim, world, bounds, AlphaMode.Opaque))
+        }
+        if shot.grid {
+            let distance = if orbit.preset.is_ortho() { orbit.ortho_half_height * 1.6 } else { orbit.distance }
+            let step = grid_step(distance)
+            let mut sheet = self.ground[grid_plane(orbit.preset)]
+            // Just below its true height: objects often rest exactly on zero.
+            let sink = if grid_plane(orbit.preset) == 0 { distance * -0.0015 } else { 0.0 }
+            let grown =
+                Transform3.trs(Vec3f.new(0.0, sink, 0.0), Quatf.identity(), Vec3f.new(step, step, step))
+                orelse Transform3.identity()
+            sheet.world = grown
+            sheet.previous_world = grown
+            self.instances.push(sheet)
+        }
+        if !cast.all.is_empty() {
+            let ahead = match shot.eye {
+                Option.Some(eye) => eye.forward,
+                Option.None => orbit.forward(),
+            }
+            self.art.show(&mut self.renderer, device, cast, ahead, &mut self.instances)?
+        }
+        let range = match shot.eye {
+            Option.Some(eye) => Option.Some((eye.near, eye.far.min(60.0).max(eye.near * 4.0))),
+            Option.None if orbit.preset.is_ortho() => Option.None,
+            Option.None => Option.Some((orbit.near, (orbit.distance * 2.6).max(18.0).min(orbit.far))),
+        }
+        self.shade(device, &cam, range, solid)
+        let backdrop = self.weather.and_then(|a| a.clear) orelse shot.page.backdrop
+        let q = RenderQueue.build(&cam, self.instances.as_slice())
+        let _ = self.renderer.draw(device, &cam, &q, backdrop)?
+        Result.Ok(())
+    }
+    /// Shadows are an aid, not content: a view that cannot fit its cascades
+    /// is drawn without them instead of failing the frame.
+    priv fn shade(&mut self, device: &Device, cam: &Camera3d, range: Option<(f32, f32)>, solid: usize) {
+        if !self.shadows {
+            return
+        }
+        let wanted = self.weather.map(|a| a.shadow) orelse true
+        let (near, far) = range orelse (0.0, 0.0)
+        let config = CascadeConfig { cascade_count: 3, near, far, split_lambda: 0.6, shadow_map_size: 2048 }
+        let cast = self.instances.as_slice()
+        if !wanted
+            || far <= near
+            || self.renderer.update_sun_shadows(device, cam, 0, cast[0..solid], config, 40.0, 0.0012).is_err() {
+            self.renderer.clear_sun_shadows()
+        }
+    }
+}

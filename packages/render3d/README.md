@@ -5,6 +5,7 @@ Stage-A forward 3D rendering building blocks for Sprout. Uses right-handed world
 ## Modules
 
 - `camera.ct`: `Bounds3`, `Frustum` (conservative 6-plane culling against full `projection * view * model`), `Camera3d` (motion history, explicit cuts, non-accumulating pixel jitter), and `OrbitRig`.
+- `orbit.ct`: `OrbitCamera`, which looks at a point: orbit, fly, pan, zoom, `focus_on_bounds`, straight views (`ViewPreset`) and rays through a pixel (`PickRay`).
 - `mesh.ct`: `MeshData` / `GpuMesh` conversion from `sprout_assets` triangles or authored triangle lists/indices into a bounded 12-float WGSL stream (`position.xyz + U`, `normal.xyz + V`, `color vec4`).
 - `material.ct`: `AlphaMode` (`Opaque`, `Mask`, `Blend`), checked `PbrMaterial` validation, and `pack_f32()` std430-aligned 48-byte GPU packing (`MATERIAL_STRIDE_F32 = 12`, `MATERIAL_STRIDE_BYTES = 48`).
 - `lighting.ct`:

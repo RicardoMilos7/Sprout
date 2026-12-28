@@ -7,8 +7,8 @@ Integrates directly with `sprout_math`, `sprout_render3d`, and `sprout_physics3d
 ## Modules
 
 - **`viewport3d.ct`**
-  - `ViewPreset` (`Perspective`, `OrthoTop`, `OrthoFront`, `OrthoRight`) and `SplitLayout` (`Single`, `TwoHorizontal`, `FourQuad`).
-  - `EditorCamera3d`: fly, orbit, zoom, pan, `focus_on_bounds`, orthographic views, `ray_from_ndc`, and validated `to_camera(): Result<Camera3d, GraphicsMathError>`.
+  - `SplitLayout` (`Single`, `TwoHorizontal`, `FourQuad`).
+  - `pick_ndc` picks through a `sprout_render3d.OrbitCamera`, the camera that editors look around with.
   - `GizmoAxis`, `GizmoSpace`, `SnapConfig` (`grid_step`, `angle_step_deg`, `surface_snap`, `vertex_snap`), and transform helpers (`apply_gizmo_translate`, `apply_gizmo_rotate_yaw`, `apply_gizmo_scale`).
   - `DebugViewMode` (`Lit`, `Colliders`, `Normals`, `Overdraw`, `ShadowCascades`, `NavMesh`).
   - `pick_closest_entity` (ray vs oriented bounding box with deterministic ID tie-breaking) and `select_in_box` (frustum marquee selection).
@@ -31,7 +31,7 @@ python scripts/unsafe_inventory.py
 
 ### Exact viewport selection
 
-Use `EditorCamera3d.pick_ndc` for viewport picking rather than calling an
+Use `pick_ndc` for viewport picking rather than calling an
 unbounded world ray. NDC uses `[-1, 1]`, positive Y up; the ray starts at the
 near plane, stops at the far plane, returns the nearest geometric surface and
 uses the exiting face if it starts inside an object. Hit distances are world
@@ -39,17 +39,18 @@ units measured from the near plane. Camera inputs outside the viewport or
 invalid lens/pose combinations return `None`.
 
 ```carrot
-use sprout_editor3d.{EditorCamera3d, PickableBounds3d}
+use sprout_editor3d.{PickableBounds3d, pick_ndc}
 use sprout_math.Vec3f
+use sprout_render3d.OrbitCamera
 
-let camera = EditorCamera3d.default()
+let camera = OrbitCamera.default()
 let bounds = [PickableBounds3d {
     id: 1,
     position: Vec3f.new(0.0, 0.0, 0.0),
     half_extents: Vec3f.new(1.0, 1.0, 1.0),
     yaw_deg: 0.0,
 }]
-let selected = camera.pick_ndc(0.0, 0.0, bounds[0..1])
+let selected = pick_ndc(&camera, 0.0, 0.0, bounds[0..1])
 ```
 
 Marquee selection intersects the actual oriented bounds with all six
