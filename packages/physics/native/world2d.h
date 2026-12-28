@@ -13,7 +13,7 @@ typedef struct sp2_handle {
 
 enum sp2_status { SP2_OK = 0, SP2_ARGUMENT = 1, SP2_STALE = 2,
     SP2_LIMIT = 3, SP2_NATIVE = 4 };
-enum sp2_shape { SP2_BOX = 0, SP2_CIRCLE = 1 };
+enum sp2_shape { SP2_BOX = 0, SP2_CIRCLE = 1, SP2_CAPSULE = 2 };
 enum sp2_motion { SP2_STATIC = 0, SP2_DYNAMIC = 1, SP2_KINEMATIC = 2 };
 enum sp2_contact_phase { SP2_BEGIN = 0, SP2_STAY = 1, SP2_END = 2 };
 enum sp2_joint_kind { SP2_DISTANCE = 0, SP2_HINGE = 1 };

@@ -477,10 +477,10 @@ bool valid_config(const sp2_config &c) {
 }
 bool valid_body(const sp2_body_desc &d) {
     return bounded(d.x, 100000) && bounded(d.y, 100000) && bounded(d.angle, 100000)
-        && between(d.half_x, 0.001f, 1000) && between(d.half_y, 0.001f, 1000)
+        && between(d.half_x, 0.001f, 1000) && between(d.half_y, d.shape == SP2_CAPSULE ? 0.0f : 0.001f, 1000)
         && between(d.density, 0.01f, 100000) && between(d.friction, 0, 1)
         && between(d.restitution, 0, 1) && between(d.gravity_scale, -100, 100)
-        && d.shape <= SP2_CIRCLE && d.motion <= SP2_KINEMATIC
+        && d.shape <= SP2_CAPSULE && d.motion <= SP2_KINEMATIC
         && bit(d.sensor) && bit(d.ccd) && bit(d.allow_sleep) && bit(d.lock_rotation)
         && (!d.ccd || d.motion == SP2_DYNAMIC);
 }
@@ -512,6 +512,8 @@ JPH::Body *make_body2d(JPH::BodyInterface &api,const sp2_body_desc &d) {
     if (d.shape == SP2_BOX) {
         const float convex = std::min({0.025f, d.half_x * 0.1f, d.half_y * 0.1f});
         shape = new JPH::BoxShape(JPH::Vec3(d.half_x, d.half_y, 0.5f), convex);
+    } else if (d.shape == SP2_CAPSULE && d.half_y > 0) {
+        shape = new JPH::CapsuleShape(d.half_y, d.half_x);
     } else {
         // With both centers plane-locked, a sphere's XY section is a circle.
         shape = new JPH::SphereShape(d.half_x);
@@ -1029,7 +1031,7 @@ int32_t sp2_debug_lines(sp2_world *world, sp2_line *out, uint32_t capacity, uint
     constexpr uint32_t circle_segments = 24;
     uint32_t total = 0;
     for (const auto &slot : world->bodies)
-        if (slot.alive) total += slot.shape == SP2_BOX ? 4 : circle_segments;
+        if (slot.alive) total += slot.shape == SP2_BOX ? 4 : circle_segments + (slot.shape == SP2_CAPSULE && slot.half_y > 0 ? 2 : 0);
     *needed = total;
     if (total > capacity) return SP2_LIMIT;
     auto &api = world->system.GetBodyInterface();
@@ -1052,11 +1054,19 @@ int32_t sp2_debug_lines(sp2_world *world, sp2_line *out, uint32_t capacity, uint
             };
             for (unsigned i = 0; i < 4; ++i) line(corners[i], corners[(i + 1) % 4]);
         } else {
-            const auto point = [&](unsigned i) {
+            const float stem = slot.shape == SP2_CAPSULE ? slot.half_y : 0.0f;
+            const auto point = [&](unsigned i,float center) {
                 const float angle = 2 * pi * float(i % circle_segments) / float(circle_segments);
-                return JPH::Vec3(slot.half_x * std::cos(angle), slot.half_x * std::sin(angle), 0);
+                return JPH::Vec3(slot.half_x * std::cos(angle), center + slot.half_x * std::sin(angle), 0);
             };
-            for (unsigned i = 0; i < circle_segments; ++i) line(point(i), point(i + 1));
+            for (unsigned i=0; i<circle_segments; ++i) {
+                const float center = i < circle_segments / 2 ? stem : -stem;
+                line(point(i,center), point(i + 1,center));
+            }
+            if (stem>0) {
+                line(point(0,-stem),point(0,stem));
+                line(point(circle_segments/2,stem),point(circle_segments/2,-stem));
+            }
         }
     }
     return SP2_OK;
