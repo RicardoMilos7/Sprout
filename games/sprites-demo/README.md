@@ -25,7 +25,7 @@ This rebuilds and shows the same 100,000 sprites in a real window that waits for
 | Offscreen until the GPU is done, three runs of 1,000 | 3.78–4.25 ms | 5.1–7.4 ms | 35.4 ms | 1 of 3,000 |
 | Offscreen, retained layer, all colors change | 0.84–0.85 ms | 1.5–1.7 ms | 5.1 ms | 0 of 3,000 |
 
-So the window keeps the display's 165 frames a second, and the display sets the pace. The process used at most 178 MiB of memory. These runs had the PC to themselves, except for a browser and a recorder. While another build kept 13 of its 16 processors busy, the median stayed the same but up to 208 of 1,200 frames took longer than 16.7 ms. [Every run](benchmarks/radeon-windows.json).
+So the window keeps the display's 165 frames a second, and the display sets the pace. The process used at most 178 MiB of memory. A browser and a recorder were open, using about 2 of the 16 processors. Another build was just ending when the first offscreen run started, and one reading between the window runs showed 8 busy processors. While that build kept 13 of them busy, the median stayed the same but up to 208 of 1,200 frames took longer than 16.7 ms. [Every run](benchmarks/radeon-windows.json).
 
 ### Linux software diagnostic, not a shipping performance baseline
 
