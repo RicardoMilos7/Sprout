@@ -321,6 +321,23 @@ or has one in a `game` folder. Studio builds and runs it only when you press **P
 always in a child process. What systems log appears in the console. Saving a source file
 swaps the new code into the running game, which keeps its objects and values.
 
+#### Plugins
+
+![The World panel with the systems, components and resources of a game and of two plugins](studio-plugins.png)
+
+Packages can bring components, systems, resources and events. The World panel shows what a
+game has itself first, then the items of each package under its name. The list **Plugins** at
+the end has a switch that keeps all systems of one from running in this scene, and says when
+another plugin needs it.
+
+**Add plugin** offers the ones that come with Sprout, and takes the folder of any other. It
+adds the package to the game's `carrot.toml`. **Remove** takes it out again and first tells how
+many objects of the open scene still have its components; those stay in the scene, and the game
+leaves them out with a warning. The files of a plugin are never deleted.
+
+Settings of a plugin are its resources: open one under **Resources** to give it first values
+for this scene. [Plugins](../packages/game/README.md#plugins) says how to write one.
+
 ### Export a game
 
 ![The export window: the game's title and version, where its package goes, and the Export button](studio-export.png)

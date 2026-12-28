@@ -1,0 +1,396 @@
+//! Plugins: packages that bring components, systems, resources, events and
+//! states to every game that depends on them. A package is one when its manifest
+//! has the keyword `sprout-plugin`; nothing else has to be declared.
+priv use std.path.Path
+priv use std.process.{Command, Stdio}
+
+priv use json
+priv use toml
+
+priv use module.HostError
+
+/// The keyword in `[package]` that makes a package a plugin.
+const PLUGIN_KEYWORD: str = "sprout-plugin"
+
+/// A plugin that a game uses, directly or through another plugin.
+struct PluginUse : Clone, Eq, Debug, Default {
+    /// Its package. Everything it brings is called `name.Item`.
+    name: String,
+    /// The folder of its manifest.
+    root: String,
+    about: String,
+    version: String,
+    /// The game itself names it, not only another plugin.
+    direct: bool,
+    /// Found by its path, so its sources can be changed and are watched.
+    local: bool,
+    /// What the manifest of the game calls it; code reaches it by this name.
+    key: String,
+    /// The plugins it uses itself.
+    uses: List<PluginKey>,
+}
+/// The name that code has for a plugin, and the package that it means.
+struct PluginKey : Clone, Eq, Debug, Default {
+    key: String,
+    package: String,
+}
+/// What the manifest of one package says.
+priv struct Manifest : Default {
+    name: String,
+    about: String,
+    version: String,
+    plugin: bool,
+    /// Its normal dependencies: the name, and the folder of one with a path.
+    needs: List<(String, Option<String>)>,
+}
+
+priv fn wrong(text: String): HostError {
+    HostError.Project(text)
+}
+priv fn words(value: &toml.Value): Option<String> {
+    match *value {
+        toml.Value.Str(text) => Option.Some(text.clone()),
+        _ => Option.None,
+    }
+}
+Manifest {
+    fn describe(&mut self, key: str, value: &toml.Value) {
+        match key {
+            "name" => self.name = words(value) orelse String.new(),
+            "description" => self.about = words(value) orelse String.new(),
+            "version" => self.version = words(value) orelse String.new(),
+            "keywords" => if let toml.Value.Array(list) = *value {
+                for word in list.iter() {
+                    self.plugin = self.plugin || words(&*word.value) == Option.Some(PLUGIN_KEYWORD.to_string())
+                }
+            }
+            _ => {}
+        }
+    }
+}
+// The folder of a dependency that has one.
+priv fn path_in(value: &toml.Value): Option<String> {
+    if let toml.Value.Table(says) = *value {
+        for word in says.iter() {
+            if word.key.as_str() == "path" {
+                return words(&*word.item.value)
+            }
+        }
+    }
+    Option.None
+}
+priv fn parse_manifest(text: str): Result<Manifest, String> {
+    let doc = toml.parse(text).map_err(|why| format("{}", why))?
+    let mut out = Manifest.default()
+    let toml.Value.Table(top) = doc else {
+        return Result.Ok(out)
+    }
+    for entry in top.iter() {
+        if let toml.Value.Table(table) = *entry.item.value {
+            for pair in table.iter() {
+                match entry.key.as_str() {
+                    "package" => out.describe(pair.key.as_str(), &*pair.item.value),
+                    "dependencies" => out.needs.push((pair.key.clone(), path_in(&*pair.item.value))),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Result.Ok(out)
+}
+priv fn manifest_at(root: str): Result<Manifest, HostError> {
+    let at = Path.new(root).join("carrot.toml")
+    let text = io.read_to_string(at.as_str()).map_err(|e| wrong(format("Read {}/carrot.toml: {}", root, e)))?
+    parse_manifest(text.as_str()).map_err(|e| wrong(format("Read {}/carrot.toml: {}", root, e)))
+}
+priv fn folder_of(root: str, path: str): String {
+    let at = Path.new(root).join(path)
+    fs.canonicalize(at.as_str()) orelse at.normalize().as_str().to_string()
+}
+
+/// The package name of the plugin at `root`, or None for any other package.
+fn plugin_name(root: str): Option<String> {
+    let said = manifest_at(root).ok()?
+    if said.plugin && !said.name.is_empty() {
+        Option.Some(said.name)
+    } else {
+        Option.None
+    }
+}
+
+// Where the packages lie that are no folders of this computer's own.
+struct Fetched : Default {
+    asked: bool,
+    // The package that uses it, the name there, and the folder of the manifest.
+    rows: List<(String, String, String)>,
+}
+priv fn text_of(value: &json.Value, key: str): String {
+    let found = value.get(key) orelse return String.new()
+    found.as_str().map(|t| t.to_string()) orelse String.new()
+}
+priv fn list_of(value: &json.Value, key: str): List<json.Value> {
+    let found = value.get(key) orelse return List<json.Value>.new()
+    found.as_array() orelse .new()
+}
+Fetched {
+    // Only the compiler knows them, so it is asked once, and only when needed.
+    priv fn ask(&mut self, root: str): Result<(), HostError> {
+        if self.asked {
+            return Result.Ok(())
+        }
+        self.asked = true
+        let text = carrot(root, ["metadata", "."].to_list())?
+        self.rows = package_places(text.as_str()).map_err(|e| wrong(format("Read what carrot metadata says: {}", e)))?
+        Result.Ok(())
+    }
+}
+// Who uses what under which name, and where that lies.
+fn package_places(text: str): Result<List<(String, String, String)>, String> {
+    let doc = json.parse_document(text).map_err(|e| format("{}", e))?
+    let meta = doc.root()
+    let packages = list_of(meta, "packages")
+    let mut out = List<(String, String, String)>.new()
+    for package in packages.iter() {
+        for need in list_of(&package, "dependencies").iter() {
+            let (name, source) = (text_of(&need, "name"), text_of(&need, "source"))
+            // The package itself has the commit behind its source. One repository can
+            // hold several, and a game can have a name of its own for one.
+            let from = |p: &json.Value| !source.is_empty() && text_of(p, "source").starts_with(source.as_str())
+            let named = |p: &json.Value| text_of(p, "name") == name
+            let mut found: Option<String> = Option.None
+            for exact in [true, false] {
+                for p in packages.iter() {
+                    if found.is_none() && from(&p) && (named(&p) || !exact) {
+                        found = Option.Some(text_of(&p, "manifest_path"))
+                    }
+                }
+            }
+            if let Option.Some(manifest) = found {
+                if let Option.Some(folder) = Path.new(manifest.as_str()).parent() {
+                    out.push((text_of(&package, "name"), name, folder.as_str().to_string()))
+                }
+            }
+        }
+    }
+    Result.Ok(out)
+}
+/// Run `carrot` in the package at `root`.
+priv fn carrot(root: str, args: List<str>): Result<String, HostError> {
+    let mut command = Command.new("carrot")
+    for word in args.iter() {
+        command.arg(word)
+    }
+    command.cwd(root)
+    command.stdin(Stdio.Null)
+    let done = command.output().map_err(|e| HostError.Build(format("Run carrot: {}", e)))?
+    if done.status.success() {
+        return Result.Ok(done.stdout.clone())
+    }
+    Result.Err(HostError.Build(done.stderr.trim().to_string()))
+}
+
+/// The plugins of the package at `root`, each after those that it uses itself.
+fn find_plugins(root: str): Result<List<PluginUse>, HostError> {
+    let mut out = List<PluginUse>.new()
+    let mut way = List<String>.new()
+    let mut fetched = Fetched.default()
+    let _ = visit(root, root, true, &mut out, &mut way, &mut fetched)?
+    Result.Ok(out)
+}
+/// Those that lie in folders of this computer, without asking the compiler.
+fn local_plugins(root: str): List<PluginUse> {
+    let mut out = List<PluginUse>.new()
+    let mut way = List<String>.new()
+    let mut never = Fetched { asked: true, rows: .new() }
+    let _ = visit(root, root, true, &mut out, &mut way, &mut never)
+    out.retain(|p: &PluginUse| { p.local })
+    out
+}
+// Adds what the package at `root` uses, and gives the names it has for that.
+priv fn visit(
+    home: str,
+    root: str,
+    first: bool,
+    out: &mut List<PluginUse>,
+    way: &mut List<String>,
+    fetched: &mut Fetched,
+): Result<List<PluginKey>, HostError> {
+    let mut keys = List<PluginKey>.new()
+    let own = manifest_at(root)?
+    way.push(root.to_string())
+    for (key, path) in own.needs.iter() {
+        let local = path.is_some()
+        let folder = if let Option.Some(path) = path {
+            folder_of(root, path.as_str())
+        } else {
+            fetched.ask(home)?
+            let found = fetched.rows.iter().find(|r| r.0 == own.name && r.1 == key).map(|r| r.2.clone())
+            found orelse continue
+        }
+        let said = match manifest_at(folder.as_str()) {
+            Result.Ok(said) => said,
+            // The compiler says better what is wrong with other packages.
+            Result.Err(_) => continue,
+        }
+        if !said.plugin || said.name.is_empty() {
+            continue
+        }
+        if way.contains(&folder) {
+            return Result.Err(wrong(format("The plugins {} and {} use each other", own.name, said.name)))
+        }
+        keys.push(PluginKey { key: key.clone(), package: said.name.clone() })
+        let known = out.iter().position(|p| p.name == said.name)
+        if let Option.Some(at) = known {
+            if out[at].root != folder {
+                return Result.Err(
+                    wrong(
+                        format(
+                            "Two plugins are called {}: {} and {}. A game can use only one of them",
+                            said.name,
+                            out[at].root,
+                            folder,
+                        ),
+                    ),
+                )
+            }
+            if first {
+                out[at].direct = true
+                out[at].key = key.clone()
+            }
+            continue
+        }
+        let uses = visit(home, folder.as_str(), false, out, way, fetched)?
+        out.push(
+            PluginUse {
+                name: said.name.clone(),
+                root: folder,
+                about: said.about.clone(),
+                version: said.version.clone(),
+                direct: first,
+                local,
+                key: if first { key.clone() } else { said.name.clone() },
+                uses,
+            },
+        )
+    }
+    let _ = way.pop()
+    Result.Ok(keys)
+}
+
+/// The plugins that come with Sprout, for the game at `root`.
+fn bundled_plugins(root: str): List<PluginUse> {
+    let said = manifest_at(root) orelse return List<PluginUse>.new()
+    for (key, path) in said.needs.iter() {
+        if let Option.Some(path) = path {
+            if key.as_str() == "sprout_game" {
+                return plugins_beside(folder_of(root, path.as_str()).as_str())
+            }
+        }
+    }
+    List<PluginUse>.new()
+}
+/// The plugins in the `plugins` folder beside the `sprout_game` at `library`.
+fn plugins_beside(library: str): List<PluginUse> {
+    let mut out = List<PluginUse>.new()
+    let shelf = Path.new(library).parent().map(|p| p.join("plugins")) orelse return out
+    let mut names = fs.read_dir(shelf.as_str()) orelse return out
+    names.sort()
+    for name in names.iter() {
+        if let Result.Ok(found) = read_plugin(shelf.join(name.as_str()).as_str()) {
+            out.push(found)
+        }
+    }
+    out
+}
+/// What the manifest of a plugin that no game uses yet says.
+fn read_plugin(folder: str): Result<PluginUse, HostError> {
+    let root = fs.canonicalize(folder).map_err(|e| wrong(format("Open {}: {}", folder, e)))?
+    let said = manifest_at(root.as_str())?
+    if !said.plugin || said.name.is_empty() {
+        return Result.Err(
+            wrong(
+                format("{} is no Sprout plugin: its carrot.toml needs keywords = [\"{}\"]", root, PLUGIN_KEYWORD),
+            ),
+        )
+    }
+    Result.Ok(
+        PluginUse {
+            name: said.name.clone(),
+            root,
+            about: said.about,
+            version: said.version,
+            direct: false,
+            local: true,
+            key: said.name,
+            uses: .new(),
+        },
+    )
+}
+
+// The way from one folder to another, with `/`, or all of `to` when they share nothing.
+priv fn way_to(from: str, to: str): String {
+    let split = |path: str|: List<String> { path.replace("\\", "/").split("/").map(|p| p.to_string()).collect() }
+    let (a, b) = (split(from), split(to))
+    let mut same: usize = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] {
+        same += 1
+    }
+    // Two folders below one that is not only the drive or the user's own.
+    if same < 3 {
+        return to.replace("\\", "/")
+    }
+    let mut out = List<String>.new()
+    for _ in same..a.len() {
+        out.push("..".to_string())
+    }
+    for part in b[same..b.len()] {
+        out.push(part.clone())
+    }
+    out.join("/")
+}
+
+/// Let the game at `root` use the plugin in `folder`. The compiler edits the
+/// manifest and the lock file, and changes neither when they do not fit together.
+fn add_plugin(root: str, folder: str): Result<PluginUse, HostError> {
+    let home = fs.canonicalize(root).map_err(|e| wrong(format("Open {}: {}", root, e)))?
+    let new = read_plugin(folder)?
+    if new.root == home {
+        return Result.Err(wrong(format("{} cannot use itself", new.name)))
+    }
+    for old in find_plugins(home.as_str())?.iter() {
+        if old.direct && old.name == new.name {
+            return Result.Err(wrong(format("The game already uses {}", new.name)))
+        }
+    }
+    // It has no library file before Sprout has written one.
+    let _ = glue.write_glue(new.root.as_str())?
+    let way = way_to(home.as_str(), new.root.as_str())
+    let _ = carrot(home.as_str(), ["add", "--path", way.as_str()].to_list())?
+    Result.Ok(new)
+}
+/// Take a plugin out of the manifest of the game at `root`. Its folder stays.
+fn remove_plugin(root: str, name: str): Result<(), HostError> {
+    let all = find_plugins(root)?
+    let Option.Some(old) = all.iter().find(|p| p.name.as_str() == name) else {
+        return Result.Err(wrong(format("The game does not use {}", name)))
+    }
+    if !old.direct {
+        let by: List<String> = all
+            .iter()
+            .filter(|p| p.uses.iter().any(|k| k.package == old.name))
+            .map(|p| p.name.clone())
+            .collect()
+        return Result.Err(wrong(format("{} is there because {} uses it", name, by.join(" and "))))
+    }
+    carrot(root, ["remove", old.key.as_str()].to_list()).map(|_| ())
+}
+/// The manifest of a new plugin that uses the `sprout_game` at `library`.
+fn plugin_manifest(name: str, library: str): String {
+    let quoted = json.to_string(&library.to_string()).unwrap()
+    format(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2027\"\nkeywords = [\"{}\"]\n\n[dependencies]\nsprout_game = {{ path = {} }}\n",
+        name,
+        PLUGIN_KEYWORD,
+        quoted,
+    )
+}

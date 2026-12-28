@@ -466,6 +466,72 @@ another level of the project. The level file itself is never written.
 [Cliff hop](../../games/hop-demo/README.md) is a 2D platformer on a tile map and
 [the room](../../games/room-demo/README.md) a 3D one, both without a line about collision.
 
+## Plugins
+
+A plugin is an ordinary package whose manifest has one keyword. It brings its components,
+systems, resources, events, states, observers and bundles to every game that depends on it:
+
+```toml
+[package]
+name = "sprout_health"
+version = "0.1.0"
+edition = "2027"
+keywords = ["sprout-plugin"]
+
+[dependencies]
+sprout_game = { path = "../../game" }
+```
+
+Its code is written like that of a game. Sprout writes its `src/lib.ct` as well, with an
+`install` function that the generated file of a game calls. To use one, add it to the
+dependencies of the game, with Studio's World panel, by hand or with the compiler:
+
+```sh
+carrot add --path ../plugins/health
+carrot add --git https://example.com/health
+```
+
+**Names.** What a plugin brings is called `package.Name` everywhere outside its own code:
+`sprout_health.Health` in scenes and saved games, `sprout_health.take_hits` for a system.
+So two packages can each have a `Health` or `Rules`, and the game one of its own too. In
+code, import it or write its path:
+
+```carrot
+priv use sprout_health.{Health, Hit}
+
+#[component, requires(Health)]
+struct Hero { speed: f32 }
+
+#[system, before("sprout_health.take_hits")]
+fn prick(heroes: Query<Entity, With<Hero>>, hits: EventWriter<Hit>) { /* ... */ }
+```
+
+**Settings** are the resources of the plugin. A scene gives them first values in the World
+panel, and code changes them like any other: `ResMut<sprout_health.Rules>`.
+
+**Order.** `after` and `before` take a system of the plugin, or its package for all its
+systems in the same phase: `#[system, before("sprout_health"), after("sprout_pickups")]`.
+Without either, the systems of plugins run before those of the game. States and conditions
+work the same way: `while_in("sprout_health.Mode.Calm")`, `run_if("sprout_health.calm")`.
+
+**Switching off.** A scene keeps single systems or a whole plugin from running, and code
+does it with `commands.switch("sprout_health", false)`. That counts from the end of the
+system on, includes the observers of the plugin, and saved games remember it. To keep even
+the `Startup` systems of a plugin from running, do it in one that is `before` them.
+
+A plugin can use other plugins; each is installed once. While you develop, a plugin found
+by its `path` is watched, rebuilt and swapped in with the game. Run
+`sprout game glue DIRECTORY` before you publish one with git: a game does not write into
+packages that it fetched. Limits:
+
+- A plugin and the game have to use the same `sprout_game`. Two plugins of one name, or two
+  that use each other, are refused.
+- No file of a plugin can have the name of its package.
+- Only the game itself can have a `#[save_schema]`.
+
+[`packages/plugins`](../plugins) has two to use or to start from, and
+[Thorn Path](../../games/plugin-demo/README.md) is a game with both.
+
 ## While it plays
 
 Sprout rebuilds the code when a file changes and carries every entity, component and
