@@ -1,0 +1,469 @@
+//! Shared prefab authoring. Each placed or refreshed instance retains a typed
+//! baseline from its source asset. A three-way merge keeps a locally edited
+//! field while flowing changes to untouched fields; resetting takes the
+//! source values instead. Everything in one scene is a single undo step.
+priv use json
+priv use sprout_commands.{
+    Actor,
+    AddComponent,
+    Command,
+    CommandError,
+    Entity,
+    Id,
+    NodeUse,
+    PartUse,
+    Position,
+    PrefabLink,
+    PrefabRow,
+    Rename,
+    Reparent,
+    Session,
+    SetGameComponent,
+    SetNode,
+    SetPosition,
+    SetVisual,
+    Setting,
+    Visual,
+}
+priv use uuid.Uuid
+
+priv use compose.{actor_address, copy_game_objects, free_ids, give, relation_endpoint}
+priv use model.{EditorModel, fail}
+
+priv fn problem(why: str): CommandError {
+    fail("prefab", "/prefab", why)
+}
+priv fn same<T: Serialize>(a: &T, b: &T): bool {
+    json.to_string(a).unwrap() == json.to_string(b).unwrap()
+}
+priv fn at(scene: &Session, id: str, relations: [String]): Result<PrefabRow, CommandError> {
+    Result.Ok(
+        PrefabRow {
+            entity: scene.entity(id)?,
+            actor: scene.actor_for_entity(id)?,
+            visual: scene.visual_for_entity(id)?,
+            node: scene.node_for_entity(id)?,
+            parts: scene.game_components(id)?,
+            relations: relations.to_list(),
+        },
+    )
+}
+/// Return a stable-ID, parent-first snapshot of every object in a saved prefab.
+fn prefab_rows(doc: &Session, kinds: [String]): Result<List<PrefabRow>, CommandError> {
+    let mut model = EditorModel.open_snapshot(doc.snapshot()?.as_str())?
+    for row in doc.entity_rows(0, doc.count()) {
+        if row.parent.is_none() {
+            model.select(row.id.as_str(), true)?
+        }
+    }
+    copy_game_objects(&model, kinds)
+}
+/// Capture a selection without changing its durable source IDs or following
+/// unrelated owners in the edited scene. All topmost objects become roots.
+fn prefab_document(editor: &EditorModel, kinds: [String]): Result<Session, CommandError> {
+    let rows = copy_game_objects(editor, kinds)?
+    let mut out = Session.new(format("{:016x}", editor.scene().namespace()).as_str())?
+    let mut members = Set<String>.new()
+    for row in rows.iter() {
+        let _ = members.insert(row.entity.id.clone())
+    }
+    for v in rows.iter() {
+        let mut row = v.clone()
+        if let Option.Some(p) = row.entity.parent.clone() {
+            if !members.contains(&p) {
+                row.entity.parent = Option.None
+            }
+        }
+        let mut ops = List<Command>.new()
+        write_row(&mut ops, Option.None, &row)?
+        out.execute_batch(ops)?
+    }
+    Result.Ok(out)
+}
+priv fn translated(row: &PrefabRow, ids: &Map<String, String>, parent: &Option<String>, off: Position): Result<
+    PrefabRow,
+    CommandError,
+> {
+    let mut out = (*row).clone()
+    out.entity.id = ids.get(&row.entity.id).map(|s| (*s).clone()).ok_or(problem("Missing mapped source ID."))?
+    out.entity.parent = match row.entity.parent.clone() {
+        Option.Some(p) => ids.get(&p).map(|s| (*s).clone()).or((*parent).clone()),
+        Option.None => (*parent).clone(),
+    }
+    let p = row.entity.position
+    out.entity.position = Position { x: p.x + off.x, y: p.y + off.y, z: p.z + off.z }
+    for part in out.parts.iter_mut() {
+        if !row.relations.contains(&part.name) {
+            continue
+        }
+        if let Option.Some(target) = part.get("target") {
+            let n = relation_endpoint(target.as_str()).ok_or(problem("Invalid relationship target in prefab."))?
+            if let Option.Some(mapped) = ids.get(&format("{:016x}", n)) {
+                let n = u64.parse_radix(mapped.as_str(), 16).unwrap()
+                part.set("target", Option.Some(format("{{\"id\":{}}}", n).as_str()))
+            }
+        }
+    }
+    Result.Ok(out)
+}
+priv fn without_parts(out: &mut List<Command>, v: &PrefabRow) {
+    let id = v.entity.id.as_str()
+    if v.actor.is_some() {
+        out.push(Command.RemoveComponent(actor_address(id).unwrap()))
+    }
+    if v.visual.is_some() {
+        out.push(Command.SetVisual(SetVisual { id: id.to_string(), visual: Option.None }))
+    }
+    for p in v.parts.iter() {
+        out.push(
+            Command.SetGameComponent(
+                SetGameComponent { id: id.to_string(), name: p.name.clone(), settings: Option.None },
+            ),
+        )
+    }
+    if v.node.is_some() {
+        out.push(Command.SetNode(SetNode { id: id.to_string(), node: Option.None }))
+    }
+}
+priv fn find_part(items: [PartUse], name: str): Option<PartUse> {
+    for p in items {
+        if p.name.as_str() == name {
+            return Option.Some(p.clone())
+        }
+    }
+    Option.None
+}
+priv fn write_row(out: &mut List<Command>, old: Option<&PrefabRow>, v: &PrefabRow): Result<(), CommandError> {
+    let id = v.entity.id.as_str()
+    if let Option.Some(before) = old {
+        if before.entity.name != v.entity.name {
+            out.push(Command.Rename(Rename { id: id.to_string(), name: v.entity.name.clone() }))
+        }
+        if before.entity.parent != v.entity.parent {
+            out.push(Command.Reparent(Reparent { id: id.to_string(), parent: v.entity.parent.clone() }))
+        }
+        if !same(&before.entity.position, &v.entity.position) {
+            out.push(Command.SetPosition(SetPosition { id: id.to_string(), position: v.entity.position }))
+        }
+        if before.actor != v.actor && before.actor.is_some() {
+            out.push(Command.RemoveComponent(actor_address(id)?))
+        }
+        for p in before.parts.iter() {
+            if find_part(v.parts.as_slice(), p.name.as_str()).is_none() {
+                out.push(
+                    Command.SetGameComponent(
+                        SetGameComponent { id: id.to_string(), name: p.name.clone(), settings: Option.None },
+                    ),
+                )
+            }
+        }
+    } else {
+        out.push(Command.Create(v.entity.clone()))
+    }
+    if old.is_none() || old.unwrap().actor != v.actor {
+        if let Option.Some(value) = v.actor.clone() {
+            out.push(Command.AddComponent(AddComponent { address: actor_address(id)?, value }))
+        }
+    }
+    if if let Option.Some(b) = old { !same(&b.visual, &v.visual) } else { v.visual.is_some() } {
+        out.push(Command.SetVisual(SetVisual { id: id.to_string(), visual: v.visual.clone() }))
+    }
+    for p in v.parts.iter() {
+        if old.is_none() || find_part(old.unwrap().parts.as_slice(), p.name.as_str()) != Option.Some(p.clone()) {
+            out.push(give(id, p.clone()))
+        }
+    }
+    if if let Option.Some(b) = old { b.node != v.node } else { v.node.is_some() } {
+        out.push(Command.SetNode(SetNode { id: id.to_string(), node: v.node.clone() }))
+    }
+    Result.Ok(())
+}
+/// Place one independent instance. Its source ID to new ID map is allocated
+/// before copying, so a link may point forward or back inside the template.
+fn prefab_place(
+    editor: &mut EditorModel,
+    asset: str,
+    doc: &Session,
+    parent: Option<String>,
+    off: Position,
+    kinds: [String],
+): Result<String, CommandError> {
+    let rows = prefab_rows(doc, kinds)?
+    let alloc = free_ids(&*editor, rows.len())
+    let mut ids = Map<String, String>.new()
+    for (i, v) in rows.iter().enumerate() {
+        let _ = ids.insert(v.entity.id.clone(), alloc[i].clone())
+    }
+    let group = format("{}", Uuid.v4())
+    let mut roots = List<String>.new()
+    let mut edits = List<Command>.new()
+    for row in rows.iter() {
+        let v = translated(&row, &ids, &parent, off)?
+        if row.entity.parent.is_none() {
+            roots.push(v.entity.id.clone())
+        }
+        write_row(&mut edits, Option.None, &v)?
+        edits.push(
+            Command.LinkPrefab(
+                v.entity.id.clone(),
+                Option.Some(
+                    PrefabLink {
+                        asset: asset.to_string(),
+                        instance: group.clone(),
+                        source: row.entity.id.clone(),
+                        offset: off,
+                        base: v,
+                    },
+                ),
+            ),
+        )
+    }
+    editor.apply_batch(edits)?
+    editor.clear_selection()
+    for id in roots {
+        editor.select(id.as_str(), true)?
+    }
+    Result.Ok(group)
+}
+priv fn coord(old: f32, local: f32, new: f32): f32 {
+    if old == local {
+        new
+    } else {
+        local
+    }
+}
+priv fn vector(old: Position, local: Position, new: Position): Position {
+    Position { x: coord(old.x, local.x, new.x), y: coord(old.y, local.y, new.y), z: coord(old.z, local.z, new.z) }
+}
+priv fn field(src: [Setting], key: str): Option<String> {
+    for v in src {
+        if v.name.as_str() == key {
+            return Option.Some(v.value.clone())
+        }
+    }
+    Option.None
+}
+priv fn settings(old: [Setting], local: [Setting], next: [Setting]): List<Setting> {
+    let mut names = Set<String>.new()
+    let mut out = List<Setting>.new()
+    for items in [next, local] {
+        for v in items {
+            if !names.insert(v.name.clone()) {
+                continue
+            }
+            let name = v.name.as_str()
+            let (o, l, n) = (field(old, name), field(local, name), field(next, name))
+            let pick = if o == l { n } else { l }
+            if let Option.Some(value) = pick {
+                out.push(Setting { name: name.to_string(), value })
+            }
+        }
+    }
+    out
+}
+priv fn merged(old: &PrefabRow, local: &PrefabRow, next: &PrefabRow): PrefabRow {
+    let mut out = (*next).clone()
+    if old.entity.name != local.entity.name {
+        out.entity.name = local.entity.name.clone()
+    }
+    if old.entity.parent != local.entity.parent {
+        out.entity.parent = local.entity.parent.clone()
+    }
+    out.entity.position = vector(old.entity.position, local.entity.position, next.entity.position)
+    if old.actor != local.actor {
+        out.actor = match (old.actor.clone(), local.actor.clone(), next.actor.clone()) {
+            (Option.Some(o), Option.Some(l), Option.Some(n)) => Option.Some(
+                Actor {
+                    health: if l.health == o.health { n.health } else { l.health },
+                    enabled: if l.enabled == o.enabled { n.enabled } else { l.enabled },
+                    label: if l.label == o.label { n.label } else { l.label },
+                    tags: if l.tags == o.tags { n.tags } else { l.tags },
+                },
+            ),
+            _ => local.actor.clone(),
+        }
+    }
+    if !same(&old.visual, &local.visual) {
+        out.visual = match (old.visual.clone(), local.visual.clone(), next.visual.clone()) {
+            (Option.Some(o), Option.Some(l), Option.Some(n)) => Option.Some(
+                Visual {
+                    mesh: if l.mesh == o.mesh { n.mesh } else { l.mesh },
+                    color: if l.color == o.color { n.color } else { l.color },
+                    rotation: vector(o.rotation, l.rotation, n.rotation),
+                    scale: vector(o.scale, l.scale, n.scale),
+                },
+            ),
+            _ => local.visual.clone(),
+        }
+    }
+    if old.node != local.node {
+        out.node = match (old.node.clone(), local.node.clone(), next.node.clone()) {
+            (Option.Some(o), Option.Some(l), Option.Some(n)) if o.kind == l.kind && l.kind == n.kind => Option.Some(
+                NodeUse {
+                    kind: n.kind,
+                    settings: settings(o.settings.as_slice(), l.settings.as_slice(), n.settings.as_slice()),
+                },
+            ),
+            _ => local.node.clone(),
+        }
+    }
+    let mut names = Set<String>.new()
+    out.parts.clear()
+    for arr in [&next.parts, &local.parts] {
+        for p in arr.iter() {
+            if !names.insert(p.name.clone()) {
+                continue
+            }
+            let key = p.name.as_str()
+            let (o, l, n) = (
+                find_part(old.parts.as_slice(), key),
+                find_part(local.parts.as_slice(), key),
+                find_part(next.parts.as_slice(), key),
+            )
+            let chosen = if l == o {
+                n
+            } else {
+                match (o, l.clone(), n) {
+                    (Option.Some(op), Option.Some(lp), Option.Some(np)) => Option.Some(
+                        PartUse {
+                            name: np.name,
+                            settings: settings(op.settings.as_slice(), lp.settings.as_slice(), np.settings.as_slice()),
+                        },
+                    ),
+                    _ => l,
+                }
+            }
+            if let Option.Some(item) = chosen {
+                out.parts.push(item)
+            }
+        }
+    }
+    out
+}
+/// Propagate a source edit to every linked instance in this scene. Pass a
+/// group to reset just that instance; every resulting change undoes together.
+fn prefab_refresh(editor: &mut EditorModel, asset: str, doc: &Session, kinds: [String], reset: Option<String>): Result<
+    usize,
+    CommandError,
+> {
+    let template = prefab_rows(doc, kinds)?
+    let source: Set<String> = template.iter().map(|r| r.entity.id.clone()).collect()
+    let mut groups = Set<String>.new()
+    let mut ordered = List<String>.new()
+    let mut by = Map<String, List<sprout_commands.StoredPrefab>>.new()
+    for row in editor.scene().prefab_links() {
+        if row.link.asset.as_str() != asset || (reset.is_some() && reset.clone().unwrap() != row.link.instance) {
+            continue
+        }
+        if groups.insert(row.link.instance.clone()) {
+            ordered.push(row.link.instance.clone())
+        }
+        let key = row.link.instance.clone()
+        let saved = row.clone()
+        by.get_or_insert(key, List<sprout_commands.StoredPrefab>.new()).push(saved)
+    }
+    let mut missing: usize = 0
+    for g in ordered.iter() {
+        let rows = by.get(&g).unwrap()
+        for v in template.iter() {
+            if !rows.iter().any(|r| r.link.source == v.entity.id) {
+                missing += 1
+            }
+        }
+    }
+    let alloc = free_ids(&*editor, missing)
+    let mut used: usize = 0
+    let mut edits = List<Command>.new()
+    for group in ordered.iter() {
+        let members = by.get(&group).unwrap()
+        let mut ids = Map<String, String>.new()
+        let mut old = Map<String, PrefabLink>.new()
+        let mut root: Option<String> = Option.None
+        let off = members[0].link.offset
+        let own: Set<String> = members.iter().map(|r| r.entity.clone()).collect()
+        for row in members.iter() {
+            let _ = ids.insert(row.link.source.clone(), row.entity.clone())
+            let _ = old.insert(row.link.source.clone(), row.link.clone())
+            if let Option.Some(p) = row.link.base.entity.parent.clone() {
+                if !own.contains(&p) {
+                    root = Option.Some(p)
+                }
+            }
+        }
+        for row in template.iter() {
+            if !ids.contains_key(&row.entity.id) {
+                let _ = ids.insert(row.entity.id.clone(), alloc[used].clone())
+                used += 1
+            }
+        }
+        for v in template.iter() {
+            let base = translated(&v, &ids, &root, off)?
+            let id = base.entity.id.clone()
+            if let Option.Some(before) = old.get(&v.entity.id) {
+                let local = at(editor.scene(), id.as_str(), before.base.relations.as_slice())?
+                let target = if reset.is_some() { base.clone() } else { merged(&before.base, &local, &base) }
+                write_row(&mut edits, Option.Some(&local), &target)?
+                if same(&before.base, &base) {
+                    continue
+                }
+            } else {
+                write_row(&mut edits, Option.None, &base)?
+            }
+            edits.push(
+                Command.LinkPrefab(
+                    id,
+                    Option.Some(
+                        PrefabLink {
+                            asset: asset.to_string(),
+                            instance: group.clone(),
+                            source: v.entity.id.clone(),
+                            offset: off,
+                            base,
+                        },
+                    ),
+                ),
+            )
+        }
+        // Unchanged removed source leaves are deleted, children first. A local
+        // modification or an outside child makes the removed object independent.
+        let mut removed = Set<String>.new()
+        for row in members.iter() {
+            if !source.contains(&row.link.source) {
+                let _ = removed.insert(row.entity.clone())
+            }
+        }
+        let mut pending = List<sprout_commands.StoredPrefab>.new()
+        for row in members.iter() {
+            if removed.contains(&row.entity) {
+                pending.push(row.clone())
+            }
+        }
+        let mut kept = Set<String>.new()
+        while !pending.is_empty() {
+            let i = pending
+                .iter()
+                .position(|v| !pending.iter().any(|w| w.link.base.entity.parent == Option.Some(v.entity.clone())))
+                .ok_or(problem("Cyclic prefab ancestry."))?
+            let row = pending.remove(i)
+            let local = at(editor.scene(), row.entity.as_str(), row.link.base.relations.as_slice())?
+            edits.push(Command.LinkPrefab(row.entity.clone(), Option.None))
+            let child = editor
+                .scene()
+                .entity_rows(0, editor.scene().count())
+                .iter()
+                .any(|v|
+                    v.parent == Option.Some(row.entity.clone()) && (!removed.contains(&v.id) || kept.contains(&v.id)))
+            if (!reset.is_some() && !same(&local, &row.link.base)) || child {
+                let _ = kept.insert(row.entity.clone())
+                continue
+            }
+            without_parts(&mut edits, &local)
+            edits.push(Command.Delete(Id { id: row.entity.clone() }))
+        }
+    }
+    let count = edits.len()
+    if count > 0 {
+        editor.apply_batch(edits)?
+    }
+    Result.Ok(count)
+}
