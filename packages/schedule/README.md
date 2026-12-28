@@ -58,4 +58,6 @@ On Linux x86-64, both the native demo (`workers=2`) and the real browser-target 
 
 `tools/check_frame_allocations.py` compares one frame with 1,000 frames and fails if a counter is missing. Neither path allocates after setup: inline dispatch makes 13 allocations (526 bytes) and two native workers 43 (6,918 bytes) at both lengths (Windows 11 x64, Release, Carrot `548149280f38`). This covers the dispatcher, not what your callbacks allocate.
 
+The [hosted run](../../.github/workflows/core.yml) repeats the tests of jobs, scheduler and ECS under `thread` and under `address,undefined`, then the stress program with seeds 0 to 31 and 20 frames each: 15,360 systems and 40,960 small jobs at each of 0, 1, 2, 4, 8, 16 and 64 threads, all compared with a plain loop on one thread. The first one, on a runner with 4 processors, found nothing: [December 28, 2026](https://github.com/RicardoMilos7/Sprout/actions/runs/52390477667).
+
 Where LeakSanitizer cannot inspect processes, `ASAN_OPTIONS=detect_leaks=0 carrot test . --sanitize address,undefined` separates address/UB evidence from leak detection. The tests forward that variable only when set; leave it unset on unrestricted CI to retain the leak scan.

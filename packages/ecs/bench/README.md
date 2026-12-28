@@ -39,6 +39,11 @@ receipt. Do not compare this VM's noise against a hosted CI runner.
 
 ## Recorded result
 
+On the [reference PC](../../../docs/reference-hardware.md) (Ryzen 7 5800X3D, Windows 11, Carrot
+0.13.2, December 28, 2026): **0.169 ms median, 0.283 ms p99**, 0.292 ms worst; plain loop 0.117 ms
+median, 0.181 ms p99. [All 201 pairs](windows-reference.json). The rest of this section is an
+older Linux server.
+
 [All 201 sample pairs](linux-reference.json): prepared ECS **0.469 ms median,
 0.706 ms p99**, 1.388 ms worst; plain typed loop **0.231 ms median, 0.287 ms
 p99**. No steady-state heap allocations in the independent 32-frame test.

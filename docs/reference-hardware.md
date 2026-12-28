@@ -1,5 +1,24 @@
 # Reference hardware
 
+The budgets of [ENGINE.md §14](../ENGINE.md) for games are measured on this PC:
+
+| Property | Reference PC |
+| --- | --- |
+| CPU | AMD Ryzen 7 5800X3D, 8 cores, 16 threads |
+| RAM | 32 GB |
+| Graphics | AMD Radeon RX 7800 XT, driver 32.0.32031.5009, DirectX 12 |
+| Display | 165 Hz, 125% scale |
+| OS | Windows 11 Pro 26300 |
+
+It is somebody's desktop, not a laboratory: other programs run on it, and each result says
+what else was busy. Results: [100,000 sprites](../games/sprites-demo/README.md),
+[physics](../games/physics-bench/README.md), [the viewport](../spikes/viewport/README.md),
+[100,000 entities](../packages/ecs/bench/README.md).
+
+## Build times
+
+The rest of this page is about a server that measured how long builds take.
+
 Recorded before collecting the M0 build-time sample.
 
 | Property | M0 compile reference |

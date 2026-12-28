@@ -1,4 +1,23 @@
-# Native 5,000-body reference scene
+# 5,000 bodies in 2D, 1,000 in 3D
+
+**Both budgets are met on a desktop PC** (60 FPS, [ENGINE.md §14](../../ENGINE.md)). Ryzen 7 5800X3D,
+Windows 11, Carrot 0.13.2 release, December 28, 2026; a browser and a recorder used 2–5 of the 16
+logical processors. Every frame steps Jolt, reads all bodies and reads all contacts; nothing may sleep.
+
+| Scene | Workers | Median | p99 | Worst | Over 16.7 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2D, 5,000 bodies, 11,911 contacts, `parallel8 tuned`, two runs | 8 | 7.5 / 7.6 ms | 8.5 / 8.9 ms | 8.6 / 9.1 ms | 0 of 402 |
+| 2D, the same, `parallel tuned` | 4 | 10.4 ms | 11.8 ms | 11.9 ms | 0 of 201 |
+| 2D, the same, no option | none | 29.8 ms | 35.5 ms | 37.4 ms | 201 of 201 |
+| 3D, 1,000 boxes, balls and capsules, 2,493 contacts, `3d`, three runs | 8 | 1.6–1.7 ms | 2.0–2.2 ms | 3.6 ms | 0 of 1,800 |
+| 3D, the same | 4 | 1.9–2.2 ms | 2.4–2.8 ms | 3.4 ms | 0 of 1,800 |
+| 3D, the same | none | 4.3–5.4 ms | 5.7–7.3 ms | 8.7 ms | 0 of 1,800 |
+
+So 5,000 bodies in 2D need the engine's workers. `carrot run games/physics-bench --release -- 3d`
+also checks that every body ends at the same position with 0, 4 and 8 workers. Older measurements,
+on a shared server, follow.
+
+## The 2D scene
 
 Prepare the Jolt archives as documented by `packages/physics/verify.py`.
 Then run this workspace member in release:
