@@ -1,0 +1,212 @@
+//! Native Studio update state. All metadata I/O is an owned worker effect;
+//! receiving a result never changes a project or installs a program.
+priv use std.atomic.AtomicBool
+
+priv use radish.{Align, Effect, Element}
+
+priv use hub_store.CURRENT_VERSION
+priv use kit.Kit
+priv use studio.{Msg, Studio}
+priv use update_net.{CheckFailure, check_releases}
+priv use update_policy.{DAY, ReleasePage, UpdateOffer}
+
+enum UpdateEvent : Clone {
+    Check(bool),
+    Finished(u64, Result<List<ReleasePage>, CheckFailure>),
+    Later,
+    Skip,
+    Install,
+}
+
+struct UpdateDesk {
+    /// Only true in an interactive native session; previews/tests/smokes do
+    /// not contact GitHub, no matter what is in the user's preferences.
+    live: bool,
+    serial: u64,
+    asked: bool,
+    pending: bool,
+    manual: bool,
+    cancel: Shared<AtomicBool>,
+    offer: Option<UpdateOffer>,
+    message: String,
+}
+UpdateDesk {
+    fn new(): UpdateDesk {
+        UpdateDesk {
+            live: false,
+            serial: 0,
+            asked: false,
+            pending: false,
+            manual: false,
+            cancel: Shared.new(AtomicBool.new(false)),
+            offer: Option.None,
+            message: String.new(),
+        }
+    }
+}
+
+fn now(): i64 {
+    time.SystemTime.now().unix_secs()
+}
+fn last_label(last: i64): String {
+    if last <= 0 || last > update_policy.LAST_SECOND {
+        return "Not checked yet".to_string()
+    }
+    format("{} UTC", time.SystemTime.from_unix_secs(last).to_utc().format("%Y-%m-%d %H:%M"))
+}
+
+fn configure(ui: &mut Studio): Effect<Msg> {
+    let n = now()
+    ui.updates.offer = ui.prefs.updates.offer(CURRENT_VERSION, n)
+    ui.updates.message.clear()
+    if ui.prefs.updates.frequency.as_str() == "never" {
+        ui.updates.cancel.get().store(true)
+        ui.updates.pending = false
+        ui.updates.serial = ui.updates.serial.wrapping_add(1)
+        return Effect<Msg>.none()
+    }
+    check(&mut *ui, false, n)
+}
+fn check(ui: &mut Studio, manual: bool, n: i64): Effect<Msg> {
+    let p = &ui.prefs.updates
+    ui.updates.offer = p.offer(CURRENT_VERSION, n)
+    if ui.updates.pending {
+        ui.updates.manual = ui.updates.manual || manual
+        return Effect<Msg>.none()
+    }
+    if !ui.updates.live || ui.closing || p.frequency.as_str() == "never" {
+        return Effect<Msg>.none()
+    }
+    if !p.due(n, ui.updates.asked, manual) {
+        if manual {
+            ui.updates.message = if p.retry_at > n {
+                format("GitHub asked Studio to wait until {}.", last_label(p.retry_at))
+            } else {
+                "Already checked within this interval. No new request was made.".to_string()
+            }
+        }
+        return Effect<Msg>.none()
+    }
+    let old = p.pages.clone()
+    ui.updates.pending = true
+    ui.updates.asked = true
+    ui.updates.manual = manual
+    ui.updates.serial = ui.updates.serial.wrapping_add(1)
+    let id = ui.updates.serial
+    ui.updates.cancel = Shared.new(AtomicBool.new(false))
+    let cancel = ui.updates.cancel.clone()
+    ui.prefs.updates.last_check = n
+    ui.prefs.updates.retry_at = 0
+    ui.updates.message = if manual { "Checking GitHub…".to_string() } else { String.new() }
+    Effect<Msg>.batch([
+        ui.store_prefs(),
+        Effect<Msg>.perform(
+            || Msg.Update(UpdateEvent.Finished(id, check_releases(old, cancel))),
+        ),
+    ])
+}
+
+fn handle(ui: &mut Studio, event: UpdateEvent): Effect<Msg> {
+    let n = now()
+    match event {
+        UpdateEvent.Check(manual) => return check(&mut *ui, manual, n),
+        UpdateEvent.Finished(id, result) => {
+            if id != ui.updates.serial || !ui.updates.pending {
+                return Effect<Msg>.none()
+            }
+            ui.updates.pending = false
+            if ui.prefs.updates.frequency.as_str() == "never" {
+                return Effect<Msg>.none()
+            }
+            match result {
+                Result.Ok(pages) => {
+                    ui.prefs.updates.pages = pages
+                    ui.updates.offer = ui.prefs.updates.offer(CURRENT_VERSION, n)
+                    ui.updates.message = if ui.updates.offer.is_some() {
+                        "A new release is available.".to_string()
+                    } else {
+                        "Checked. No new release to offer on this channel.".to_string()
+                    }
+                }
+                Result.Err(reason) => {
+                    if reason.wait > 0 {
+                        ui.prefs.updates.retry_at = n.saturating_add(reason.wait)
+                    }
+                    // No toasts or project-console noise for routine failures.
+                    // Keep the diagnostic in Settings even for an automatic check.
+                    ui.updates.message = reason.message
+                }
+            }
+        }
+        UpdateEvent.Later => {
+            if ui.updates.offer.take().is_none() {
+                return Effect<Msg>.none()
+            }
+            ui.prefs.updates.later_until = n.saturating_add(DAY)
+            ui.updates.message = "Reminder paused for 24 hours.".to_string()
+        }
+        UpdateEvent.Skip => {
+            let Option.Some(offer) = ui.updates.offer.take() else {
+                return Effect<Msg>.none()
+            }
+            ui.prefs.updates.skipped = offer.tag
+            ui.updates.message = "That version will not be offered again.".to_string()
+        }
+        UpdateEvent.Install => {
+            let Option.Some(offer) = ui.updates.offer.clone() else {
+                return Effect<Msg>.none()
+            }
+            let Option.Some(page) = offer.page() else {
+                return Effect<Msg>.none()
+            }
+            if ui.updates.live {
+                ui.updates.message = match radish.open_url(page.as_str()) {
+                    Result.Ok(_) => "Opened the release page. This source build cannot install updates.".to_string(),
+                    Result.Err(_) => format("Open {} to view manual installation instructions.", page),
+                }
+            }
+            return Effect<Msg>.none()
+        }
+    }
+    ui.store_prefs()
+}
+
+fn banner_height(width: f64): f64 {
+    if width < 900.0 {
+        74.0
+    } else {
+        42.0
+    }
+}
+
+/// A plain-text non-modal offer, never a renderer of remote HTML or Markdown.
+fn banner(ui: &Studio, kit: &Kit): Option<Element<Msg>> {
+    let offer = ui.updates.offer.clone()?
+    let title = format("Sprout {} is available", offer.tag)
+    let note = if offer.notes.is_empty() { "See release notes on GitHub." } else { offer.notes.as_str() }
+    let words = radish
+        .column([kit.title(title.as_str()), kit.caption(note).ellipsize().tooltip(note)])
+        .spacing(1.0)
+        .grow()
+        .key("update-offer-text")
+    let buttons = radish.row([
+            kit
+                .labelled("download", "Install…", Msg.Update(UpdateEvent.Install), "update-install", true)
+                .tooltip("Open the official release page; no automatic installation in source builds."),
+            kit.labelled("history", "Remind me later", Msg.Update(UpdateEvent.Later), "update-later"),
+            kit.labelled("close", "Skip this version", Msg.Update(UpdateEvent.Skip), "update-skip"),
+        ]).spacing(4.0).align_children(Align.Center)
+    let row = if ui.w < 900.0 {
+        radish.column([words, buttons]).spacing(3.0).align_children(Align.Stretch)
+    } else {
+        radish.row([words, buttons]).spacing(8.0).align_children(Align.Center)
+    }
+    Option.Some(
+        row
+            .padding_xy(8.0, 3.0)
+            .background(kit.skin.raised)
+            .shrink(0.0)
+            .height(banner_height(ui.w))
+            .key("update-offer"),
+    )
+}
