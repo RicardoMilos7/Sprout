@@ -128,7 +128,10 @@ def check_demo(binary):
                                         "--json", cwd=ROOT).splitlines()]
     end = lines[-1]
     values = {v["name"]: v["value"] for v in end["end"]["values"]}
-    assert values == {"Score.seeds": 2}, end
+    # Keep the original walkthrough invariant, plus explicitly check the newly
+    # authored settings. Other resources/locals may legitimately be present.
+    assert values.get("Score.seeds") == 2, end
+    assert values.get("Preferences.volume_percent") == 70, end
     assert any("escaped after" in e.get("log", {}).get("text", "") for e in lines), lines
     known = json.loads(run(binary, "game", "list", str(DEMO), "--json", cwd=ROOT))
     parts = {k["name"] for k in known["components"]}
@@ -157,36 +160,57 @@ def check_failures(binary, cwd):
     assert done.returncode == 1 and "src/a.ct:4: A is also defined in a.ct:2" in done.stdout + done.stderr, done
 
 
-def check_soak(cwd, cycles):
+def check_soak(cwd, cycles, release=False):
+    if cycles < 10 or cycles % 10:
+        raise ValueError("cycles must be a positive multiple of ten")
     soak, first, second = cwd / "soak.exe", cwd / f"a{EXT}", cwd / f"b{EXT}"
     builds = [["packages/script_host", "--example", "reload_soak", "-o", str(soak)],
               [str(DEMO), "-o", str(first)], [str(DEMO), "-o", str(second)]]
     for args in builds:
-        subprocess.run(["carrot", "build", *args], cwd=ROOT, check=True, capture_output=True, timeout=300)
+        subprocess.run(["carrot", "build", *args, "--locked", *(["--release"] if release else [])], cwd=ROOT, check=True, capture_output=True, timeout=300)
     p = subprocess.Popen([str(soak), str(first), str(second), str(cycles)], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, text=True)
     sizes = []
+    received = queue.Queue()
+    def read_reports():
+        for line in p.stdout:
+            received.put(line)
+        received.put(None)
+    threading.Thread(target=read_reports, daemon=True).start()
     try:
-        for _ in range(10):
-            line = p.stdout.readline()
-            assert line, f"the host stopped after {len(sizes)} tenths, status {p.wait(10)}"
+        for i in range(1, 11):
+            line = received.get(timeout=180)
+            assert line is not None, f"the host stopped after {len(sizes)} tenths, status {p.wait(10)}"
+            assert int(line.strip()) == cycles * i // 10, line
             sizes.append(usage(p.pid))
             p.stdin.write("\n")
             p.stdin.flush()
         assert p.wait(timeout=30) == 0
     finally:
-        p.kill()
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=10)
     key = "private_kib" if "private_kib" in sizes[0] else "rss_kib"
     series = [s[key] for s in sizes]
     print(f"{cycles} swaps, {key} per tenth: {series}")
-    assert series[-1] - series[0] <= GROWTH_KIB * max(1, cycles / 1000), "memory grew with every swap"
+    # First tenth warms the allocator. The allowed drift is fixed rather than
+    # growing with cycle count, so a linear leak cannot pass a longer soak.
+    assert series[-1] - series[0] <= GROWTH_KIB, "memory grew after the warmup"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
+    parser.add_argument("binary", type=Path, nargs="?")
     parser.add_argument("--cycles", type=int, default=1000)
+    parser.add_argument("--soak-only", action="store_true", help="run the long native game reload independently of the CLI walkthrough")
+    parser.add_argument("--release", action="store_true", help="build the soak runner and both guest images optimized")
     args = parser.parse_args()
+    if args.soak_only:
+        with tempfile.TemporaryDirectory(prefix="sprout-soak-") as tmp:
+            check_soak(Path(tmp), args.cycles, args.release)
+        return
+    if args.binary is None:
+        parser.error("a CLI binary is required unless --soak-only is used")
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory(prefix="sprout-game-") as tmp:
         folders = [Path(tmp, name) for name in ("live", "bad", "soak")]
@@ -196,7 +220,7 @@ def main():
         with ThreadPoolExecutor(3) as pool:
             jobs = [pool.submit(check_new_and_live, binary, folders[0]),
                     pool.submit(lambda: (check_demo(binary), check_failures(binary, folders[1]))),
-                    pool.submit(check_soak, folders[2], args.cycles)]
+                    pool.submit(check_soak, folders[2], args.cycles, args.release)]
             for job in jobs:
                 job.result()
     print("Game code: scaffold, live edit, refused build, kept state, failures and reload soak passed.")

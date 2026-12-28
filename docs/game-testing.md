@@ -1,0 +1,50 @@
+# Game ECS regression gates
+
+These are tests of the game-facing ECS and source scanner, not just of the
+lower-level storage crate. Run from the repository root with the compiler
+pinned by `toolchain/carrot.json`.
+
+```sh
+carrot test packages/game 'seeded game ECS' --locked
+carrot test packages/game 'access claims reject' --locked
+carrot test packages/script_host 'scanner tolerates' --locked
+carrot test packages/game --locked --sanitize=address,undefined
+python cli/tests/check_script.py --soak-only --cycles 10000 --release
+```
+
+The list-model differential drives 2,048 actual Stage ticks across four fixed
+seeds, with spawns, despawns, membership changes, optional and mutable query
+lanes, include/exclude filters, events, and 32 independent snapshot reloads.
+Every live entity/component value and the observer's totals are checked by an
+independent plain list. Access checks exercise both parameter orders, including
+optional resources, overlapping/disjoint filters, repeated tuple lanes,
+read/write events, private locals, global poses, and deferred commands.
+Existing exclusive-world tests separately verify that it cannot be combined
+with other parameters.
+
+The scanner gate tests every UTF-8 prefix of six source examples and 1,536
+seeded edit/mutation cases, including malformed brackets, Unicode comments and
+literals. A real failure in the original scanner's bracket counter was
+reproduced before fixing it; results must be deterministic and reported source
+positions stay within the edited buffer. This is bounded fuzz coverage, not
+proof all possible input is accepted.
+
+The nightly workflow runs optimized game/scanner tests, AddressSanitizer and
+UndefinedBehaviorSanitizer on a native Linux runner, and independently builds
+two pinned native game libraries before swapping them 10,000 times, preserving
+the frame number. The first 1,000 swaps warm memory; external measurements at
+each tenth retain a fixed 1 MiB drift budget independent of run length. An
+unexpected report, hang, failed exit or excess drift fails the job. Windows and
+Apple Silicon still run the existing Desktop and M0 gates. Nightly hosted
+results remain to be observed.
+
+Local Linux: differential tests passed in Debug and Release, and the original
+scanner crash was fixed and regression passed. Address/undefined sanitizer
+execution also passed with LeakSanitizer disabled for the isolated local
+sandbox, which denies its ptrace operations. That is not a leak-test pass;
+the hosted sanitizer job uses the default sanitizer settings.
+
+A native Debug 1,000-swap run (Carrot `9a1bbdf13357`, Linux x64) recorded
+private KiB per tenth `[6424, 6452, 6472, 6476, 6488, 6496, 6464, 6556, 6568, 6576]`
+(+152 KiB, within the fixed 1 MiB budget). The local optimized runner build
+was killed by the shared host; no optimized soak result is claimed.
