@@ -1,0 +1,220 @@
+//! Reproducible whole-service camera traversal. No actual audio device,
+//! rendering, content reads or filesystem latency are exercised here.
+use audio.{AudioBuffer, RtBuffer}
+use sprout_ai.{AiPriority, TimeSlicedAiScheduler}
+use sprout_audio.{Bus, ClipId, GameMixer, MixerControl, VoiceId, VoiceSettings}
+use sprout_math.{Vec2f, Vec3f}
+use sprout_nav.{NavAgent, NavGridBuilder, NavMesh, PathResult, find_path}
+use sprout_physics.{BodyDesc, BodyHandle, World2D, WorldConfig}
+use sprout_streaming.{CellHandoffEvent, SectorCoord, WorldPos, WorldServiceLeases, WorldStreamer, WorldStreamerConfig}
+
+priv const BASE: i32 = 1_000_000
+priv const RATE: u32 = 48000
+priv struct Attached {
+    body: BodyHandle,
+    voice: VoiceId,
+    navigation: NavAgent,
+}
+priv struct Garden {
+    world: World2D,
+    nav: NavMesh,
+    brains: TimeSlicedAiScheduler,
+    mixer: GameMixer,
+    control: MixerControl,
+    clip: ClipId,
+    acquired: usize,
+    retired: usize,
+    digest: u64,
+    old_bodies: Map<u64, BodyHandle>,
+}
+priv fn acquire(g: &mut Garden, id: u64, cell: SectorCoord): Option<Attached> {
+    let x = ((cell.x - BASE) * 50 + 5) as f32
+    let y = ((cell.z + BASE) * 50 + 5) as f32
+    let start = Vec2f.new(x, y)
+    let route = find_path(&g.nav, start, Vec2f.new(x + 11.0, y + 11.0))
+    let PathResult.Found(steps) = route else {
+        return Option.None
+    }
+    let mut nav = NavAgent.new(id as u32, start, 0.2, 3.0)
+    nav.set_path(steps)
+    let body = match g.world.spawn(BodyDesc.circle_at(x, y, 0.15)) {
+        Result.Ok(h) => h,
+        Result.Err(_) => return Option.None,
+    }
+    if let Option.Some(retired) = g.old_bodies.get(&id) {
+        assert(g.world.body_state(*retired).is_err())
+    }
+    if g.brains.register(id, AiPriority.Idle).is_err() {
+        g.world.remove(body).unwrap()
+        return Option.None
+    }
+    let mut voice_cfg = VoiceSettings.normal()
+    voice_cfg.looping = true
+    voice_cfg.gain = 0.1
+    let voice = match g.control.play_clip(g.clip, Bus.Effects, voice_cfg) {
+        Result.Ok(v) => v,
+        Result.Err(_) => {
+            assert(g.brains.unregister(id))
+            g.world.remove(body).unwrap()
+            return Option.None
+        }
+    }
+    g.acquired += 1
+    g.digest = (g.digest ^ id).wrapping_mul(1099511628211)
+    Option.Some(Attached { body, navigation: nav, voice })
+}
+priv fn retire(g: &mut Garden, id: u64, _cell: SectorCoord, owned: Attached) {
+    assert_eq(owned.navigation.id as u64, id)
+    assert(owned.navigation.current_goal().is_some())
+    assert(g.world.body_state(owned.body).is_ok())
+    g.world.remove(owned.body).unwrap()
+    // A generation-qualified native handle must stop working immediately.
+    assert(g.world.body_state(owned.body).is_err())
+    let _ = g.old_bodies.insert(id, owned.body)
+    assert(g.brains.unregister(id))
+    g.control.stop(owned.voice).unwrap()
+    g.retired += 1
+    g.digest = (g.digest ^ (id + 128)).wrapping_mul(1099511628211)
+}
+priv fn apply(registry: &mut WorldServiceLeases<Attached>, g: &mut Garden, events: [CellHandoffEvent]) {
+    for e in events {
+        let n = registry.last_serial() + 1
+        let _ = registry.apply(n, e, g, acquire, retire).unwrap()
+        // Lost acknowledgments cannot run a second spawn or a second destroy.
+        if n % 97 == 0 {
+            let _ = registry.apply(n, e, g, acquire, retire).unwrap()
+        }
+    }
+}
+
+fn main(): Result<()> {
+    let mut cfg = WorldConfig.standard()
+    cfg.bodies = 64
+    cfg.joints = 4
+    cfg.events = 128
+    cfg.gravity_y = 0.0
+    let (mut mixer, control) = GameMixer.new(RATE, 64, 256)?
+    let sample = AudioBuffer.from_samples(RATE, 2, List.from([0.25, 0.25, 0.25, 0.25]))?
+    let clip = mixer.add_clip(&sample)?
+    let nav = NavGridBuilder.new(8, 8, 50.0, Vec2f.new(0.0, 0.0))?.build()?
+    let mut g = Garden {
+        world: World2D.new(cfg).unwrap(),
+        nav,
+        brains: TimeSlicedAiScheduler.new(3, 8)?,
+        mixer,
+        control,
+        clip,
+        acquired: 0,
+        retired: 0,
+        digest: 14695981039346656037,
+        old_bodies: .new(),
+    }
+    let mut pcm = RtBuffer.new(RATE, 2, 16)
+    let mut reg = WorldServiceLeases<Attached>.new(64)
+    let mut streamer = WorldStreamer.new(WorldStreamerConfig.new(50.0, 1, 2, 4, 0.75, 96, 96)?)?
+    for id in 0..64 as usize {
+        let cell = SectorCoord.new(BASE + (id % 8) as i32, 0, -BASE + (id / 8) as i32)
+        let e = streamer.register_entity(id as u64 + 1, &WorldPos.new(cell, Vec3f.new(5.0, 0.0, 5.0)))
+        apply(&mut reg, &mut g, e.as_slice())
+    }
+    let mut times = List<u64>.with_capacity(2048)
+    let mut seed: u32 = 0x5eed1234
+    let mut z: i32 = 0
+    let mut teleports: usize = 0
+    let mut peak_cells: usize = 0
+    let mut voices_silent: usize = 0
+    let mut scheduled: usize = 0
+    for frame in 0..2112 as usize {
+        let clock = time.Instant.now()
+        let phase = frame % 64
+        if phase == 0 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            z = ((seed >> 24) % 8) as i32
+        }
+        let mut x = (phase / 3 % 8) as i32
+        if phase >= 48 && phase < 54 {
+            x += 20000
+            if phase == 48 {
+                teleports += 1
+            }
+        }
+        let pos = WorldPos.new(SectorCoord.new(BASE + x, 0, -BASE + z), Vec3f.new(5.0, 0.0, 5.0))
+        let events = streamer.update(&pos, Vec3f.new(150.0, 0.0, 0.0))
+        apply(&mut reg, &mut g, events.as_slice())
+        for id in g.brains.next_batch().as_slice() {
+            let lease = reg.get(id).unwrap()
+            assert(lease.navigation.current_goal().is_some() && g.world.body_state(lease.body).is_ok())
+            scheduled += 1
+        }
+        let _ = g.world.step(1).unwrap()
+        g.mixer.mix(&mut pcm)
+        if reg.is_empty() {
+            assert_eq(pcm.get_frame(0, 0), 0.0)
+            voices_silent += 1
+        } else {
+            assert(pcm.get_frame(0, 0) > 0.0)
+        }
+        assert_eq(reg.len(), streamer.attached_entity_count())
+        assert_eq(g.brains.len(), reg.len())
+        peak_cells = peak_cells.max(streamer.tracked_cell_count())
+        let ns = clock.elapsed().as_nanos()
+        if frame >= 64 {
+            times.push(ns)
+        }
+        assert(streamer.verify_invariants())
+    }
+    for id in 1..65 as u64 {
+        if let Option.Some(e) = streamer.unregister_entity(id) {
+            let one = [e]
+            apply(&mut reg, &mut g, one[0..1])
+        }
+    }
+    g.mixer.mix(&mut pcm)
+    assert_eq(pcm.get_frame(0, 0), 0.0)
+    assert(reg.is_empty() && g.brains.len() == 0 && g.acquired == g.retired && g.acquired > 64)
+    assert(
+        g.control.stats().rejected_plays == 0
+            && g.control.stats().invalid_blocks == 0
+            && voices_silent > 0
+            && scheduled > 0,
+    )
+    if std.env.get("SPROUT_WORLD_FRAME_SAMPLES").is_some() {
+        for ns in times.as_slice() {
+            println("frame_ns={ns}")
+        }
+    }
+    // These are protocol/work receipts, not timing thresholds. Keep the true
+    // service interactions identical across supported native platforms.
+    assert_eq(
+        (g.acquired, g.retired, reg.peak(), peak_cells),
+        (1941 as usize, 1941 as usize, 12 as usize, 108 as usize),
+    )
+    assert_eq((scheduled, voices_silent, teleports), (5742 as usize, 198 as usize, 33 as usize))
+    let oracle: u64 = 2693746476435094079
+    assert_eq(g.digest, oracle)
+    times.sort()
+    let mut misses: usize = 0
+    for ns in times.as_slice() {
+        if ns > 16666667 {
+            misses += 1
+        }
+    }
+    println(
+        "WORLD_SERVICES frames={} teleports={} attached={} retired={} peak_leases={} peak_cells={} ai_visits={} silent_frames={} digest={} p50_ns={} p99_ns={} p999_ns={} worst_ns={} missed_60hz={}",
+        times.len(),
+        teleports,
+        g.acquired,
+        g.retired,
+        reg.peak(),
+        peak_cells,
+        scheduled,
+        voices_silent,
+        g.digest,
+        times[1023],
+        times[2027],
+        times[2045],
+        times[2047],
+        misses,
+    )
+    Result.Ok(())
+}
