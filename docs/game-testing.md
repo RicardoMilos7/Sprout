@@ -64,6 +64,41 @@ image mappings* in that test, not all forms of retained heap memory.
 
 ## Parallel game systems
 
+In an ordinary Studio or CLI game, annotate an owned row function. The game
+build discovers it and generates the registration; no handwritten App or glue
+file is needed. The first parameter and return are the same component, the
+second is a different component, and both must implement `Copy + Send`.
+
+```carrot
+priv use sprout_game.{component, parallel_rows, system}
+
+#[component]
+struct Growth : Copy, Clone { n: i32 }
+#[component]
+struct Sun : Copy, Clone { n: i32 }
+
+#[system, parallel_rows]
+fn grow(growth: Growth, sun: Sun): Growth {
+    Growth { n: growth.n + sun.n }
+}
+```
+
+This form does not accept a Query, reference, resource, command buffer or a
+different return type. Use a regular `#[system]` for those. Pure means the
+callback only computes its returned value: the signature isolates Sprout
+storage, not arbitrary external effects written in user code.
+
+[The generated greenhouse game](../spikes/game-scale/authored/src/greenhouse.ct)
+contains only normal annotated source. Exercise the scanner, native dynamic
+library and host inspection together:
+
+```sh
+carrot run packages/script_host --example parallel_rows --locked -- spikes/game-scale/authored
+```
+
+The check generates the game glue, builds and loads the shared library, ticks
+four frames and inspects all three results: Growth 12, Heat 24, Harvest 30.
+
 Register a **pure row map** to let Sprout run independent, CPU-heavy component
 updates together. The world stays on the Stage thread. Each worker receives
 owned copies of the input rows; the Stage commits results in schedule order

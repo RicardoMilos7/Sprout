@@ -88,7 +88,11 @@ class OldProjects(unittest.TestCase):
                 if reject == "modified":
                     (argv[2] / "scene.sprout.json").write_text("overwritten")
                 return "Studio played 6 objects in process 123, paused, stepped one frame, resumed, restarted and stopped it; the edit scene is unchanged."
-            self.assertIn("check", argv)
+            if "build" in argv:
+                if reject != "no_native_link":
+                    Path(argv[argv.index("-o") + 1]).write_bytes(b"fixture-only native artifact")
+            else:
+                self.assertIn("check", argv)
             self.assertEqual(cwd.name, "script-demo")
             self.assertIn("--offline", argv)
             self.assertTrue((cwd / "../../packages").is_dir())
@@ -105,7 +109,7 @@ class OldProjects(unittest.TestCase):
         self.assertEqual(result["priorCommit"], self.old)
         self.assertEqual(set(result["samples"]), set(previous.SAMPLES))
         self.assertTrue(result["samples"][previous.SEED]["checkedCarrotSource"])
-        for failure, message in (("backup", "bytes changed"), ("no_play", "real game process"), ("modified", "bytes changed")):
+        for failure, message in (("backup", "bytes changed"), ("no_play", "real game process"), ("modified", "bytes changed"), ("no_native_link", "preflight library")):
             with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, message):
                 self.exercise(reject=failure)
 

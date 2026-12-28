@@ -127,13 +127,22 @@ def exercise(project, *, studio, compiler, root, env, old, current, source_check
         if "carrot.lock" in before:
             cmd.append("--locked")
         run_cmd(cmd, project, env)
+        # Also link the OLD authored source directly, independently of Studio's
+        # generated guest glue + loader. Never count type-checking as execution.
+        lib = root / "source-preflight.so"  # both hosted gates currently run on Linux
+        build = [compiler, "build", "-g", ".", "--offline", "-o", lib]
+        if "carrot.lock" in before:
+            build.append("--locked")
+        run_cmd(build, project, env)
+        if not lib.is_file() or lib.stat().st_size == 0:
+            raise ValueError("The pinned compiler did not produce the native guest preflight library")
     output = run_cmd([studio, "--project", project, "--play-smoke"], root, env)
     completed = [m for line in output.splitlines() if (m := PLAY.fullmatch(line.strip()))]
     if len(completed) != 1:
         raise ValueError("Studio did not open, play, pause, step, resume, restart and stop a real game process")
     same_authored(project, before, changed_record=True)
     ensure_record(project, current)
-    return dict(trackedFiles=len(before), checkedCarrotSource=source_check, checkedBackup=old != current,
+    return dict(trackedFiles=len(before), checkedCarrotSource=source_check, linkedCarrotGuest=source_check, checkedBackup=old != current,
                 objects=int(completed[0].group(1)), playReceipt=completed[0].group(0))
 
 
