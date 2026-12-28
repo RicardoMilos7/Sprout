@@ -21,3 +21,15 @@ carrot test games/script-demo
 To edit it while it runs, start `sprout game run games/script-demo --watch`
 and change a number or a rule. `scene.sprout.json` says which object has which
 components.
+
+### Switch a game state while playing
+
+In Studio's **World → States → Walking**, select **Disabled**. Only the player's
+movement stops; beetles and the sprinkler continue to tick. Select **Enabled**
+to move again. The selected state and any pending change survive a rebuild.
+The automated native two-library check exercises this exact path without a
+window from the workspace root:
+
+```sh
+carrot run packages/script_host --example state_reload --locked --offline -- games/script-demo
+```

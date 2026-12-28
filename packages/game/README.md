@@ -171,3 +171,39 @@ In a draw system, use `Res<FixedTime>.value.alpha` (0 up to, but not including,
 1) to blend the previous and current simulation samples. `tick`, `delta`,
 `elapsed` and `dropped` are also available. Use the actual fixed samples for
 collision and gameplay, not the interpolated draw position.
+
+### Game states
+
+Declare a data-less enum. The first variant is initially active; more than one
+independent state can coexist. A system can request a change, but gameplay never
+switches modes halfway through a frame.
+
+```carrot
+priv use sprout_game.{Commands, Input, Res, State, on_enter, state, system, while_in}
+
+#[state]
+enum Screen { Menu, Playing }
+
+#[system, on_enter("Screen.Menu")]
+fn show_menu(commands: Commands) {
+    let _ = commands.spawn("Start menu").during(Screen.Menu)
+}
+
+#[system, while_in("Screen.Menu")]
+fn start_game(input: Res<Input>, screen: State<Screen>) {
+    if input.value.pressed("start") { screen.request(Screen.Playing) }
+}
+```
+
+All pending requests are taken once **after Startup, before First**. The last
+request for each state wins. The old state's `on_exit("Screen.Menu")` systems
+run, its scoped entities and their children are removed, then the new state's
+`on_enter` systems run. Requesting the current variant is a no-op. Requests
+from enter, exit, or ordinary systems wait until the next boundary.
+`while_in` also works on First, Fixed and Last systems.
+
+The World panel lists choices from the source. During Play it shows the
+observed state and lets you request a different one; this does not edit the
+scene on disk. Live reload keeps active and pending variant **names**, entered
+flags and entity scopes. Removing a live variant refuses the new build instead
+of silently mapping by ordinal. Try the **Walking** control in Seed Run.
