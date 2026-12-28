@@ -354,3 +354,43 @@ host does the filesystem work **outside the guest library**; games with no slot
 operations still use one guest round trip per frame. A linked native game can use
 `sprout_save_io.DiskSlots` explicitly. See [storage and durability](../save_io/)
 and [the two-process Seed Run example](../../games/script-demo/#continue-a-saved-run).
+
+### Directed relationships
+
+A `#[relation]` is an ordinary component with one `target: Entity` field.
+Sprout generates its registration, maintains the reverse index when a system
+changes that field, and updates the index before the next system. It does not
+serialize the reverse index. Example:
+
+```carrot
+priv use sprout_game.{Entity, OnDespawn, Relations, relation, system}
+
+#[relation(on_target: OnDespawn.Cascade)]
+struct Follows {
+    target: Entity,
+    gap: f32,
+}
+
+#[system]
+fn check_followers(links: Relations<Follows>) {
+    let leader = Entity { id: 8 }
+    let followers = links.sources(leader)
+    for follower in followers.iter() {
+        assert(links.target(follower) == Option.Some(leader))
+    }
+}
+```
+
+With the default `Unlink`, losing the target removes the edge component from
+its surviving owner. `on_target: OnDespawn.Cascade` despawns the owner too;
+`on_source: OnDespawn.Cascade` instead despawns the target if the owner dies.
+Policies apply transitively and terminate on cycles. `Entity { id: 0 }` is
+unbound. `links.ordered(selection)` puts selected targets before their
+sources, omits absent/duplicate entities, and returns an error on a cycle.
+
+Use `stage.spawn_prefab(placements, offset)` for a fresh instance of authored
+placements with distinct, nonzero template IDs. Internal hierarchy and relation
+targets are remapped even when a target occurs later in the template. An
+external target is preserved only if it exists. Invalid graphs, out-of-range
+IDs and singular parent transforms are rejected before creating anything.
+The returned entity list is in template order; `offset` defaults to zero.
