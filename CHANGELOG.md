@@ -1,0 +1,37 @@
+# Changelog
+
+This records user-visible changes to Sprout, not changes to Carrot itself.
+The current development version is 0.1.0; this is not a published release.
+See [release policy](docs/release-policy.md) for compatibility and migration
+rules and [verified progress](docs/progress.md) for measurements and platform
+qualification.
+
+## Unreleased — 0.1.0 development
+
+### Added
+
+- Native Studio with a dark, tabbed workspace, scene hierarchy, Inspector,
+  tile editing, code editor, project recovery and isolated Play window.
+- Annotated Carrot components, systems, resources and events, typed queries,
+  relations, named input actions, scene catalogs, game saves and settings.
+- Native Jolt physics components, runtime rendering, audio and game UI.
+- Transactional desktop game-code reload and a runtime inspection model.
+- Desktop game export and a second-machine export/play CI gate for supported
+  desktop platforms. The browser and mobile targets have separate gates.
+
+### Changed
+
+- The original per-object scripting API has become the ECS game API. Write
+  `#[component]` structs and `#[system]` functions; the generator produces
+  the glue. Use [the game API](packages/game/README.md).
+- Old scene script attachments migrate to components of the same name when
+  opened. Custom script behavior/source may need manual porting; save a copy
+  as described in the [upgrade guide](docs/release-policy.md).
+
+### Known limits
+
+- No signed stable installer or established prior release migration fixture.
+- Physical-device rendering, screen-reader support, native debugging,
+  advanced graphics and mobile packaging retain explicit open gates. Consult
+  [blocked work](docs/blocked.md) and [the roadmap](docs/roadmap.md) before
+  relying on a feature.
