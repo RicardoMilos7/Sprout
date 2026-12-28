@@ -81,6 +81,38 @@ fn shoot(players: Query<&Transform, With<Player>>, input: Res<Input>, commands: 
 `.under(parent)` moves the entity and `commands.despawn(e)` removes it with everything
 below it. What a system asks for is done before the next system runs.
 
+## Components that belong together
+
+A component can say what it cannot do without:
+
+```carrot
+#[component, requires(Health, Armor)]
+struct Player {
+    speed: f32,
+}
+```
+
+An entity that gets a `Player`, from a scene or from code, also gets a `Health` and an
+`Armor` with their defaults, unless it has them. What those require comes along too. Only
+getting the component does this: if a system takes `Health` away, it stays away. Studio
+adds them with their owner, says why they are there and asks before it removes one. A
+circle of requirements is reported before the build.
+
+A bundle is a struct of components that are given in one call:
+
+```carrot
+#[bundle]
+struct Shot {
+    at: Transform,
+    look: Look,
+    flight: Flight,
+}
+
+commands.spawn_with("Shot", Shot { at, look, flight: Flight { speed: 12.0 } })
+```
+
+A field can be another bundle. `.with(bundle)` gives one to an entity that exists.
+
 ## Parent and child transforms
 
 A `Query<&mut Transform>` changes the **local** pose. The parent scales the
