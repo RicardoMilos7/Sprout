@@ -31,6 +31,14 @@ that file is not proof that the project's Carrot dependencies or scene files
 have been migrated. Keep the old version and working copy until the new engine
 has actually opened and played the game.
 
+Both `sprout game new my_game` and `sprout game new my_game --starter top-down`
+write this same record when the project is created. With `--engine PATH`, the
+record uses that SDK's `sprout_game` package version (including an inherited
+workspace version), not the version of the CLI that happens to be on PATH.
+The headless `sprout create WORLD --project NAME --engine PATH` scaffold similarly
+reads its selected `sprout_core` version. None of these commands overwrites an
+existing project record or assigns a license to your game.
+
 ### What the Hub does
 
 - Importing a legacy folder with no recorded engine writes the selected version

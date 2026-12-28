@@ -95,6 +95,21 @@ try:
         assert (dest/asset_dir.name/"CREDITS.txt").read_bytes()==asset_notice.read_bytes()
         check=command(native,["export","desktop","--output",native_zip],success=False)
         assert check["code"]=="output_exists" and (native/native_zip).read_bytes()==original
+        # Pass actual native machine code to the browser linker, rather than a
+        # fabricated header. The compiler identifies the incompatible object,
+        # and a JSON-only caller still learns how to rebuild it correctly.
+        with tempfile.TemporaryDirectory() as work:
+            bad=Path(work); (bad/"src").mkdir()
+            (bad/"src/main.ct").write_text("fn main() {}\n")
+            (bad/"index.html").write_text("<html lang=en></html>")
+            (bad/"carrot.toml").write_text('[package]\nname = "native_input"\nversion = "0.1.0"\nedition = "2027"\n[target.browser.link]\nlibs = ["./foreign.o"]\n')
+            shutil.copyfile(entry,bad/"foreign.o")
+            completed=subprocess.run(["carrot","fetch",str(bad),"--offline"],capture_output=True,timeout=60)
+            assert completed.returncode==0,completed.stderr
+            failure=command(bad,["export","web","--output","bad.zip"],success=False)
+            assert failure["code"]=="export_build" and "[target.browser.link].libs" in failure["suggestion"],failure
+            assert not (bad/"bad.zip").exists()
+            no_staging(bad)
         print("Native exported Pong ran exact 487-tick score 3:1")
     denied=command(native,["export","android","--output",f"blocked-{tag}.zip"],success=False)
     assert denied["code"]=="unsupported" and not (native/f"blocked-{tag}.zip").exists()

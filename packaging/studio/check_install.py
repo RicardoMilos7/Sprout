@@ -67,6 +67,9 @@ def check(root,windows=False,allow_dev_llvm=False,gpu=False,require_notices=Fals
         created=run([cli,'game','new','sample','--json'],temp,env)
         if not any(json.loads(l).get('ready') is True for l in created.splitlines() if l.startswith('{')):
             raise ValueError('game creation did not complete')
+        project=json.loads((temp/'sample/sprout.project.json').read_text(encoding='utf-8'))
+        if (project.get('name'), project.get('version'), project.get('template')) != ('sample', marker['version'], 'mover'):
+            raise ValueError(f'new game selected the wrong installed engine: {project}')
         played=run([cli,'game','run','sample','--frames','2','--json'],temp,env)
         endings=[json.loads(l)['end'] for l in played.splitlines() if l.startswith('{"end"')]
         if len(endings)!=1 or endings[0].get('frame')!=2 or len(endings[0].get('bodies',[]))<1:

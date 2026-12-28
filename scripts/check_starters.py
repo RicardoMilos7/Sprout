@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 
 from check_game_export import make as export_and_inspect
 
@@ -58,6 +59,9 @@ def play(sprout, carrot, parent, kinds, exports=None, edits=False):
         made = json.loads(run(command, parent))
         assert made["ready"] and made["project"] == name, made
         assert (parent / made["scene"]).is_file()
+        engine_version = tomllib.loads((ROOT / "packages/game/carrot.toml").read_text(encoding="utf-8"))["package"]["version"]
+        meta = json.loads((target / "sprout.project.json").read_text(encoding="utf-8"))
+        assert (meta["name"], meta["version"], meta["template"]) == (name, engine_version, kind), meta
         assert (target / "Sprout-LICENSE.txt").read_bytes() == (ROOT / "LICENSE").read_bytes()
         assert "license =" not in (target / "carrot.toml").read_text(encoding="utf-8")
         if kind == "top-down":

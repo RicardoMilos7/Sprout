@@ -1,5 +1,6 @@
 """Run actual installed-style Sprout CLI and scaffold a fresh consumer package."""
 import argparse
+import tomllib
 import json
 import os
 from pathlib import Path
@@ -115,6 +116,9 @@ def main():
                                  "--engine", str(ROOT), expected=1))["code"] == "invalid_project"
         before = set(cwd.iterdir())
         created = json.loads(invoke("create", world, "--project", "my_game", "--engine", str(ROOT)))
+        project = json.loads((cwd / "my_game" / "sprout.project.json").read_text(encoding="utf-8"))
+        assert project["name"] == "my_game" and project["template"] == "headless"
+        assert project["version"] == tomllib.loads((ROOT / "packages/core/carrot.toml").read_text(encoding="utf-8"))["package"]["version"]
         assert created["ready"] and created["project"] == "my_game"
         game = cwd / "my_game"
         files = {p.name for p in game.iterdir()}
