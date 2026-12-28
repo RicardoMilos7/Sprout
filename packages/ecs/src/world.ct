@@ -4,7 +4,7 @@
 use sprout_core.{RuntimeHandle, SlotPool, WorldId}
 
 use access.{AccessDomain, AccessMode, AccessSet}
-use change.{Change, ChangeKind, ChangeStamp, ChangeTick, Journal}
+use change.{Change, ChangeKind, ChangeStamp, ChangeTick, Edit, Journal}
 use storage.{Registered, StorageKind, Store}
 
 priv struct Location : Copy, Clone {
@@ -45,6 +45,9 @@ struct World {
     priv resources: List<Registered>,
     priv relations: Map<RuntimeHandle, Links>,
     priv journal: Journal,
+    priv edits: List<Edit>,
+    priv resource_taps: List<(String, usize)>,
+    priv tap_life: bool,
 }
 
 World {
@@ -69,6 +72,9 @@ World {
                 resources: .new(),
                 relations: .new(),
                 journal: Journal.new(),
+                edits: .new(),
+                resource_taps: .new(),
+                tap_life: false,
             },
         )
     }
@@ -511,7 +517,7 @@ World {
             }
         }
         let mut count: usize = 0
-        let track = self.stores[wk].watch
+        let track = self.stores[wk].watch || self.stores[wk].tap != usize.MAX
         // Neither allocation can move during the synchronous callback.
         // SAFETY: pointer verifies both types; distinct registry indices and the exclusive world borrow prove disjoint access.
         unsafe {
@@ -618,7 +624,7 @@ World {
         if wk == rk {
             return Result.Err(QueryError.AliasedWrite)
         }
-        let track = self.stores[wk].watch
+        let track = self.stores[wk].watch || self.stores[wk].tap != usize.MAX
         let mut count: usize = 0
         // T can be W or R: copy its packed handle before any borrow; the driver's
         // payload is never borrowed as T. The synchronous callback cannot change
@@ -676,11 +682,20 @@ World {
     /// Replacing returns the previous owned resource to the caller.
     fn set_resource<T>(&mut self, value: T): Option<T> {
         if let Option.Some(i) = self.resource_index<T>() {
+            self.tap_resource_index(i, ChangeKind.Modified)
             return Option.Some(std.mem.replace(&mut self.resources[i].store_mut<T>().columns[0][0], value))
         }
         let mut s = Registered.new<T>(StorageKind.Dense, 1)
         s.store_mut<T>().columns[0].push(value)
+        for (path, token) in self.resource_taps.iter() {
+            if path.as_str() == T.path.as_str() {
+                s.tap = token
+                break
+            }
+        }
         self.resources.push(s)
+        let at = self.resources.len() - 1
+        self.tap_resource_index(at, ChangeKind.Added)
         Option.None
     }
 
@@ -691,6 +706,7 @@ World {
     }
     fn remove_resource<T>(&mut self): Option<T> {
         let i = self.resource_index<T>()?
+        self.tap_resource_index(i, ChangeKind.Removed)
         let mut item = self.resources.remove(i)
         item.store_mut<T>().columns[0].pop()
     }
@@ -704,6 +720,7 @@ World {
     fn write_resource<T, F: FnMut(&mut T)>(&mut self, action: F): bool {
         let i = self.resource_index<T>() orelse return false
         let mut f = action
+        self.tap_resource_index(i, ChangeKind.Modified)
         f(&mut self.resources[i].store_mut<T>().columns[0][0])
         true
     }
@@ -754,6 +771,10 @@ World {
         if !self.tables[table].has(key) {
             return Option.None
         }
+        if self.stores[key].tap != usize.MAX {
+            let (token, id) = (self.stores[key].tap, self.row_id(table, row).object())
+            self.send_edit(token, id, ChangeKind.Modified, 0)
+        }
         Option.Some(self.stores[key].store_mut<T>().row_mut(table, row))
     }
     /// A component of one entity.
@@ -763,12 +784,17 @@ World {
         if self.stores[key].erased.storage_kind() == StorageKind.Sparse {
             let slot = self.pool.resolve(h)?
             let index = self.stores[key].store<T>().sparse.find(slot, h)?
+            if self.stores[key].tap != usize.MAX {
+                let (token, id) = (self.stores[key].tap, self.row_id(table, row).object())
+                self.send_edit(token, id, ChangeKind.Modified, 0)
+            }
             return Option.Some(self.stores[key].store_mut<T>().row_mut(table, index))
         }
         self.row_mut<T>(key, table, row)
     }
     fn resource_mut<T>(&mut self): Option<&mut T> {
         let i = self.resource_index<T>()?
+        self.tap_resource_index(i, ChangeKind.Modified)
         Option.Some(&mut self.resources[i].store_mut<T>().columns[0][0])
     }
 }
@@ -1070,6 +1096,62 @@ World {
 }
 
 World {
+    /// A separate adapter channel; draining or publishing the public frame
+    /// journal never consumes the adapter's records (or vice versa).
+    fn tap_component<T>(&mut self, token: usize) {
+        if self.component_index<T>().is_none() {
+            let _ = self.register<T>(StorageKind.Dense)
+        }
+        self.stores[self.component_index<T>().unwrap()].tap = token
+    }
+    fn tap_resource<T>(&mut self, token: usize) {
+        self.resource_taps.push((T.path.to_string(), token))
+        if let Option.Some(i) = self.resource_index<T>() {
+            self.resources[i].tap = token
+        }
+    }
+    fn tap_lifecycle(&mut self, enabled: bool) {
+        self.tap_life = enabled
+    }
+    fn drain_edits(&mut self, into: &mut List<Edit>) {
+        into.clear()
+        std.mem.swap(&mut self.edits, into)
+    }
+    fn has_edits(&self): bool {
+        !self.edits.is_empty()
+    }
+    priv fn send_edit(&mut self, slot: usize, entity: u64, kind: ChangeKind, parent: u64) {
+        if slot != usize.MAX || self.tap_life {
+            self.edits.push(Edit { slot, entity, kind, parent })
+        }
+    }
+    priv fn tap_resource_index(&mut self, i: usize, kind: ChangeKind) {
+        let slot = self.resources[i].tap
+        if slot != usize.MAX {
+            self.send_edit(slot, 0, kind, 0)
+        }
+    }
+    /// Read exactly T without allocating, copying, or marking a mutable loan.
+    fn component_ref<T>(&self, h: RuntimeHandle): Option<&T> {
+        let (table, row) = self.place_of(h)?
+        let key = self.component_index<T>()?
+        let store = self.stores[key].store<T>()
+        if store.kind == StorageKind.Sparse {
+            let index = store.sparse.find(self.pool.resolve(h)?, h)?
+            return Option.Some(store.row(table, index))
+        }
+        self.row_ref<T>(key, table, row)
+    }
+    fn row_ref<T>(&self, key: usize, table: usize, row: usize): Option<&T> {
+        if !self.tables[table].has(key) {
+            return Option.None
+        }
+        Option.Some(self.stores[key].store<T>().row(table, row))
+    }
+    fn resource_ref<T>(&self): Option<&T> {
+        let i = self.resource_index<T>()?
+        Option.Some(&self.resources[i].store<T>().columns[0][0])
+    }
     /// Enable delivery for lifecycle and hierarchy events from now on. Existing
     /// history is not fabricated; all structural events retain stable identity.
     fn watch_structure(&mut self, enabled: bool) {
@@ -1114,6 +1196,10 @@ World {
         Option.Some(stamp.tick)
     }
     priv fn record_structure(&mut self, h: RuntimeHandle, stable: WorldId, kind: ChangeKind, parent: Option<WorldId>) {
+        if self.tap_life {
+            let p = if let Option.Some(parent) = parent { parent.object() } else { 0 }
+            self.send_edit(usize.MAX, stable.object(), kind, p)
+        }
         if !self.journal.structural {
             return
         }
@@ -1122,6 +1208,10 @@ World {
         )
     }
     priv fn mark(&mut self, h: RuntimeHandle, slot: usize, stable: WorldId, k: usize, kind: ChangeKind) {
+        if self.stores[k].tap != usize.MAX {
+            let token = self.stores[k].tap
+            self.send_edit(token, stable.object(), kind, 0)
+        }
         if !self.stores[k].watch {
             return
         }
@@ -1272,4 +1362,32 @@ test "spawn_batch and spawn_range reject invalid requests atomically without jou
     assert_eq(world.len(), 4)?
     assert_eq(world.capacity(), 4)?
     assert_eq(world.publish_frame(), 3)?
+}
+
+test "independent edit tap keeps stable addition, loan and removal in client slot order" {
+    let mut w = World.new(1, 16).unwrap()
+    w.tap_component<i32>(3)
+    w.tap_resource<i32>(8)
+    w.tap_lifecycle(true)
+    w.watch_structure(true)
+    let id = WorldId.new(1, 21).unwrap()
+    let h = w.spawn(id).unwrap()
+    let _ = w.add(h, 7 as i32)
+    let _ = w.set_resource(8 as i32)
+    assert_eq(*w.component_ref<i32>(h).unwrap(), 7)?
+    assert_eq(*w.resource_ref<i32>().unwrap(), 8)?
+    let _ = w.component_mut<i32>(h).unwrap()
+    let _ = w.remove_resource<i32>()
+    let _ = w.detach(h)
+    assert(w.publish_frame() > 0)?
+    let mut notes = List<Edit>.new()
+    w.drain_edits(&mut notes)
+    assert_eq(notes.len(), 7)?
+    assert_eq((notes[1].slot, notes[1].entity, notes[1].kind), (3, 21, ChangeKind.Added))?
+    assert_eq((notes[2].slot, notes[2].entity), (8, 0))?
+    assert_eq((notes[3].slot, notes[3].kind), (3, ChangeKind.Modified))?
+    assert_eq((notes[4].slot, notes[4].kind), (8, ChangeKind.Removed))?
+    assert_eq((notes[5].entity, notes[5].kind), (21, ChangeKind.Removed))?
+    assert_eq(notes[6].kind, ChangeKind.Despawned)?
+    assert(!w.has_edits())?
 }
