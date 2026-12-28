@@ -91,15 +91,23 @@ move the inspector camera instead of playing.
    silently overwritten. A game with no named package has no personal disk
    identity in this host.
 
+For a standalone native host, import [`sprout_input_io.Bindings`](../packages/input_io/README.md).
+`Bindings.open(project_root, package_folder)` uses the same namespaces as
+Studio. A bundled game without a source tree can use `Bindings.paths()`
+with an explicit project map and user configuration file. The portable
+`sprout_game` and `sprout_input` packages never depend on filesystem access.
+
 ## Verify
 
 ```sh
 carrot test packages/input --offline
 carrot test packages/game "game systems request" --offline
-carrot test editor/desktop "project defaults and private changes" --offline
+carrot test packages/input_io --offline
 carrot test editor/desktop "the real runner supplies" --offline
 carrot test editor/desktop "world input subtracts" --offline
 carrot test editor/desktop "Studio binding edits" --offline
+carrot test editor/desktop "the real Studio Game window" --offline
+carrot run games/input-demo --example remap --offline
 ```
 
 To test actual hardware: edit Jump, close and reopen Play, connect two pads,
