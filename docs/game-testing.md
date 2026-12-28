@@ -48,3 +48,10 @@ A native Debug 1,000-swap run (Carrot `9a1bbdf13357`, Linux x64) recorded
 private KiB per tenth `[6424, 6452, 6472, 6476, 6488, 6496, 6464, 6556, 6568, 6576]`
 (+152 KiB, within the fixed 1 MiB budget). The local optimized runner build
 was killed by the shared host; no optimized soak result is claimed.
+
+A second native Debug run with **10,000 actual library swaps** recorded
+private KiB `[6628, 6704, 6768, 6844, 6936, 7000, 7064, 7084, 7212, 7348]`.
+The post-warmup drift was +720 KiB and the fixed budget passed; the series
+still trends upward, so this is not a proof of flat memory or absence of a
+leak. Repeat the optimized/nightly test and investigate the remaining drift
+before declaring that acceptance criterion met.
