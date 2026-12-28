@@ -319,3 +319,38 @@ operation that needs raw ECS access, a system can take just `world: Exclusive`
 and call `world.world()` on a mutable binding. It must not take any other
 parameter, and the World panel labels it **Exclusive**. Use commands and typed
 parameters for normal gameplay.
+
+### Generated player-save wiring
+
+For games using generated wiring, simply mark your types:
+
+```carrot
+use sprout_game.{resource, saved, setting, save_schema, SlotData}
+
+#[resource, saved]
+struct Score { seeds: u32 }
+
+#[resource, setting]
+struct Preferences { volume_percent: u32 }
+
+#[save_schema(2)]
+fn upgrade(old: &mut SlotData): Result<(), String> {
+    if old.schema == 1 {
+        for resource in old.resources.iter_mut() {
+            if resource.name.as_str() == "Score" {
+                for field in resource.fields.iter_mut() {
+                    if field.name.as_str() == "collected" { field.name = "seeds".to_string() }
+                }
+            }
+        }
+    }
+    Result.Ok(())
+}
+```
+
+Studio and `sprout game` automatically derive the stable namespace from the
+manifest package name, not the source checkout or library filename. The native
+host does the filesystem work **outside the guest library**; games with no slot
+operations still use one guest round trip per frame. A linked native game can use
+`sprout_save_io.DiskSlots` explicitly. See [storage and durability](../save_io/)
+and [the two-process Seed Run example](../../games/script-demo/#continue-a-saved-run).

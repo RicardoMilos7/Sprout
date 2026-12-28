@@ -1,0 +1,137 @@
+//! Native store for game-owned data; only explicit save/load calls touch disk.
+priv use std.io.IoErrorKind
+priv use std.path.Path
+priv use std.target.{Os, os}
+
+priv use appdirs.{StorageKind, create_storage_dir, load_settings_text, save_atomic, storage_dir}
+priv use sprout_game.{MAX_SLOT_BYTES, SaveArea, SlotStore, valid_slot}
+priv use tempfile
+
+/// Uses the OS per-user data/config folders on desktop. Android/iOS hosts can
+/// instead supply app-private directories with `in_folders`. This is not a
+/// browser filesystem shim: web games provide a host-backed `SlotStore`.
+struct DiskSlots {
+    priv game: String,
+    priv data: Option<String>,
+    priv config: Option<String>,
+}
+DiskSlots {
+    fn new(game: str): DiskSlots {
+        DiskSlots { game: game.to_string(), data: Option.None, config: Option.None }
+    }
+    /// `data` and `config` are dedicated to this game, not a process working
+    /// directory or a user-controlled filename. No directory is created here.
+    fn in_folders(data: str, config: str): Result<DiskSlots, String> {
+        if data.contains("\0")
+            || config.contains("\0")
+            || !Path.new(data).is_absolute()
+            || !Path.new(config).is_absolute() {
+            return Result.Err("save folders must be absolute app-private paths".to_string())
+        }
+        Result.Ok(
+            DiskSlots {
+                game: String.new(),
+                data: Option.Some(data.to_string()),
+                config: Option.Some(config.to_string()),
+            },
+        )
+    }
+    priv fn folder(&self, area: SaveArea, create: bool): Result<String, String> {
+        let explicit = if area == SaveArea.Progress { self.data.clone() } else { self.config.clone() }
+        match explicit {
+            Option.Some(root) => {
+                if create {
+                    fs.create_dir_all(root.as_str()).map_err(|why| format("cannot create save folder: {}", why))?
+                }
+                Result.Ok(root)
+            }
+            Option.None => {
+                let kind = if area == SaveArea.Progress { StorageKind.Data } else { StorageKind.Config }
+                let folder = if create {
+                    create_storage_dir(self.game.as_str(), kind).map_err(
+                        |why| format("cannot create game storage: {}", why),
+                    )?
+                } else {
+                    storage_dir(self.game.as_str(), kind).map_err(|why| format("cannot find game storage: {}", why))?
+                }
+                Result.Ok(folder.as_str().to_string())
+            }
+        }
+    }
+    priv fn path(&self, area: SaveArea, name: str, create: bool): Result<String, String> {
+        if !valid_slot(name) {
+            return Result.Err("invalid save-slot name".to_string())
+        }
+        let root = self.folder(area, create)?
+        let parent = fs.canonicalize(root.as_str()).map_err(|why| format("cannot open save folder: {}", why))?
+        let prefix = if area == SaveArea.Progress { "progress" } else { "prefs" }
+        let target = Path.new(parent.as_str()).join(format("{}-{}.sprout.json", prefix, name).as_str())
+        match fs.metadata(target.as_str()) {
+            Result.Ok(m) => {
+                if !m.is_file() || m.is_symlink() {
+                    return Result.Err("slot path is not a regular file".to_string())
+                }
+                let actual = fs.canonicalize(target.as_str()).map_err(|why| format("cannot resolve slot: {}", why))?
+                if actual.as_str() != target.as_str() {
+                    return Result.Err("slot resolves outside its game folder".to_string())
+                }
+            }
+            Result.Err(e) if e.kind() == IoErrorKind.NotFound => {}
+            Result.Err(e) => return Result.Err(format("cannot inspect slot: {}", e)),
+        }
+        Result.Ok(target.as_str().to_string())
+    }
+}
+DiskSlots : SlotStore {
+    fn read(&mut self, area: SaveArea, name: str): Result<String, String> {
+        if os == Os.Browser || os == Os.Wasi {
+            return Result.Err("supply a host save store on the web".to_string())
+        }
+        let path = self.path(area, name, false)?
+        let text = load_settings_text(path.as_str(), MAX_SLOT_BYTES).map_err(|why| format("cannot read slot: {}", why))?
+        text.ok_or(format("no saved slot named {}", name))
+    }
+    fn write(&mut self, area: SaveArea, name: str, text: str): Result<(), String> {
+        if os == Os.Browser || os == Os.Wasi {
+            return Result.Err("supply a host save store on the web".to_string())
+        }
+        if text.len() > MAX_SLOT_BYTES {
+            return Result.Err("save exceeds 8 MiB".to_string())
+        }
+        let path = self.path(area, name, true)?
+        // The official package exclusively creates a sibling, syncs its data,
+        // closes it, then atomically replaces the published file. A process
+        // killed at any earlier point only leaves an unreferenced sibling.
+        save_atomic(path.as_str(), text.as_bytes()).map_err(|why| format("cannot publish slot: {}", why))?
+        if os == Os.Linux || os == Os.MacOs || os == Os.Android || os == Os.Ios {
+            let folder = Path.new(path.as_str()).parent().unwrap()
+            let dir = fs.File
+                .open(folder.as_str())
+                .map_err(|why| format("slot replaced but cannot open parent to sync: {}", why))?
+            dir.sync_all().map_err(|why| format("slot replaced but cannot sync its parent: {}", why))?
+        }
+        Result.Ok(())
+    }
+}
+
+test "a synced sibling replacement separates config and data, ignores interrupted writers and refuses corruption" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let data = dir.join("data")
+    let config = dir.join("config")
+    let mut disk = DiskSlots.in_folders(data.as_str(), config.as_str()).unwrap()
+    assert(!fs.exists(data.as_str()) && !fs.exists(config.as_str()))?
+    assert(disk.write(SaveArea.Progress, "../next", "never").is_err())?
+    assert(!fs.exists(data.as_str()))?
+    disk.write(SaveArea.Progress, "checkpoint", "old complete").unwrap()
+    let mut interrupted = tempfile.TempFile.new_in(data.as_str()).unwrap()
+    interrupted.write_all("incomplete".as_bytes()).unwrap()
+    assert_eq(disk.read(SaveArea.Progress, "checkpoint").unwrap().as_str(), "old complete")?
+    disk.write(SaveArea.Settings, "checkpoint", "volume=10").unwrap()
+    disk.write(SaveArea.Progress, "checkpoint", "new complete").unwrap()
+    assert_eq(disk.read(SaveArea.Progress, "checkpoint").unwrap().as_str(), "new complete")?
+    assert_eq(disk.read(SaveArea.Settings, "checkpoint").unwrap().as_str(), "volume=10")?
+    assert(fs.exists(Path.new(data.as_str()).join("progress-checkpoint.sprout.json").as_str()))?
+    assert(fs.exists(Path.new(config.as_str()).join("prefs-checkpoint.sprout.json").as_str()))?
+    assert(disk.read(SaveArea.Settings, "missing").is_err())?
+    assert(DiskSlots.in_folders(".", "/x").is_err())?
+}

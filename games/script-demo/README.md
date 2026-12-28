@@ -33,3 +33,26 @@ window from the workspace root:
 ```sh
 carrot run packages/script_host --example state_reload --locked --offline -- games/script-demo
 ```
+
+## Continue a saved run
+
+The actual game declares `Player`, `Seed`, and `Score` as `#[saved]`. A separate
+`#[setting]` resource holds volume. The `checkpoints` system responds to the
+ordinary `save`, `load`, `save-settings`, and `load-settings` actions. Try the
+headless smoke with **two fresh processes** from the workspace:
+
+```sh
+carrot build games/script-demo --locked --offline
+carrot build packages/script_host --example continue_game --locked --offline
+GAME="$PWD/target/carrot/debug/bin/libsprout_script_demo.so"
+RUN="$PWD/target/carrot/debug/examples/continue_game"
+# Optional on Linux: use temporary XDG_DATA_HOME and XDG_CONFIG_HOME to isolate demo saves.
+"$RUN" "$GAME" write
+"$RUN" "$GAME" resume
+```
+
+Use the built `.dylib` on macOS or `.dll` plus the example `.exe` on Windows.
+The first process collects one seed, saves and quits. The second deliberately starts
+with a different score, verifies restore to **1 seed and volume 31**, then plays
+on to collect seed two. The printouts are backed by assertions in
+[`continue_game.ct`](../../packages/script_host/examples/continue_game.ct).

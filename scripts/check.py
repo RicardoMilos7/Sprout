@@ -127,6 +127,16 @@ def main():
                                        cwd=ROOT, env=env, text=True).strip()
     if playback != "replay matched: fixed=8, updates=5, enter=2, exit=2, x=3, rng=1235366943":
         raise SystemExit(f"unexpected headless replay: {playback!r}")
+    # Verify both sides of the actual guest/host ABI and two independently
+    # started processes, using only fixture-owned config/data roots.
+    run(exe, "build", "games/script-demo", "--locked", *release)
+    run(exe, "build", "packages/script_host", "--example", "continue_game", "--locked", *release)
+    products = ROOT / "target/carrot" / args.profile
+    game_library = ("sprout_script_demo.dll" if os.name == "nt" else
+                    "libsprout_script_demo.dylib" if sys.platform == "darwin" else "libsprout_script_demo.so")
+    game_runner = "continue_game.exe" if os.name == "nt" else "continue_game"
+    run(sys.executable, ROOT / "packages/script_host/check_slots.py", products / "examples" / game_runner,
+        products / "bin" / game_library)
     # Run the actual public native Jolt controller example: it asserts stair,
     # wall, jump, grounding and observed native worker calls before reporting.
     run(exe, "run", "games/physics3d-demo", "--locked", *release)

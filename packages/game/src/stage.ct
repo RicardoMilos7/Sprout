@@ -13,9 +13,10 @@ priv use local.SavedLocal
 priv use notes.Phase
 priv use params.Mail
 priv use parts.{Area, Entered, Input, Left, Look, Name, Random, Rang, Tags, Time, Timer, Transform}
-priv use poses.{all_poses, local_to, valid, world_pose}
-priv use slots.{SaveArea, SlotData, SlotEntity, SlotOp, selected}
+priv use poses.{all_poses, all_poses_from, local_to, valid, world_pose}
+priv use slots.{SaveArea, SlotData, SlotEntity, SlotOp, SlotRequest, selected}
 priv use states.{StateMoment, StateScope, StateValue}
+priv use value.set_field
 priv use vector.{Controls, Entity, Vec3}
 priv use wire.{
     Body,
@@ -361,6 +362,13 @@ Stage {
     /// phase by phase. What a system asks `Commands` for is done before the next
     /// one runs.
     fn tick(&mut self, seconds: f32, input: Controls): Result<Frame> {
+        self.advance_systems(seconds, input)?
+        self.flush_slots()
+        self.finish_frame()
+    }
+    /// Two phases let native hosts fulfill disk operations between running game
+    /// code and producing one correct final frame, even across a shared library.
+    fn advance_systems(&mut self, seconds: f32, input: Controls): Result<()> {
         if !(seconds > 0.0 && seconds <= MAX_STEP) {
             return refuse(StageError.Step(seconds))
         }
@@ -408,9 +416,23 @@ Stage {
         self.run_phase(Phase.Update)
         self.run_phase(Phase.Last)
         self.home.get_mut().system.clear()
-        self.flush_slots()
+        Result.Ok(())
+    }
+    fn finish_frame(&mut self): Result<Frame> {
         self.follow()
         self.report()
+    }
+    fn pending_slots(&mut self): List<SlotRequest> {
+        mem.replace(&mut self.home.get_mut().slots, .new())
+    }
+    fn save_game_id(&self): String {
+        self.app.slots.game.clone()
+    }
+    fn slot_error(&mut self, system: str, message: str) {
+        let core = self.home.get_mut()
+        core.system = system.to_string()
+        core.write(LogLevel.Error, message)
+        core.system.clear()
     }
 
     /// Choose a constant duration in nanoseconds and a bounded catch-up budget
@@ -706,7 +728,15 @@ Stage {
                 self.app.shelf(rule.name.as_str())
                 orelse return Result.Err(format("unregistered saved resource {}", rule.name))
             let shelf = &self.app.shelves[i]
-            data.resources.push(shelf.read(self.home.get_mut()))
+            if !shelf.present(self.home.get()) && self.app.optional.contains(&rule.name) {
+                continue
+            }
+            let fields = shelf.slot_fields()?
+            let part = shelf.read(self.home.get_mut())
+            if part.fields.len() != fields {
+                return Result.Err(format("not all fields of {} could be saved", rule.name))
+            }
+            data.resources.push(part)
         }
         let ids = self.ids()
         for id in ids.iter() {
@@ -721,6 +751,9 @@ Stage {
                     orelse return Result.Err(format("unregistered saved component {}", rule.name))
                 let kind = &self.app.kinds[i]
                 if let Option.Some(p) = kind.read(self.home.get_mut(), h) {
+                    if p.fields.len() != kind.slot_fields()? {
+                        return Result.Err(format("not all fields of {} could be saved", rule.name))
+                    }
                     parts.push(p)
                 }
             }
@@ -734,6 +767,14 @@ Stage {
     /// entity capacity before mutating this stage. Transient data is never read
     /// from a player-controlled save.
     fn apply_slot(&mut self, area: SaveArea, text: str): Result<(), String> {
+        self.apply_pending_slot(area, text)?
+        self.shown = self.bodies().map_err(|why| format("{}", why))?
+        self.tallies = self.numbers()
+        Result.Ok(())
+    }
+    /// Pending loads leave the previous reported snapshot intact so one final
+    /// frame can report changes from both the systems and the loaded data.
+    fn apply_pending_slot(&mut self, area: SaveArea, text: str): Result<(), String> {
         let mut doc = SlotData.decode(text)?
         if doc.game != self.app.slots.game || doc.area != area {
             return Result.Err("save belongs to a different game or area".to_string())
@@ -751,6 +792,7 @@ Stage {
         }
         let mut wanted = Map<u64, usize>.new()
         let mut missing = List<WorldId>.new()
+        let mut locals = Map<u64, Transform>.new()
         let mut next = self.home.get().next_id
         for p in doc.resources.iter_mut() {
             if !selected(&self.app.slots.resources, p.name.as_str(), area) {
@@ -760,6 +802,7 @@ Stage {
             if old {
                 trim_old_fields(p, &self.app.shelves[i].blank())
             }
+            let _ = self.app.shelves[i].slot_fields()?
             let wrong = self.app.shelves[i].validate(&*p)
             if !wrong.is_empty() {
                 return Result.Err(wrong.join("; "))
@@ -782,11 +825,48 @@ Stage {
                 if old {
                     trim_old_fields(p, &self.app.kinds[i].blank())
                 }
+                let _ = self.app.kinds[i].slot_fields()?
+                if p.name.as_str() == "Transform" {
+                    let mut local = Transform.default()
+                    for value in p.fields.iter() {
+                        set_field(&mut local, value.name.as_str(), value.value.as_str())?
+                    }
+                    if !valid(local) {
+                        return Result.Err(format("invalid saved pose on entity {}", ent.id))
+                    }
+                    locals.insert(ent.id, local)
+                }
                 let wrong = self.app.kinds[i].validate(&*p)
                 if !wrong.is_empty() {
                     return Result.Err(wrong.join("; "))
                 }
             }
+        }
+        let core = self.home.get()
+        for ent in doc.entities.iter() {
+            for part in ent.parts.iter() {
+                for lane in core.relations.iter() {
+                    if part.name != lane.name {
+                        continue
+                    }
+                    let to = (lane.target_of)(&part)
+                    if to.id != 0 && core.handle(to).is_none() && !wanted.contains_key(&to.id) {
+                        return Result.Err(
+                            format("saved relation {} on {} targets missing entity {}", part.name, ent.id, to.id),
+                        )
+                    }
+                }
+            }
+        }
+        let count = if selected(&self.app.slots.components, "Transform", area) {
+            all_poses_from(core, |h: RuntimeHandle| {
+                locals.get(&core.entity(h).id).map(|p| *p) orelse Transform.default()
+            }).len()
+        } else {
+            all_poses(core).len()
+        }
+        if count != core.world.len() {
+            return Result.Err("save would produce an overflowing hierarchy pose".to_string())
         }
         // This ECS operation rolls back the entire batch if a slot cannot be allocated.
         let _ =
@@ -800,7 +880,13 @@ Stage {
                 continue
             }
             let i = self.app.shelf(rule.name.as_str()).unwrap()
-            let blank = self.app.shelves[i].blank()
+            let shelf = &self.app.shelves[i]
+            if self.app.optional.contains(&rule.name) && part_named(&doc.resources, rule.name.as_str()).is_none() {
+                // App shape checks reject required readers of optional resources.
+                let _ = shelf.take(self.home.get_mut())
+                continue
+            }
+            let blank = shelf.blank()
             let p = match part_named(&doc.resources, rule.name.as_str()) {
                 Option.Some(j) => &doc.resources[j],
                 Option.None => &blank,
@@ -832,6 +918,13 @@ Stage {
                 let _ = kind.give(self.home.get_mut(), h, &p)
             }
         }
+        let core = self.home.get_mut()
+        for lane in core.relations.iter_mut() {
+            if selected(&self.app.slots.components, lane.name.as_str(), area) {
+                lane.dirty = true
+            }
+        }
+        core.refresh_relations()
         Result.Ok(())
     }
 
@@ -853,7 +946,7 @@ Stage {
                     Result.Err(why) => Result.Err(why),
                 }
                 SlotOp.Load => match store.read(req.area, req.name.as_str()) {
-                    Result.Ok(text) => self.apply_slot(req.area, text.as_str()),
+                    Result.Ok(text) => self.apply_pending_slot(req.area, text.as_str()),
                     Result.Err(why) => Result.Err(why),
                 }
             }

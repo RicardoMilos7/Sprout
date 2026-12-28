@@ -1,10 +1,12 @@
 //! Writes the code that joins a game's files to the engine.
 priv use std.path.Path
 
+priv use appdirs
 priv use sprout_game.{Phase, SystemGroup, SystemNote, schedule_plan}
+priv use toml
 
 priv use module.HostError
-priv use scan.{Found, FoundKind, FoundState, Trouble, scan}
+priv use scan.{Found, FoundKind, FoundState, SaveConverter, Trouble, scan}
 
 /// The start of every generated `lib.ct`; a file without it is never replaced.
 const GLUE_MARK: str = "//! Joins this game to Sprout. Written by Sprout"
@@ -18,6 +20,7 @@ struct GameCode : Clone, Debug {
     troubles: List<Trouble>,
     states: List<FoundState>,
     choices: List<(String, List<String>)>,
+    migration: Option<SaveConverter>,
 }
 
 priv fn module_of(file: str): String {
@@ -35,6 +38,7 @@ GameCode {
             troubles: .new(),
             choices: .new(),
             states: .new(),
+            migration: Option.None,
         }
     }
     /// Read the files `(name below src, text)`.
@@ -54,6 +58,20 @@ GameCode {
             out.bundles.extend(said.bundles)
             out.conditions.extend(said.conditions)
             out.choices.extend(said.choices)
+            for hook in said.migrations.into_iter() {
+                if out.migration.is_some() {
+                    out.troubles.push(
+                        Trouble {
+                            file: hook.file.clone(),
+                            line: hook.line,
+                            text: "more than one #[save_schema] function in the game".to_string(),
+                        },
+                    )
+                } else {
+                    out.migration = Option.Some(hook)
+                }
+            }
+
             for s in said.states.into_iter() {
                 if out.states.iter().any(|v| v.name == s.name) {
                     out.troubles.push(
@@ -181,6 +199,9 @@ GameCode {
     }
     /// The source of `lib.ct`.
     fn glue(&self): String {
+        self.glue_for("")
+    }
+    fn glue_for(&self, id: str): String {
         let mut files = List<String>.new()
         for f in self.found.iter() {
             if !files.contains(&f.file) {
@@ -200,6 +221,11 @@ GameCode {
         for b in self.bundles.iter() {
             if !files.contains(&b.file) {
                 files.push(b.file.clone())
+            }
+        }
+        if let Option.Some(hook) = self.migration.clone() {
+            if !files.contains(&hook.file) {
+                files.push(hook.file)
             }
         }
         let place = |f: &Found|: usize { files.iter().position(|n| *n == f.file) orelse 0 }
@@ -291,6 +317,13 @@ GameCode {
             } else {
                 body.push_str(format("    app.{}<m{}.{}>(\"{}\")\n", add, m, f.name, f.name).as_str())
             }
+            if !f.persistence.is_empty() {
+                body.push_str(format("    app.keep_{}({:?}, SaveArea.{})\n", add, f.name, f.persistence).as_str())
+            }
+        }
+        if let Option.Some(hook) = self.migration.clone() {
+            let at = files.iter().position(|file| *file == hook.file).unwrap()
+            body.push_str(format("    app.save_schema({}, m{}.{})\n", hook.version, at, hook.name).as_str())
         }
         let mut names = "App, ".to_string()
         if self.found.iter().any(|f| f.kind != FoundKind.System) {
@@ -313,6 +346,9 @@ GameCode {
             names.push_str("SystemParam, ")
         }
         names.push_str("STAGE_ABI, ")
+        if self.found.iter().any(|f| !f.persistence.is_empty()) {
+            names.push_str("SaveArea, ")
+        }
         if !self.groups.is_empty() {
             names.push_str("SystemGroup, ")
         }
@@ -321,6 +357,10 @@ GameCode {
         }
         GLUE
             .replace("@NAMES", names.as_str())
+            .replace(
+                "@APP",
+                if id.is_empty() { "App.new()".to_string() } else { format("App.for_game({:?})", id) }.as_str(),
+            )
             .replace("@USES", uses.as_str())
             .replace("@MARKS", marks.as_str())
             .replace("@MUT", if body.is_empty() { "" } else { "mut " })
@@ -341,6 +381,40 @@ fn read_code(root: str): List<(String, String)> {
         }
     }
     out
+}
+
+// Read exactly the relevant manifest key; unrelated dependency tables, target
+// configuration and future Cargo-like keys are not part of this decoder.
+priv fn game_save_id(root: str): Result<String, HostError> {
+    let path = Path.new(root).join("carrot.toml")
+    let text = io.read_to_string(path.as_str()).map_err(|why| HostError.Project(format("Read game identity: {}", why)))?
+    let doc = toml
+        .parse(text.as_str())
+        .map_err(|why| HostError.Project(format("Read [package].name for game identity: {}", why)))?
+    if let toml.Value.Table(top) = doc {
+        for entry in top.iter() {
+            if entry.key.as_str() != "package" {
+                continue
+            }
+            if let toml.Value.Table(package) = *entry.item.value {
+                for key in package.iter() {
+                    if key.key.as_str() != "name" {
+                        continue
+                    }
+                    if let toml.Value.Str(name) = *key.item.value {
+                        let id = format("org.sprout.game.{}", name.as_str().to_lowercase().replace("_", "-"))
+                        if !appdirs.valid_identifier(id.as_str()) {
+                            return Result.Err(
+                                HostError.Project("game package name cannot form a safe app identity".to_string()),
+                            )
+                        }
+                        return Result.Ok(id)
+                    }
+                }
+            }
+        }
+    }
+    Result.Err(HostError.Project("missing string [package].name for game saves".to_string()))
 }
 
 /// Bring `src/lib.ct` up to date with the annotations. Writes only when it
@@ -383,7 +457,8 @@ fn write_glue(root: str): Result<GameCode, HostError> {
                 .map_err(|e| HostError.Project(format("Write src/sprout_conditions.ct: {}", e)))?
         }
     }
-    let new = code.glue()
+    let id = game_save_id(root)?
+    let new = code.glue_for(id.as_str())
     if old.replace("\r\n", "\n") != new {
         fs.write(file.as_str(), new.as_bytes()).map_err(|e| HostError.Project(format("Write src/lib.ct: {}", e)))?
     }
@@ -399,7 +474,7 @@ priv use sprout_game.{@NAMESguest_call, guest_close, guest_open}
 @MARKS
 /// Everything in this game.
 fn app(): App {
-    let @MUTapp = App.new()
+    let @MUTapp = @APP
 @BODY    app
 }
 
@@ -459,6 +534,8 @@ test "the glue names every item once and refuses clashes" {
 }
 test "a lib.ct written by hand is left alone, and an unchanged one is not written again" {
     fs.create_dir_all("game/src").unwrap()
+    fs.write("game/carrot.toml", "[package]\nname = \"sample_game\"\nversion = \"1.0.0\"".as_bytes()).unwrap()
+
     fs.write("game/src/a.ct", "#[component]\nstruct A {{}}\n".as_bytes()).unwrap()
     let _ = write_glue("game").unwrap()
     let when = fs.metadata("game/src/lib.ct").unwrap().modified
@@ -508,4 +585,45 @@ test "group and system ordering and run conditions diagnose the declaration befo
         assert_eq((wrong.len(), wrong[0].file.as_str(), wrong[0].line), (1, "movement.ct", line as usize))?
         assert(wrong[0].text.contains(word))?
     }
+}
+
+test "save and settings annotations generate separate named policies and a stable app id" {
+    let code = GameCode.read(
+        [
+            (
+                "p.ct".to_string(),
+                "#[component, saved]\nstruct Player {{}}\n#[setting, resource]\nstruct Volume {{}}".to_string(),
+            ),
+        ].to_list(),
+    )
+    assert(code.troubles.is_empty())?
+    let s = code.glue_for("org.sprout.game.small")
+    assert(s.contains("App.for_game(\"org.sprout.game.small\")"))?
+    assert(s.contains("app.keep_component(\"Player\", SaveArea.Progress)"))?
+    assert(s.contains("app.keep_resource(\"Volume\", SaveArea.Settings)"))?
+    for wrong in [
+        "#[saved]\nstruct A {{}}",
+        "#[event, saved]\nstruct A {{}}",
+        "#[saved, setting, resource]\nstruct A {{}}",
+    ] {
+        assert(!GameCode.read([("z.ct".to_string(), wrong.to_string())].to_list()).troubles.is_empty())?
+    }
+}
+
+test "one named migration per game, including a file with no other annotations" {
+    let code = GameCode.read(
+        [
+            (
+                "upgrade.ct".to_string(),
+                "#[save_schema(3)]\nfn older(doc: &mut SlotData): Result<(), String> {{ Result.Ok(()) }}".to_string(),
+            ),
+        ].to_list(),
+    )
+    assert(code.troubles.is_empty())?
+    let text = code.glue()
+    assert(text.contains("priv use upgrade as m0") && text.contains("app.save_schema(3, m0.older)"))?
+    let wrong = GameCode.read(
+        [("a.ct".to_string(), "#[save_schema(3)] fn a() {{}}\n#[save_schema(4)] fn b() {{}}".to_string())].to_list(),
+    )
+    assert(!wrong.troubles.is_empty())?
 }
