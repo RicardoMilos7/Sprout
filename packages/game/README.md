@@ -53,6 +53,7 @@ A system takes up to eight of these, in any order.
 | `Res<T>`, `ResMut<T>` | A resource to read or change, as `.value` |
 | `EventReader<T>`, `EventWriter<T>` | `read()` the events since the last run; `send(event)` |
 | `Commands` | Make and remove entities and components |
+| `Transforms` | Read a current `local(entity)` or `world(entity)` pose, including edits by earlier systems |
 | `Family` | `parent(entity)` and `children(entity)` |
 | `Log` | `info` and `warn` lines for the console |
 
@@ -79,6 +80,37 @@ fn shoot(players: Query<&Transform, With<Player>>, input: Res<Input>, commands: 
 `commands.entity(e).with(x)` adds or replaces a component, `.without<T>()` removes it,
 `.under(parent)` moves the entity and `commands.despawn(e)` removes it with everything
 below it. What a system asks for is done before the next system runs.
+
+## Parent and child transforms
+
+A `Query<&mut Transform>` changes the **local** pose. The parent scales the
+child's offset, turns it, then adds its own position. XYZ rotations are stored
+in degrees and composed as rotations; scale combines independently on each
+axis. There is no implicit shear. Roots have the same local and world pose.
+
+```carrot
+#[system]
+fn drop_charm(poses: Transforms, commands: Commands, charms: Query<Entity, With<Charm>>) {
+    for e in charms.iter() {
+        if let Option.Some(at) = poses.world(e) {
+            let _ = commands.entity(e).detach().in_world(at)
+        }
+    }
+}
+```
+
+`.under(parent)` and `.detach()` **keep the world pose**. To keep the
+local coordinates instead, use `.under_local(parent)` or `.detach(false)`.
+Use `.in_world(pose)` to position an attached entity in the scene or
+`.in_local(pose)` to set its parent-relative offset. A world-space operation
+under a collapsed (zero-scale) parent is refused and logged, never divided by
+zero. A live `Transforms` reader may not share a system with mutable
+`Transform` references: read with it and queue writes through `Commands`.
+
+Existing authored scenes and version-1 game saves contain **world** poses.
+Sprout converts them on load, so opening the same scene does not move its
+objects. Version-2 game saves store local poses. Host frame/view poses are
+always world-space; hosts must not apply the parent a second time.
 
 ## When systems run
 

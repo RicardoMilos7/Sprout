@@ -11,6 +11,7 @@ priv use fixed.{ClockSave, DEFAULT_STEP_LIMIT, DEFAULT_STEP_NS, FixedTime, SimCl
 priv use notes.Phase
 priv use params.Mail
 priv use parts.{Area, Entered, Input, Left, Look, Name, Random, Rang, Tags, Time, Timer, Transform}
+priv use poses.{all_poses, local_to, valid, world_pose}
 priv use vector.{Controls, Entity, Vec3}
 priv use wire.{
     Body,
@@ -34,7 +35,7 @@ priv use wire.{
     refuse,
 }
 
-priv const SAVE_VERSION: u32 = 1
+priv const SAVE_VERSION: u32 = 2
 /// A longer step hides collisions and makes speeds unusable.
 priv const MAX_STEP: f32 = 1.0
 
@@ -73,9 +74,28 @@ struct Stage {
     priv micros: List<f32>,
 }
 
+// The previous world poses are already in durable ID order. Recovery is an
+// exceptional path: do not copy them into a second map for every good frame.
+priv fn previous_transform(rows: [Body], id: u64): Option<Transform> {
+    let (mut lo, mut hi): (usize, usize) = (0, rows.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if rows[mid].now.id < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= rows.len() || rows[lo].now.id != id {
+        return Option.None
+    }
+    let b = rows[lo].now
+    Option.Some(Transform { position: b.position, rotation: b.rotation, scale: b.scale })
+}
+
 priv fn within(at: &Transform, round: bool, p: Vec3): bool {
-    let d = p - at.position
-    let (x, y, z) = (d.x / at.scale.x * 2.0, d.y / at.scale.y * 2.0, d.z / at.scale.z * 2.0)
+    let local = local_to(Transform.at(p), *at) orelse return false
+    let (x, y, z) = (local.position.x * 2.0, local.position.y * 2.0, local.position.z * 2.0)
     if round {
         x * x + y * y + z * z <= 1.0
     } else {
@@ -160,10 +180,8 @@ Stage {
                 families.push((id, parent))
             }
         }
-        for (child, parent) in families.into_iter() {
-            stage.hang(child, parent)
-        }
-        stage.shown = stage.bodies()
+        stage.link_scene(families, true)?
+        stage.shown = stage.bodies()?
         stage.tallies = stage.numbers()
         Result.Ok(stage)
     }
@@ -172,14 +190,42 @@ Stage {
         core.system.clear()
         core.write(LogLevel.Warning, text)
     }
-    priv fn hang(&mut self, child: u64, parent: u64) {
+    // Legacy scenes (and version-1 saves) store absolute poses. Convert all
+    // edges against the *original* records before changing any of them,
+    // including when grandchildren precede both parents in the document.
+    priv fn link_scene(&mut self, edges: List<(u64, u64)>, world_space: bool): Result<()> {
         let core = self.home.get_mut()
-        if let (Option.Some(c), Option.Some(p)) = (
-            core.handle(Entity { id: child }),
-            core.handle(Entity { id: parent }),
-        ) {
-            let _ = core.world.reparent(c, Option.Some(p))
+        let mut locals = List<(RuntimeHandle, Transform)>.new()
+        for (child, parent) in edges.iter() {
+            let c =
+                core.handle(Entity { id: child }) orelse return refuse(StageError.Unknown(format("child {}", child)))
+            let p =
+                core.handle(Entity { id: parent }) orelse return refuse(StageError.Unknown(format("parent {}", parent)))
+            if world_space {
+                if let Option.Some(t) = core.world.snapshot<Transform>(c) {
+                    let up = core.world.snapshot<Transform>(p) orelse Transform.default()
+                    let local =
+                        local_to(t, up)
+                        orelse return refuse(
+                            StageError.Field(
+                                format(
+                                    "cannot convert child {} under singular or overflowing parent {}",
+                                    child,
+                                    parent,
+                                ),
+                            ),
+                        )
+                    locals.push((c, local))
+                }
+            }
+            if core.world.reparent(c, Option.Some(p)).is_err() {
+                return refuse(StageError.Field(format("invalid parent {} for child {}", parent, child)))
+            }
         }
+        for (h, at) in locals.into_iter() {
+            let _ = core.world.replace(h, at)
+        }
+        Result.Ok(())
     }
     priv fn born(&mut self, id: u64): Result<RuntimeHandle> {
         let core = self.home.get_mut()
@@ -283,7 +329,7 @@ Stage {
         self.run_phase(Phase.Last)
         self.home.get_mut().system.clear()
         self.follow()
-        Result.Ok(self.report())
+        self.report()
     }
 
     /// Choose a constant duration in nanoseconds and a bounded catch-up budget
@@ -475,7 +521,7 @@ Stage {
     /// their way are lost.
     fn restore(app: App, text: str): Result<Stage> {
         let saved = json.from_str<Saved>(text).map_err(|e| StageError.Save(format("{}", e)))?
-        if saved.version != SAVE_VERSION {
+        if saved.version != 1 && saved.version != SAVE_VERSION {
             return refuse(StageError.Save(format("unsupported version {}", saved.version)))
         }
         let mut stage = Stage.empty(app)?
@@ -503,14 +549,16 @@ Stage {
                 stage.give(e.id, h, &part, whose.as_str())
             }
         }
+        let mut families = List<(u64, u64)>.new()
         for e in saved.entities.iter() {
             if e.parent != 0 {
-                stage.hang(e.id, e.parent)
+                families.push((e.id, e.parent))
             }
         }
+        stage.link_scene(families, saved.version == 1)?
         let core = stage.home.get_mut()
         core.next_id = core.next_id.max(saved.next_id)
-        stage.shown = stage.bodies()
+        stage.shown = stage.bodies()?
         stage.tallies = stage.numbers()
         Result.Ok(stage)
     }
@@ -547,14 +595,17 @@ Stage {
         ids.sort()
         ids
     }
-    priv fn bodies(&self): List<Body> {
+    priv fn bodies(&self): Result<List<Body>> {
         let core = self.home.get()
+        let poses = all_poses(core)
         let mut out = List<Body>.with_capacity(core.world.len())
         for id in self.ids().iter() {
             let Option.Some(h) = core.handle(Entity { id }) else {
                 continue
             }
-            let at = core.world.snapshot<Transform>(h) orelse Transform.default()
+            let at =
+                poses.get(&id).map(|p| *p)
+                orelse return refuse(StageError.Field(format("entity {} has an overflowing world pose", id)))
             let look = core.world.snapshot<Look>(h) orelse Look.new("", 0xffffff)
             let name = core.world.snapshot<Name>(h) orelse Name { text: String.new() }
             let now = Moved {
@@ -567,7 +618,7 @@ Stage {
             }
             out.push(Body { name: name.text, mesh: look.mesh, now })
         }
-        out
+        Result.Ok(out)
     }
     // The numbers of the game's own resources.
     priv fn numbers(&mut self): List<Tally> {
@@ -634,6 +685,7 @@ Stage {
         if areas.is_empty() {
             return
         }
+        let poses = all_poses(self.home.get())
         let mut came = List<Entered>.new()
         let mut went = List<Left>.new()
         for id in areas.iter() {
@@ -643,7 +695,7 @@ Stage {
             }
             let (Option.Some(area), Option.Some(at)) = (
                 core.world.snapshot<Area>(h),
-                core.world.snapshot<Transform>(h),
+                poses.get(&id).map(|t| *t),
             ) else {
                 continue
             }
@@ -652,8 +704,8 @@ Stage {
                 if who == id {
                     continue
                 }
-                if let Option.Some(w) = core.handle(Entity { id: who }) {
-                    if let Option.Some(there) = core.world.snapshot<Transform>(w) {
+                if core.handle(Entity { id: who }).is_some() {
+                    if let Option.Some(there) = poses.get(&who) {
                         if within(&at, area.round, there.position) {
                             inside.push(who)
                         }
@@ -717,49 +769,43 @@ Stage {
         out
     }
 
-    // Entities move along with the one above them.
+    // Preserve the established invalid-write recovery, now in local space.
+    // Previously shown frames are world space, so convert the good pose back
+    // through the parent's *previous* world before restoring it.
     priv fn follow(&mut self) {
-        let mut queue = List<(RuntimeHandle, Vec3)>.new()
-        for old in self.shown.iter() {
-            let core = self.home.get_mut()
-            let Option.Some(h) = core.handle(Entity { id: old.now.id }) else {
+        let core = self.home.get_mut()
+        for id in core.world.live_ids().iter() {
+            let h = core.world.find(id).unwrap()
+            let t = core.world.snapshot<Transform>(h) orelse continue
+            if valid(t) {
                 continue
             }
-            let Option.Some(at) = core.world.component_mut<Transform>(h) else {
-                continue
+            let mut good = previous_transform(self.shown.as_slice(), id.object()) orelse Transform.default()
+            if let Option.Some(parent) = core.world.parent(h) {
+                let up = previous_transform(self.shown.as_slice(), core.entity(parent).id) orelse Transform.default()
+                good = local_to(good, up) orelse Transform.default()
             }
-            if !at.position.is_finite() || !at.rotation.is_finite() || !at.scale.is_finite() {
-                at.position = old.now.position
-                at.rotation = old.now.rotation
-                at.scale = old.now.scale
-                let text = format("{} got a place that is not a finite number and stayed where it was", old.name)
-                core.write(LogLevel.Error, text.as_str())
-                continue
-            }
-            let by = at.position - old.now.position
-            if by != Vec3.zero() {
-                if let Option.Some(child) = core.world.first_child(h) {
-                    queue.push((child, by))
-                }
-            }
-        }
-        while let Option.Some((h, by)) = queue.pop() {
-            let world = &mut self.home.get_mut().world
-            if let Option.Some(at) = world.component_mut<Transform>(h) {
-                at.position = at.position + by
-            }
-            if let Option.Some(child) = world.first_child(h) {
-                queue.push((child, by))
-            }
-            if let Option.Some(next) = world.next_sibling(h) {
-                queue.push((next, by))
-            }
+            let _ = core.world.replace(h, good)
+            core.write(
+                LogLevel.Error,
+                format("entity {} got a non-finite local transform and kept its previous pose", id.object()).as_str(),
+            )
         }
     }
 
+    /// The local transform visible to Query<&Transform>.
+    fn local_transform(&self, id: u64): Option<Transform> {
+        let core = self.home.get()
+        core.world.snapshot<Transform>(core.handle(Entity { id })?)
+    }
+    /// The live world pose, including every ancestor.
+    fn world_transform(&self, id: u64): Option<Transform> {
+        let core = self.home.get()
+        world_pose(core, core.handle(Entity { id })?)
+    }
     // Compare with what was reported before.
-    priv fn report(&mut self): Frame {
-        let now = self.bodies()
+    priv fn report(&mut self): Result<Frame> {
+        let now = self.bodies()?
         let values = self.numbers()
         let core = self.home.get_mut()
         let mut frame = Frame {
@@ -798,6 +844,6 @@ Stage {
         }
         self.shown = now
         self.tallies = values
-        frame
+        Result.Ok(frame)
     }
 }
