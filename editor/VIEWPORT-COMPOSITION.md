@@ -101,3 +101,30 @@ time to a real frame, and the same-process warm tab. Use paired fresh processes
 for cold/warm launch comparisons, not only a same-process tab switch. The
 Python runner controls Mesa's cache directory only; it does not purge a
 Windows/Metal/system cache.
+
+### Native ownership and shutdown invariants
+
+- wgpu 29's native [Device](https://docs.rs/wgpu/29.0.1/wgpu/struct.Device.html)
+  supports thread transfer. The [pinned wgpu-native implementation](https://github.com/gfx-rs/wgpu-native/blob/v29.0.1.1/src/lib.rs)
+  holds device/resource context references and protects its error sink. This
+  alone does **not** make every Carrot wrapper or platform window thread-safe.
+  Sprout uses only a move-only, non-cloneable handoff on the three named
+  native backends. It never uses the native handles directly.
+- No open pass or encoder, mapped buffer, live platform surface, open
+  [WebGPU error scope](https://webgpu-native.github.io/webgpu-headers/Errors.html)
+  or UI callback is moved. Previously submitted work may complete on the original
+  retained device. Studio does not push an application error scope. The native
+  window remains on its original thread.
+  The two presenters release their swapchains before software drawing; a
+  separate CPU renderer never touches the dormant GPU chrome.
+- Only a fully owned CPU scene snapshot crosses into the worker. The worker
+  returns its original device and device-local objects, not raw handles
+  disguised as integers, a second device, or read-back frame pixels.
+  The probe both composites into the original target and reads a known RGBA
+  sentinel created **before** the handoff; the native smoke requires actual
+  successful presentations of both the loading UI and the 3D scene.
+- Polling never waits. Closing makes no further GPU calls until completion.
+  A non-cancellable driver call cannot be killed safely; early-return cleanup
+  joins the one worker before other native objects drop. A new tab request
+  cannot launch another job until the earlier one returns. Model/camera
+  stamps ensure a stale snapshot is not reused as the current scene.

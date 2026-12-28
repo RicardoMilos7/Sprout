@@ -32,8 +32,8 @@ def measure(binary, project, cache):
         raise SystemExit(f"Studio exited {result.returncode}:\n{result.stdout}\n{result.stderr}")
     tab = metrics(result.stdout, "FIRST_3D_TAB")
     stages = metrics(result.stdout, "FIRST_3D")
-    if tab["owner_input"] != "accepted" or tab["surface"] != "offscreen":
-        raise ValueError("the owner-input or real offscreen oracle was not reported")
+    if (tab["owner_input"], tab["same_device"], tab["surface"]) != ("accepted", "verified", "offscreen"):
+        raise ValueError("the owner-input, same-device or real offscreen oracle was not reported")
     adapter = next(line for line in result.stdout.splitlines() if line.startswith("FIRST_3D_ADAPTER "))
     return dict(adapter=adapter, **tab, **stages)
 
