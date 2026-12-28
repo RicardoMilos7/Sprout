@@ -458,3 +458,42 @@ Player from entity 42, swaps the live library and re-enables it. On Linux x64
 the new library reported exactly `player changes: 0/0/1 id=42` and then
 `player changes: 0/0/0 id=0`. That is a native Linux test, not a Windows,
 Apple Silicon, browser or device runtime claim.
+
+### Scene changes and named prefabs
+
+Build a `SceneLibrary` in your host (or pass the one authored in Studio).
+Each `NamedScene.new("Wood", placements)` contains authored objects with
+distinct, nonzero template IDs. Store levels in `book.scenes` and reusable
+object graphs in `book.prefabs`. `book.start = "Menu".to_string()` chooses
+the startup scene; assign `setup.library = Option.Some(book)` before
+`Stage.new(app, inline_scene, setup)`. With no library or start name the
+inline scene still works.
+
+A system can switch scenes or configure one prefab instance:
+
+```carrot
+priv use sprout_game.{Commands, Part, Vec3}
+
+fn enter_forest(c: Commands) {
+    let _ = c.change_scene("Wood")
+    let _ = c.add_scene("Rain") // another scene beside it
+    let _ = c.prefab("Moth")
+        .at(Vec3.new(12.0, 3.0))
+        .with_part(1, Part.new("Health").with("hp", "25"))
+        .spawn()
+    // Later: c.remove_scene("Rain"). A simpler default spawn is c.spawn_prefab("Moth").
+}
+```
+
+Component changes address template IDs and apply only to that copy. Partial
+`with_part` patches preserve unmentioned fields. `with(template_id, MyComponent {...})`
+accepts a complete typed component; `without(template_id, "Health")` removes one.
+Scene graphs are self-contained; prefabs may refer to a live external target.
+
+Requests take effect in issue order after the system returns. A switch
+replaces all mounted entities without replacing resources, system locals,
+clocks or readers; removing a layer leaves the primary scene alone.
+Invalid transitions keep the old world and report an error tagged with the
+requesting system. Hot reload keeps the catalog, each live object's membership
+and IDs, and the active/additive names. `Stage.mounted_scenes()`,
+`scene_entities(name)` and `Frame.scene_revision` expose this to a host.

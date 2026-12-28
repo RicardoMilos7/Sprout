@@ -51,6 +51,7 @@ priv const MAX_STEP: f32 = 1.0
 
 priv struct SavedEntity : Clone, Serialize, Deserialize {
     id: u64,
+    #[default] scene_scope: u64,
     parent: u64,
     parts: List<Part>,
     #[default] scope: Option<StateScope>,
@@ -70,6 +71,8 @@ priv struct Saved : Clone, Serialize, Deserialize {
     #[default] states: List<StateValue>,
     #[default] locals: List<SavedLocal>,
     #[default] changes: Option<SavedChanges>,
+
+    #[default] worlds: Option<scenes.MountedScenes>,
     #[default] missing_resources: List<String>,
     #[default] physics_contacts: List<physics_step.Touch>,
 }
@@ -77,6 +80,7 @@ priv struct Saved : Clone, Serialize, Deserialize {
 /// A running game.
 struct Stage {
     priv home: Home,
+    priv scenes: scenes.MountedScenes,
     priv app: App,
     priv fixed: SimClock,
     // In id order, as reported last.
@@ -173,6 +177,9 @@ Stage {
             physics_contacts: .new(),
             had_physics: false,
             recheck_contacts: false,
+            scene_owner: 1,
+            scene_requests: .new(),
+            scene_orders: 0,
             states,
             relations: std.mem.replace(&mut app.relations, List<relations.Lane>.new()),
             world: World.new(WORLD, MAX_ENTITIES as u32).unwrap(),
@@ -224,6 +231,7 @@ Stage {
         Result.Ok(
             Stage {
                 home,
+                scenes: scenes.MountedScenes.new(scenes.SceneLibrary.new()),
                 app,
                 fixed: SimClock.new(DEFAULT_STEP_NS, DEFAULT_STEP_LIMIT)?,
                 shown: .new(),
@@ -243,6 +251,17 @@ Stage {
         if let Option.Some(random) = stage.home.get_mut().world.resource_mut<Random>() {
             random.state = setup.seed
         }
+        let mut objects = scene
+        if let Option.Some(book) = setup.library {
+            book.validate()?
+            if !book.start.is_empty() {
+                let i = book.named(book.start.as_str(), false).unwrap()
+                objects = book.scenes[i].objects.clone()
+                // Validate template graph/fields without allocating live objects.
+                let _ = prefab.plan(stage.home.get(), &stage.app, objects.as_slice(), Vec3.zero(), 0, true)?
+            }
+            stage.scenes = scenes.MountedScenes.new(book)
+        }
         stage.off = setup.off
         for part in setup.resources.iter() {
             match stage.app.shelf(part.name.as_str()) {
@@ -257,7 +276,7 @@ Stage {
         }
         // Parents may come later in the list, so they are joined in a second round.
         let mut families = List<(u64, u64)>.new()
-        for item in scene.into_iter() {
+        for item in objects.into_iter() {
             let parent = item.parent
             let id = stage.place(item)?
             if parent != 0 {
@@ -278,6 +297,11 @@ Stage {
     /// the world or consume durable identities.
     fn spawn_prefab(&mut self, template: [Placement], offset: Vec3 = Vec3.zero()): Result<List<Entity>> {
         let plan = prefab.plan(self.home.get(), &self.app, template, offset)?
+        let ids = self.materialize(plan)?
+        self.scenes.revision = self.scenes.revision.saturating_add(1)
+        Result.Ok(ids)
+    }
+    priv fn materialize(&mut self, plan: prefab.Plan): Result<List<Entity>> {
         for item in plan.items.into_iter() {
             let _ = self.place(item)?
         }
@@ -287,6 +311,165 @@ Stage {
         }
         self.home.get_mut().refresh_relations()
         Result.Ok(plan.ids)
+    }
+    /// Embedded scene assets used by this stage. Other code can inspect these
+    /// cheaply by name, without asking the filesystem or rebuilding the app.
+    fn scene_revision(&self): u64 {
+        self.scenes.revision
+    }
+    fn active_scene(&self): str {
+        for m in self.scenes.mounts.iter() {
+            if m.scope == self.scenes.active {
+                return m.name.as_str()
+            }
+        }
+        ""
+    }
+    fn mounted_scenes(&self): List<String> {
+        self.scenes.mounts.iter().map(|m| m.name.clone()).collect()
+    }
+    fn scene_entities(&self, name: str): List<Entity> {
+        let mut out = List<Entity>.new()
+        let mount = self.scenes.mounts.iter().position(|m| m.name.as_str() == name) orelse return out
+        let scope = self.scenes.mounts[mount].scope
+        let core = self.home.get()
+        for wid in core.world.live_ids().iter() {
+            let h = core.world.find(wid).unwrap()
+            let owner = core.world.snapshot<scenes.SceneMember>(h).map(|s| s.scope) orelse self.scenes.active
+            if owner == scope {
+                out.push(Entity { id: wid.object() })
+            }
+        }
+        out.sort_by(|x: &Entity, y: &Entity|: Ordering { x.id.cmp(&y.id) })
+        out
+    }
+    priv fn forget(&mut self, ids: [Entity]) {
+        for e in ids {
+            let core = self.home.get_mut()
+            if let Option.Some(h) = core.handle(e) {
+                core.remove_family(h)
+            }
+        }
+        let mut orphan_index: usize = 0
+        while orphan_index < self.orphans.len() {
+            if self.home.get().handle(Entity { id: self.orphans[orphan_index].0 }).is_none() {
+                let _ = self.orphans.swap_remove(orphan_index)
+            } else {
+                orphan_index += 1
+            }
+        }
+    }
+    /// Synchronously change the primary scene. Unlike starting a new Stage,
+    /// resources, time, event readers and private system state survive. All
+    /// old additive mounts are removed too. Validate the incoming graph first.
+    fn change_scene(&mut self, name: str): Result<()> {
+        self.mount_scene(name, true)
+    }
+    /// Add a scene beside the primary. A name cannot be mounted twice.
+    fn add_scene(&mut self, name: str): Result<()> {
+        self.mount_scene(name, false)
+    }
+    priv fn mount_scene(&mut self, name: str, replace: bool): Result<()> {
+        let index =
+            self.scenes.assets.named(name, false) orelse return refuse(StageError.Unknown(format("scene {}", name)))
+        if !replace && self.scenes.mounts.iter().any(|m| m.name.as_str() == name) {
+            return refuse(StageError.Field(format("scene {} is already mounted", name)))
+        }
+        let next =
+            self.scenes.next.checked_add(1)
+            orelse return refuse(StageError.Field("scene mount identities exhausted".to_string()))
+        let scope = self.scenes.next
+        let old_count = if replace { self.home.get().world.len() } else { 0 as usize }
+        let plan = prefab.plan(
+            self.home.get(),
+            &self.app,
+            self.scenes.assets.scenes[index].objects.as_slice(),
+            Vec3.zero(),
+            old_count,
+            true,
+        )?
+        if replace {
+            let old = self.ids()
+            for id in old.iter() {
+                let core = self.home.get_mut()
+                if let Option.Some(h) = core.handle(Entity { id }) {
+                    let _ = core.world.despawn_subtree(h)
+                }
+            }
+            self.orphans.clear()
+            self.scenes.mounts.clear()
+            self.scenes.active = scope
+        }
+        self.home.get_mut().scene_owner = scope
+        let created = self.materialize(plan)
+        self.home.get_mut().scene_owner = self.scenes.active
+        let _ = created?
+        self.scenes.mounts.push(scenes.Mount { name: name.to_string(), scope })
+        self.scenes.next = next
+        self.scenes.revision = self.scenes.revision.saturating_add(1)
+        Result.Ok(())
+    }
+    /// Remove an additive scene, including entities created in that scope.
+    /// The primary scene can be replaced, not removed.
+    fn remove_scene(&mut self, name: str): Result<()> {
+        let idx =
+            self.scenes.mounts.iter().position(|m| m.name.as_str() == name)
+            orelse return refuse(StageError.Unknown(format("mounted scene {}", name)))
+        if self.scenes.mounts[idx].scope == self.scenes.active {
+            return refuse(StageError.Field("cannot remove the primary scene".to_string()))
+        }
+        let gone = self.scene_entities(name)
+        self.forget(gone.as_slice())
+        let _ = self.scenes.mounts.remove(idx)
+        self.scenes.revision = self.scenes.revision.saturating_add(1)
+        Result.Ok(())
+    }
+    /// A named scene command is a barrier in the ordinary command stream:
+    /// spawn-before-switch belongs to the old scene; spawn-after to the new.
+    /// The common no-scene-command case keeps the original fast path.
+    priv fn drain_world_orders(&mut self) {
+        if self.home.get().scene_orders == 0 {
+            self.home.get_mut().settle()
+            return
+        }
+        let mut rounds = 0
+        while !self.home.get().queue.is_empty() && rounds < 100 {
+            let orders = mem.replace(&mut self.home.get_mut().queue, .new())
+            for order in orders.into_iter() {
+                let mut next = order
+                next.run(self.home.get_mut())
+                if !self.home.get().scene_requests.is_empty() {
+                    self.flush_worlds()
+                }
+            }
+            rounds += 1
+        }
+        self.home.get_mut().scene_orders = 0
+    }
+    priv fn flush_worlds(&mut self) {
+        if self.home.get().scene_requests.is_empty() {
+            return
+        }
+        let reqs = mem.replace(&mut self.home.get_mut().scene_requests, .new())
+        for req in reqs.into_iter() {
+            let outcome = match req.op {
+                scenes.SceneOp.Change(n) => self.change_scene(n.as_str()),
+                scenes.SceneOp.Add(n) => self.add_scene(n.as_str()),
+                scenes.SceneOp.Remove(n) => self.remove_scene(n.as_str()),
+                scenes.SceneOp.Spawn(n, at, edits) => self.named_prefab(n.as_str(), at, edits).map(|_| ()),
+            }
+            if let Result.Err(err) = outcome {
+                let core = self.home.get_mut()
+                core.system = req.system
+                core.write(LogLevel.Error, format("scene: {}", err).as_str())
+            }
+        }
+    }
+    priv fn named_prefab(&mut self, name: str, at: Vec3, edits: List<scenes.PrefabEdit>): Result<List<Entity>> {
+        let k = self.scenes.assets.named(name, true) orelse return refuse(StageError.Unknown(format("prefab {}", name)))
+        let mut template = self.scenes.assets.prefabs[k].objects.clone()
+        scenes.edit_template(&mut template, edits)?
+        self.spawn_prefab(template.as_slice(), at)
     }
     priv fn complain(&mut self, text: str) {
         let core = self.home.get_mut()
@@ -369,7 +552,11 @@ Stage {
         }
         let id = if what.id == 0 { self.home.get().next_id } else { what.id }
         let h = self.born(id)?
+        let owner = self.home.get().scene_owner
         let world = &mut self.home.get_mut().world
+        if owner != 1 {
+            let _ = world.add(h, scenes.SceneMember { scope: owner })
+        }
         let _ = world.add(h, Name { text: what.name.clone() })
         let _ = world.add(h, Transform { position: what.position, rotation: what.rotation, scale: what.scale })
         let _ = world.add(h, Look { mesh: what.mesh.clone(), color: what.color & 0xffffff, visible: true })
@@ -603,7 +790,7 @@ Stage {
         self.dirty_after(p, true)
 
         self.home.get_mut().books[slot].seen = cutoff
-        self.home.get_mut().settle()
+        self.drain_world_orders()
         self.home.get_mut().refresh_relations()
         yes
     }
@@ -643,7 +830,7 @@ Stage {
         self.dirty_after(i, false)
 
         self.home.get_mut().books[i].seen = cutoff
-        self.home.get_mut().settle()
+        self.drain_world_orders()
         self.home.get_mut().refresh_relations()
         self.micros[i] += since.elapsed().as_nanos() as f32 / 1000.0
     }
@@ -1102,7 +1289,9 @@ Stage {
                 }
             }
             let scope = self.home.get_mut().world.snapshot<StateScope>(h)
-            entities.push(SavedEntity { id, parent, parts, scope })
+            let scene_scope =
+                self.home.get().world.snapshot<scenes.SceneMember>(h).map(|m| m.scope) orelse self.scenes.active
+            entities.push(SavedEntity { id, parent, parts, scope, scene_scope })
         }
         let mut resources = List<Part>.new()
         let mut missing_resources = List<String>.new()
@@ -1131,6 +1320,7 @@ Stage {
             json.to_string(
                 &Saved {
                     version: SAVE_VERSION,
+                    worlds: Option.Some(self.scenes.clone()),
                     frame: core.frame,
                     next_id: core.next_id,
                     entities,
@@ -1169,6 +1359,11 @@ Stage {
         }
         stage.home.get_mut().recheck_contacts = !saved.physics_contacts.is_empty()
         stage.home.get_mut().had_physics = stage.home.get().recheck_contacts
+        if let Option.Some(worlds) = saved.worlds.clone() {
+            worlds.validate()?
+            stage.home.get_mut().scene_owner = worlds.active
+            stage.scenes = worlds
+        }
         let now = stage.app.catalog()
         for slot in saved.locals.iter() {
             for book in stage.home.get_mut().books.iter_mut() {
@@ -1220,7 +1415,14 @@ Stage {
             }
         }
         for e in saved.entities.iter() {
+            let scope = if e.scene_scope == 0 { stage.scenes.active } else { e.scene_scope }
+            if !stage.scenes.mounts.iter().any(|m| m.scope == scope) {
+                return refuse(StageError.Save(format("invalid scene scope for {}", e.id)))
+            }
             let h = stage.born(e.id)?
+            if scope != 1 {
+                let _ = stage.home.get_mut().world.add(h, scenes.SceneMember { scope })
+            }
             if let Option.Some(scope) = e.scope {
                 if !stage.home.get().states.iter().any(|s| s.name == scope.name && s.active == scope.choice) {
                     return refuse(StageError.Save(format("inactive state scope on entity {}", e.id)))
@@ -1501,6 +1703,7 @@ Stage {
         let values = self.numbers()
         let core = self.home.get_mut()
         let mut frame = Frame {
+            scene_revision: self.scenes.revision,
             player_requests: std.mem.replace(&mut core.player_requests, List<game_input.PlayerRequest>.new()),
             frame: core.frame,
             entities: now.len() as u32,

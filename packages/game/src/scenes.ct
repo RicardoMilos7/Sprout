@@ -1,0 +1,214 @@
+//! Named scene and prefab data. Names are logical identifiers, never paths.
+//! The simulator resolves these requests at a system boundary, so no borrowed
+//! query iterator can be invalidated while a system is running.
+priv use core.Cell
+priv use value.{Component, fields_of}
+priv use vector.Vec3
+priv use wire.{MAX_ENTITIES, Part, Placement, StageError, refuse}
+
+const MAX_ASSETS: usize = 512
+const MAX_REQUESTS: usize = 32
+fn valid_scene_name(name: str): bool {
+    if name.is_empty() || name.len() > 80 || name.trim() != name || name == "." || name == ".." {
+        return false
+    }
+    for ch in name.as_bytes() {
+        if ch < 32 || ch == 127 || ch == 47 || ch == 92 {
+            return false
+        }
+    }
+    true
+}
+/// One reusable object graph. Nonzero template IDs identify objects inside
+/// the graph, independently of IDs in any other scene or prefab.
+struct NamedScene : Clone, Debug, Serialize, Deserialize {
+    name: String,
+    objects: List<Placement>,
+}
+NamedScene {
+    fn new(name: str, objects: List<Placement>): NamedScene {
+        NamedScene { name: name.to_string(), objects }
+    }
+}
+/// Embedded, portable project data, with no filesystem dependency at runtime.
+struct SceneLibrary : Clone, Debug, Serialize, Deserialize {
+    /// Empty keeps Stage.new's inline scene; otherwise start this named scene.
+    start: String,
+    scenes: List<NamedScene>,
+    prefabs: List<NamedScene>,
+}
+SceneLibrary {
+    fn new(): SceneLibrary {
+        SceneLibrary { start: String.new(), scenes: .new(), prefabs: .new() }
+    }
+    fn named(&self, name: str, prefab: bool): Option<usize> {
+        if prefab {
+            self.prefabs.iter().position(|v| v.name.as_str() == name)
+        } else {
+            self.scenes.iter().position(|v| v.name.as_str() == name)
+        }
+    }
+    fn validate(&self): Result<()> {
+        if self.scenes.len() + self.prefabs.len() > MAX_ASSETS {
+            return refuse(StageError.Field("too many named scenes or prefabs".to_string()))
+        }
+        let mut total: usize = 0
+        for list in [&self.scenes, &self.prefabs] {
+            let mut seen = Set<String>.new()
+            for asset in list.iter() {
+                if !valid_scene_name(asset.name.as_str()) || !seen.insert(asset.name.clone()) {
+                    return refuse(StageError.Field(format("invalid or duplicate scene/prefab name {:?}", asset.name)))
+                }
+                if asset.objects.len() > MAX_ENTITIES || total > MAX_ENTITIES * 8 - asset.objects.len() {
+                    return refuse(StageError.Field("scene library exceeds its object budget".to_string()))
+                }
+                total += asset.objects.len()
+            }
+        }
+        if !self.start.is_empty() && self.named(self.start.as_str(), false).is_none() {
+            return refuse(StageError.Unknown(format("starting scene {}", self.start)))
+        }
+        Result.Ok(())
+    }
+}
+/// One entity's membership, separate from gameplay parent links.
+struct SceneMember : Copy, Clone {
+    scope: u64,
+}
+struct Mount : Clone, Debug, Serialize, Deserialize {
+    name: String,
+    scope: u64,
+}
+/// Hot reload carries exact mount names/identities and its embedded assets.
+struct MountedScenes : Clone, Debug, Serialize, Deserialize {
+    assets: SceneLibrary,
+    mounts: List<Mount>,
+    active: u64,
+    next: u64,
+    revision: u64,
+}
+MountedScenes {
+    fn new(book: SceneLibrary): MountedScenes {
+        let name = if book.start.is_empty() { "Main".to_string() } else { book.start.clone() }
+        MountedScenes { assets: book, mounts: [Mount { name, scope: 1 }].to_list(), active: 1, next: 2, revision: 0 }
+    }
+    fn validate(&self): Result<()> {
+        self.assets.validate()?
+        let mut scopes = Set<u64>.new()
+        let mut names = Set<String>.new()
+        if self.mounts.is_empty() || self.mounts.len() > MAX_ASSETS + 1 {
+            return refuse(StageError.Save("invalid scene mount count".to_string()))
+        }
+        for m in self.mounts.iter() {
+            if m.scope == 0
+                || m.scope >= self.next
+                || !valid_scene_name(m.name.as_str())
+                || !scopes.insert(m.scope)
+                || !names.insert(m.name.clone()) {
+                return refuse(StageError.Save("invalid, duplicate or exhausted scene mount".to_string()))
+            }
+        }
+        if !scopes.contains(&self.active) {
+            return refuse(StageError.Save("missing active scene".to_string()))
+        }
+        Result.Ok(())
+    }
+}
+struct PrefabEdit {
+    owner: u64,
+    part: Part,
+    remove: bool,
+}
+enum SceneOp {
+    Change(String),
+    Add(String),
+    Remove(String),
+    Spawn(String, Vec3, List<PrefabEdit>),
+}
+struct SceneRequest {
+    system: String,
+    op: SceneOp,
+}
+priv struct WorldOrder {
+    value: Option<SceneRequest>,
+}
+WorldOrder : commands.Order {
+    fn run(&mut self, core: &mut core.Core) {
+        if let Option.Some(r) = self.value.take() {
+            core.scene_requests.push(r)
+        }
+    }
+}
+fn request(cell: &Cell, name: str, op: SceneOp): bool {
+    let core = cell.core()
+    if !valid_scene_name(name) || core.scene_orders >= MAX_REQUESTS {
+        core.write(wire.LogLevel.Error, "invalid scene name or more than 32 pending world operations")
+        return false
+    }
+    core.scene_orders += 1
+    core.queue.push(WorldOrder { value: Option.Some(SceneRequest { system: core.system.clone(), op }) })
+    true
+}
+/// Build one spawn with per-instance component changes, then call spawn().
+/// Object numbers refer to the template, before new live IDs are assigned.
+struct PrefabSpawn {
+    cell: Cell,
+    name: String,
+    offset: Vec3,
+    edits: List<PrefabEdit>,
+}
+PrefabSpawn {
+    fn new(cell: &Cell, name: str): PrefabSpawn {
+        PrefabSpawn { cell: cell.share(), name: name.to_string(), offset: Vec3.zero(), edits: .new() }
+    }
+    fn at(self, offset: Vec3): PrefabSpawn {
+        let mut b = self
+        b.offset = offset
+        b
+    }
+    /// Merge the named fields into this instance's copy; omitted fields survive.
+    fn with_part(self, owner: u64, part: Part): PrefabSpawn {
+        let mut b = self
+        b.edits.push(PrefabEdit { owner, part, remove: false })
+        b
+    }
+    /// Set all reflected fields of a typed component on a template object.
+    fn with<T: Component>(self, owner: u64, component: T): PrefabSpawn {
+        self.with_part(owner, Part { name: T.name.to_string(), fields: fields_of(&component) })
+    }
+    fn without(self, owner: u64, name: str): PrefabSpawn {
+        let mut b = self
+        b.edits.push(PrefabEdit { owner, part: Part.new(name), remove: true })
+        b
+    }
+    fn spawn(self): bool {
+        if self.edits.len() > 256 || !self.offset.is_finite() {
+            return false
+        }
+        let name = self.name.clone()
+        request(&self.cell, name.as_str(), SceneOp.Spawn(self.name, self.offset, self.edits))
+    }
+}
+fn edit_template(mutant: &mut List<Placement>, edits: List<PrefabEdit>): Result<()> {
+    for edit in edits.into_iter() {
+        let i =
+            mutant.iter().position(|r| r.id == edit.owner)
+            orelse return refuse(StageError.Unknown(format("prefab object {}", edit.owner)))
+        let row = &mut mutant[i]
+        let index = row.components.iter().position(|p| p.name == edit.part.name)
+        if edit.remove {
+            if let Option.Some(n) = index {
+                let _ = row.components.remove(n)
+            }
+        } else if let Option.Some(n) = index {
+            let current = &mut row.components[n]
+            for f in edit.part.fields.into_iter() {
+                current.fields.retain(|p| p.name != f.name)
+                current.fields.push(f)
+            }
+        } else {
+            row.components.push(edit.part)
+        }
+    }
+    Result.Ok(())
+}
