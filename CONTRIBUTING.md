@@ -24,7 +24,7 @@ in `toolchain/carrot.json`, not an arbitrary matching version string.
    outstanding. Do not commit keys, local paths, private crash data, build
    outputs or unaudited third-party binaries.
 
-The repository currently has no engine-wide license grant. Do not assume that
-public visibility licenses redistribution, or submit third-party code or
-assets without their required permissions and notices. See
+Contributions to Sprout’s original code are under the [MIT License](LICENSE).
+Do not submit third-party code or assets without their required permissions
+and notices. See
 [third-party notices](docs/third-party-notices.md).

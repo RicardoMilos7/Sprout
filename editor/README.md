@@ -234,6 +234,35 @@ before you run or ship the game without Studio. A prefab cannot be put in itself
 prefab stay as they are. In code, `commands.prefab("Moth")` spawns one by name
 ([more](../packages/game/README.md#scene-changes-and-named-prefabs)).
 
+### Inspect and refactor the running World
+
+Open **World** beside the Scene tree. **List** is the source outline; **Order** shows
+execution order left to right, with arrows only for declared or inherited dependencies.
+Select a system to see incoming/outgoing edges and their reasons. **Connect to…**, then
+a second system in the same phase, writes a real `after` (or `before`) annotation.
+You can remove a game-owned explicit edge and **Undo order edit** restores the original
+source. A cycle, read-only plugin or unsaved/conflicting source is not overwritten.
+Search includes groups, and the graph shows at most 16 matching systems per page.
+
+**Checks** distinguishes source-only observations from **Live** snapshots. It flags
+unused components, events without a subscriber and conflicting writers without a
+declared order; paths through groups and intermediate systems count as ordering.
+A live row reports how many of a system’s actual typed query parameters currently
+find no entity. This includes optional, disjunctive and change filters; a quiet
+`Changed<T>` window may simply mean nothing changed. **Cost** ranks the mean
+microseconds per observed frame over the last three wall-clock seconds. Hover a row
+for its sample count. It measures data the player actually sent, not unobserved frames.
+
+**Rename** uses `carrot lsp`. Save open edits, stop Play, select a game-owned component,
+field or system, then enter the new identifier. Studio checks the semantic edits against
+the source it opened and updates reflected addresses in **every catalog scene and prefab**,
+including prefab baselines. It preserves unrelated identifiers, labels and string values;
+recognized system-order annotations and scene system toggles follow renamed systems.
+**Undo project rename** restores the original bytes, provided no affected file has since
+changed. The operation has bounded source/history storage (32 MiB); oversized jobs or
+unsupported references are refused rather than partly applied. Replacements are atomic
+per file with rollback on write errors, not a filesystem-wide transaction on power loss.
+
 ### Make a game
 
 ![The World panel beside the Scene tree, with one component open and the systems that use it lit](studio-world.png)
@@ -555,7 +584,7 @@ display (for example Xvfb on CI) or an actual desktop session.
 
 The desktop package has 178 native tests: `carrot test editor/desktop --locked`.
 Its debug builds are lightly optimised, because Studio's largest views need more
-than the 1 MB default stack of Windows without that. Two tests talk to the real
+than the 1 MB default stack of Windows without that. The optional language-server tests talk to a real
 `carrot lsp` and run only with `SPROUT_LSP_TESTS=1`. One builds every template
 and runs only with `SPROUT_SCRIPT_TESTS=1`. The [profiling guide](desktop/bench/README.md)
 records real 10,000-entity interaction and idle receipts from an earlier
@@ -618,8 +647,10 @@ It passed on Windows 11 with `lldb-dap` 23.1.7 on 2026-12-28.
 On POSIX, `--protocol-only` exercises the **real Carrot adapter transport** with
 a scripted backend, including source resolution, variables and disconnect;
 this is explicitly not a substitute for the native LLDB test. It runs in Linux CI.
-The **Desktop** workflow's manual **native_debugger** option requires a real
-breakpoint and stack-local read on Apple Silicon and fails on a denied attach.
+The **Desktop** workflow requires both native breakpoint/stack-local probes on
+Apple Silicon when debugger or host sources change. You can also request them
+using the manual **native_debugger** option. A denied native attach fails the
+check; a passing scripted peer is not substituted.
 
 ### The game window
 

@@ -114,6 +114,7 @@ struct Stage {
     priv fixed: SimClock,
     // In id order, as reported last.
     priv shown: List<Body>,
+    priv picture_changes: List<u8>,
     priv tallies: List<Tally>,
     // The sound levels that the host knows.
     priv levels: Option<SoundLevels>,
@@ -304,6 +305,7 @@ Stage {
                 app,
                 fixed: SimClock.new(DEFAULT_STEP_NS, DEFAULT_STEP_LIMIT)?,
                 shown: .new(),
+                picture_changes: .new(),
                 tallies: .new(),
                 levels: Option.None,
                 lanes,
@@ -692,6 +694,13 @@ Stage {
         self.flush_slots()
         self.finish_frame()
     }
+    /// Like tick, but reuses the caller's spawned, moved and removed lists.
+    /// The caller can still inspect the entire previous frame until this call.
+    fn tick_into(&mut self, seconds: f32, input: Controls, frame: &mut Frame): Result<()> {
+        self.advance_systems(seconds, input)?
+        self.flush_slots()
+        self.finish_frame_into(frame)
+    }
     /// Two phases let native hosts fulfill disk operations between running game
     /// code and producing one correct final frame, even across a shared library.
     fn advance_systems(&mut self, seconds: f32, input: Controls): Result<()> {
@@ -762,13 +771,19 @@ Stage {
         Result.Ok(())
     }
     fn finish_frame(&mut self): Result<Frame> {
+        let mut frame = Frame.empty()
+        self.finish_frame_into(&mut frame)?
+        Result.Ok(frame)
+    }
+    /// Produce the host diff using the caller's reusable body-delta buffers.
+    fn finish_frame_into(&mut self, frame: &mut Frame): Result<()> {
         self.follow()
         write_hud(&mut self.lanes, self.home.get_mut())
         tiles.tell_lacking(self.home.get_mut())
         let core = self.home.get_mut()
         core.flush_changes()
         core.changes.trim(&core.books)
-        self.report()
+        self.report(frame)
     }
     fn pending_slots(&mut self): List<SlotRequest> {
         mem.replace(&mut self.home.get_mut().slots, .new())
@@ -1089,8 +1104,16 @@ Stage {
     }
     // Whether a system or its whole package was switched off.
     priv fn is_off(&self, system: str): bool {
+        if self.off.is_empty() {
+            return false
+        }
         let package = package_of(system)
-        self.off.iter().any(|n| n.as_str() == system || (!package.is_empty() && n.as_str() == package))
+        for disabled in self.off.iter() {
+            if disabled.as_str() == system || (!package.is_empty() && disabled.as_str() == package) {
+                return true
+            }
+        }
+        false
     }
     /// Put a system, a group or all systems of a package out of the running, or
     /// back in.
@@ -1966,11 +1989,11 @@ Stage {
     }
 
     priv fn ids(&self): List<u64> {
-        let mut ids = List<u64>.new()
+        let mut ids = List<u64>.with_capacity(self.home.get().world.len())
+        // World.live_ids already sorts by object ID, independent of table order.
         for id in self.home.get().world.live_ids().iter() {
             ids.push(id.object())
         }
-        ids.sort()
         ids
     }
     priv fn bodies(&self): Result<List<Body>> {
@@ -2054,7 +2077,9 @@ Stage {
                 }
             }
         }
-        out.sort()
+        if out.len() > 1 {
+            out.sort()
+        }
         out
     }
     // Notice who came into or left each area since the last frame.
@@ -2152,12 +2177,38 @@ Stage {
     // through the parent's *previous* world before restoring it.
     priv fn follow(&mut self) {
         let core = self.home.get_mut()
-        for id in core.world.live_ids().iter() {
-            let h = core.world.find(id).unwrap()
-            let t = core.world.snapshot<Transform>(h) orelse continue
-            if valid(t) {
-                continue
+        // A healthy scene needs no list of every ID, or sort. Preserve stable
+        // repair/log ordering for invalid transforms, even after row swaps.
+        let mut bad = List<u64>.new()
+        if core.world.component_key<Transform>().is_none() {
+            return
+        }
+        let sparse = core.world.sparse_component<Transform>()
+        for table in 0..core.world.archetype_count() {
+            if let Option.Some(values) = core.world.read_column<Transform>(table) {
+                for row in 0..values.len() {
+                    if !valid(values[row]) {
+                        bad.push(core.world.row_id(table, row).object())
+                    }
+                }
+            } else if sparse {
+                for row in 0..core.world.table_len(table) {
+                    let id = core.world.row_id(table, row)
+                    let h = core.world.find(id).unwrap()
+                    if let Option.Some(t) = core.world.component_ref<Transform>(h) {
+                        if !valid(*t) {
+                            bad.push(id.object())
+                        }
+                    }
+                }
             }
+        }
+        if bad.len() > 1 {
+            bad.sort()
+        }
+        for object in bad.iter() {
+            let id = WorldId.new(WORLD, object).unwrap()
+            let h = core.world.find(id).unwrap()
             let mut good = previous_transform(self.shown.as_slice(), id.object()) orelse Transform.default()
             if let Option.Some(parent) = core.world.parent(h) {
                 let up = previous_transform(self.shown.as_slice(), core.entity(parent).id) orelse Transform.default()
@@ -2181,9 +2232,100 @@ Stage {
         let core = self.home.get()
         world_pose(core, core.handle(Entity { id })?)
     }
-    // Compare with what was reported before.
-    priv fn report(&mut self): Result<Frame> {
-        let now = self.bodies()?
+    // A replacement may reuse an old handle slot or leave the population
+    // unchanged. Check every durable ID before changing any published row.
+    // Exclusively sparse or hierarchical pictures use the full compositor.
+    priv fn flat_membership(&self): bool {
+        let world = &self.home.get().world
+        if world.len() != self.shown.len()
+            || world.has_hierarchy()
+            || world.sparse_component<Transform>()
+            || world.sparse_component<Name>()
+            || world.sparse_component<Look>() {
+            return false
+        }
+        for table in 0..world.archetype_count() {
+            for row in 0..world.table_len(table) {
+                if picture_index(self.shown.as_slice(), world.row_id(table, row).object()).is_none() {
+                    return false
+                }
+            }
+        }
+        true
+    }
+    // Read each dense column once per table. Stable identity determines the
+    // destination, not row order. Strings are copied only for changed names or
+    // meshes; an unchanged cell emits nothing. Keep output sorted after migration.
+    priv fn flat_diff(&mut self, frame: &mut Frame) {
+        let world = &self.home.get().world
+        let n = self.shown.len()
+        self.picture_changes.truncate(n)
+        while self.picture_changes.len() < n {
+            self.picture_changes.push(0)
+        }
+        let mut dirty = false
+        for table in 0..world.archetype_count() {
+            let count = world.table_len(table)
+            if count == 0 {
+                continue
+            }
+            let positions = world.read_column<Transform>(table)
+            let looks = world.read_column<Look>(table)
+            let names = world.read_column<Name>(table)
+            for row in 0..count {
+                let id = world.row_id(table, row).object()
+                let ix = picture_index(self.shown.as_slice(), id).unwrap()
+                let old = &mut self.shown[ix]
+                let t = if let Option.Some(ts) = positions { ts[row] } else { Transform.default() }
+                let mut color: u32 = 0xffffff
+                let mut visible = true
+                let mut full = false
+                if let Option.Some(ls) = looks {
+                    let look = &ls[row]
+                    color = look.color & 0xffffff
+                    visible = look.visible
+                    if look.mesh != old.mesh {
+                        old.mesh = look.mesh.clone()
+                        full = true
+                    }
+                } else if !old.mesh.is_empty() {
+                    old.mesh.clear()
+                    full = true
+                }
+                if let Option.Some(ns) = names {
+                    if ns[row].text != old.name {
+                        old.name = ns[row].text.clone()
+                        full = true
+                    }
+                } else if !old.name.is_empty() {
+                    old.name.clear()
+                    full = true
+                }
+                let now = Moved { id, position: t.position, rotation: t.rotation, scale: t.scale, color, visible }
+                let change: u8 = if full { 2 } else if old.now != now { 1 } else { 0 }
+                if change != 0 {
+                    dirty = true
+                    old.now = now
+                }
+                self.picture_changes[ix] = change
+            }
+        }
+        // Render order follows sorted durable IDs, not archetype rows. The
+        // reusable one-byte-per-entity mask avoids both re-sorting and heap
+        // requests when several tables interleave IDs or swap-remove rows.
+        if dirty {
+            for ix in 0..n {
+                if self.picture_changes[ix] == 2 {
+                    frame.spawned.push(self.shown[ix].clone())
+                } else if self.picture_changes[ix] == 1 {
+                    frame.moved.push(self.shown[ix].now)
+                }
+            }
+        }
+    }
+    priv fn report(&mut self, frame: &mut Frame): Result<()> {
+        let flat = self.flat_membership()
+        let now = if flat { List<Body>.new() } else { self.bodies()? }
         let values = self.numbers()
         let nodes = scan_nodes(&mut self.lanes, self.home.get())
         let levels = self.home
@@ -2192,51 +2334,81 @@ Stage {
             .resource_mut<SoundLevels>()
             .map(|l: &mut SoundLevels|: SoundLevels { *l })
         let core = self.home.get_mut()
-        let mut frame = Frame {
-            scene_revision: self.scenes.revision,
-            hud_edits: mem.replace(&mut core.hud_edits, List<hud.HudEdit>.new()),
-            player_requests: std.mem.replace(&mut core.player_requests, List<game_input.PlayerRequest>.new()),
-            frame: core.frame,
-            entities: now.len() as u32,
-            spawned: .new(),
-            moved: .new(),
-            removed: .new(),
-            nodes,
-            sounds: mem.replace(&mut core.cues, List<SoundCue>.new()),
-            levels: if levels == self.levels { Option.None } else { levels },
-            values: .new(),
-            logs: std.mem.replace(&mut core.logs, List<LogLine>.new()),
-            lost_logs: std.mem.replace(&mut core.lost_logs, 0),
-        }
-        let mut i: usize = 0
-        for body in now.iter() {
-            while i < self.shown.len() && self.shown[i].now.id < body.now.id {
+        frame.scene_revision = self.scenes.revision
+        frame.hud_edits = mem.replace(&mut core.hud_edits, .new())
+        frame.player_requests = mem.replace(&mut core.player_requests, .new())
+        frame.frame = core.frame
+        frame.entities = core.world.len() as u32
+        frame.spawned.clear()
+        frame.moved.clear()
+        frame.removed.clear()
+        frame.nodes = nodes
+        frame.sounds = mem.replace(&mut core.cues, .new())
+        frame.levels = if levels == self.levels { Option.None } else { levels }
+        frame.values.clear()
+        frame.logs = mem.replace(&mut core.logs, .new())
+        frame.lost_logs = mem.replace(&mut core.lost_logs, 0)
+        if flat {
+            self.flat_diff(frame)
+        } else {
+            let mut i: usize = 0
+            for body in now.iter() {
+                while i < self.shown.len() && self.shown[i].now.id < body.now.id {
+                    frame.removed.push(self.shown[i].now.id)
+                    i += 1
+                }
+                if i < self.shown.len() && self.shown[i].now.id == body.now.id {
+                    if self.shown[i].mesh != body.mesh || self.shown[i].name != body.name {
+                        frame.spawned.push(body.clone())
+                    } else if self.shown[i].now != body.now {
+                        frame.moved.push(body.now)
+                    }
+                    i += 1
+                } else {
+                    frame.spawned.push(body.clone())
+                }
+            }
+            while i < self.shown.len() {
                 frame.removed.push(self.shown[i].now.id)
                 i += 1
             }
-            if i < self.shown.len() && self.shown[i].now.id == body.now.id {
-                if self.shown[i].mesh != body.mesh || self.shown[i].name != body.name {
-                    frame.spawned.push(body.clone())
-                } else if self.shown[i].now != body.now {
-                    frame.moved.push(body.now)
-                }
-                i += 1
-            } else {
-                frame.spawned.push(body.clone())
-            }
-        }
-        while i < self.shown.len() {
-            frame.removed.push(self.shown[i].now.id)
-            i += 1
+            self.shown = now
         }
         if values != self.tallies {
             frame.values = values.clone()
         }
-        self.shown = now
         self.tallies = values
         self.levels = levels
-        Result.Ok(frame)
+        Result.Ok(())
     }
+}
+
+priv fn picture_index(shown: [Body], id: u64): Option<usize> {
+    if shown.is_empty() {
+        return Option.None
+    }
+    let first = shown[0].now.id
+    if id >= first && id - first < shown.len() as u64 {
+        let at = (id - first) as usize
+        if shown[at].now.id == id {
+            return Option.Some(at)
+        }
+    }
+    let mut lo: usize = 0
+    let mut hi = shown.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = shown[mid].now.id
+        if key == id {
+            return Option.Some(mid)
+        }
+        if key < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    Option.None
 }
 
 test "load v1 absolute game save with transformless groups and reordered rows; v2 saves local values" {
@@ -2291,4 +2463,87 @@ test "runtime entity budget is checked on construction, spawning, and reload" {
     assert(Stage.restore(smaller, saved.as_str()).is_err())?
     let restored = Stage.restore(App.new(), saved.as_str()).unwrap()
     assert_eq(restored.home.get().world.len(), 2 as usize)?
+}
+
+test "flat game comparison preserves renames, hierarchy, swaps and invalid transforms" {
+    let mut stage = Stage.new(App.new(), .new(), Setup.new()).unwrap()
+    let a = stage.place(Placement.new("a", Vec3.new(2.0, 0.0))).unwrap()
+    let b = stage.place(Placement.new("b", Vec3.new(4.0, 0.0))).unwrap()
+    let first = stage.tick(0.016, Controls.none()).unwrap()
+    assert_eq(first.spawned.len(), 2 as usize)?
+    assert(stage.flat_membership())?
+    let h = stage.home.get().handle(Entity { id: a }).unwrap()
+    stage.home.get_mut().world.component_mut<Name>(h).unwrap().text = "a new name with heap storage".to_string()
+    assert(stage.flat_membership())?
+    let renamed = stage.tick(0.016, Controls.none()).unwrap()
+    assert_eq(renamed.spawned.len(), 1 as usize)?
+    assert_eq(renamed.spawned[0].name.as_str(), "a new name with heap storage")?
+    let other = stage.home.get().handle(Entity { id: b }).unwrap()
+    stage.home.get_mut().world.reparent(other, Option.Some(h)).unwrap()
+    assert(!stage.flat_membership())?
+    let nested = stage.tick(0.016, Controls.none()).unwrap()
+    assert_eq(nested.moved[0].position.x, 6.0 as f32)?
+    stage.home.get_mut().world.reparent(other, Option.None).unwrap()
+    stage.home.get_mut().world.component_mut<Transform>(other).unwrap().scale.x = f32.NAN
+    let repaired = stage.tick(0.016, Controls.none()).unwrap()
+    assert_eq(repaired.logs.len(), 1 as usize)?
+    let _ = stage.home.get_mut().world.despawn_subtree(other)
+    let c = stage.place(Placement.new("c", Vec3.zero())).unwrap()
+    assert(!stage.flat_membership())?
+    let replacement = stage.tick(0.016, Controls.none()).unwrap()
+    assert_eq(replacement.spawned[0].now.id, c)?
+    assert_eq(replacement.removed[0], b)?
+}
+
+test "flat game tick allocates no heap blocks after warming long owned names and meshes" {
+    let mut stage = Stage.new(App.new(), .new(), Setup.new()).unwrap()
+    for i in 0..1000 {
+        let mut p = Placement.new("a heap backed name long enough to outgrow a small string", Vec3.new(i as f32, 0.0))
+        p.mesh = "a long immutable mesh name which should not be cloned each time".to_string()
+        let _ = stage.place(p).unwrap()
+    }
+    for _ in 0..3 {
+        let _ = stage.tick(0.016, Controls.none()).unwrap()
+    }
+    let before = __alloc_count()
+    for _ in 0..100 {
+        let frame = stage.tick(0.016, Controls.none()).unwrap()
+        assert(
+            frame.entities == 1000 && frame.spawned.is_empty() && frame.moved.is_empty() && frame.removed.is_empty(),
+        )?
+    }
+    let requests = __alloc_count() - before
+    assert_eq(requests, 0 as u64)?
+}
+
+test "reusable frame emits sparse interleaved durable IDs in order, and does not allocate per moving flat frame" {
+    let mut scene = List<Placement>.new()
+    for i in 0..1000 as u64 {
+        let mut seed = Placement.new("mover", Vec3.zero())
+        seed.id = 2000 - i * 2
+        if i % 2 == 0 {
+            seed.tags.push("even".to_string())
+        }
+        scene.push(seed)
+    }
+    let mut s = Stage.new(App.new(), scene, Setup.new()).unwrap()
+    let mut frame = Frame.empty()
+    for turn in 1..13 {
+        for i in 1..1001 as u64 {
+            let h = s.home.get().handle(Entity { id: 2 * i }).unwrap()
+            s.home.get_mut().world.component_mut<Transform>(h).unwrap().position.x += 1.0
+        }
+        let before = __alloc_count()
+        s.tick_into(0.016, Controls.none(), &mut frame).unwrap()
+        let allocations = __alloc_count() - before
+        if turn > 1 {
+            assert_eq(allocations, 0 as u64)?
+        }
+        assert_eq(frame.moved.len(), 1000 as usize)?
+        for i in 0..1000 as usize {
+            assert_eq((frame.moved[i].id, frame.moved[i].position.x), (2 * (i as u64 + 1), turn as f32))?
+        }
+    }
+    s.tick_into(0.016, Controls.none(), &mut frame).unwrap()
+    assert(frame.moved.is_empty() && frame.spawned.is_empty() && frame.removed.is_empty())?
 }

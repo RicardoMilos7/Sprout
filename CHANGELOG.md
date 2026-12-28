@@ -10,6 +10,7 @@ qualification.
 
 ### Added
 
+- Sprout is now licensed under MIT; bundled third-party notices remain separate.
 - Native Studio with a dark, tabbed workspace, scene hierarchy, Inspector,
   tile editing, code editor, project recovery and isolated Play window.
 - Annotated Carrot components, systems, resources and events, typed queries,

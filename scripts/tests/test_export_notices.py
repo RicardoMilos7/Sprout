@@ -27,6 +27,7 @@ class ExportNotices(unittest.TestCase):
                         package = base / 'game.zip'
                         with zipfile.ZipFile(package, 'w') as archive:
                             archive.writestr(prefix + 'Jolt-MIT.txt', jolt.read_bytes())
+                            archive.writestr(prefix + 'Sprout-MIT.txt', (ROOT / 'LICENSE').read_bytes())
                             for name, path in CHECK.CARROT_NOTICES.items():
                                 if name == 'WebGPU-BSD.txt' and fault == 'missing':
                                     continue

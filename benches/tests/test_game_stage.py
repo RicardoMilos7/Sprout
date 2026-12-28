@@ -1,0 +1,58 @@
+"""Fail closed on missing measurements, different workloads and regressions."""
+import copy
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import game_stage as bench
+
+
+def mock_receipt():
+    r = dict(workload="fixture", machine_id="same-host", system=["host"], compiler="pinned", processes=3, frames=5)
+    r["results"] = {str(n): {op: {"max_heap_requests": int(op not in {"idle-frame", "move-compare"}), "time_ns": {"median": 100, "p99": 200}}
+                              for op in bench.OPS} for n in bench.SIZES}
+    return r
+
+
+class Gate(unittest.TestCase):
+    def test_exact_budget_and_same_host(self):
+        base = mock_receipt()
+        r = copy.deepcopy(base)
+        r["results"]["1000"]["events"]["time_ns"]["p99"] = 220
+        self.assertEqual(bench.verify(r, base), [])
+        r["results"]["1000"]["events"]["time_ns"]["p99"] = 221
+        self.assertTrue(bench.verify(r, base))
+        r["machine_id"] = "elsewhere"
+        with self.assertRaises(ValueError):
+            bench.verify(r, base)
+
+    def test_zero_counter_cannot_stand_in_for_instrumentation(self):
+        r = mock_receipt()
+        r["results"]["10000"]["spawn"]["max_heap_requests"] = 0
+        self.assertTrue(bench.verify(r))
+        r = mock_receipt()
+        r["results"]["10000"]["idle-frame"]["max_heap_requests"] = 1
+        self.assertTrue(bench.verify(r))
+
+    def test_missing_operation_or_truncated_burst(self):
+        n = 10000
+        out = []
+        for op in bench.ONCE | bench.FRAMED:
+            for _ in range(1 if op in bench.ONCE else 5):
+                out.append((n, op, n, 7, 0))
+        for i in range(0, n, 1024):
+            out.extend([(n, "events", min(n - i, 1024), 7, 1),
+                        (n, "events-compare", n, 7, 0)])
+        self.assertEqual(set(bench.validate(out, n, 5)), bench.OPS)
+        with self.assertRaises(ValueError):
+            bench.validate(out[:-1], n, 5)
+        broken = list(out)
+        broken[-2] = (n, "events", 1024, 7, 1)
+        with self.assertRaises(ValueError):
+            bench.validate(broken, n, 5)
+
+    def test_unrelated_log_lines_are_not_samples(self):
+        self.assertEqual(bench.records("a progress message", "time"), [])
+        with self.assertRaises(ValueError):
+            bench.records("stage-scale time 1000 idle-frame 1000 -1 0", "time")

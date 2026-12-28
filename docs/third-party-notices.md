@@ -1,11 +1,10 @@
 # Third-party notices and game exports
 
-Public source is not an engine-wide license. The engine owner must choose its
-license before Sprout 1.0, tracked in [#132](https://github.com/RicardoMilos7/Sprout/issues/132).
-The original procedural templates have their own stated terms in
-[`packages/templates/README.md`](../packages/templates/README.md); individual
-sample art/audio files have adjacent notices or sidecar metadata. These do not
-grant a license to the whole engine.
+Sprout's original code and documentation are licensed under the [MIT License](../LICENSE).
+This does not change the separate terms of third-party libraries, fonts or
+sample assets. The older original procedural templates were also made available
+under the terms stated in [`packages/templates/README.md`](../packages/templates/README.md).
+Individual sample art/audio files retain their adjacent notices or sidecar metadata.
 
 ## Current inventory
 
@@ -18,7 +17,7 @@ grant a license to the whole engine.
 | Inter 4.1 (Carrot Sans) | Carrot pin: `packages/fonts/LICENSE-INTER.txt` | Embedded outlines, SIL OFL |
 | Unicode data | Carrot pin: `packages/unicode/LICENSE-UNICODE.txt` | Embedded tables |
 | AccessKit C 0.24.0 | Carrot pin: `packages/radish/native/LICENSE.accesskit` | Optional native Studio accessibility provider |
-| Original Studio icons | `editor/desktop/src/icons.ct`, brand files | Sprout-origin work; engine license pending |
+| Original Studio icons | `editor/desktop/src/icons.ct`, brand files | Sprout-origin work; MIT |
 | Original sample sounds and art | [Sound notice](../games/script-demo/sound/LICENSE.txt), [sprite notice](../games/nodes-demo/art/LICENSE.txt), [HUD notice](../games/hud-demo/art/LICENSE.txt); adjacent `.sproutmeta` sidecars | Include corresponding credits when redistributing the media |
 
 The exact Carrot source is recorded in [`toolchain/carrot.json`](../toolchain/carrot.json).
@@ -29,7 +28,7 @@ audit the **actual** files, including transitive bundled provider dependencies,
 and collect the notices from their matching distributions. The table above
 is a starting inventory, not a blanket claim of clearance.
 
-Desktop scene-game exports already collect adjacent Jolt notices and provider,
+Desktop scene-game exports include the Sprout MIT notice, adjacent Jolt notices and provider,
 font and Unicode notices when the corresponding source is available. The
 archive's manifest records the included bytes. A game author must check the
 exported `licenses/` directory, include their own third-party asset notices

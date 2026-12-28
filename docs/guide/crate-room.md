@@ -15,6 +15,10 @@ sprout export desktop --project-root my_room --output my-room.zip --json
 
 Unpack the complete archive and launch the game on the same supported OS. The project is yours to edit; the exported ZIP is what you share with a player.
 
+## Make a live change
+
+Start Play and move the walker away from its starting point. In `src/room.ct`, find `steer` and change `push.scaled(walker.speed)` to `push.scaled(walker.speed * 0.5)`. Save the source while the window is open. After the rebuild, the same character should move at half speed from its present position, not restart the room. Restore the expression and save before trying the original route. Changing a system’s behavior takes effect on its next invocation; changing a component’s default does not replace values in a running world.
+
 ## Verify the unmodified puzzle
 
 From the engine checkout, with Jolt on the link path:

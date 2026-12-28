@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Build a signed, notarized macOS disk image. Never signs ad hoc."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess as sp
+import tempfile
+
+from stage import version
+
+
+def run(cmd): sp.run(cmd,check=True)
+def read(cmd): return sp.check_output(cmd,text=True).strip()
+def system(name): return name.startswith(('/usr/lib/','/System/Library/'))
+
+
+def dependencies(binary):
+    lines=read(['otool','-L',binary]).splitlines()[1:]
+    return [s.strip().split(' (compatibility version',1)[0] for s in lines]
+
+
+def link_closure(binaries,lib):
+    """Replace build-machine absolute dependencies before signing. Missing or
+    ambiguous non-system libraries fail; none are fetched from the network."""
+    brew=Path(read(['brew','--prefix'])).resolve()
+    selected={}; queue=list(binaries); done=set()
+    for binary in queue:
+        if binary in done: continue
+        done.add(binary)
+        ids=read(['otool','-D',binary]).splitlines()[1:] if binary.suffix=='.dylib' else []
+        for ref in dependencies(binary):
+            if system(ref) or ref in ids: continue
+            if ref.startswith('@loader_path/'):
+                source=(binary.parent/ref.removeprefix('@loader_path/')).resolve()
+            elif ref.startswith('@rpath/'):
+                # Resolve only the declared paths, never search the user's cwd.
+                rpaths=re.findall(r'cmd LC_RPATH\s+cmdsize \d+\s+path (.+?) \(offset',read(['otool','-l',binary]))
+                candidates={(Path(r.replace('@loader_path',str(binary.parent)))/ref.removeprefix('@rpath/')).resolve()
+                            for r in rpaths if r.startswith(('/','@loader_path/'))}
+                candidates={p for p in candidates if p.is_file()}
+                if len(candidates)!=1: raise ValueError(f'cannot uniquely resolve {ref} of {binary}: {candidates}')
+                source=candidates.pop()
+            elif ref.startswith('/'): source=Path(ref).resolve()
+            else: raise ValueError(f'unknown reference {ref} in {binary}')
+            if not (source.is_relative_to(brew) or source.is_relative_to(lib)) or not source.is_file():
+                raise ValueError(f'unapproved build-machine library {source}')
+            name=Path(ref).name
+            dest=lib/name
+            if dest not in done and dest not in queue:
+                # A pre-existing packaged artifact cannot be silently replaced.
+                if dest.exists() and dest.resolve()!=source and hashlib.sha256(dest.read_bytes()).digest()!=hashlib.sha256(source.read_bytes()).digest():
+                    raise ValueError(f'different libraries named {name}')
+                if not dest.exists(): shutil.copy2(source,dest);dest.chmod(0o755)
+                queue.append(dest)
+            if name in selected and selected[name]!=source: raise ValueError(f'conflicting {name}')
+            selected[name]=source
+            new='@loader_path/'+os.path.relpath(dest,binary.parent)
+            if new!=ref: run(['install_name_tool','-change',ref,new,binary])
+        if ids: run(['install_name_tool','-id','@rpath/'+binary.name,binary])
+    for binary in done:
+        for ref in dependencies(binary):
+            if system(ref) or (binary.suffix=='.dylib' and ref=='@rpath/'+binary.name): continue
+            if not ref.startswith('@loader_path/') or not (binary.parent/ref[len('@loader_path/'):]).resolve().is_file():
+                raise ValueError(f'unrelocatable final binary {binary}: {ref}')
+    return sorted(done)
+
+
+def make(payload,out_dir):
+    marker=json.loads((payload/'sprout-install.json').read_text())
+    if marker.get('platform')!='macos-arm64': raise ValueError('not an Apple Silicon SDK')
+    v=version(marker['version']);identity=os.environ.get('SPROUT_MAC_IDENTITY','')
+    # A specific configured Developer ID identity, never "-" (ad-hoc).
+    if not re.fullmatch(r'[A-Fa-f0-9]{40}',identity): raise ValueError('a Developer ID Application certificate fingerprint is required')
+    if not any(identity.upper() in line.upper() and 'Developer ID Application:' in line
+               for line in read(['security','find-identity','-v','-p','codesigning']).splitlines()):
+        raise ValueError('configured Developer ID Application identity is unavailable')
+    profile=os.environ.get('SPROUT_NOTARY_PROFILE','')
+    if not profile: raise ValueError('a configured notarytool keychain profile is required')
+    out_dir.mkdir(parents=True,exist_ok=True)
+    artifact=out_dir/f'sprout-studio-{v}-macos-arm64.dmg'
+    if artifact.exists() or artifact.is_symlink(): raise FileExistsError(artifact)
+    with tempfile.TemporaryDirectory(dir=out_dir,prefix='.sprout-mac-') as name:
+        work=Path(name);image=work/'image';app=image/'Sprout Studio.app';contents=app/'Contents'
+        root=contents/'Resources/engine';shutil.copytree(payload,root)
+        exe=contents/'MacOS/SproutStudio';exe.parent.mkdir(parents=True);shutil.copy2(root/'bin/sprout-studio',exe)
+        (contents/'Info.plist').write_bytes(plistlib.dumps({'CFBundlePackageType':'APPL','CFBundleIdentifier':'org.sprout.Studio',
+          'CFBundleName':'Sprout Studio','CFBundleExecutable':'SproutStudio','CFBundleVersion':v.split('-')[0],
+          'CFBundleShortVersionString':v.split('-')[0],'NSHighResolutionCapable':True,'LSMinimumSystemVersion':'13.0'}))
+        # Live game source compiles to user-owned, unsigned dylibs. Only the two
+        # processes that deliberately load local game code get this entitlement.
+        ent=work/'game-plugin.plist';ent.write_bytes(plistlib.dumps({'com.apple.security.cs.disable-library-validation':True}))
+        natives=[*root.joinpath('bin').iterdir(),*root.joinpath('programs').iterdir(),
+                 root/'toolchain/bin/carrot',root/'lib/libwgpu_native.dylib',exe]
+        sign=['codesign','--force','--sign',identity,'--timestamp','--options','runtime']
+        for binary in link_closure(natives,root/'lib'):
+            extra=['--entitlements',ent] if binary.parent==root/'programs' else []
+            run([*sign,*extra,binary]);run(['codesign','--verify','--strict',binary])
+        run([*sign,app]);run(['codesign','--verify','--deep','--strict',app])
+        (image/'Applications').symlink_to('/Applications',target_is_directory=True)
+        dmg=work/'candidate.dmg'
+        run(['hdiutil','create','-quiet','-format','UDZO','-fs','HFS+','-volname','Sprout Studio','-srcfolder',image,dmg])
+        run([*sign,dmg])
+        result=json.loads(read(['xcrun','notarytool','submit',dmg,'--keychain-profile',profile,'--wait','--timeout','45m','--output-format','json']))
+        if result.get('status')!='Accepted': raise ValueError(f'notarization was not accepted: {result.get("status")}')
+        run(['xcrun','stapler','staple',dmg]);run(['xcrun','stapler','validate',dmg])
+        run(['codesign','--verify','--strict',dmg])
+        os.link(dmg,artifact)
+    return artifact
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('payload',type=Path);p.add_argument('out',type=Path)
+    a=p.parse_args();print(make(a.payload.resolve(),a.out.resolve()))

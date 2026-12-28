@@ -2,6 +2,39 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## December 28 — Readiness fixes and release preparation
+
+- **Crash isolation (#100):** real Studio child-crash tests preserved unsaved
+  scene and source on Linux x64, Windows x64, and Apple Silicon macOS. See
+  [native receipts](../packages/editor_play/README.md).
+- **Inspector (#137, #138):** a rename confirmation appears only on a changed
+  nonempty trimmed draft; no-op confirmation does not create an Undo entry.
+  Add component and the entire picker now follow all Inspector cards. Nine
+  focused real native Linux Studio Driver tests passed; the other desktops
+  remain CI qualification, not physical display evidence.
+- **Game scale (#124):** typed independent row-system workers and the owned
+  data/commit boundary preserve deterministic results. Native tests exercise
+  concurrent rendezvous and serial comparison; the raw `Cell` API remains
+  serial instead of exposing an unsound shared world. The new benchmark measures
+  actual Stage work at 1k/10k/100k; the full performance budget is still gated.
+- **World and debugger (#122, #126):** validated schedule edges, paged checks,
+  timings, source edge editing and schema-aware rename are integrated. The
+  actual Carrot LSP field-rename oracle changed two scenes and a prefab, left
+  unrelated fields intact, and supported byte-exact Undo. Native debugger
+  races have protocol coverage; Linux attach is denied by this host and the
+  Apple hardware/backend gate still needs a result.
+- **Updates / starter games (#136, #129):** public GitHub release metadata is
+  fetched off the UI path, with stable/preview selection, rate-limit and offline
+  handling. Six focused native policy/transport tests passed; signing/install
+  remains a separate release gate. The Project Hub creates component-based
+  games from four options. Independent generated Cliff Hop and Seed Run
+  projects completed their native game-library play tests; additional hosted
+  export/physical platform checks are separate.
+- **Release preparation (#130–#133):** searchable versioned API/guide, migration
+  instructions, changelog, contributor and security guides, additional desktop
+  export notices, and a project-backup primitive are in place. The owner selected MIT for Sprout. Actual signing credentials must be provisioned by
+  the maintainer, and previous-release/first-time player gates remain open.
+
 ## December 27 — Games as an entity component system
 
 Measured on Windows 11 x64. Linux and macOS have not run this yet.

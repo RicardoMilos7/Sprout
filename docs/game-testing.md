@@ -84,3 +84,45 @@ and observer delivery stay serial. Browser targets and apps without a usable
 worker pool keep the inline path. `Stage.parallel_stats()` reports completed
 parallel batches and the worker bitmask, not an estimated speedup. Copying
 and publishing rows has a cost, so use the ordinary query API for cheap work.
+
+## Whole-game scale gate
+
+```sh
+python3 benches/game_stage.py --machine-id your-machine-id --out .sprout/stage.json
+# After a change, on the same host and pinned compiler:
+python3 benches/game_stage.py --machine-id your-machine-id --baseline .sprout/stage.json --out .sprout/stage-next.json
+```
+
+At **1,000, 10,000 and 100,000 entities**, this workload creates objects through
+`Commands.spawn`, moves every transform through a game query, receives one
+numbered event per entity in two-generation batches, and removes all objects
+through deferred commands. Every measured host frame compares real Sprout
+state. It verifies all emitted persistent IDs, transform values, event order
+and removal order. Iteration and host comparison are timed independently:
+a sub-2-ms kernel does not imply a sub-2-ms whole frame.
+
+Timing comes from the optimized standalone binary, not a checking allocator;
+a separate native test run counts actual allocation requests around the same
+operations. Setup, compilation, println and oracle loops are outside the timed
+intervals. The CI job checks zero warm idle-frame allocations at all three
+sizes, keeps raw timings, and rejects median or p99 regressions above 10%
+against **the same workload on the same runner** when a base is available.
+The reference desktop's absolute 2-ms 100K ECS integration budget still has
+its own gate. Hosted CPU tests do not measure display latency or GPU time.
+
+`Stage.tick()` returns an independently owned frame; if a renderer consumes
+one frame at a time it can reuse the output buffers instead:
+
+```carrot
+let mut output = Frame.empty()
+stage.tick_into(seconds, controls, &mut output)?
+for change in output.moved.iter() {
+    // Update the rendered object identified by change.id before the next tick.
+}
+```
+
+The same `finish_frame_into(&mut output)` works after `advance_systems` for
+hosts that perform save/load operations between the two phases. Flat pictures
+retain a byte of scratch per entity and only copy changed names/meshes. New
+bodies, hierarchy recomposition, arbitrary game allocations and optional
+profiler/IO output are not claimed to be allocation-free.

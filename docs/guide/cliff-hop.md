@@ -15,6 +15,10 @@ sprout export desktop --project-root my_hop --output my-hop.zip --json
 
 The output argument resolves against the project; use an absolute output path to choose a different directory. Unpack the whole archive, not just its executable. On Linux launch the executable; on Windows open the EXE; on macOS open the app. A successful export checks bytes, not whether a keyboard or GPU works on another machine.
 
+## Change code without restarting the game
+
+Press Play and collect a coin. Keep the game running. In `src/hop.ct` find the assignment beginning `body.wish = Vec3.new(input.value.stick().x * hopper.speed, 0.0)`. For a slow-motion walk, multiply that x value by `0.5` and save the **source file**. Let the rebuild finish, then move again. Walking should slow down while the collected coin stays collected. Restore the original expression and save. If compilation fails, read the first file/line diagnostic and correct the edit; no restart or edits to generated glue should be necessary. The route below tests preserving game state through a rebuild; it does not pretend to type the change into a physical keyboard.
+
 ## Reproduce the original game ending
 
 From the engine checkout with Jolt on the link path, give the runner the absolute path of your newly created, **unchanged** game:

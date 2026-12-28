@@ -57,15 +57,115 @@ priv fn at<T>(result: Result<T, io.IoError>, context: str): Result<T, String> {
     result.map_err(|e| format("{}: {}", context, e))
 }
 
+// Keep the names we actually enumerated. A directory can be edited without
+// a detectable timestamp change (FAT, coarse timestamps, atomic renames).
+priv struct DirectoryReceipt {
+    path: String,
+    names: List<String>,
+}
+priv struct FileReceipt {
+    source: String,
+    copy: String,
+    size: u64,
+}
+priv struct CopyReceipts {
+    dirs: List<DirectoryReceipt>,
+    files: List<FileReceipt>,
+}
+
+priv fn changed(path: str): String {
+    format("{} changed while making the backup. Close other writers and retry.", path)
+}
+
+priv fn ordinary(path: str, directory: bool): Result<(), String> {
+    let m = at(fs.metadata(path), path)?
+    let resolved = at(fs.canonicalize(path), path)?
+    if m.is_symlink() || (directory && !m.is_dir()) || (!directory && !m.is_file()) || resolved.as_str() != path {
+        return Result.Err(format("The backup path is no longer an ordinary entry: {}", path))
+    }
+    Result.Ok(())
+}
+
+// read() may report short successful reads. Compare independent, complete
+// blocks in bounded memory, rather than assuming equal read boundaries.
+priv fn block(file: &mut fs.File, data: &mut List<u8>, limit: usize): Result<(), String> {
+    data.clear()
+    while data.len() < limit {
+        let needed = limit - data.len()
+        if at(file.read(data, needed), "Verify backup file")? == 0 {
+            break
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn verify_files(receipts: &CopyReceipts): Result<(), String> {
+    let mut a = List<u8>.new()
+    let mut b = List<u8>.new()
+    for item in receipts.files.iter() {
+        let path = item.source.as_str()
+        ordinary(path, false)?
+        ordinary(item.copy.as_str(), false)?
+        let mut src = at(fs.File.open(path), path)?
+        let mut dst = at(fs.File.open(item.copy.as_str()), item.copy.as_str())?
+        let mut remaining = item.size
+        while remaining != 0 {
+            let count = remaining.min(65536) as usize
+            block(&mut src, &mut a, count)?
+            block(&mut dst, &mut b, count)?
+            if a.len() != count || b != a {
+                return Result.Err(changed(path))
+            }
+            remaining -= count as u64
+        }
+        block(&mut src, &mut a, 1)?
+        block(&mut dst, &mut b, 1)?
+        if !a.is_empty() || !b.is_empty() {
+            return Result.Err(changed(path))
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn verify_directories(receipts: &CopyReceipts): Result<(), String> {
+    for directory in receipts.dirs.iter() {
+        let path = directory.path.as_str()
+        ordinary(path, true)?
+        let mut actual = List<String>.new()
+        let mut it = at(fs.read_dir_entries(path), path)?
+        while let Option.Some(next) = it.next() {
+            if actual.len() >= directory.names.len() {
+                return Result.Err(changed(path))
+            }
+            actual.push(at(next, path)?.name)
+        }
+        actual.sort()
+        if actual != directory.names {
+            return Result.Err(changed(path))
+        }
+    }
+    Result.Ok(())
+}
+
 priv fn copy_tree(source: str, backup: str): Result<(), String> {
+    let receipts = copy_tracked(source, backup)?
+    verify_files(&receipts)?
+    verify_directories(&receipts)
+}
+
+priv fn copy_tracked(source: str, backup: str): Result<CopyReceipts, String> {
+    let mut receipts = CopyReceipts { dirs: List<DirectoryReceipt>.new(), files: List<FileReceipt>.new() }
     let mut pending = List<(String, String)>.from([(source.to_string(), backup.to_string())])
     let mut count: usize = 0
     let mut total: u64 = 0
     while let Option.Some((from, to)) = pending.pop() {
+        ordinary(from.as_str(), true)?
+        let mut names = List<String>.new()
         let mut entries = at(fs.read_dir_entries(from.as_str()), from.as_str())?
         while let Option.Some(next) = entries.next() {
             let item = next.map_err(|e| format("Read entry: {}", e))?
             let name = item.name.as_str()
+            names.push(item.name.clone())
             count += 1
             if count > MAX_ENTRIES || name == MARKER {
                 return Result.Err("Project backup exceeds the entry limit or contains a reserved marker.".to_string())
@@ -92,13 +192,16 @@ priv fn copy_tree(source: str, backup: str): Result<(), String> {
                 if size != meta.size || now.size != meta.size || now.modified != meta.modified {
                     return Result.Err(format("{} changed while copying; close other writers and retry.", path.as_str()))
                 }
+                receipts.files.push(FileReceipt { source: actual, copy: dest.as_str().to_string(), size })
                 total += size
             } else {
                 return Result.Err(format("Cannot back up special file {}", path.as_str()))
             }
         }
+        names.sort()
+        receipts.dirs.push(DirectoryReceipt { path: from, names })
     }
-    Result.Ok(())
+    Result.Ok(receipts)
 }
 
 test "upgrade backup preserves project files and never clobbers a previous backup" {
@@ -135,4 +238,29 @@ test "upgrade backup leaves originals and marks failed copy" {
     assert(backup_project(root.as_str()).is_err())?
     assert_eq(io.read_to_string(root.join(MARKER).as_str()).unwrap().as_str(), "reserved")?
     assert(fs.exists(dir.join("garden-sprout-backup-1/.sprout-backup-incomplete").as_str()))?
+}
+
+test "upgrade backup checks nested renames, additions, removals and same-size file changes before publication" {
+    let dir = tempfile.TempDir.new().unwrap()
+    fs.create_dir_all(dir.join("source/src").as_str()).unwrap()
+    fs.create_dir(dir.join("copy").as_str()).unwrap()
+    let src = fs.canonicalize(dir.join("source").as_str()).unwrap()
+    let dst = fs.canonicalize(dir.join("copy").as_str()).unwrap()
+    let first = Path.new(src.as_str()).join("src/alpha")
+    let replacement = Path.new(src.as_str()).join("src/beta")
+    fs.write(first.as_str(), "alpha".as_bytes()).unwrap()
+    let receipt = copy_tracked(src.as_str(), dst.as_str()).unwrap()
+    assert(verify_files(&receipt).is_ok())?
+    assert(verify_directories(&receipt).is_ok())?
+    let extra = Path.new(src.as_str()).join("src/extra")
+    fs.write(extra.as_str(), "new".as_bytes()).unwrap()
+    assert(verify_directories(&receipt).is_err())?
+    fs.remove_file(extra.as_str()).unwrap()
+    fs.rename(first.as_str(), replacement.as_str()).unwrap()
+    assert(verify_directories(&receipt).is_err())?
+    fs.remove_file(replacement.as_str()).unwrap()
+    assert(verify_directories(&receipt).is_err())?
+    fs.write(first.as_str(), "omega".as_bytes()).unwrap()
+    assert(verify_directories(&receipt).is_ok())?
+    assert(verify_files(&receipt).is_err())?
 }

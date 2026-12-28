@@ -10,8 +10,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from check_game_export import make as export_and_inspect
+
 ROOT = Path(__file__).resolve().parents[1]
-STARTERS = ("platformer", "top-down", "third-person", "empty")
+PROJECTS = {"platformer": ("my_hop", "hop"), "top-down": ("my_seed", "seed"),
+            "third-person": ("my_room", "room"), "empty": ("my_empty", None)}
+STARTERS = tuple(PROJECTS)
 
 
 def run(argv, cwd, ok=True, timeout=900):
@@ -22,15 +26,16 @@ def run(argv, cwd, ok=True, timeout=900):
     return child.stdout
 
 
-def play(sprout, carrot, parent, kinds):
+def play(sprout, carrot, parent, kinds, exports=None):
     route = parent / ("play-physics.exe" if os.name == "nt" else "play-physics")
     if set(kinds) & {"platformer", "third-person"}:
         run([carrot, "build", "packages/script_host", "--example", "play_physics",
              "--locked", "--offline", "-o", route], ROOT)
-    for i, kind in enumerate(kinds):
+    for kind in kinds:
         # Deliberately not named after a sample, inside the engine, or the cwd
         # of Studio. Source and engine paths may contain spaces.
-        name = f"my_game_{i}"
+        name, archive = PROJECTS[kind]
+        print(f"Creating {name} via the {kind} starter", flush=True)
         target = parent / name
         command = [sprout, "game", "new", name, "--starter", kind, "--engine", ROOT, "--json"]
         made = json.loads(run(command, parent))
@@ -59,6 +64,9 @@ def play(sprout, carrot, parent, kinds):
             else:
                 assert not end["bodies"] and logs.count("The empty game is ready.") == 1, (end, logs)
             print(f"{kind}: ran {frames} frames, {len(end['bodies'])} bodies, objective verified", flush=True)
+        if exports and archive:
+            exports.mkdir(parents=True, exist_ok=True)
+            export_and_inspect(sprout, target, exports / (archive + ".zip"))
 
 
 if __name__ == "__main__":
@@ -66,6 +74,8 @@ if __name__ == "__main__":
     parser.add_argument("sprout", type=Path, help="built Sprout CLI executable")
     parser.add_argument("--carrot", default=os.environ.get("CARROT_BIN", "carrot"))
     parser.add_argument("--only", choices=STARTERS, action="append", help="test one starter (repeatable)")
+    parser.add_argument("--exports", type=Path, help="also export and inspect all three playable games here")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sprout starter games ") as clean:
-        play(args.sprout.resolve(strict=True), args.carrot, Path(clean).resolve(), args.only or STARTERS)
+        play(args.sprout.resolve(strict=True), args.carrot, Path(clean).resolve(), args.only or STARTERS,
+             args.exports.resolve() if args.exports else None)

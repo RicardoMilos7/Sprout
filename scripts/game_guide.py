@@ -133,6 +133,9 @@ def build(root, version, out, carrot):
     commit = git(root, "rev-parse", "HEAD")
     if version != "dev" and git(root, "rev-parse", "--verify", f"refs/tags/{version}^{{commit}}") != commit:
         raise ValueError("release tag does not point to this checkout")
+    if version != "dev" and git(root, "status", "--porcelain", "--untracked-files=normal", "--",
+                                "docs/guide", "packages", "toolchain/carrot.json", "carrot.toml", "carrot.lock"):
+        raise ValueError("release documentation must be built from unmodified package and guide sources")
     out.mkdir(parents=True, exist_ok=False)
     exe, receipt = compiler(carrot)
     api = out / "api"
@@ -140,7 +143,7 @@ def build(root, version, out, carrot):
     count = check_search(api)
     nav = ('<strong>Sprout</strong> · <a href="index.html">Game guide</a>'
            '<a href="api/index.html">Search game API</a><a href="../index.html">All versions</a>')
-    footer = f'{escape(version)} · <a href="{SOURCE}{commit}/">{commit[:12]}</a> · generated from this source'
+    footer = f'{escape(version)} · <a href="https://github.com/RicardoMilos7/Sprout/commit/{commit}">{commit[:12]}</a> · generated from this source'
     for md in sorted((root / GUIDE).glob("*.md")):
         title = md.read_text(encoding="utf-8").splitlines()[0].removeprefix("# ")
         (out / page_name(md)).write_text(page(title, nav, guide_html(root, md, commit), footer), encoding="utf-8")

@@ -82,6 +82,11 @@ Or open the folder in Studio and press **Play**.
 
 [Game API](packages/game/README.md) · [Studio guide](editor/README.md#make-a-game) · [Sample game](games/script-demo/README.md)
 
+## License
+
+Sprout is [MIT licensed](LICENSE). Bundled dependencies and assets keep their own
+[third-party notices](docs/third-party-notices.md).
+
 ## Available packages
 
 - **Foundation & Runtime:** `sprout_core`, `sprout_math`, `sprout_jobs`, `sprout_ecs`, `sprout_schedule`, `sprout_app`, `sprout_reflect`, `sprout_commands`, `sprout_scene`, `sprout_input`, `sprout_window`

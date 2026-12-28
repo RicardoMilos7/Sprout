@@ -1,0 +1,384 @@
+//! One explicit project-level edit. The compiler identifies declarations and
+//! references; only Sprout's typed records and recognized order annotations are
+//! handled here. Unknown/stale changes abort instead of partially applying an
+//! editor rename to unrelated text.
+priv use std.channel.Channel
+priv use std.io.IoErrorKind
+priv use std.path.Path
+
+priv use sprout_commands.{MAX_SCENE_BYTES, Session, SymbolKind, SymbolMove}
+priv use sprout_game_scene.SceneBook
+priv use sprout_script_host.{Found, GLUE_MARK, declaration_byte, renamed_orders}
+priv use tempfile.TempFile
+
+priv use code_lsp.{FileEdit, clean_path}
+priv use code_text.{CodeText, Edit, Pos}
+priv use project.read_text
+
+priv const BUDGET: usize = 32 * 1024 * 1024
+priv const SOURCE: usize = 2 * 1024 * 1024
+priv const LIMIT: usize = 2048
+struct Change : Clone {
+    path: String,
+    before: String,
+    after: String,
+}
+struct Proposal {
+    root: String,
+    home: String,
+    path: String,
+    at: Pos,
+    symbol: SymbolMove,
+    sources: Map<String, String>,
+}
+struct Receipt {
+    root: String,
+    changed: List<Change>,
+}
+priv fn real(root: str, path: str): Result<(), String> {
+    if !Path.new(path).starts_with(root)
+        || !fs.metadata(path).is_ok_and(|s| s.is_file() && !s.is_symlink())
+        || !fs.canonicalize(path).is_ok_and(|p| clean_path(p.as_str()) == clean_path(path)) {
+        return Result.Err(format("Not an ordinary project file: {}", path))
+    }
+    Result.Ok(())
+}
+/// Fail closed if sources are inaccessible, linked outside the tree, added,
+/// or exceed the budget; never silently rename a subset of a game.
+priv fn files(root: str, home: str): Result<List<String>, String> {
+    let dir = clean_path(Path.new(home).join("src").as_str())
+    if !Path.new(dir.as_str()).starts_with(root) {
+        return Result.Err("Game sources are not inside this project.".to_string())
+    }
+    let mut left = [dir].to_list()
+    let mut out = List<String>.new()
+    let mut dirs: usize = 0
+    while let Option.Some(folder) = left.pop() {
+        dirs += 1
+        if dirs > LIMIT
+            || clean_path(
+                fs.canonicalize(folder.as_str()).map_err(|e| format("Resolve source directory: {}", e))?.as_str(),
+            ).as_str() !=
+                folder.as_str() {
+            return Result.Err("Too many or non-local source directories.".to_string())
+        }
+        let entries = fs.read_dir_entries(folder.as_str()).map_err(|e| format("Inspect source directory: {}", e))?
+        for one in entries {
+            let item = one.map_err(|e| format("Read source directory: {}", e))?
+            if item.name.starts_with(".") {
+                continue
+            }
+            let path = clean_path(Path.new(folder.as_str()).join(item.name.as_str()).as_str())
+            if item.is_symlink() {
+                return Result.Err(format("Resolve source link {} before renaming.", path))
+            }
+            if item.is_dir() {
+                left.push(path)
+            } else if item.name.ends_with(".ct") {
+                if out.len() >= LIMIT {
+                    return Result.Err("Too many source files for a safe project rename.".to_string())
+                }
+                real(root, path.as_str())?
+                out.push(path)
+            }
+        }
+    }
+    out.sort()
+    Result.Ok(out)
+}
+fn prepare(root: str, home: str, f: &Found, field: str, change: SymbolMove): Result<Proposal, String> {
+    if !change.valid() || !f.package.is_empty() {
+        return Result.Err("Choose a different game-owned identifier.".to_string())
+    }
+    let target_matches = match change.kind.clone() {
+        SymbolKind.Field(owner) =>
+            !field.is_empty()
+            && field == change.old.as_str()
+            && f.name == owner
+            && f.kind != sprout_script_host.FoundKind.System,
+        SymbolKind.System => field.is_empty() && f.kind == sprout_script_host.FoundKind.System && f.name == change.old,
+        SymbolKind.Component =>
+            field.is_empty() && f.kind == sprout_script_host.FoundKind.Component && f.name == change.old,
+    }
+    if !target_matches {
+        return Result.Err("The project symbol no longer matches the declaration.".to_string())
+    }
+    let path = clean_path(Path.new(home).join("src").join(f.file.as_str()).as_str())
+    let mut bytes: usize = 0
+    let mut sources = Map<String, String>.new()
+    for file in files(root, home)?.into_iter() {
+        let text = read_text(file.as_str(), SOURCE)?
+        bytes += text.len()
+        if bytes > BUDGET {
+            return Result.Err("Source snapshots exceed the 32 MiB refactor budget.".to_string())
+        }
+        sources.insert(file, text)
+    }
+    let text = sources.get(&path) orelse return Result.Err("Declaration was not in the open game package.".to_string())
+    let at =
+        declaration_byte(text.as_str(), f, field)
+        orelse return Result.Err("The declaration has moved; refresh World.".to_string())
+    let prefix = text.as_str()[0..at]
+    let pos = Pos.new(
+        prefix.as_bytes().iter().filter(|b| *b == 10).count(),
+        (prefix.rsplit("\n").next() orelse "").len(),
+    )
+    Result.Ok(Proposal { root: root.to_string(), home: home.to_string(), path, at: pos, symbol: change, sources })
+}
+priv fn generated(text: str): bool {
+    text.starts_with(GLUE_MARK) || text.starts_with("//! Checked condition names. Written by Sprout;")
+}
+Proposal {
+    fn plan(&self, edits: List<FileEdit>): Result<Receipt, String> {
+        if edits.is_empty() {
+            return Result.Err("Carrot could not semantically rename that declaration.".to_string())
+        }
+        let mut by_path = Map<String, List<Edit>>.new()
+        for file in edits.into_iter() {
+            let path = clean_path(file.path.as_str())
+            // Never ignore an edit outside our writable scope.
+            if !self.sources.contains_key(&path) || by_path.contains_key(&path) {
+                return Result.Err(format("Unexpected or duplicate rename target: {}", path))
+            }
+            by_path.insert(path, file.edits)
+        }
+        let mut anchored = false
+        let paths = files(self.root.as_str(), self.home.as_str())?
+        if paths.len() != self.sources.len() {
+            return Result.Err("The package changed while Carrot was answering.".to_string())
+        }
+        let mut changed = List<Change>.new()
+        let mut size: usize = 0
+        for path in paths.into_iter() {
+            let before =
+                self.sources.get(&path) orelse return Result.Err("A package file moved; try again.".to_string())
+            if read_text(path.as_str(), SOURCE)?.as_str() != before.as_str() {
+                return Result.Err(format("Source changed during rename: {}", path))
+            }
+            if generated(before.as_str()) {
+                continue
+            } // regenerated by the authoritative game scanner
+            let mut after = (*before).clone()
+            if let Option.Some(mut edits) = by_path.remove(&path) {
+                let mut code = CodeText.new(before.as_str())
+                edits.sort_by(|a, b| a.from.line.cmp(&b.from.line).then(a.from.col.cmp(&b.from.col)))
+                let mut end = Pos.new(0, 0)
+                for e in edits.iter() {
+                    if e.text != self.symbol.new
+                        || e.from.before(end)
+                        || code.clamp(e.from) != e.from
+                        || code.clamp(e.to) != e.to
+                        || !e.from.before(e.to)
+                        || code.slice(e.from, e.to) != self.symbol.old {
+                        return Result.Err(format("Unexpected source edit in {}; nothing written.", path))
+                    }
+                    if path == self.path && e.from == self.at {
+                        anchored = true
+                    }
+                    end = e.to
+                }
+                code.apply(edits)
+                after = code.encode()
+            }
+            if self.symbol.kind == SymbolKind.System {
+                after = renamed_orders(after.as_str(), self.symbol.old.as_str(), self.symbol.new.as_str())?
+            }
+            if after.as_str() != before.as_str() {
+                size += after.len() + before.len()
+                changed.push(Change { path, before: (*before).clone(), after })
+            }
+        }
+        if !anchored {
+            return Result.Err("The compiler edit did not include the requested declaration.".to_string())
+        }
+        let book = SceneBook.open(self.root.as_str())?
+        for prefab in [false, true] {
+            for entry in book.entries(prefab) {
+                let dir = book.directory(entry.name.as_str(), prefab)?
+                let path = clean_path(Path.new(dir.as_str()).join("scene.sprout.json").as_str())
+                // A new untitled project has no persistent root scene yet.
+                if !book.enabled() && fs.metadata(path.as_str()).is_err_and(|e| e.kind() == IoErrorKind.NotFound) {
+                    continue
+                }
+                real(self.root.as_str(), path.as_str())?
+                let before = read_text(path.as_str(), MAX_SCENE_BYTES)?
+                let scene = Session.from_snapshot(before.as_str()).map_err(|e| format("Read scene: {}", e.message))?
+                if let Option.Some(after) = scene
+                    .renamed(&self.symbol)
+                    .map_err(|e| format("Rename scene: {}", e.message))? {
+                    size += before.len() + after.len()
+                    changed.push(Change { path, before, after })
+                }
+                if size > BUDGET {
+                    return Result.Err("Changes exceed the 32 MiB refactor budget.".to_string())
+                }
+            }
+        }
+        if size > BUDGET {
+            return Result.Err("Changes exceed the 32 MiB refactor budget.".to_string())
+        }
+        Result.Ok(Receipt { root: self.root.clone(), changed })
+    }
+}
+priv fn replace_if(root: str, p: &Change, reverse: bool): Result<(), String> {
+    let (a, b) = if reverse { (&p.after, &p.before) } else { (&p.before, &p.after) }
+    real(root, p.path.as_str())?
+    let at = p.path.rfind_str("/") orelse return Result.Err("No parent directory.".to_string())
+    let mut file = TempFile.new_in(p.path.as_str()[0..at]).map_err(|e| format("Stage {}: {}", p.path, e))?
+    file.write_all(b.as_bytes()).map_err(|e| format("Stage {}: {}", p.path, e))?
+    if read_text(p.path.as_str(), MAX_SCENE_BYTES)?.as_str() != a.as_str() {
+        return Result.Err(format("Refusing to overwrite an outside change: {}", p.path))
+    }
+    file.persist_closed(p.path.as_str()).map_err(|e| format("Publish {}: {}", p.path, e))
+}
+Receipt {
+    /// Preflight every preimage, then atomic per-file replacements. If an I/O
+    /// error occurs, roll back files already published, never clobbering a new
+    /// third-party edit. Undo uses exactly the recorded bytes in reverse.
+    fn apply(&self, reverse: bool): Result<(), String> {
+        for p in self.changed.iter() {
+            real(self.root.as_str(), p.path.as_str())?
+            let expected = if reverse { &p.after } else { &p.before }
+            if read_text(p.path.as_str(), MAX_SCENE_BYTES)?.as_str() != expected.as_str() {
+                return Result.Err(format("Refusing to overwrite an outside change: {}", p.path))
+            }
+        }
+        for i in 0..self.changed.len() {
+            if let Result.Err(why) = replace_if(self.root.as_str(), &self.changed[i], reverse) {
+                let mut count = i
+                let mut refused = List<String>.new()
+                while count > 0 {
+                    count -= 1
+                    if let Result.Err(note) = replace_if(self.root.as_str(), &self.changed[count], !reverse) {
+                        refused.push(note)
+                    }
+                }
+                if !refused.is_empty() {
+                    return Result.Err(format("{}; rollback conflict: {}", why, refused.join("; ")))
+                }
+                return Result.Err(why)
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+priv const TEST_SCENE: str = r#"{"version":2,"world":"0000000000000001","components":[],"entities":[{"id":"0000000000000002","name":"leaf","parent":null,"position":{"x":0,"y":0,"z":0}}],"game_components":[{"entity":"0000000000000002","part":{"name":"Other","settings":[{"name":"leaf","value":"4"}]}},{"entity":"0000000000000002","part":{"name":"Plant","settings":[{"name":"leaf","value":"3"}]}}]}"#
+priv const TEST_SOURCE: str = r#"priv use marks.component
+#[component]
+struct Plant { leaf: i32 }
+#[component]
+struct Other { leaf: i32 }
+fn units(p: Plant, o: Other): i32 { p.leaf + o.leaf }
+"#
+priv fn sample(root: str): (String, String, Found) {
+    let home = clean_path(Path.new(root).join("game").as_str())
+    let src = Path.new(home.as_str()).join("src")
+    fs.create_dir_all(src.as_str()).unwrap()
+    fs
+        .write(
+            Path.new(home.as_str()).join("carrot.toml").as_str(),
+            "[package]\nname = \"garden\"\nversion = \"0.1.0\"\nedition = \"2027\"\n".as_bytes(),
+        )
+        .unwrap()
+    fs.write(src.join("marks.ct").as_str(), "annotation component on struct\n".as_bytes()).unwrap()
+    let file = clean_path(src.join("lib.ct").as_str())
+    fs.write(file.as_str(), TEST_SOURCE.as_bytes()).unwrap()
+    fs.write(Path.new(root).join("scene.sprout.json").as_str(), TEST_SCENE.as_bytes()).unwrap()
+    let session = Session.from_snapshot(TEST_SCENE).unwrap()
+    let mut book = SceneBook.open(root).unwrap()
+    book.add("Meadow", &session).unwrap()
+    book.add("Plant Template", &session, true).unwrap()
+    let known = sprout_script_host.scan("lib.ct", TEST_SOURCE)
+    let index = known.found.iter().position(|f| f.name.as_str() == "Plant").unwrap()
+    let f = known.found[index].clone()
+    (home, file, f)
+}
+priv fn leaf(): SymbolMove {
+    SymbolMove { kind: SymbolKind.Field("Plant".to_string()), old: "leaf".to_string(), new: "mass".to_string() }
+}
+priv fn verify_rename(root: str, file: str, r: &Receipt) {
+    assert_eq(r.changed.len(), 4 as usize)
+    r.apply(false).unwrap()
+    let source = read_text(file, SOURCE).unwrap()
+    assert(source.contains("p.mass + o.leaf") && source.contains("Plant {{ mass") && source.contains("Other {{ leaf"))
+    let book = SceneBook.open(root).unwrap()
+    for prefab in [false, true] {
+        for entry in book.entries(prefab) {
+            let session = book.document(entry.name.as_str(), prefab).unwrap()
+            let id = "0000000000000002"
+            assert_eq(session.entity(id).unwrap().name.as_str(), "leaf")
+            assert_eq(session.game_component(id, "Plant").unwrap().unwrap().get("mass").unwrap().as_str(), "3")
+            assert_eq(session.game_component(id, "Other").unwrap().unwrap().get("leaf").unwrap().as_str(), "4")
+        }
+    }
+    let edited = format("// outside\n{}", source)
+    fs.write(file, edited.as_bytes()).unwrap()
+    assert(r.apply(true).is_err())
+    assert_eq(read_text(file, SOURCE).unwrap(), edited)
+    fs.write(file, source.as_bytes()).unwrap()
+    r.apply(true).unwrap()
+    assert_eq(read_text(file, SOURCE).unwrap().as_str(), TEST_SOURCE)
+    assert_eq(
+        read_text(Path.new(root).join("scene.sprout.json").as_str(), MAX_SCENE_BYTES).unwrap().as_str(),
+        TEST_SCENE,
+    )
+}
+test "world project rename updates scenes and prefab together and refuses stale or external edits" {
+    let dir = tempfile.TempDir.new()?
+    let root = clean_path(fs.canonicalize(dir.path())?.as_str())
+    let (home, file, f) = sample(root.as_str())
+    let p = prepare(root.as_str(), home.as_str(), &f, "leaf", leaf()).unwrap()
+    let term = "p.leaf"
+    let line = TEST_SOURCE.lines().nth(5).unwrap()
+    let at = line.find_str(term).unwrap() + 2
+    let edit = |line: usize, col: usize| Edit {
+        from: Pos.new(line, col),
+        to: Pos.new(line, col + 4),
+        text: "mass".to_string(),
+    }
+    let edits = [FileEdit { path: file.clone(), edits: [edit(p.at.line, p.at.col), edit(5, at)].to_list() }].to_list()
+    let mut outside = edits.clone()
+    outside[0].path = clean_path(Path.new(root.as_str()).join("outside.ct").as_str())
+    assert(p.plan(outside).is_err())?
+    let mut stale = edits.clone()
+    stale[0].edits[0].from.col += 1
+    assert(p.plan(stale).is_err())?
+    let r = p.plan(edits).unwrap()
+    verify_rename(root.as_str(), file.as_str(), &r)
+}
+test "world project rename uses the real Carrot language server for same-named fields" {
+    if (env.get("SPROUT_LSP_TESTS") orelse String.new()).is_empty() {
+        return Result.Ok(())
+    }
+    let dir = tempfile.TempDir.new()?
+    let root = clean_path(fs.canonicalize(dir.path())?.as_str())
+    let (home, file, f) = sample(root.as_str())
+    let p = prepare(root.as_str(), home.as_str(), &f, "leaf", leaf()).unwrap()
+    let news = Channel<code_lsp.News>.unbounded()
+    let mut lsp = code_lsp.Lsp.start("carrot", home.as_str(), news.clone(), |n: code_lsp.News| n).unwrap()
+    lsp.opened(file.as_str(), 1, TEST_SOURCE)
+    let ticket = lsp.rename(file.as_str(), p.at, "mass")
+    let mut found = false
+    for _ in 0..4000 {
+        match news.try_recv() {
+            channel.TryRecv.Value(code_lsp.News.Reply(t, code_lsp.Answer.Edits(edits))) if t == ticket => {
+                let r = match p.plan(edits) {
+                    Result.Ok(got) => got,
+                    Result.Err(e) => panic(e.as_str()),
+                }
+                verify_rename(root.as_str(), file.as_str(), &r)
+                found = true
+                break
+            }
+            channel.TryRecv.Value(code_lsp.News.Reply(t, code_lsp.Answer.Failed(e))) if t == ticket => panic(
+                e.as_str(),
+            ),
+            channel.TryRecv.Value(code_lsp.News.Gone(e)) => panic(e.as_str()),
+            channel.TryRecv.Value(_) => {}
+            _ => time.sleep(time.Duration.from_millis(10)),
+        }
+    }
+    lsp.finish()
+    assert(found)?
+}
