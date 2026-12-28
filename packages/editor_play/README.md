@@ -93,18 +93,22 @@ Without scripts, no child traceback, file path or secret is forwarded.
 
 ### Closed child pipes
 
-All three editor-to-child input paths (preview commands, game-window orders,
-and game description) return a transport error rather than terminating the
-editor if the child has already closed stdin. On Unix, the writer scopes
+Every editor-to-child input path (preview commands, game-window orders, game
+description, the debugger, and Studio's code server) goes through `write_input`
+and returns a transport error rather than terminating the
+editor if the child has already closed stdin. On Linux, the writer scopes
 SIGPIPE blocking to the calling thread, consumes only a newly pending signal
-caused by the failed write, and restores the previous mask. It does not
-ignore signals process-wide or change the game's inherited disposition.
+caused by the failed write, and restores the previous mask. macOS sends that
+signal to the whole process, so another thread took it and
+[ended the probe](https://github.com/RicardoMilos7/Sprout/actions/runs/52211667060)
+all the same. There the first write gives the process a handler that does
+nothing, unless it has one. Neither changes the disposition a game inherits.
 Windows retains the existing OS error return.
 
 On pinned Carrot `9a1bbdf13357`, a standalone unguarded write after
 `Child.wait()` reproduced exit 141 (SIGPIPE) on Linux.
 The native `check_child.py` acceptance probe kills and reaps 32 of its own
-children before attempting a real pipe write, then checks the probe process
+children before attempting a real pipe write, with a second thread running, then checks the probe process
 survived and observed every error. A separate unit test closes 16 actual
 child pipes naturally, and the existing process-isolation probe checks a
 crashed preview's precise OS failure status. These checks do not substitute
