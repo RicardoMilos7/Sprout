@@ -457,7 +457,9 @@ attachment. It builds and starts its own fixture, binds a real source line,
 and requires the debugger to read `sap = 41` from its stack before continuing.
 On POSIX, `--protocol-only` exercises the **real Carrot adapter transport** with
 a scripted backend, including source resolution, variables and disconnect;
-this is explicitly not a substitute for the native LLDB test.
+this is explicitly not a substitute for the native LLDB test. It runs in Linux CI.
+The **Desktop** workflow's manual **native_debugger** option requires a real
+breakpoint and stack-local read on Apple Silicon and fails on a denied attach.
 
 ### The game window
 
