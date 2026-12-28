@@ -116,6 +116,15 @@ runs Studio itself, without a window: it kills the running game four times while
 orders are on their way to it, and checks that the unsaved scene and code are
 still there. The **Desktop** workflow runs it on Linux, macOS and Windows.
 
+Native CI recorded both “24 preview probes passed, eight at a time” and
+“Four crashes of the game left Studio open, with its unsaved scene and code” on
+[Linux x64](https://github.com/RicardoMilos7/Sprout/actions/runs/52372533464/job/162010727718),
+[Apple Silicon macOS](https://github.com/RicardoMilos7/Sprout/actions/runs/52319465058/job/161848299438)
+and [Windows x64](https://github.com/RicardoMilos7/Sprout/actions/runs/52372533464/job/162010728470).
+These jobs ran the real Studio executable and real child processes, without
+an interactive display. Their results qualify child-crash isolation, not
+all tests in the Desktop workflow.
+
 ### Scripted games
 
 `PlayHost.start(exe, scene, Option.Some(folder))` makes the child build the
