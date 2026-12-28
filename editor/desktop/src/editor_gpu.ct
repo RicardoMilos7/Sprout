@@ -1,6 +1,8 @@
 //! Direct GPU composition: Radish writes the chrome, then Sprout's runtime
 //! renderers draw to their own sampled color attachments. Only diagnostic
 //! captures read pixels; a presented frame never takes a trip through the CPU.
+priv use std.atomic.AtomicU32
+
 priv use gpu.{Device, GpuError, QuadBatch, SamplerFilter, Texture}
 priv use math.Quatf
 priv use radish.{App, Program, Rect, Renderer, Scissor, Tree}
@@ -640,7 +642,7 @@ EditorGpu {
             let finer = oversample(model, p.source_w, p.source_h)
             let (sw, sh, density) = (p.source_w * finer, p.source_h * finer, scale * finer as f64)
             if spatial {
-                let fits = self.spatial.is_empty() || self.spatial[0].fits(&Cast.of(model))
+                let fits = self.spatial.is_empty() || self.accepts_spatial(model)
                 if !fits {
                     self.spatial.clear()
                 }
@@ -894,5 +896,130 @@ test "a mounted Radish portal above its low anchor occludes only covered scene p
     let point_y = (node.bounds.y + 2.0) as i32
     for part in pieces {
         assert(!(part.left <= point_x && point_x < part.right && part.top <= point_y && point_y < part.bottom))?
+    }
+}
+
+/// Snapshot of only the scene data needed by the first real spatial frame.
+/// No live Studio, GUI tree, renderer or native window is borrowed.
+struct SpatialRequest {
+    priv shot: Shot,
+    priv cast: Cast,
+    priv all: List<Body>,
+    priv stamp: SceneStamp,
+    priv width: u32,
+    priv height: u32,
+    priv density: f64,
+}
+struct PreparedScene {
+    priv shot: Shot,
+    priv stamp: SceneStamp,
+    priv spatial: Spatial,
+    setup_us: u64,
+    first_draw_us: u64,
+    wait_us: u64,
+}
+SpatialRequest {
+    fn prepare(self, device: &Device, phase: &AtomicU32): Result<PreparedScene, GpuError> {
+        let clock = time.Instant.now()
+        phase.store(1)
+        let mut spatial = Spatial.new(device, &self.shot, self.width, self.height, self.cast.glows())?
+        let setup_us = clock.elapsed().as_micros()
+        phase.store(2)
+        let version = (self.stamp.version, self.stamp.selection, self.stamp.drag)
+        let all = self.all
+        spatial.paint(device, &self.shot, version, || all, &self.cast, self.width, self.height, self.density)?
+        // A driver may defer final compilation until the first submitted draw.
+        // Leave that wait on the worker too. Never copy a viewport through RAM.
+        let submitted = clock.elapsed().as_micros()
+        phase.store(3)
+        device.queue()?.on_submitted_work_done()?
+        let wait_us = clock.elapsed().as_micros().saturating_sub(submitted)
+        Result.Ok(
+            PreparedScene {
+                shot: self.shot,
+                stamp: self.stamp,
+                spatial,
+                setup_us,
+                first_draw_us: submitted.saturating_sub(setup_us),
+                wait_us,
+            },
+        )
+    }
+}
+EditorGpu {
+    /// True only once an actual 3D renderer and a recorded picture exist.
+    fn has_spatial(&self): bool {
+        !self.spatial.is_empty() && self.depth_stamp.is_some()
+    }
+
+    /// HDR capability depends on authored environment nodes, not cursor,
+    /// animation time or camera position. Do not copy every fixture again for
+    /// every chrome-only redraw simply to learn that the document is unchanged.
+    priv fn accepts_spatial(&self, model: &Studio): bool {
+        let spatial = &self.spatial[0]
+        if spatial.bright {
+            return true
+        }
+        if let Option.Some(built) = spatial.built {
+            if built.0 == model.editor.version() && built.1 == model.scene_epoch {
+                return true
+            }
+        }
+        spatial.fits(&Cast.of(model))
+    }
+
+    /// Only snapshot entities if a visible 3D viewport needs rebuilding.
+    fn cold_request(&self, app: &Program<Studio, Msg>, scale: f64): Option<SpatialRequest> {
+        let p = slot(app, "world-3d", scale, self.output.width(), self.output.height())?
+        let model = &app.model
+        let shot = Shot.of(model)
+        let kept = match self.look {
+            Option.Some(old) => old.0 == model.skin && old.1 == shot.daylight && old.2 == !shot.shadows,
+            Option.None => false,
+        }
+        if kept && !self.spatial.is_empty() && self.accepts_spatial(model) {
+            return Option.None
+        }
+        let cast = Cast.of(model)
+        let finer = oversample(model, p.source_w, p.source_h)
+        Option.Some(SpatialRequest {
+            shot,
+            cast,
+            all: bodies(model),
+            stamp: SceneStamp.new(model, p, scale),
+            width: p.source_w * finer,
+            height: p.source_h * finer,
+            density: scale * finer as f64,
+        })
+    }
+
+    /// Keep the snapshot's stamp, never the current stamp: edits, camera
+    /// movement or resizes while the worker is busy must force a fresh draw.
+    fn install(&mut self, ready: PreparedScene) {
+        self.look = Option.Some((ready.shot.skin, ready.shot.daylight, !ready.shot.shadows))
+        self.chrome.theme = ready.shot.skin.theme()
+        self.spatial.clear()
+        self.spatial.push(ready.spatial)
+        self.depth_stamp = Option.Some(ready.stamp)
+        self.scene_passes = self.scene_passes.wrapping_add(1)
+    }
+}
+
+PreparedScene {
+    /// The sum includes WGSL validation, host pipeline creation, geometry,
+    /// first submit and driver completion, not PNG capture or device discovery.
+    fn report(&self) {
+        let times = self.spatial.renderer.startup_cost()
+        let rest = self.setup_us.saturating_sub(times.resources_us + times.shader_module_us + times.base_pipelines_us)
+        println(
+            "FIRST_3D resources_us={} wgsl_module_us={} base_pipelines_us={} scene_and_optional_pipelines_us={} first_draw_submit_us={} gpu_wait_us={} worker_total_us={}",
+            times.resources_us,
+            times.shader_module_us,
+            times.base_pipelines_us,
+            rest,
+            self.first_draw_us,
+            self.wait_us,
+            self.setup_us + self.first_draw_us + self.wait_us,
+        )
     }
 }

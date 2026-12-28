@@ -1,0 +1,103 @@
+//! Native first-use pipeline preparation. The event thread keeps both OS
+//! windows, their widgets and input; the worker temporarily owns the *only*
+//! active native GPU context. No GPU operation (even a handle drop) races it.
+priv use std.atomic.AtomicU32
+priv use std.thread.Thread
+
+priv use gpu.{Backend, Device, GpuError}
+priv use gpu.Surface
+priv use radish.{Desktop, NativeSurface}
+
+priv use editor_gpu.{PreparedScene, SpatialRequest}
+
+/// Native surfaces always belong to the event thread and cannot enter the worker.
+/// SAFETY: caller must drop the returned surface before releasing the window or its native layer.
+unsafe fn attach_surface(window: &Desktop, device: &Device, w: u32, h: u32): Result<Surface> {
+    match window.native_surface()? {
+        NativeSurface.Window(raw) => {
+            // SAFETY: the owner keeps the Desktop alive until the returned surface is dropped.
+            Result.Ok(unsafe { device.surface(&raw, w, h) }?)
+        }
+        NativeSurface.Metal(layer) => {
+            // SAFETY: the owner keeps this Desktop and its CAMetalLayer alive for the lifetime of the surface.
+            Result.Ok(unsafe { device.metal_surface(layer, w, h) }?)
+        }
+    }
+}
+
+/// A temporary exclusive handoff, not a Send/Sync implementation on gpu.Device.
+/// Native WebGPU objects on D3D12, Vulkan and Metal may cross threads. GL
+/// contexts and every window/surface are deliberately excluded.
+priv struct Loan {
+    device: Device,
+}
+// SAFETY: constructed only for the three checked backends. Ownership is moved
+// out of the host; other GPU handles are dormant, and no surface enters the job.
+unsafe Loan : Send {}
+
+struct SceneReady {
+    device: Device,
+    result: Result<PreparedScene, GpuError>,
+    elapsed_ms: u64,
+}
+// SAFETY: the exclusive worker has finished submitting and waiting for GPU
+// work. Thread.join/try_join publishes the result before the host uses it.
+unsafe SceneReady : Send {}
+
+priv fn build(loan: Loan, request: SpatialRequest, phase: Shared<AtomicU32>): SceneReady {
+    let clock = time.Instant.now()
+    let result = request.prepare(&loan.device, phase.get())
+    SceneReady { device: loan.device, result, elapsed_ms: clock.elapsed().as_millis() }
+}
+
+struct SceneBuild {
+    priv running: List<Thread<SceneReady>>,
+    priv phase: Shared<AtomicU32>,
+}
+SceneBuild {
+    fn new(): SceneBuild {
+        SceneBuild { running: .new(), phase: Shared.new(AtomicU32.new(0)) }
+    }
+    fn active(&self): bool {
+        !self.running.is_empty()
+    }
+    fn supported(backend: Backend): bool {
+        backend == Backend.Dx12 || backend == Backend.Metal || backend == Backend.Vulkan
+    }
+    /// The caller releases all surfaces before this call, uses only software
+    /// painting while active, and declares this guard *after* inert GPU owners.
+    fn start(&mut self, device: Device, request: SpatialRequest) {
+        if !self.running.is_empty() || !SceneBuild.supported(device.info().backend) {
+            panic("an exclusive desktop GPU is required for 3D preparation")
+        }
+        let loan = Loan { device }
+        self.phase.get().store(0)
+        let phase = self.phase.clone()
+        self.running.push(thread.spawn(|| build(loan, request, phase)))
+    }
+    fn stage(&self): str {
+        match self.phase.get().load() {
+            1 => "3D resources, WGSL and native pipelines",
+            2 => "first scene draw and submit",
+            3 => "driver completion",
+            _ => "dispatch",
+        }
+    }
+    fn poll(&mut self): Option<SceneReady> {
+        if self.running.is_empty() {
+            return Option.None
+        }
+        let ready = self.running[0].try_join()?
+        self.running.clear()
+        Option.Some(ready)
+    }
+}
+SceneBuild : Drop {
+    fn drop(&mut self) {
+        // An early return/error cannot detach the thread and then drop the
+        // main window's dormant GPU textures while it is still using the ABI.
+        if let Option.Some(task) = self.running.pop() {
+            let _ = task.join()
+        }
+    }
+}

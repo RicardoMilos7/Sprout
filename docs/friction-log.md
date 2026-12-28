@@ -30,3 +30,13 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   Exact portal scissor subtraction preserves the visible and interactive panel
   without readback; full tooltip geometry remains an API gap identified in
   source, not a separately executed tooltip pixel reproduction.
+
+- **Native first-use render pipelines (Sprout #134):** the pinned public
+  `gpu` API creates native shader modules/pipelines synchronously and exposes
+  neither a native asynchronous render-pipeline request nor a serializable
+  cross-process pipeline cache. The application cannot retain independent
+  mutable access to the same context on the UI and worker threads. Studio's
+  narrow native handoff moves the only active GPU owner to one worker on
+  Metal, D3D12 or Vulkan; windows and event dispatch remain on the host. A
+  guard joins before any dormant resources are destroyed. It does not declare
+  generic GPU handles thread-safe, and does not migrate GL contexts.

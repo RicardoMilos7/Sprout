@@ -1,0 +1,66 @@
+"""Measure native Studio's real first 3D GPU submission in fresh processes.
+
+Only Mesa's shader cache location is controlled. A cache-empty Mesa run is not
+a cleared DX12/Metal driver cache or a cold OS filesystem. Data is reported as
+observed; no speedup is manufactured when native cache reuse is unavailable.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import tempfile
+
+
+def metrics(output, prefix):
+    rows = [line for line in output.splitlines() if line.startswith(prefix + " ")]
+    if len(rows) != 1:
+        raise ValueError(f"expected exactly one {prefix} record; got {len(rows)}")
+    record = (word.split("=", 1) for word in rows[0].split()[1:])
+    return {name: (int(value) if value.isdecimal() else value) for name, value in record}
+
+
+def measure(binary, project, cache):
+    env = os.environ.copy()
+    env["MESA_SHADER_CACHE_DIR"] = str(cache)
+    result = subprocess.run(
+        [str(binary), "--project", str(project), "--profile-3d-startup"],
+        env=env, text=True, capture_output=True, timeout=100, check=False,
+    )
+    if result.returncode:
+        raise SystemExit(f"Studio exited {result.returncode}:\n{result.stdout}\n{result.stderr}")
+    tab = metrics(result.stdout, "FIRST_3D_TAB")
+    stages = metrics(result.stdout, "FIRST_3D")
+    if tab["owner_input"] != "accepted" or tab["surface"] != "offscreen":
+        raise ValueError("the owner-input or real offscreen oracle was not reported")
+    adapter = next(line for line in result.stdout.splitlines() if line.startswith("FIRST_3D_ADAPTER "))
+    return dict(adapter=adapter, **tab, **stages)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--project", type=Path, default=Path("editor/demo"))
+    parser.add_argument("--pairs", type=int, default=3)
+    args = parser.parse_args()
+    if not 1 <= args.pairs <= 30:
+        parser.error("--pairs must be between 1 and 30")
+    rows = []
+    for pair in range(args.pairs):
+        with tempfile.TemporaryDirectory(prefix="sprout-shader-cache-") as cache:
+            for launch in ("first", "second"):
+                row = measure(args.binary.resolve(), args.project.resolve(), cache)
+                rows.append(dict(pair=pair + 1, launch=launch, **row))
+    medians = {
+        launch: {metric: statistics.median(r[metric] for r in rows if r["launch"] == launch)
+                 for metric in ("launch_us", "loading_frame_us", "worker_total_us",
+                                "first_real_frame_us", "same_process_reopen_us")}
+        for launch in ("first", "second")
+    }
+    print(json.dumps({"scope": "offscreen GPU; first/second process share one private Mesa cache per pair",
+                      "rows": rows, "median_us": medians}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

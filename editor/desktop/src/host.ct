@@ -1,10 +1,11 @@
-//! Native surface lifetime and event loop. Device, window, presentation and
-//! editor state stay on the owner thread; only the explicit capture reads pixels.
-priv use gpu.{Device, FrameStatus}
+//! Native surface lifetime and event loop. Windows and presentation stay here;
+//! initial 3D preparation can exclusively loan the device to a worker while
+//! the event thread paints its own chrome. Only explicit captures read pixels.
+priv use gpu.{Device, FrameStatus, Surface}
 priv use images
 priv use images.{ColorType, Image}
 priv use radish
-priv use radish.{Desktop, DesktopAction, Input, NativeSurface, Program, Rect}
+priv use radish.{Desktop, DesktopAction, Input, Program, Rect}
 priv use sprout_editor.starter_scene
 priv use sprout_math.Vec3f
 
@@ -16,6 +17,7 @@ priv use editor_gpu.EditorGpu
 priv use pointer.{ScenePointer, scene_pointer}
 priv use prefs.prefs_path
 priv use services.{route_access, route_text_or_widget}
+priv use startup_3d.{SceneBuild, attach_surface}
 priv use studio.{Msg, Studio, studio_program, studio_theme}
 priv use tile_pointer.{TilePointer, tile_pointer}
 priv use window_frame.{frame_regions, own_title_bar, run_window_action}
@@ -390,7 +392,8 @@ priv fn follow_text(window: &Desktop, app: &mut Program<Studio, Msg>): bool {
     changed
 }
 fn native(model: Studio, smoke: bool): Result<()> {
-    let mut device = Device.open()?
+    let device = Device.open()?
+    let async_scene = SceneBuild.supported(device.info().backend)
     description(&device)
     let title = if model.in_hub {
         "Sprout Studio - Projects".to_string()
@@ -403,16 +406,9 @@ fn native(model: Studio, smoke: bool): Result<()> {
     let _ = window.set_minimum_size(640, 480)
     let _ = window.set_icon(256, app_icon(256).as_bytes())
     let first = window.metrics()?
-    let mut surface = match window.native_surface()? {
-        NativeSurface.Window(raw) => {
-            // SAFETY: window owns the native handle/display until after the local surface drops.
-            unsafe { device.surface(&raw, first.width.max(1) as u32, first.height.max(1) as u32) }?
-        }
-        NativeSurface.Metal(layer) => {
-            // SAFETY: the live caller-owned Desktop retains its CAMetalLayer beyond this local surface.
-            unsafe { device.metal_surface(layer, first.width.max(1) as u32, first.height.max(1) as u32) }?
-        }
-    }
+    let mut surfaces = List<Surface>.with_capacity(1)
+    // SAFETY: the owner drops the surface before releasing its Desktop or native layer.
+    surfaces.push(unsafe { attach_surface(&window, &device, first.width.max(1) as u32, first.height.max(1) as u32) }?)
     let mut state = model
     state.engine_view = true
     state.title_bar = title_bar
@@ -427,6 +423,9 @@ fn native(model: Studio, smoke: bool): Result<()> {
     }
     let mut app = studio_program(state, first.logical_width(), first.logical_height())
     let mut renderer = EditorGpu.new(&device, first.width.max(1) as u32, first.height.max(1) as u32)?
+    let mut devices = List<Device>.with_capacity(1)
+    devices.push(device)
+    let mut software = radish.Renderer.new()
     let mut pointer = ScenePointer.new()
     let mut tile_pen = TilePointer.new()
     let mut code_pen = CodePointer.new()
@@ -435,7 +434,8 @@ fn native(model: Studio, smoke: bool): Result<()> {
     let clock = time.Instant.now()
     let mut then: u64 = 0
     let mut wait: i32 = 0
-    let mut presented = false
+    let mut stage = SmokeStage.Flat
+    let mut entered: u64 = 0
     // When a smoke run closed the code's window again.
     let mut closed: Option<u64> = Option.None
     let mut retry = true
@@ -445,13 +445,46 @@ fn native(model: Studio, smoke: bool): Result<()> {
     let mut seen: u64 = 0
     let mut code_window = List<CodeWindow>.new()
     let mut regions = List<radish.WindowHitRegion>.new()
+    // This guard is dropped before all idle native GPU resources on every exit.
+    let mut build = SceneBuild.new()
     loop {
-        // The first 3D frame alone can take 20 seconds while a driver compiles its shaders.
-        if smoke && clock.elapsed().as_millis() > 40000 {
-            eprintln("Timed out waiting for a real presented editor frame.")
+        let tick = clock.elapsed().as_millis()
+        if smoke && stage.expired(tick.saturating_sub(entered)) {
+            eprintln(
+                "Window smoke timeout: {} after {} ms; GPU preparation active={}, last stage={}",
+                stage.label(),
+                tick - entered,
+                build.active(),
+                build.stage(),
+            )
             process.exit(1)
         }
         let mut exposed = false
+        if let Option.Some(ready) = build.poll() {
+            devices.push(ready.device)
+            match ready.result {
+                Result.Ok(scene) => {
+                    if smoke {
+                        scene.report()
+                    }
+                    renderer.install(scene)
+                }
+                Result.Err(why) => {
+                    if smoke {
+                        return Result.Err(why)
+                    }
+                    app.model.graphics_error = format("{}", why)
+                    app.model.warn(format("3D view unavailable: {}", why))
+                }
+            }
+            app.model.preparing_3d = false
+            app.view_dirty = true
+            retry = true
+            exposed = true
+            if smoke {
+                println("Studio first 3D GPU job completed in {} ms", ready.elapsed_ms)
+            }
+        }
         for _ in 0..128 {
             let next = radish.next_event(wait)
             wait = 0
@@ -517,6 +550,13 @@ fn native(model: Studio, smoke: bool): Result<()> {
             // Do not tear down the program while an explicitly requested save
             // or startup scan still owns its worker. Reads/writes remain off
             // the UI thread; pumping also settles requests on a minimized window.
+            // A GPU snapshot is independent of the model. Do not detach it
+            // while native objects are being destroyed on this thread.
+            if build.active() {
+                let _ = app.frame()
+                wait = 16
+                continue
+            }
             code_window.clear()
             app.model.code.stop_server()
             let _ = app.frame()
@@ -537,7 +577,7 @@ fn native(model: Studio, smoke: bool): Result<()> {
         if !apart {
             code_window.clear()
         } else if code_window.is_empty() {
-            match CodeWindow.open(&mut device, &mut app) {
+            match CodeWindow.open(&mut app) {
                 Result.Ok(opened) => code_window.push(opened),
                 Result.Err(e) => {
                     app.send(Msg.Exec("view.code_window".to_string()))
@@ -547,8 +587,10 @@ fn native(model: Studio, smoke: bool): Result<()> {
         }
         let mut idle: u64 = 250
         if !code_window.is_empty() {
-            idle = code_window[0].turn(&mut device, &mut app, delta)?
-            if smoke && code_window[0].shown() {
+            idle = code_window[0].turn(&mut devices, &mut app, delta)?
+            if smoke && stage == SmokeStage.Code && code_window[0].shown() {
+                stage = SmokeStage.Close
+                entered = now
                 code_window[0].take(&mut app, DesktopAction.Close)
                 closed = Option.Some(now)
             }
@@ -565,12 +607,23 @@ fn native(model: Studio, smoke: bool): Result<()> {
             app.view_dirty = true
         }
         if w <= 0 || h <= 0 {
-            wait = idle.min(120) as i32
+            wait = idle.min(if build.active() { 16 } else { 120 }) as i32
             continue
         }
-        if last_size != (w, h) {
-            surface.resize(&mut device, w as u32, h as u32)?
-            renderer.resize(&device, w as u32, h as u32)?
+        let sized = last_size != (w, h)
+        if !devices.is_empty() {
+            let device = &mut devices[0]
+            if surfaces.is_empty() {
+                // SAFETY: the owner drops the surface before releasing its Desktop or native layer.
+                surfaces.push(unsafe { attach_surface(&window, &*device, w as u32, h as u32) }?)
+                renderer.resize(&*device, w as u32, h as u32)?
+                exposed = true
+            } else if sized {
+                surfaces[0].resize(device, w as u32, h as u32)?
+                renderer.resize(&*device, w as u32, h as u32)?
+            }
+        }
+        if sized {
             app.send(Msg.Resize(metrics.logical_width(), metrics.logical_height()))
             last_size = (w, h)
             exposed = true
@@ -582,7 +635,7 @@ fn native(model: Studio, smoke: bool): Result<()> {
         app.tree.set_scale(metrics.scale)
         app.tree.resize(metrics.logical_width(), metrics.logical_height())
         if !app.frame() && !exposed && !retry {
-            wait = app.next_delay_ms(250).min(idle) as i32
+            wait = app.next_delay_ms(if build.active() { 16 } else { 250 }).min(idle) as i32
             continue
         }
         if title_bar {
@@ -622,15 +675,50 @@ fn native(model: Studio, smoke: bool): Result<()> {
                 ime_warned = true
             }
         }
-        renderer.paint(&mut device, &app, metrics.scale)?
-        match surface.try_present(&mut device, &renderer.output)? {
+        if async_scene && !build.active() {
+            if let Option.Some(request) = renderer.cold_request(&app, metrics.scale) {
+                surfaces.clear()
+                // SAFETY: the main native surface has dropped before relinquishing its Metal layer.
+                unsafe { window.release_surface() }
+                for i in 0..code_window.len() {
+                    code_window[i].suspend_gpu()
+                }
+                app.model.preparing_3d = true
+                app.view_dirty = true
+                let _ = app.frame()
+                build.start(devices.pop().unwrap(), request)
+            }
+        }
+        if build.active() {
+            // Software presents only the transient, interactive UI, not a
+            // readback of engine pixels. The same program continues taking edits.
+            software.theme = app.model.skin.theme()
+            software.set_text_antialiasing(app.model.text_smoothing)
+            software.paint(&app.tree, w, h, metrics.scale)
+            retry = window.present(w, h, software.bytes()).is_err()
+            wait = 16
+            continue
+        }
+        let device = &mut devices[0]
+        renderer.paint(device, &app, metrics.scale)?
+        match surfaces[0].try_present(device, &renderer.output)? {
             FrameStatus.Presented => {
                 retry = false
                 if smoke {
-                    if !presented {
-                        presented = true
+                    if stage == SmokeStage.Flat {
+                        println("Window smoke: 2D presented in {} ms", tick.saturating_sub(entered))
+                        stage = SmokeStage.Spatial
+                        entered = tick
                         app.send(Msg.Open("spatial".to_string()))
-                    } else if closed.is_none() && !app.model.code_apart {
+                    } else if stage == SmokeStage.Spatial
+                        && app.tree.find_key("world-3d").is_some()
+                        && renderer.has_spatial() {
+                        println(
+                            "Window smoke: 3D presented in {} ms",
+                            clock.elapsed().as_millis().saturating_sub(entered),
+                        )
+                        stage = SmokeStage.Code
+                        entered = clock.elapsed().as_millis()
                         app.send(Msg.Exec("view.code_window".to_string()))
                     }
                 }
@@ -641,4 +729,39 @@ fn native(model: Studio, smoke: bool): Result<()> {
             }
         }
     }
+}
+
+/// Each transition has its own wall-clock budget. A slow but successful first
+/// driver compilation cannot spend the code window’s whole timeout.
+priv enum SmokeStage : Copy, Clone, Eq {
+    Flat,
+    Spatial,
+    Code,
+    Close,
+}
+SmokeStage {
+    fn label(self): str {
+        match self {
+            .Flat => "first 2D presentation",
+            .Spatial => "first 3D preparation/presentation",
+            .Code => "code-window presentation",
+            .Close => "code-window close acknowledgment",
+        }
+    }
+    fn expired(self, elapsed_ms: u64): bool {
+        let budget: u64 = match self {
+            .Flat | .Code => 15000,
+            .Spatial => 40000,
+            .Close => 5000,
+        }
+        elapsed_ms > budget
+    }
+}
+test "first 3D budget is bounded independently of opening and closing sibling windows" {
+    assert(!SmokeStage.Spatial.expired(40000))?
+    assert(SmokeStage.Spatial.expired(40001))?
+    assert(!SmokeStage.Code.expired(15000))?
+    assert(SmokeStage.Code.expired(15001))?
+    assert(SmokeStage.Close.expired(5001))?
+    assert(SmokeStage.Spatial.label() != SmokeStage.Flat.label())?
 }
