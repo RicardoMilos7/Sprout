@@ -16,7 +16,7 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   all locked targets, lints, tests, and native sanitizer invocations.
 
 
-- [carrot#2132](https://github.com/RicardoMilos7/carrot/issues/2132): the
+- **In the pin since 0.13:** [carrot#2132](https://github.com/RicardoMilos7/carrot/issues/2132): the
   Radish Dock inactive tab uses the primary button hover token behind normal
   text, whereas the primary button uses its on-accent text. In a neutral black
   Studio this makes either the tab or the primary label illegible. Keep quiet
@@ -24,7 +24,7 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   the upstream hover recipe separates the two roles. Regression tests check the
   palette's actual contrast. No Carrot code is changed in this repository.
 
-- [carrot#2133](https://github.com/RicardoMilos7/carrot/issues/2133):
+- **In the pin since 0.13, used by `editor_gpu.ct`:** [carrot#2133](https://github.com/RicardoMilos7/carrot/issues/2133):
   host-composited external GPU viewports can inspect actual Radish portal and
   modal bounds, but the currently painted free-tooltip rectangle is private.
   Exact portal scissor subtraction preserves the visible and interactive panel

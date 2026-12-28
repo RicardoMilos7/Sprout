@@ -47,7 +47,8 @@ sprout game run my_game --watch
 `list` builds it and prints its components, resources, events and systems. `run` plays
 `scene.sprout.json`, or `--scene FILE`, without a window: `--stick X,Y` and repeatable
 `--hold ACTION` set the controls and `--seed` the random sequence. `--watch`
-plays in real time and swaps in the code when it changes. `glue` only writes the
+plays in real time and swaps in the code when it changes; a build that fails, or that was
+made for another engine, leaves the old code playing. `glue` only writes the
 `src/lib.ct` that joins the marked items; the other commands do it by themselves. The exit
 status is 1 if the game could not run. With `--json` every log line, reload
 and the final state is one JSON object per line.

@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,9 +39,9 @@ def run(binary, *args, cwd, code=0, data=None):
 class Watcher:
     """The CLI playing a scene in real time, read line by line."""
 
-    def __init__(self, binary, cwd, *args):
+    def __init__(self, binary, cwd, *args, errors=None):
         self.p = subprocess.Popen([str(binary), "game", "run", *args, "--watch", "--json"], cwd=cwd,
-                                  stdout=subprocess.PIPE, text=True, encoding="utf-8")
+                                  stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8")
         self.lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -161,6 +162,141 @@ def check_failures(binary, cwd):
     done = subprocess.run([str(binary), "game", "glue", str(broken)], capture_output=True, text=True, timeout=60)
     assert done.returncode == 1 and "src/a.ct:4: A is also defined in a.ct:2" in done.stdout + done.stderr, done
 
+PROBE = """//! Says how the platformer goes, for the test that edits it.
+priv use hop.{Hopper, Score}
+priv use sprout_game.{CharacterController, Input, Log, Query, Res, Transform, With, after, system}
+
+#[system, after("steer")]
+fn probe(hoppers: Query<(&Transform, &CharacterController), With<Hopper>>, score: Res<Score>, input: Res<Input>, log: Log) {
+    for (at, body) in hoppers.iter() {
+        if input.value.pressed("jump") {
+            log.info("jump pressed")
+        }
+        log.info(format("at {:.4} wish {:.2} coins {} stick {:.2} held {}", at.position.x, body.wish.x,
+            score.value.coins, input.value.stick().x, input.value.held("jump")).as_str())
+    }
+}
+"""
+# A component and two systems that the running game has never heard of.
+ECHO = """//! Added to the game while it runs.
+priv use sprout_game.{Commands, Log, Query, component, system}
+
+#[component]
+struct Echo {
+    steps: u32,
+}
+Echo : Default {
+    fn default(): Echo {
+        Echo { steps: 0 }
+    }
+}
+
+#[system]
+fn call(echoes: Query<&Echo>, commands: Commands) {
+    if echoes.iter().next().is_none() {
+        commands.spawn_with("Echo", Echo.default())
+    }
+}
+
+#[system]
+fn answer(echoes: Query<&mut Echo>, log: Log) {
+    for echo in echoes.iter() {
+        echo.steps += 1
+        log.info(format("echo {}", echo.steps).as_str())
+    }
+}
+"""
+
+
+def check_platformer(binary, cwd):
+    """Edit Cliff hop while it is played with a held stick and a held jump."""
+    game, engine = cwd / "hop", cwd / "engine"
+    shutil.copytree(ROOT / "games/hop-demo", game, ignore=shutil.ignore_patterns("target", "*.lock"))
+    manifest = game / "carrot.toml"
+    text = manifest.read_text(encoding="utf-8").replace("../../packages", (ROOT / "packages").as_posix())
+    manifest.write_text(text, encoding="utf-8")
+    # Close to a coin, so the score is not the one the game starts with.
+    level = game / "scene.sprout.json"
+    scene = json.loads(level.read_text(encoding="utf-8"))
+    hopper = next(e for e in scene["entities"] if e["name"] == "Hopper")
+    hopper["position"]["x"] = 1.4
+    level.write_text(json.dumps(scene), encoding="utf-8")
+    source = game / "src/hop.ct"
+    original = source.read_text(encoding="utf-8")
+    (game / "src/probe.ct").write_text(PROBE, encoding="utf-8")
+    places, presses = [], []
+
+    def follow(events):
+        """Every frame said one line, and none moved the hopper more than a step."""
+        for e in events:
+            said = (e or {}).get("log", {}).get("text", "")
+            if said.startswith("at "):
+                word = said.split()
+                assert word[7:] == ["0.02", "held", "true"] and word[6] == "stick", said
+                places.append((e["log"]["frame"], float(word[1]), float(word[3]), int(word[5])))
+            elif said == "jump pressed":
+                presses.append(e["log"]["frame"])
+    errors = open(cwd / "errors.txt", "w+", encoding="utf-8", errors="replace")
+    live = Watcher(binary, cwd, "hop", "--stick", "0.02,0", "--hold", "jump", errors=errors)
+    times = []
+
+    def wait(wanted):
+        event, seen = live.until(wanted, 150)
+        follow(seen)
+        return event
+
+    try:
+        wait(lambda e: logged("at ")(e) and e["log"]["frame"] >= 60)
+        # A new component with its systems joins at a frame boundary.
+        (game / "src/echo.ct").write_text(ECHO, encoding="utf-8")
+        times.append(wait(reload("swapped"))["detail"])
+        wait(logged("echo 30"))
+        # A syntax error, and code for another engine, leave the old game playing.
+        source.write_text(original.replace("body.wish = Vec3.new(", "body.wish = = Vec3.new("), encoding="utf-8")
+        refused = wait(reload("refused"))["detail"]
+        assert refused.startswith("The build stopped at src/hop.ct:"), refused
+        wait(logged("echo "))
+        source.write_text(original, encoding="utf-8")
+        times.append(wait(reload("swapped"))["detail"])
+        shutil.copytree(ROOT / "packages", engine, ignore=shutil.ignore_patterns("target", "*.lock", "script_host"))
+        guest = engine / "game/src/guest.ct"
+        code = guest.read_text(encoding="utf-8")
+        newer = re.sub(r"(const STAGE_ABI: u32 = )(\d+)", lambda m: m[1] + str(int(m[2]) + 1), code)
+        assert newer != code
+        guest.write_text(newer, encoding="utf-8")
+        manifest.write_text(text.replace((ROOT / "packages").as_posix(), engine.as_posix()), encoding="utf-8")
+        refused = wait(reload("refused"))["detail"]
+        assert "built for another version of sprout_game" in refused, refused
+        echo = int(wait(logged("echo "))["log"]["text"].split()[1])
+        # The engine it was made for is back, with an edit of a system.
+        source.write_text(original.replace("stick().x * hopper.speed", "stick().x * hopper.speed * 2.0"),
+                          encoding="utf-8")
+        manifest.write_text(text, encoding="utf-8")
+        times.append(wait(reload("swapped"))["detail"])
+        assert int(wait(logged("echo "))["log"]["text"].split()[1]) > echo, "the new component lost its value"
+        edited = places[-1][0]
+        wait(lambda e: logged("at ")(e) and e["log"]["frame"] >= edited + 30)
+        # Builds made while playing have no debug information; a panic still names its line.
+        source.write_text(original.replace("        body.wish =", '        panic("lost the way")\n        body.wish ='),
+                          encoding="utf-8")
+        assert live.p.wait(timeout=150) != 0
+        errors.seek(0)
+        said = errors.read().replace("\\", "/")
+        line = 1 + original[:original.index("        body.wish =")].count("\n")
+        assert f"src/hop.ct:{line}:" in said and "lost the way" in said, said
+    finally:
+        live.close()
+        errors.close()
+    assert presses == [places[0][0]], f"a held jump was pressed again: {presses}"
+    for a, b in zip(places, places[1:]):
+        assert b[0] == a[0] + 1, f"a frame was lost or repeated: {a}, {b}"
+        assert abs(b[1] - a[1]) < 0.03 and b[3] >= a[3], f"the hopper lost its place: {a}, {b}"
+    assert places[0][2] == 0.1 and places[-1][2] == 0.2, f"the edited system does not run: {places[-1]}"
+    assert places[-1][3] == 1, f"no coin was carried over the edits: {places[-1]}"
+    slow = [t for t in times if int(t.split()[0]) > 3000]
+    print(f"edits reached the running platformer in {', '.join(times)}"
+          + (f"; {len(slow)} over the 3 s limit" if slow else ""))
+
 
 def told(*command, lines=60):
     """What a tool of macOS says, shortened; it must not hide the first failure."""
@@ -274,17 +410,18 @@ def main():
         parser.error("a CLI binary is required unless --soak-only is used")
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory(prefix="sprout-game-") as tmp:
-        folders = [Path(tmp, name) for name in ("live", "bad", "soak")]
+        folders = [Path(tmp, name) for name in ("live", "bad", "soak", "hop")]
         for f in folders:
             f.mkdir()
         # Independent processes in directories of their own.
-        with ThreadPoolExecutor(3) as pool:
+        with ThreadPoolExecutor(4) as pool:
             jobs = [pool.submit(check_new_and_live, binary, folders[0]),
                     pool.submit(lambda: (check_demo(binary), check_failures(binary, folders[1]))),
+                    pool.submit(check_platformer, binary, folders[3]),
                     pool.submit(check_soak, folders[2], args.cycles, args.release)]
             for job in jobs:
                 job.result()
-    print("Game code: scaffold, live edit, refused build, kept state, failures and reload soak passed.")
+    print("Game code: scaffold, live edit, edited platformer, refused build, kept state, failures and reload soak passed.")
 
 
 if __name__ == "__main__":
