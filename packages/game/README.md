@@ -43,7 +43,7 @@ edited in Studio.
 
 ## What a system can ask for
 
-A system takes up to eight of these, in any order.
+An annotated system takes as many of these as it needs, in any order. The compiler checks the concrete types; access conflicts are rejected before the game starts.
 
 | Parameter | What it gives |
 | --- | --- |
@@ -248,3 +248,33 @@ pointer and touches; connected pads have separate player IDs. Query
 list order. Both sticks, both triggers, mouse buttons, scroll units and touch
 edges are data, not window handles. See [coordinates, persistent rebinding,
 vibration, and testing](../../docs/game-input.md).
+### Groups and run conditions
+
+A condition is a normal boolean function with the same typed parameters as a
+system. A group can define its own condition and ordering. The World panel
+shows both and lets you switch a whole group off without changing each member.
+
+```carrot
+priv use sprout_game.{Input, Log, Res, condition, in_group, run_if, system, system_group}
+priv use sprout_conditions as gates
+
+#[condition]
+fn has_input(input: Res<Input>): bool { input.value.held("run") }
+
+#[system_group, run_if(gates.has_input)]
+struct Running {}
+
+#[system, in_group("Running")]
+fn sprint(log: Log) { log.info("running") }
+```
+
+Sprout generates the `sprout_conditions` module while writing the glue. Another
+module can import `sprout_conditions.has_input` and write `run_if(has_input)`
+directly. The quoted form `run_if("has_input")` is also checked in preflight.
+
+Use `after("Input")` or `before("Physics")` **on a group** to order it relative
+to other groups. Systems still sort relative to other systems in the same
+phase. An individual system may also have its own `run_if("name")`; this runs
+only if its group already passed. A group's predicate is evaluated once per
+phase or fixed substep, not once per member. Unknown names, duplicate items and
+cycles include their source file and line in the glue/Studio preflight.
