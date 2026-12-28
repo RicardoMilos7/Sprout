@@ -448,3 +448,10 @@ provider is active. Ctrl/Cmd undo and redo respect focused text fields; otherwis
 they edit the scene journal. Focus loss clears pending pointer capture.
 Headless regressions cover accessible names and activation of a hierarchy row;
 physical OS screen-reader and clipboard interaction still needs desktop testing.
+
+When a game declares a `#[relation]`, its source object's Inspector shows the
+usual `target` picker. Select the destination to see **Incoming relations**:
+jump to an owner, unlink it, or use **Link … from** to choose a source without
+losing the selected target. Changes are undoable. Duplicating or pasting several
+objects remaps links *within* the selection; links to objects outside it keep
+their destinations. Fields on unrelated components are never guessed to be links.
