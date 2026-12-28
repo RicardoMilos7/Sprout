@@ -84,6 +84,26 @@ does not support ASan on the other two). These are configured gates, not a
 claim that a platform passed before its job completes. See the [build-time
 method and same-machine comparison](reference-hardware.md).
 
+### What the desktop gates cover
+
+`Desktop` runs the CLI, isolated child-process tests and native package tests on
+all three supported systems. `M0 spike gates` additionally opens Studio and the
+separate game window on Linux using Xvfb/Mesa. Its `--play-smoke`, `--window-smoke`
+and `--game-smoke` come from the actual Studio executable. At this revision there
+is **no native interactive Studio window/play/game CI smoke on Windows or macOS**:
+no validated visible-window/GPU session is configured on those runners. Native
+package checks there and Linux software rendering do not establish this coverage.
+On a desktop with the native GPU provider, use the commands in the
+[Studio smoke step](../.github/workflows/spikes.yml) for the corresponding mode;
+`xvfb-run` is Linux-only.
+
+The Windows bootstrap restores the compressed official LLVM archive and verifies
+the pinned SHA-256 on both hits and downloads before extraction. It logs which
+phase runs, refuses incomplete SDKs and leaves the existing test gates unchanged.
+Repository-admin `main` branch protection is separate from defining tests in
+YAML. This project also uses direct `main` checkpoints: don't enable a required
+pre-merge policy silently or describe post-push checks as protection.
+
 Put `// SAFETY: <why the operation is sound here>` immediately before each
 `unsafe` block, or as the first line inside it. Name the live owner, lifetime,
 size, thread or other invariant that applies; a label alone is insufficient.
