@@ -450,3 +450,11 @@ carrot test packages/game --locked --offline
 The example grows, observes, reloads and despawns a tomato. It asserts the
 four resulting `added / changed / removed` counts: `1/1/0`, `0/1/0`,
 `0/0/0`, `0/0/1`.
+
+For the live-module check, run
+`carrot run packages/script_host --example change_reload --locked --offline -- games/script-demo`.
+It builds and opens **two** native game libraries, disables one reader, removes
+Player from entity 42, swaps the live library and re-enables it. On Linux x64
+the new library reported exactly `player changes: 0/0/1 id=42` and then
+`player changes: 0/0/0 id=0`. That is a native Linux test, not a Windows,
+Apple Silicon, browser or device runtime claim.
