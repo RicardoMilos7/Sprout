@@ -11,6 +11,14 @@ struct BodyHandle : C, Copy, Clone, Eq, Debug {
     priv generation: u32,
 }
 
+BodyHandle {
+    /// O(1) map key within the owning world: high 32 bits are generation,
+    /// low 32 bits are slot. Not a cross-world or persistent entity ID.
+    fn key(&self): u64 {
+        ((self.generation as u64) << 32) | self.slot as u64
+    }
+}
+
 struct JointHandle : C, Copy, Clone, Eq, Debug {
     priv world: u64,
     priv slot: u32,
@@ -386,6 +394,10 @@ c {
         reset_velocity: u32,
     ): i32
     priv fn sp2_step(world: CPtr<CVoid>, ticks: u32, out: CPtr<StepReport>): i32
+    priv fn sp2_set_filter(world: CPtr<CVoid>, body: CPtr<BodyHandle>, layers: u32, mask: u32): i32
+    priv fn sp2_set_trigger(world: CPtr<CVoid>, body: CPtr<BodyHandle>, enabled: u32): i32
+    priv fn sp2_set_gravity(world: CPtr<CVoid>, x: f32, y: f32): i32
+    priv fn sp2_step_seconds(world: CPtr<CVoid>, seconds: f32, out: CPtr<StepReport>): i32
     priv fn sp2_parallel_begin(world: CPtr<CVoid>, ticks: u32, workers: u32, trace_workers: u32): i32
     priv fn sp2_parallel_worker(world: CPtr<CVoid>, role: u32): i32
     priv fn sp2_parallel_end(world: CPtr<CVoid>, out: CPtr<StepReport>, worker_jobs: CPtr<u32>): i32
@@ -399,7 +411,7 @@ c {
     ): i32
     priv fn sp2_joint_create(world: CPtr<CVoid>, desc: CPtr<RawJoint>, out: CPtr<JointHandle>): i32
     priv fn sp2_joint_remove(world: CPtr<CVoid>, joint: CPtr<JointHandle>): i32
-    priv fn sp2_cast(
+    priv fn sp2_cast_filtered(
         world: CPtr<CVoid>,
         x: f32,
         y: f32,
@@ -407,6 +419,9 @@ c {
         dy: f32,
         radius: f32,
         include_sensors: u32,
+        layers: u32,
+        mask: u32,
+        exclude: CPtr<BodyHandle>,
         out: CPtr<RayHit>,
         found: CPtr<u32>,
     ): i32
@@ -590,6 +605,29 @@ World2D {
         status(unsafe { sp2_impulse(self.native, &body as CPtr<BodyHandle>, x, y) })
     }
 
+    /// Native solver and casts require both masks to accept the other body's
+    /// membership bits. New bodies start on bit 0 and accept every bit.
+    fn set_filter(&mut self, body: BodyHandle, layers: u32, mask: u32): Result<(), PhysicsError> {
+        // SAFETY: immutable stack identity survives this synchronous call on the uniquely owned world.
+        status(unsafe { sp2_set_filter(self.native, &body as CPtr<BodyHandle>, layers, mask) })
+    }
+    /// A trigger reports contacts without applying solver impulses.
+    fn set_trigger(&mut self, body: BodyHandle, enabled: bool): Result<(), PhysicsError> {
+        // SAFETY: live exclusive world and immutable checked handle; no pointer is retained.
+        status(unsafe { sp2_set_trigger(self.native, &body as CPtr<BodyHandle>, flag(enabled)) })
+    }
+    /// Set gravity (finite, at most 1,000 per axis). Changing it wakes dynamic bodies.
+    fn set_gravity(&mut self, x: f32, y: f32): Result<(), PhysicsError> {
+        // SAFETY: native world is live and exclusively borrowed; gravity is validated synchronously.
+        status(unsafe { sp2_set_gravity(self.native, x, y) })
+    }
+    /// Advance exactly one solver tick of the configured duration (1 µs to 1 s).
+    fn step_seconds(&mut self, seconds: f32): Result<StepReport, PhysicsError> {
+        let mut report = StepReport { ticks: 0, contacts: 0, overflow: 0, update_errors: 0, tick: 0 }
+        // SAFETY: initialized output belongs to the caller; all native jobs finish before this call returns.
+        status(unsafe { sp2_step_seconds(self.native, seconds, &mut report as CPtr<StepReport>) })?
+        Result.Ok(report)
+    }
     fn set_awake(&mut self, body: BodyHandle, awake: bool): Result<(), PhysicsError> {
         // SAFETY: exclusive live world and synchronous stack handle; native refuses stale/static bodies.
         status(unsafe { sp2_awake(self.native, &body as CPtr<BodyHandle>, flag(awake)) })
@@ -708,18 +746,49 @@ World2D {
     }
 
     fn ray_cast(&self, x: f32, y: f32, dx: f32, dy: f32, include_sensors: bool): Result<Option<RayHit>, PhysicsError> {
-        self.cast_circle(x, y, dx, dy, 0.0, include_sensors)
+        self.ray_cast_filtered(x, y, dx, dy, u32.MAX, u32.MAX, include_sensors)
     }
-
     fn cast_circle(&self, x: f32, y: f32, dx: f32, dy: f32, radius: f32, include_sensors: bool): Result<
         Option<RayHit>,
         PhysicsError,
     > {
+        self.cast_circle_filtered(x, y, dx, dy, radius, u32.MAX, u32.MAX, include_sensors, Option.None)
+    }
+    /// Select the closest eligible hit. Eligibility is applied before the Jolt collector.
+    fn ray_cast_filtered(
+        &self,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        layers: u32,
+        mask: u32,
+        include_sensors: bool = true,
+        exclude: Option<BodyHandle> = Option.None,
+    ): Result<Option<RayHit>, PhysicsError> {
+        self.cast_circle_filtered(x, y, dx, dy, 0.0, layers, mask, include_sensors, exclude)
+    }
+    /// Sweep with a query's membership/acceptance mask; a stale excluded handle is an error.
+    fn cast_circle_filtered(
+        &self,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        radius: f32,
+        layers: u32,
+        mask: u32,
+        include_sensors: bool = true,
+        exclude: Option<BodyHandle> = Option.None,
+    ): Result<Option<RayHit>, PhysicsError> {
         let mut hit = RayHit { body: invalid_body(), fraction: 0.0, x: 0.0, y: 0.0, nx: 0.0, ny: 0.0, sensor_raw: 0 }
         let mut found: u32 = 0
-        // SAFETY: live immutable world, validated scalars, and exclusive initialized C outputs that survive the call.
+        let omit = exclude.is_some()
+        let id = exclude.unwrap_or(invalid_body())
+        // SAFETY: optional input is null or live immutable stack storage; initialized hit/count are disjoint and never retained.
         let rc = unsafe {
-            sp2_cast(
+            let ignored = if omit { &id as CPtr<BodyHandle> } else { CPtr<BodyHandle>.null() }
+            sp2_cast_filtered(
                 self.native,
                 x,
                 y,
@@ -727,6 +796,9 @@ World2D {
                 dy,
                 radius,
                 flag(include_sensors),
+                layers,
+                mask,
+                ignored,
                 &mut hit as CPtr<RayHit>,
                 &mut found as CPtr<u32>,
             )
@@ -1153,6 +1225,14 @@ struct BodyHandle3D : C, Copy, Clone, Eq, Debug {
     priv generation: u32,
 }
 
+BodyHandle3D {
+    /// O(1) map key within the owning world: high 32 bits are generation,
+    /// low 32 bits are slot. Not a cross-world or persistent entity ID.
+    fn key(&self): u64 {
+        ((self.generation as u64) << 32) | self.slot as u64
+    }
+}
+
 /// Independent native 3D joint identity; removing either body retires it.
 struct JointHandle3D : C, Copy, Clone, Eq, Debug {
     priv world: u64,
@@ -1442,6 +1522,10 @@ c {
     ): i32
     priv fn sp3_awake(world: CPtr<CVoid>, body: CPtr<BodyHandle3D>, awake: u32): i32
     priv fn sp3_step(world: CPtr<CVoid>, ticks: u32, out: CPtr<StepReport>): i32
+    priv fn sp3_set_filter(world: CPtr<CVoid>, body: CPtr<BodyHandle3D>, layers: u32, mask: u32): i32
+    priv fn sp3_set_trigger(world: CPtr<CVoid>, body: CPtr<BodyHandle3D>, enabled: u32): i32
+    priv fn sp3_set_gravity(world: CPtr<CVoid>, v: CPtr<PhysicsVec3>): i32
+    priv fn sp3_step_seconds(world: CPtr<CVoid>, seconds: f32, out: CPtr<StepReport>): i32
     priv fn sp3_parallel_begin(world: CPtr<CVoid>, ticks: u32, workers: u32, trace: u32): i32
     priv fn sp3_parallel_worker(world: CPtr<CVoid>, role: u32): i32
     priv fn sp3_parallel_end(world: CPtr<CVoid>, out: CPtr<StepReport>, jobs: CPtr<u32>): i32
@@ -1455,12 +1539,14 @@ c {
     ): i32
     priv fn sp3_joint_create(world: CPtr<CVoid>, desc: CPtr<RawJoint3D>, out: CPtr<JointHandle3D>): i32
     priv fn sp3_joint_remove(world: CPtr<CVoid>, joint: CPtr<JointHandle3D>): i32
-    priv fn sp3_cast(
+    priv fn sp3_cast_filtered(
         world: CPtr<CVoid>,
         origin: CPtr<PhysicsVec3>,
         delta: CPtr<PhysicsVec3>,
         radius: f32,
         include_sensors: u32,
+        layers: u32,
+        mask: u32,
         exclude: CPtr<BodyHandle3D>,
         out: CPtr<RayHit3D>,
         found: CPtr<u32>,
@@ -1586,6 +1672,29 @@ World3D {
             },
         )
     }
+    /// Native solver and casts require both masks to accept the other body's
+    /// membership bits. New bodies start on bit 0 and accept every bit.
+    fn set_filter(&mut self, body: BodyHandle3D, layers: u32, mask: u32): Result<(), PhysicsError> {
+        // SAFETY: immutable stack identity survives this synchronous call on the uniquely owned world.
+        status(unsafe { sp3_set_filter(self.native, &body as CPtr<BodyHandle3D>, layers, mask) })
+    }
+    /// A trigger reports contacts without applying solver impulses.
+    fn set_trigger(&mut self, body: BodyHandle3D, enabled: bool): Result<(), PhysicsError> {
+        // SAFETY: live exclusive world and immutable checked handle; no pointer is retained.
+        status(unsafe { sp3_set_trigger(self.native, &body as CPtr<BodyHandle3D>, flag(enabled)) })
+    }
+    /// Set gravity (finite, at most 1,000 per axis). Changing it wakes dynamic bodies.
+    fn set_gravity(&mut self, value: PhysicsVec3): Result<(), PhysicsError> {
+        // SAFETY: native world is live and exclusively borrowed; gravity is validated synchronously.
+        status(unsafe { sp3_set_gravity(self.native, &value as CPtr<PhysicsVec3>) })
+    }
+    /// Advance exactly one solver tick of the configured duration (1 µs to 1 s).
+    fn step_seconds(&mut self, seconds: f32): Result<StepReport, PhysicsError> {
+        let mut report = StepReport { ticks: 0, contacts: 0, overflow: 0, update_errors: 0, tick: 0 }
+        // SAFETY: initialized output belongs to the caller; all native jobs finish before this call returns.
+        status(unsafe { sp3_step_seconds(self.native, seconds, &mut report as CPtr<StepReport>) })?
+        Result.Ok(report)
+    }
     fn set_awake(&mut self, body: BodyHandle3D, awake: bool): Result<(), PhysicsError> {
         // SAFETY: unique live world and checked immutable handle record, never retained.
         status(unsafe { sp3_awake(self.native, &body as CPtr<BodyHandle3D>, flag(awake)) })
@@ -1677,7 +1786,7 @@ World3D {
         Option<RayHit3D>,
         PhysicsError,
     > {
-        self.cast_sphere(origin, delta, 0.0, include_sensors, Option.None)
+        self.ray_cast_filtered(origin, delta, u32.MAX, u32.MAX, include_sensors)
     }
     fn cast_sphere(
         &self,
@@ -1687,6 +1796,31 @@ World3D {
         include_sensors: bool,
         exclude: Option<BodyHandle3D>,
     ): Result<Option<RayHit3D>, PhysicsError> {
+        self.cast_sphere_filtered(origin, delta, radius, u32.MAX, u32.MAX, include_sensors, exclude)
+    }
+    /// Select the closest eligible hit. Eligibility is applied before the Jolt collector.
+    fn ray_cast_filtered(
+        &self,
+        origin: PhysicsVec3,
+        delta: PhysicsVec3,
+        layers: u32,
+        mask: u32,
+        include_sensors: bool = true,
+        exclude: Option<BodyHandle3D> = Option.None,
+    ): Result<Option<RayHit3D>, PhysicsError> {
+        self.cast_sphere_filtered(origin, delta, 0.0, layers, mask, include_sensors, exclude)
+    }
+    /// Sweep with a query's membership/acceptance mask; a stale excluded handle is an error.
+    fn cast_sphere_filtered(
+        &self,
+        origin: PhysicsVec3,
+        delta: PhysicsVec3,
+        radius: f32,
+        layers: u32,
+        mask: u32,
+        include_sensors: bool = true,
+        exclude: Option<BodyHandle3D> = Option.None,
+    ): Result<Option<RayHit3D>, PhysicsError> {
         let mut hit = RayHit3D {
             body: invalid_body3d(),
             fraction: 0.0,
@@ -1695,37 +1829,23 @@ World3D {
             sensor_raw: 0,
         }
         let mut found: u32 = 0
-        let rc = match exclude {
-            .Some(body) => {
-                // SAFETY: optional excluded body has immutable live stack identity; the world and disjoint initialized outputs survive the synchronous query.
-                unsafe {
-                    sp3_cast(
-                        self.native,
-                        &origin as CPtr<PhysicsVec3>,
-                        &delta as CPtr<PhysicsVec3>,
-                        radius,
-                        flag(include_sensors),
-                        &body as CPtr<BodyHandle3D>,
-                        &mut hit as CPtr<RayHit3D>,
-                        &mut found as CPtr<u32>,
-                    )
-                }
-            }
-            .None => {
-                // SAFETY: null excluded-body pointer explicitly means no exclusion; no other pointer is null or retained.
-                unsafe {
-                    sp3_cast(
-                        self.native,
-                        &origin as CPtr<PhysicsVec3>,
-                        &delta as CPtr<PhysicsVec3>,
-                        radius,
-                        flag(include_sensors),
-                        CPtr<BodyHandle3D>.null(),
-                        &mut hit as CPtr<RayHit3D>,
-                        &mut found as CPtr<u32>,
-                    )
-                }
-            }
+        let omit = exclude.is_some()
+        let id = exclude.unwrap_or(invalid_body3d())
+        // SAFETY: optional input is null or live immutable stack storage; initialized hit/count are disjoint and never retained.
+        let rc = unsafe {
+            let ignored = if omit { &id as CPtr<BodyHandle3D> } else { CPtr<BodyHandle3D>.null() }
+            sp3_cast_filtered(
+                self.native,
+                &origin as CPtr<PhysicsVec3>,
+                &delta as CPtr<PhysicsVec3>,
+                radius,
+                flag(include_sensors),
+                layers,
+                mask,
+                ignored,
+                &mut hit as CPtr<RayHit3D>,
+                &mut found as CPtr<u32>,
+            )
         }
         status(rc)?
         if found == 0 {

@@ -286,3 +286,24 @@ measured 28.0× faster spawn + first Jolt Update across 17 alternating
 pairs with exact ordered first-step state equivalence. Shape/body and
 returned handle storage are intentionally allocated during creation; use
 object pools where dynamic spawning is a hot gameplay concern.
+
+### Authored collision layers, triggers, and timestep
+
+Membership and acceptance are separate 32-bit bitsets. The defaults are
+`layers = 1`, `mask = u32.MAX`. A solver contact requires both `(a.layers &
+b.mask) != 0` and `(b.layers & a.mask) != 0`; a zero mask opts out. This is a
+Jolt collision-group filter, not an event filtered after the solver has pushed
+a body. Both `World2D` and `World3D` support `set_filter(handle, layers, mask)`
+and `set_trigger(handle, enabled)` without replacing the body. Updated filters
+invalidate cached contacts and wake affected bodies. Sensors report contacts
+without applying impulses.
+
+Use `ray_cast_filtered`, `cast_circle_filtered` (2D), or `cast_sphere_filtered`
+(3D) for queries. After the ordinary origin/delta (and radius for sweeps), pass
+`layers, mask, include_sensors=true, exclude=Option.None`. Filtering applies
+**before** nearest-hit selection, so excluded bodies do not hide hits behind
+them. `BodyHandle.key()` and `BodyHandle3D.key()` are suitable for maps scoped
+to one world, not for serializing game identities. `step(ticks)` keeps the
+existing 60 Hz simulation; `step_seconds(seconds)` advances a single fixed
+step of a specified duration from 1 µs through 1 s. Use a constant timestep
+suited to your game; changing it every rendered frame is not deterministic.

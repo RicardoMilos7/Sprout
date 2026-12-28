@@ -238,6 +238,19 @@ int32_t sp3_teleport(sp3_world *world,const sp2_handle *body,const sp3_vec *p,co
     return SP2_OK;
 }
 int32_t sp3_awake(sp3_world *world,const sp2_handle *body,uint32_t awake) { return native_awake(world,body,awake); }
+int32_t sp3_set_filter(sp3_world *world,const sp2_handle *body,uint32_t layers,uint32_t mask) {
+    return change_collision(world,body,layers,mask,-1);
+}
+int32_t sp3_set_trigger(sp3_world *world,const sp2_handle *body,uint32_t trigger) {
+    return bit(trigger) ? change_collision(world,body,0,0,int(trigger)) : SP2_ARGUMENT;
+}
+int32_t sp3_set_gravity(sp3_world *world,const sp3_vec *gravity) {
+    return gravity && valid_vec(*gravity,1000) ? change_gravity(world,vector3(*gravity)) : SP2_ARGUMENT;
+}
+int32_t sp3_step_seconds(sp3_world *world,float seconds,sp2_step_report *out) {
+    if (!out || !valid_ticks(world,1) || world->parallel_workers || !between(seconds,0.000001f,1.0f)) return SP2_ARGUMENT;
+    *out=update_world(world,1,world->jobs,seconds);return SP2_OK;
+}
 int32_t sp3_step(sp3_world *world,uint32_t ticks,sp2_step_report *out) {
     if (!out || !valid_ticks(world,ticks) || world->parallel_workers) return SP2_ARGUMENT;
     *out = update_world(world,ticks,world->jobs);
@@ -305,17 +318,14 @@ int32_t sp3_joint_create(sp3_world *world,const sp3_joint_desc *desc,sp2_handle 
 int32_t sp3_joint_remove(sp3_world *world,const sp2_handle *joint) { return native_joint_remove(world,joint); }
 
 namespace sprout_jolt_detail {
-class Query3DFilter final : public JPH::BodyFilter {
-    bool include;
-    JPH::BodyID excluded;
-public:
-    Query3DFilter(bool sensors,JPH::BodyID omit) : include(sensors),excluded(omit) {}
-    bool ShouldCollide(const JPH::BodyID &id) const override { return id != excluded; }
-    bool ShouldCollideLocked(const JPH::Body &body) const override { return body.GetID() != excluded && (include || !body.IsSensor()); }
-};
+using Query3DFilter=QueryBodyFilter;
 }
 int32_t sp3_cast(sp3_world *world,const sp3_vec *origin,const sp3_vec *delta,float radius,uint32_t include_sensors,
                 const sp2_handle *exclude,sp3_hit *out,uint32_t *found) {
+    return sp3_cast_filtered(world,origin,delta,radius,include_sensors,UINT32_MAX,UINT32_MAX,exclude,out,found);
+}
+int32_t sp3_cast_filtered(sp3_world *world,const sp3_vec *origin,const sp3_vec *delta,float radius,uint32_t include_sensors,
+                          uint32_t layers,uint32_t mask,const sp2_handle *exclude,sp3_hit *out,uint32_t *found) {
     if (!world || !origin || !delta || !out || !found || !valid_vec(*origin,100000) || !valid_vec(*delta,100000)
         || vector3(*delta).LengthSq() < 1e-12f || !between(radius,0,1000) || (radius > 0 && radius < .001f) || !bit(include_sensors)) return SP2_ARGUMENT;
     JPH::BodyID omitted;
@@ -324,7 +334,8 @@ int32_t sp3_cast(sp3_world *world,const sp3_vec *origin,const sp3_vec *delta,flo
         if (!slot) return SP2_STALE;
         omitted=slot->id;
     }
-    const Query3DFilter filter(include_sensors != 0,omitted);
+    if (world->parallel_workers) return SP2_ARGUMENT;
+    const Query3DFilter filter(include_sensors != 0,omitted,layers,mask);
     const auto &query=world->system.GetNarrowPhaseQuery();
     const auto start=position3(*origin); const auto direction=vector3(*delta);
     sp3_hit hit{};

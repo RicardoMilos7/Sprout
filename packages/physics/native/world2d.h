@@ -95,6 +95,14 @@ int32_t sp2_velocity(sp2_world *world, const sp2_handle *body, float vx, float v
 int32_t sp2_impulse(sp2_world *world, const sp2_handle *body, float x, float y);
 int32_t sp2_teleport(sp2_world *world, const sp2_handle *body, float x, float y, float angle, uint32_t reset_velocity);
 int32_t sp2_awake(sp2_world *world, const sp2_handle *body, uint32_t awake);
+/* Authored 32-bit groups and masks. Mutual acceptance affects native solver
+   contacts and casts; all changes precede the next simulation step. */
+int32_t sp2_set_filter(sp2_world *world,const sp2_handle *body,uint32_t layers,uint32_t mask);
+int32_t sp2_set_trigger(sp2_world *world,const sp2_handle *body,uint32_t trigger);
+int32_t sp2_set_gravity(sp2_world *world,float x,float y);
+int32_t sp2_step_seconds(sp2_world *world,float seconds,sp2_step_report *out);
+int32_t sp2_cast_filtered(sp2_world *world,float x,float y,float dx,float dy,float radius,uint32_t include_sensors,
+                         uint32_t layers,uint32_t mask,const sp2_handle *exclude,sp2_hit *out,uint32_t *found);
 int32_t sp2_step(sp2_world *world, uint32_t ticks, sp2_step_report *out);
 /* Parallel protocol: exclusive owner calls begin, exactly one concurrent
    worker per role [0,workers), joins all workers, then end. No other world

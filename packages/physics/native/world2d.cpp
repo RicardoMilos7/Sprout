@@ -372,10 +372,28 @@ bool valid_limits(const sp2_limits &l) {
 }
 }
 
+namespace sprout_jolt_detail {
+// Default bodies keep Jolt's null group filter. If either body opts into a
+// mask, Jolt asks the non-null filter before contacts (including CCD).
+// Do not consume Body::userData: it is reserved for generational handles.
+class MaskGroup final : public JPH::GroupFilter {
+public:
+    static uint32_t layers(const JPH::CollisionGroup &g) { return g.GetGroupFilter() ? g.GetGroupID() : 1U; }
+    static uint32_t mask(const JPH::CollisionGroup &g) { return g.GetGroupFilter() ? g.GetSubGroupID() : UINT32_MAX; }
+    static bool matches(const JPH::CollisionGroup &g,uint32_t member,uint32_t accept) {
+        return (layers(g) & accept) != 0 && (mask(g) & member) != 0;
+    }
+    bool CanCollide(const JPH::CollisionGroup &a,const JPH::CollisionGroup &b) const override {
+        return matches(a,layers(b),mask(b));
+    }
+};
+} // namespace sprout_jolt_detail
+
 template<class Queue>
 struct NativeWorld {
     // Registration precedes all Jolt allocations and outlives every object.
     Registration registration;
+    JPH::Ref<MaskGroup> filter = new MaskGroup();
     JPH::ObjectLayerPairFilterTable pairs{2};
     JPH::BroadPhaseLayerInterfaceTable layers{2, 2};
     std::unique_ptr<JPH::ObjectVsBroadPhaseLayerFilterTable> broad;
@@ -684,6 +702,44 @@ int32_t sp2_impulse(sp2_world *world, const sp2_handle *body, float x, float y) 
 }
 
 namespace sprout_jolt_detail {
+// Release the body lock before calling broadphase/activation APIs (they lock
+// bodies internally). Wake sleepers over a changed static collider as well.
+template<class World>
+int32_t change_collision(World *world,const sp2_handle *handle,uint32_t member,uint32_t mask,int sensor) {
+    if (!world || !handle || world->parallel_workers) return SP2_ARGUMENT;
+    auto *slot = world->get(*handle);
+    if (!slot) return SP2_STALE;
+    JPH::AABox bounds;
+    {
+        JPH::BodyLockWrite lock(world->system.GetBodyLockInterface(),slot->id);
+        if (!lock.Succeeded()) return SP2_STALE;
+        auto &body = lock.GetBody();
+        if (sensor < 0) {
+            const auto &old = body.GetCollisionGroup();
+            if (MaskGroup::layers(old) == member && MaskGroup::mask(old) == mask) return SP2_OK;
+            body.SetCollisionGroup(member == 1 && mask == UINT32_MAX ? JPH::CollisionGroup()
+                : JPH::CollisionGroup(world->filter, member, mask));
+        } else {
+            if (body.IsSensor() == (sensor != 0)) return SP2_OK;
+            body.SetIsSensor(sensor != 0);
+            slot->sensor = uint32_t(sensor);
+        }
+        bounds = body.GetWorldSpaceBounds();
+    }
+    auto &api = world->system.GetBodyInterface();
+    api.InvalidateContactCache(slot->id);
+    api.ActivateBodiesInAABox(bounds, {}, {});
+    return SP2_OK;
+}
+template<class World>
+int32_t change_gravity(World *world, JPH::Vec3 value) {
+    if (!world || world->parallel_workers) return SP2_ARGUMENT;
+    if (world->system.GetGravity() == value) return SP2_OK;
+    world->system.SetGravity(value);
+    auto &api=world->system.GetBodyInterface();
+    for (const auto &s : world->bodies) if (s.alive && s.motion == SP2_DYNAMIC) api.ActivateBody(s.id);
+    return SP2_OK;
+}
 template<class World>
 int32_t native_awake(World *world, const sp2_handle *body, uint32_t awake) {
     if (!world || !body || !bit(awake)) return SP2_ARGUMENT;
@@ -702,12 +758,12 @@ int32_t sp2_awake(sp2_world *world, const sp2_handle *body, uint32_t awake) { re
 
 namespace sprout_jolt_detail {
 template<class World>
-sp2_step_report update_world(World *world, uint32_t ticks, JPH::JobSystem &scheduler) {
+sp2_step_report update_world(World *world, uint32_t ticks, JPH::JobSystem &scheduler, float seconds=tick_seconds) {
     world->contacts.begin_batch();
     sp2_step_report report{};
     for (uint32_t n = 0; n < ticks; ++n) {
         world->contacts.set_tick(++world->tick);
-        const auto error = world->system.Update(tick_seconds, 1, &world->scratch, &scheduler);
+        const auto error = world->system.Update(seconds, 1, &world->scratch, &scheduler);
         world->scratch.retain_peak();
         ++report.ticks;
         report.update_errors |= uint32_t(error);
@@ -734,6 +790,19 @@ bool valid_ticks(World *world, uint32_t ticks) {
 }
 } // namespace sprout_jolt_detail
 
+int32_t sp2_set_filter(sp2_world *world,const sp2_handle *body,uint32_t layers,uint32_t mask) {
+    return change_collision(world,body,layers,mask,-1);
+}
+int32_t sp2_set_trigger(sp2_world *world,const sp2_handle *body,uint32_t trigger) {
+    return bit(trigger) ? change_collision(world,body,0,0,int(trigger)) : SP2_ARGUMENT;
+}
+int32_t sp2_set_gravity(sp2_world *world,float x,float y) {
+    return bounded(x,1000) && bounded(y,1000) ? change_gravity(world,JPH::Vec3(x,y,0)) : SP2_ARGUMENT;
+}
+int32_t sp2_step_seconds(sp2_world *world,float seconds,sp2_step_report *out) {
+    if (!out || !valid_ticks(world,1) || world->parallel_workers || !between(seconds,0.000001f,1.0f)) return SP2_ARGUMENT;
+    *out=update_world(world,1,world->jobs,seconds);return SP2_OK;
+}
 int32_t sp2_step(sp2_world *world, uint32_t ticks, sp2_step_report *out) {
     if (!out || !valid_ticks(world, ticks) || world->parallel_workers) return SP2_ARGUMENT;
     *out = update_world(world, ticks, world->jobs);
@@ -878,22 +947,40 @@ int32_t native_joint_remove(World *world, const sp2_handle *joint) {
 int32_t sp2_joint_remove(sp2_world *world, const sp2_handle *joint) { return native_joint_remove(world, joint); }
 
 namespace sprout_jolt_detail {
-class SensorFilter final : public JPH::BodyFilter {
+// Filter before nearest-hit selection, not after. A foreground trigger,
+// ignored self or disallowed layer must not hide a valid body behind it.
+class QueryBodyFilter final : public JPH::BodyFilter {
     bool include;
+    JPH::BodyID excluded;
+    uint32_t layers, mask;
 public:
-    explicit SensorFilter(bool sensors) : include(sensors) {}
-    bool ShouldCollideLocked(const JPH::Body &body) const override { return include || !body.IsSensor(); }
+    QueryBodyFilter(bool sensors,JPH::BodyID omit,uint32_t member=UINT32_MAX,uint32_t accept=UINT32_MAX)
+        : include(sensors), excluded(omit), layers(member), mask(accept) {}
+    bool ShouldCollide(const JPH::BodyID &id) const override { return id != excluded; }
+    bool ShouldCollideLocked(const JPH::Body &body) const override {
+        return body.GetID()!=excluded && (include || !body.IsSensor()) && MaskGroup::matches(body.GetCollisionGroup(),layers,mask);
+    }
 };
 } // namespace sprout_jolt_detail
 
 int32_t sp2_cast(sp2_world *world, float x, float y, float dx, float dy,
                  float radius, uint32_t include_sensors, sp2_hit *out, uint32_t *found) {
+    return sp2_cast_filtered(world,x,y,dx,dy,radius,include_sensors,UINT32_MAX,UINT32_MAX,nullptr,out,found);
+}
+int32_t sp2_cast_filtered(sp2_world *world,float x,float y,float dx,float dy,float radius,uint32_t include_sensors,
+                          uint32_t layers,uint32_t mask,const sp2_handle *exclude,sp2_hit *out,uint32_t *found) {
     if (!world || !out || !found || !bounded(x, 100000) || !bounded(y, 100000)
         || !bounded(dx, 100000) || !bounded(dy, 100000) || (dx == 0 && dy == 0)
         || !between(radius, 0, 1000) || (radius > 0 && radius < 0.001f)
         || !bit(include_sensors)) return SP2_ARGUMENT;
     const auto &query = world->system.GetNarrowPhaseQuery();
-    const SensorFilter filter(include_sensors != 0);
+    if (world->parallel_workers) return SP2_ARGUMENT;
+    JPH::BodyID omitted;
+    if (exclude) {
+        const auto *slot=world->get(*exclude);if (!slot) return SP2_STALE;
+        omitted=slot->id;
+    }
+    const QueryBodyFilter filter(include_sensors != 0,omitted,layers,mask);
     const JPH::RVec3 origin(x, y, 0);
     const JPH::Vec3 direction(dx, dy, 0);
     sp2_hit hit{};
