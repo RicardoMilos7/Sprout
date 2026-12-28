@@ -12,6 +12,7 @@ priv use core.{Core, Home, WORLD}
 priv use fixed.{ClockSave, DEFAULT_STEP_LIMIT, DEFAULT_STEP_NS, FixedTime, SimClock}
 priv use local.SavedLocal
 priv use notes.Phase
+priv use observers.{Bus, MAX_OBSERVER_CALLS, MAX_OBSERVER_EVENTS, TriggerKind}
 priv use params.Mail
 priv use parts.{Area, Entered, Input, Left, Look, Name, Random, Rang, Tags, Time, Timer, Transform}
 priv use poses.{all_poses, all_poses_from, local_to, valid, world_pose}
@@ -189,6 +190,7 @@ Stage {
             slots: .new(),
             books: app.books(),
             changes: Changes.new(),
+            bus: Bus.new(),
             required: app.required_resources(),
             reader_index: 0,
             next_id: FIRST_SPAWNED_ID,
@@ -203,6 +205,14 @@ Stage {
         }
         for p in app.checks.iter() {
             core.changes.install(&mut core.world, &p.access.probes)
+        }
+        for o in app.observers.iter() {
+            core.changes.install(&mut core.world, &o.access.probes)
+            let trigger = &o.access.triggers[0]
+            core.bus.subscribe(trigger)
+            if trigger.kind == TriggerKind.Despawn {
+                core.world.tap_lifecycle(true)
+            }
         }
         let mut home = Home.new(core)
         for (i, shelf) in app.shelves.iter().enumerate() {
@@ -632,6 +642,7 @@ Stage {
         for n in self.micros.iter_mut() {
             *n = 0.0
         }
+        self.notify()
         if first {
             self.run_phase(Phase.Startup)
         }
@@ -803,6 +814,7 @@ Stage {
         self.home.get_mut().books[slot].seen = cutoff
         self.drain_world_orders()
         self.home.get_mut().refresh_relations()
+        self.notify()
         yes
     }
     priv fn run_system(&mut self, i: usize) {
@@ -843,9 +855,86 @@ Stage {
         self.home.get_mut().books[i].seen = cutoff
         self.drain_world_orders()
         self.home.get_mut().refresh_relations()
+        self.notify()
         self.micros[i] += since.elapsed().as_nanos() as f32 / 1000.0
     }
 
+    /// Deliver queued commands/signals breadth-first. Changes made by an
+    /// observer become visible to the next listener; new signals wait at the
+    /// back of the FIFO rather than reentering a function already borrowing data.
+    priv fn notify(&mut self) {
+        if self.app.observers.is_empty() {
+            return
+        }
+        self.home.get_mut().flush_changes()
+        if self.home.get().bus.pending.is_empty() && !self.home.get().bus.overflow {
+            return
+        }
+        let previous = self.home.get().system.clone()
+        let (mut events, mut calls): (usize, usize) = (0, 0)
+        let base = self.app.systems.len() * 2 + self.app.groups.len()
+        while let Option.Some(signal) = self.home.get_mut().bus.pending.pop_front() {
+            if events >= MAX_OBSERVER_EVENTS || self.home.get().bus.overflow {
+                self.home.get_mut().bus.overflow = true
+                break
+            }
+            events += 1
+            let bus = &mut self.home.get_mut().bus
+            bus.target = signal.route[0]
+            bus.stopped = false
+            if let Option.Some(value) = signal.payload {
+                bus.active.push(value)
+            }
+            for entity in signal.route.iter() {
+                self.home.get_mut().bus.current = entity
+                for i in 0..self.app.observers.len() {
+                    if self.app.observers[i].access.triggers[0] != signal.trigger {
+                        continue
+                    }
+                    if calls >= MAX_OBSERVER_CALLS {
+                        self.home.get_mut().bus.overflow = true
+                        break
+                    }
+                    calls += 1
+                    self.home.get_mut().system = self.app.observers[i].name.clone()
+                    let cutoff = self.home.get().changes.serial
+                    let slot = base + i
+                    let cell = self.home.cell((slot as u64 + 1) << 32)
+                    (self.app.observers[i].run)(&cell)
+                    self.home.get_mut().books[slot].seen = cutoff
+                    for j in 0..self.home.get().relations.len() {
+                        let path = self.home.get().relations[j].path.as_str()
+                        if self.app.observers[i].access.writes_part(path) {
+                            self.home.get_mut().relations[j].dirty = true
+                        }
+                    }
+                    self.home.get_mut().settle()
+                    self.home.get_mut().refresh_relations()
+                    self.home.get_mut().flush_changes()
+                }
+                if self.home.get().bus.stopped || self.home.get().bus.overflow {
+                    break
+                }
+            }
+            self.home.get_mut().bus.active.clear()
+            if self.home.get().bus.overflow {
+                break
+            }
+        }
+        let core = self.home.get_mut()
+        if core.bus.overflow {
+            core.bus.clear()
+            core.write(
+                LogLevel.Error,
+                format(
+                    "observer chain stopped: limit {} events / {} calls at one boundary",
+                    MAX_OBSERVER_EVENTS,
+                    MAX_OBSERVER_CALLS,
+                ).as_str(),
+            )
+        }
+        core.system = previous
+    }
     /// Put a system out of the running, or back in.
     fn switch(&mut self, system: str, on: bool): Result<()> {
         if !self.app.systems.iter().any(|s| s.note.name.as_str() == system)
@@ -905,6 +994,7 @@ Stage {
             object: entity,
             listing: Option.None,
             systems: .new(),
+            observers: .new(),
             states: self.home.get().states.clone(),
             resources: .new(),
             events: .new(),
@@ -923,6 +1013,16 @@ Stage {
                     }
                 )
             out.systems.push(SystemInfo { name, on, micros: self.micros[i] })
+        }
+        for o in self.app.observers.iter() {
+            let trigger = &o.access.triggers[0]
+            let human = match trigger.kind {
+                TriggerKind.Add => format("OnAdded<{}>", trigger.path),
+                TriggerKind.Remove => format("OnRemoved<{}>", trigger.path),
+                TriggerKind.Despawn => "OnDespawned".to_string(),
+                TriggerKind.Event => format("OnEvent<{}>", trigger.path),
+            }
+            out.observers.push(wire.ObserverInfo { name: o.name.clone(), trigger: human })
         }
         for shelf in self.app.shelves.iter() {
             if shelf.present(self.home.get()) {
@@ -1460,6 +1560,8 @@ Stage {
         core.next_id = core.next_id.max(saved.next_id)
         core.refresh_relations()
         core.flush_changes()
+        // Rehydrating an already-live world is not spawning it a second time.
+        core.bus.clear()
         if let Option.Some(c) = saved.changes {
             core.changes.restore(&c, &mut core.books).map_err(|why| StageError.Save(why))?
         }

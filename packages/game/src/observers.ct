@@ -1,0 +1,196 @@
+//! Typed, nonrecursive structural and targeted event dispatch. A stable FIFO
+//! and an explicit budget make feedback loops deterministic and recoverable.
+priv use std.deque.Deque
+
+priv use sprout_ecs.ChangeKind
+
+priv use commands.Order
+priv use core.{Access, Cell, Core, SystemParam}
+priv use vector.Entity
+priv use wire.LogLevel
+
+/// Maximum signals accepted at one command boundary. Oversized or cyclic
+/// chains are dropped with a visible error; later frames keep working.
+const MAX_OBSERVER_EVENTS: usize = 1024
+const MAX_OBSERVER_CALLS: usize = 4096
+
+enum TriggerKind : Copy, Clone, Eq, Debug {
+    Add,
+    Remove,
+    Despawn,
+    Event,
+}
+struct Trigger : Clone, Eq, Debug {
+    kind: TriggerKind,
+    path: String,
+}
+Trigger {
+    fn new(kind: TriggerKind, path: str): Trigger {
+        Trigger { kind, path: path.to_string() }
+    }
+}
+interface Payload {}
+struct Parcel<T> {
+    value: T,
+}
+Parcel<T> : Payload {}
+struct Signal {
+    trigger: Trigger,
+    route: List<Entity>,
+    payload: Option<any Payload>,
+}
+struct Bus {
+    wanted: List<Trigger>,
+    pending: Deque<Signal>,
+    active: List<any Payload>,
+    target: Entity,
+    current: Entity,
+    stopped: bool,
+    overflow: bool,
+}
+Bus {
+    fn new(): Bus {
+        Bus {
+            wanted: .new(),
+            pending: Deque<Signal>.new(),
+            active: .new(),
+            target: Entity { id: 0 },
+            current: Entity { id: 0 },
+            stopped: false,
+            overflow: false,
+        }
+    }
+    fn subscribe(&mut self, trigger: &Trigger) {
+        if !self.wanted.contains(trigger) {
+            self.wanted.push((*trigger).clone())
+        }
+    }
+    fn desires(&self, kind: TriggerKind, path: str): bool {
+        self.wanted.iter().any(|t| t.kind == kind && t.path.as_str() == path)
+    }
+    fn reserve(&mut self): bool {
+        if self.pending.len() >= MAX_OBSERVER_EVENTS {
+            self.overflow = true
+            return false
+        }
+        true
+    }
+    fn structural(&mut self, k: ChangeKind, name: str, id: u64) {
+        if self.wanted.is_empty() || id == 0 {
+            return
+        }
+        let kind = match k {
+            ChangeKind.Added => TriggerKind.Add,
+            ChangeKind.Removed => TriggerKind.Remove,
+            ChangeKind.Despawned => TriggerKind.Despawn,
+            _ => return,
+        }
+        if self.desires(kind, name) && self.reserve() {
+            self.pending.push_back(
+                Signal { trigger: Trigger.new(kind, name), route: [Entity { id }].to_list(), payload: Option.None },
+            )
+        }
+    }
+    fn clear(&mut self) {
+        self.pending.clear()
+        self.active.clear()
+        self.overflow = false
+    }
+    fn data<T>(&self): &T {
+        &self.active[0].downcast_ref<Parcel<T>>().unwrap().value
+    }
+}
+
+/// A component has been inserted on this entity. Replacing it is not an add.
+struct OnAdded<T> {
+    entity: Entity,
+}
+OnAdded<T> : SystemParam {
+    fn access(out: &mut Access) {
+        out.observe_component<T>(TriggerKind.Add)
+    }
+    fn fetch(cell: &Cell): OnAdded<T> {
+        OnAdded<T> { entity: cell.core().bus.target }
+    }
+}
+/// A component has been removed. Identity survives even if the entity no longer does.
+struct OnRemoved<T> {
+    entity: Entity,
+}
+OnRemoved<T> : SystemParam {
+    fn access(out: &mut Access) {
+        out.observe_component<T>(TriggerKind.Remove)
+    }
+    fn fetch(cell: &Cell): OnRemoved<T> {
+        OnRemoved<T> { entity: cell.core().bus.target }
+    }
+}
+/// Entity destruction, after removal of all its components.
+struct OnDespawned {
+    entity: Entity,
+}
+OnDespawned : SystemParam {
+    fn access(out: &mut Access) {
+        out.triggers.push(Trigger.new(TriggerKind.Despawn, ""))
+    }
+    fn fetch(cell: &Cell): OnDespawned {
+        OnDespawned { entity: cell.core().bus.target }
+    }
+}
+
+/// A typed event addressed to one entity; current changes at each ancestor,
+/// target never does. Payload remains borrowed for this observer invocation.
+struct OnEvent<T> {
+    target: Entity,
+    current: Entity,
+    value: &T,
+    priv cell: Cell,
+}
+OnEvent<T> : SystemParam {
+    fn access(out: &mut Access) {
+        out.observe_event<T>()
+    }
+    fn fetch(cell: &Cell): OnEvent<T> {
+        let b = &cell.core().bus
+        OnEvent<T> { target: b.target, current: b.current, value: b.data<T>(), cell: cell.share() }
+    }
+}
+OnEvent<T> {
+    /// Finish the other listeners at this entity but do not visit its parents.
+    fn stop(&self) {
+        self.cell.core().bus.stopped = true
+    }
+}
+
+priv struct SendTo<T> {
+    target: Entity,
+    value: Option<T>,
+    bubble: bool,
+}
+SendTo<T> : Order {
+    fn run(&mut self, core: &mut Core) {
+        let value = self.value.take().unwrap()
+        if !core.bus.desires(TriggerKind.Event, T.path.as_str()) || !core.bus.reserve() {
+            return
+        }
+        let Option.Some(mut h) = core.handle(self.target) else {
+            core.write(LogLevel.Warning, format("cannot send {} to missing entity {}", T.name, self.target.id).as_str())
+            return
+        }
+        let mut route = [self.target].to_list()
+        if self.bubble {
+            while let Option.Some(p) = core.world.parent(h) {
+                route.push(core.entity(p))
+                h = p
+            }
+        }
+        let payload: any Payload = Parcel<T> { value }
+        core.bus.pending.push_back(
+            Signal { trigger: Trigger.new(TriggerKind.Event, T.path.as_str()), route, payload: Option.Some(payload) },
+        )
+    }
+}
+/// Sends in command order: a just-spawned target is a valid destination.
+fn queue<T>(cell: &Cell, target: Entity, value: T, bubble: bool) {
+    cell.core().queue.push(SendTo<T> { target, value: Option.Some(value), bubble })
+}
