@@ -79,6 +79,16 @@ are genuine reloads of independently copied binaries, not 1,000 compilations or 
   paused host enumerates dyld's image list after each switch: the old path must be absent and
   the new one present.
 
+The Darwin image-name observer compares the borrowed NUL-terminated bytes from
+dyld in place; it does not allocate a `String` per loaded image. Run
+`carrot test spikes/reload/host 'dyld image name observer' --release --metrics --max-heap-allocs 0`
+with `CARROT_NO_VERDICT_CACHE=1`. At Carrot `9a1bbdf13357`, 1,000 exact
+comparisons of a 71-byte staged path dropped from 1,000 heap requests / 71,000
+bytes to zero on Linux. That measures the portable comparison, **not macOS
+RSS**: the Apple Silicon [baseline job](https://github.com/RicardoMilos7/Sprout/actions/runs/52174054449/job/161335702485)
+observed a +48 KiB quarter-to-quarter RSS increase. The native RSS limit and
+both per-swap mapping checks remain in force.
+
 Each JSON records the raw memory samples (every tenth swap), timing quantiles, actual compiler,
 and observed results. A rise of more than 32 KiB between the first and last quarter's median
 fails a full-length run. **A tolerance is not a leak detector:** check the raw trend as well.
