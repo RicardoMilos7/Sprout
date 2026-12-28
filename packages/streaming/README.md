@@ -85,3 +85,24 @@ ownership once. Prefetch/proxy cell events do not spawn physical entities.
 Unregister remaining entities and apply their events before destroying the
 host. Keep persistent gameplay data by **entity ID**, never by a reclaimed
 native handle.
+
+### Budget distant actor work
+
+Keep one `ServiceActor` per **unique** stable ID. A `ServiceQuality` preset
+provides hysteresis bands in metres, per-category cadences and hard maximum
+grants per simulation tick. Call each actor's `update_distance`, then
+`ServiceWorkScheduler.plan(&quality, &mut actors, &mut grants)` once per tick.
+The output reuses capacity and identifies the actor, category, tier, and exact
+elapsed ticks for that actor/category. Each category advances its own fair
+round-robin cursor; an overdue actor remains due, even when its first slot
+was denied. Retain each row's state across moves and use a stable roster
+order where possible. New, removed or copied rows are the game's
+responsibility. Customize caps with `ServiceQuality.new`; a cap of zero
+explicitly disables that category.
+
+Grants are for **presentation and optional work**: sample animation at elapsed
+simulation time, refresh a distant physics proxy, reconsider AI priority, or
+update a spatial voice's parameters. Never skip the authoritative physics
+step, player input, required gameplay transitions, or audio callback. The
+[native distance-work gate](../../spikes/world-services/README.md#distance-work-gate)
+runs all four real engine packages and compares full-rate/desktop/web/mobile.

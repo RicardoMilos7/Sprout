@@ -50,3 +50,25 @@ The interval includes streaming, service acquisition/retirement, AI/route
 lookups, Jolt stepping and offline audio mixing; structural invariant scans and
 printing are outside. Physical hardware, presentation, disk/network IO and
 mobile thermal behavior are not inferred.
+
+## Distance-work gate
+
+`carrot run spikes/world-services --example service_lod --locked --release`
+runs 96 actors through 384 fixed ticks of a camera sweep. It samples a real
+sprite clip, refreshes Jolt body poses, updates real AI priorities, and
+repositions looping spatial voices. All builds execute **384 authoritative
+physics steps and 307,200 stereo PCM frames** in every profile, including
+four 200-sample mix callbacks per game tick. These are counts of real optional
+operations, **not an inferred frame-time improvement**.
+
+| Profile | Animation | Physics proxy refresh | AI reconsideration | Voice position |
+|---|---:|---:|---:|---:|
+| Every frame | 36,864 | 36,864 | 36,864 | 36,864 |
+| Desktop high | 24,663 | 24,514 | 24,515 | 24,513 |
+| Web | 15,985 | 13,986 | 13,987 | 12,027 |
+| Mobile | 13,640 | 10,857 | 10,856 | 9,048 |
+
+Pinned native Linux Release. Web/mobile here are **quality presets**, not tests
+on browsers or phones. A native unit regression checks each per-tick cap,
+non-starvation, resumption elapsed time, and zero fresh heap allocations over
+256 warmed 96-actor planning passes.

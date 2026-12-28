@@ -1,0 +1,207 @@
+//! Fair frame quotas for *discretionary* animation sampling, physics proxy
+//! refresh, background AI decisions, and spatial audio parameter updates.
+//! Never gate the authoritative physics step, audio callback, or player input.
+priv use budget.PlatformPreset
+
+enum ServiceTier : Copy, Clone, Eq, Debug {
+    Near,
+    Middle,
+    Far,
+}
+enum WorkKind : Copy, Clone, Eq, Debug {
+    Animation,
+    PhysicsProxy,
+    Ai,
+    SpatialAudio,
+}
+WorkKind {
+    fn index(&self): usize {
+        match *self {
+            .Animation => 0,
+            .PhysicsProxy => 1,
+            .Ai => 2,
+            .SpatialAudio => 3,
+        }
+    }
+}
+
+struct ServiceQuality : Copy, Clone {
+    priv near: f64,
+    priv far: f64,
+    priv hysteresis: f64,
+    priv middle: [u32; 4],
+    priv distant: [u32; 4],
+    priv cap: [usize; 4],
+}
+ServiceQuality {
+    /// Distances in world metres. Entries are in WorkKind order; zero cap
+    /// disables a category, but periods of zero are invalid. The two bands
+    /// cannot overlap. Near normally updates each frame if quota permits.
+    fn new(near: f64, far: f64, hysteresis: f64, middle: [u32; 4], distant: [u32; 4], cap: [usize; 4]): Option<
+        ServiceQuality,
+    > {
+        if !near.is_finite()
+            || !far.is_finite()
+            || !hysteresis.is_finite()
+            || near <= 0.0
+            || far <= near
+            || hysteresis < 0.0
+            || hysteresis >= near
+            || near + hysteresis >= far - hysteresis {
+            return Option.None
+        }
+        for i in 0..4 as usize {
+            if middle[i] == 0 || distant[i] < middle[i] {
+                return Option.None
+            }
+        }
+        Option.Some(ServiceQuality { near, far, hysteresis, middle, distant, cap })
+    }
+    fn for_platform(p: PlatformPreset): ServiceQuality {
+        match p {
+            .DesktopHigh => ServiceQuality
+                .new(40.0, 150.0, 5.0, [2, 2, 2, 2], [4, 6, 6, 6], [256, 128, 128, 96])
+                .unwrap(),
+            .DesktopLow => ServiceQuality.new(30.0, 110.0, 4.0, [2, 3, 3, 3], [6, 9, 9, 9], [128, 64, 64, 48]).unwrap(),
+            .Web => ServiceQuality.new(25.0, 95.0, 4.0, [3, 4, 4, 4], [8, 12, 12, 12], [96, 48, 48, 32]).unwrap(),
+            .Mobile => ServiceQuality.new(20.0, 75.0, 3.0, [3, 5, 5, 5], [10, 16, 16, 16], [64, 32, 32, 24]).unwrap(),
+        }
+    }
+    fn limit(&self, kind: WorkKind): usize {
+        self.cap[kind.index()]
+    }
+    fn interval(&self, tier: ServiceTier, kind: WorkKind): u32 {
+        match tier {
+            .Near => 1,
+            .Middle => self.middle[kind.index()],
+            .Far => self.distant[kind.index()],
+        }
+    }
+    fn tier(&self, metres: f64, previous: Option<ServiceTier>): ServiceTier {
+        // An unknown distance retains known work rather than silently
+        // downsampling an actor whose current transform could not be read.
+        if metres.is_nan() || metres < 0.0 {
+            return previous.unwrap_or(.Near)
+        }
+        let h = self.hysteresis
+        match previous {
+            Option.Some(ServiceTier.Near) => if metres >= self.far + h {
+                .Far
+            } else if metres >= self.near + h {
+                .Middle
+            } else {
+                .Near
+            }
+            Option.Some(ServiceTier.Middle) => if metres < self.near - h {
+                .Near
+            } else if metres >= self.far + h {
+                .Far
+            } else {
+                .Middle
+            }
+            Option.Some(ServiceTier.Far) => if metres < self.near - h {
+                .Near
+            } else if metres < self.far - h {
+                .Middle
+            } else {
+                .Far
+            }
+            Option.None => if metres < self.near { .Near } else if metres < self.far { .Middle } else { .Far }
+        }
+    }
+}
+
+/// Keep this small state alongside the entity identified by stable_id. Moving
+/// between slots preserves its history; a fresh entity starts with fresh state.
+struct ServiceActor : Copy, Clone {
+    id: u64,
+    priv level: ServiceTier,
+    priv last: [u64; 4],
+}
+ServiceActor {
+    fn new(id: u64, metres: f64, quality: &ServiceQuality): ServiceActor {
+        ServiceActor { id, level: quality.tier(metres, Option.None), last: [0; 4] }
+    }
+    fn update_distance(&mut self, metres: f64, quality: &ServiceQuality) {
+        self.level = quality.tier(metres, Option.Some(self.level))
+    }
+    fn tier(&self): ServiceTier {
+        self.level
+    }
+}
+struct ServiceWork : Copy, Clone, Debug {
+    id: u64,
+    kind: WorkKind,
+    tier: ServiceTier,
+    /// Elapsed scheduler ticks since this exact actor/category was granted.
+    /// New actors start at one. Use absolute animation time or bounded catchup.
+    elapsed_ticks: u64,
+}
+struct ServiceWorkScheduler {
+    priv serial: u64,
+    priv next: [usize; 4],
+}
+ServiceWorkScheduler {
+    fn new(): ServiceWorkScheduler {
+        ServiceWorkScheduler { serial: 0, next: [0; 4] }
+    }
+    fn tick(&self): u64 {
+        self.serial
+    }
+    /// Replace the caller-owned output. Grant no more than each category's
+    /// quota per frame and carry a separate round-robin cursor per category.
+    /// An overdue candidate stays due; overload cannot starve the tail of a
+    /// stable roster. Stable IDs stagger a distant actor's first update.
+    /// Return false at counter exhaustion instead of reusing an old tick.
+    fn plan(&mut self, quality: &ServiceQuality, actors: &mut List<ServiceActor>, into: &mut List<ServiceWork>): bool {
+        into.clear()
+        if self.serial == u64.MAX {
+            return false
+        }
+        self.serial += 1
+        let now = self.serial
+        let kinds = [WorkKind.Animation, WorkKind.PhysicsProxy, WorkKind.Ai, WorkKind.SpatialAudio]
+        let n = actors.len()
+        if n == 0 {
+            return true
+        }
+        for k in 0..4 as usize {
+            let cap = quality.cap[k]
+            if cap == 0 {
+                continue
+            }
+            let mut i = self.next[k] % n
+            let mut granted: usize = 0
+            let mut scanned: usize = 0
+            while scanned < n && granted < cap {
+                let actor = &mut actors[i]
+                let interval = quality.interval(actor.level, kinds[k]) as u64
+                let prior = actor.last[k]
+                // A restored/moved actor from a newer scheduler epoch is
+                // treated as new rather than subtracting a future tick.
+                let last = if prior <= now { prior } else { 0 }
+                let due = if last == 0 {
+                    now >= 1 + (actor.id % interval + k as u64) % interval
+                } else {
+                    now - last >= interval
+                }
+                if due {
+                    into.push(
+                        ServiceWork {
+                            id: actor.id,
+                            kind: kinds[k],
+                            tier: actor.level,
+                            elapsed_ticks: if last == 0 { 1 } else { now - last },
+                        },
+                    )
+                    actor.last[k] = now
+                    granted += 1
+                }
+                i = if i + 1 == n { 0 } else { i + 1 }
+                scanned += 1
+            }
+            self.next[k] = i
+        }
+        true
+    }
+}
