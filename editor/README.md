@@ -165,7 +165,8 @@ later** hides it for 24 hours; **Skip this version** suppresses that version
 across restarts without suppressing a newer one. **Install manually…** opens
 the official release page for that version. This is the current behavior of
 both source builds and locally packaged SDKs: nothing is downloaded or run by
-Studio, no checkout is replaced, and no restart is requested.
+Studio, no checkout is replaced, and no restart is requested. If the desktop
+cannot open a browser, the banner itself shows the official tag URL.
 
 An in-app installer needs an **already trusted release identity**; a
 `sprout-install.json` receipt or a checksum downloaded beside an installer
