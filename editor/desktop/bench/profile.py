@@ -119,8 +119,34 @@ def compare(base: dict, current: dict) -> list[str]:
     return failures
 
 
+def windows_counters(pid: int) -> dict | None:
+    import ctypes
+    from ctypes import wintypes
+    sys.path.insert(0, str(ROOT / "spikes/reload"))
+    from measure import usage
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_uint64)] * 4
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    process = kernel32.OpenProcess(0x1000, False, pid)
+    if not process:
+        return None
+    try:
+        made, ended, system, user = (ctypes.c_uint64() for _ in range(4))
+        if not kernel32.GetProcessTimes(process, *map(ctypes.byref, (made, ended, system, user))):
+            return None
+    finally:
+        kernel32.CloseHandle(process)
+    # In units of 100 ns, but charged by the clock interrupt: 64 times a second.
+    return {"cpu_ticks": round((system.value + user.value) / 156250), "ticks_per_second": 64,
+            "resident_bytes": usage(pid)["rss_kib"] * 1024}
+
+
 def process_counters(pid: int) -> dict | None:
     """Only inspect the child we created; no polling other users' processes."""
+    if platform.system() == "Windows":
+        return windows_counters(pid)
     if platform.system() != "Linux":
         return None
     try:
@@ -140,12 +166,12 @@ def process_counters(pid: int) -> dict | None:
 
 def idle_process_metrics(before: dict | None, after: dict | None, wall_ns: int) -> dict:
     if before is None or after is None:
-        return {"available": False, "reason": "OS process counters unavailable (requires readable Linux /proc)"}
+        return {"available": False, "reason": "OS process counters unavailable (Linux and Windows only)"}
     require(before["ticks_per_second"] == after["ticks_per_second"] and after["cpu_ticks"] >= before["cpu_ticks"],
             "process CPU counter changed unexpectedly")
     cpu_ticks = after["cpu_ticks"] - before["cpu_ticks"]
     hz = before["ticks_per_second"]
-    return {"available": True, "source": "linux-proc-child-at-idle-boundaries", "before": before, "after": after,
+    return {"available": True, "source": f"{platform.system().lower()}-child-at-idle-boundaries", "before": before, "after": after,
             "cpu_percent_one_core": cpu_ticks / hz / (wall_ns / 1e9) * 100.0,
             "cpu_percent_quantum": 1 / hz / (wall_ns / 1e9) * 100.0}
 

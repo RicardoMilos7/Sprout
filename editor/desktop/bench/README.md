@@ -76,8 +76,8 @@ The script does this automatically when it builds the binary itself.
   250 ms `Program.next_delay_ms`, polling the same Radish sources and logical
   clock. The test requires zero input-independent committed frames and reports
   exact wake count, minimum wait and wall time. The Python collector optionally
-  gates the child at the two boundaries using a private stdin handshake. It
-  reads the Linux child's `/proc/PID/stat` process CPU ticks (all threads) and
+  gates the child at the two boundaries using a private stdin handshake. On Windows
+  it reads the process times and working set. It reads the Linux child's `/proc/PID/stat` process CPU ticks (all threads) and
   `/proc/PID/statm` resident bytes, reporting CPU percentage relative to one
   core and its tick quantization. This avoids adding HTTP/telemetry dependencies
   to the editor. The boundaries include the tiny handshake costs, not the next
@@ -97,6 +97,42 @@ engine/library regressions, but cannot turn software/offscreen results into
 those physical qualifications. Run the exact same profile on a supported
 desktop, then measure real OS input/presentation and idle with the native
 window separately before declaring those budgets met.
+
+## Reference PC (Dec 28, 2026)
+
+The [reference PC](../../../docs/reference-hardware.md) (Ryzen 7 5800X3D, Radeon RX 7800 XT,
+Windows 11), a release build with Carrot 0.13.2, D3D12, 10,000 objects, 3 processes of 100
+samples each, up to the end of the GPU work:
+
+| Action | p50 | p99 | Slowest |
+|---|---:|---:|---:|
+| Hierarchy select | 3.6 ms | 5.8 ms | 6.1 ms |
+| Next hierarchy page | 2.9 ms | 4.8 ms | 5.5 ms |
+| Inspector nudge | 7.9 ms | **13.7 ms** | 17.6 ms |
+| Undo nudge | 7.7 ms | 12.3 ms | 15.7 ms |
+
+Half of the nudges move the parent of the other 9,999 objects. They took 21.6 ms at p99
+until a group of moves stopped copying the scene and every row it reads.
+
+`window.py` opens a real window, with settings of its own and a copy of the project:
+
+```sh
+python editor/desktop/bench/window.py --studio studio.exe
+```
+
+| Real window | Measured | Budget |
+|---|---:|---:|
+| Process start to a drawn workspace, five times | 0.78–0.83 s | 2 s |
+| Processor at rest, percent of one core, 15 s | 0.02% | 1% |
+| Memory at rest | 204 MiB | |
+
+It counts processor cycles, because the times that Windows keeps miss work that ends between
+two clock ticks, and leaves out seconds in which the computer got input: a pointer that
+moves over Studio costs some percent. The files were in the system's cache; a first start
+after a reboot was not measured, nor was the time from a key to light on the screen, which
+adds the wait for the next refresh (up to 6.1 ms at 165 Hz) and the display.
+
+Receipts: [GPU](windows-reference-gpu.json), [CPU only](windows-reference-cpu.json).
 
 ## Native Linux diagnostic baseline (Dec 26, 2026)
 

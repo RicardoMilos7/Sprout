@@ -42,7 +42,7 @@ class ReceiptTests(unittest.TestCase):
         base = {"cpu_ticks": 100, "ticks_per_second": 100, "resident_bytes": 4096}
         after = dict(base, cpu_ticks=101)
         self.assertAlmostEqual(idle_process_metrics(base, after, 3_000_000_000)["cpu_percent_one_core"], 1/3)
-        if platform.system() == "Linux":
+        if platform.system() in ("Linux", "Windows"):
             self.assertGreater(process_counters(os.getpid())["resident_bytes"], 0)
         # Synthetic child verifies the actual two-way protocol, not engine perf.
         code = f"""import sys

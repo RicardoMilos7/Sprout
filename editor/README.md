@@ -520,7 +520,7 @@ The threshold tolerates different GPU rasterizers. These are not
 FPS or hardware performance claims. Desktop presentation and native input still need a working
 display (for example Xvfb on CI) or an actual desktop session.
 
-The desktop package has 163 native tests: `carrot test editor/desktop --locked`.
+The desktop package has 178 native tests: `carrot test editor/desktop --locked`.
 Its debug builds are lightly optimised, because Studio's largest views need more
 than the 1 MB default stack of Windows without that. Two tests talk to the real
 `carrot lsp` and run only with `SPROUT_LSP_TESTS=1`. One builds every template
@@ -528,7 +528,7 @@ and runs only with `SPROUT_SCRIPT_TESTS=1`. The [profiling guide](desktop/bench/
 records real 10,000-entity interaction and idle receipts from an earlier
 layout. The current inspector and tree mount about four times as many widgets
 at that size. On a Ryzen 7 5800X3D and Radeon RX 7800 XT the median select, page, nudge
-and undo took 3.3–5.1 ms of CPU time, or 6.2–8.4 ms including the GPU pass.
+and undo take 2.9–7.9 ms including the GPU pass, and 99 of 100 less than 14 ms.
 
 The `editor` library remains window-independent, with `EditorModel`, the shared
 command palette, prefab overrides, task queue and recovery model. Shipped game
