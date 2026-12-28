@@ -162,11 +162,36 @@ def check_failures(binary, cwd):
     assert done.returncode == 1 and "src/a.ct:4: A is also defined in a.ct:2" in done.stdout + done.stderr, done
 
 
-def tenths(command, cycles, images, pair):
+def told(*command, lines=60):
+    """What a tool of macOS says, shortened; it must not hide the first failure."""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=120)
+        text = (done.stdout + done.stderr).splitlines()
+    except (OSError, subprocess.TimeoutExpired) as why:
+        text = [repr(why)]
+    print(f"\n--- {' '.join(command)}", *(line[:240] for line in text[:lines]), sep="\n", flush=True)
+
+
+def explain_growth(command, cycles, images, pair):
+    """Name what grew on macOS: regions, kinds of blocks, and who made the lost ones."""
+    def look(pid, tenth):
+        if tenth in (1, 10):
+            told("vmmap", "-summary", str(pid))
+            told("heap", "-s", str(pid))
+        if tenth == 10:
+            told("leaks", "--groupByType", str(pid), lines=160)
+            told("malloc_history", str(pid), "-allBySize", lines=120)
+
+    # Each stack is recorded, which takes long, so there are fewer swaps.
+    env = dict(os.environ, MallocStackLogging="1")
+    tenths([*command, str(cycles)], cycles, images, pair, env, look)
+
+
+def tenths(command, cycles, images, pair, env=None, look=None):
     """Run a program that swaps two images, and measure it after every tenth."""
     first, second = pair
     p = subprocess.Popen(command, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, text=True)
+                         stdout=subprocess.PIPE, text=True, env=env)
     sizes = []
     received = queue.Queue()
     def read_reports():
@@ -182,6 +207,8 @@ def tenths(command, cycles, images, pair):
             sizes.append(usage(p.pid))
             expected = first if int(line.strip()) % 2 == 0 else second
             assert_live_image(p.pid, images, expected)
+            if look:
+                look(p.pid, i)
             p.stdin.write("\n")
             p.stdin.flush()
         assert p.wait(timeout=30) == 0
@@ -219,6 +246,8 @@ def check_soak(cwd, cycles, release=False):
         series = [s[key] for s in sizes]
         print(f"the system loader alone, {key} per tenth: {series}", flush=True)
         growth -= max(0, series[-1] - series[0])
+        if growth > GROWTH_KIB:
+            explain_growth([str(soak), str(first), str(second)], min(cycles, 2000), images, (first, second))
     # First tenth warms the allocator. The allowed drift is fixed rather than
     # growing with cycle count, so a linear leak cannot pass a longer soak.
     assert growth <= GROWTH_KIB, f"memory grew by {growth} KiB after the warmup"
