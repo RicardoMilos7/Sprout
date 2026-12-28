@@ -4,6 +4,7 @@ priv use std.io.IoErrorKind
 priv use std.sync.Mutex
 
 priv use filelock.{FileLock, LockMode}
+priv use json
 priv use sprout_editor.recovery_digest
 priv use tempfile.TempFile
 
@@ -25,12 +26,15 @@ struct Catalog : Clone {
 }
 struct Review : Clone {
     entry: Entry,
-    disk: Option<String>,
+    disk: String,
+    missing: bool,
     draft: String,
     changed_base: bool,
     first: usize,
-    before: List<String>,
-    after: List<String>,
+    before_end: usize,
+    after_end: usize,
+    priv before: List<u32>,
+    priv after: List<u32>,
 }
 priv struct Header : Serialize, Deserialize {
     format_version: u32,
@@ -117,9 +121,8 @@ priv fn dir(root: str, create: bool): Result<Option<String>, String> {
     }
     Result.Ok(Option.Some(path))
 }
-/// Return the source bytes as saved, or None for a missing leaf. Do not follow
-/// symlinks, including a symlinked parent of a missing source.
-fn source(root: str, name: str): Result<Option<String>, String> {
+/// Return only a canonical path, never follow a linked file or ancestor.
+priv fn locate(root: str, name: str): Result<Option<String>, String> {
     if !safe_relative(name) {
         return Result.Err("Invalid project-relative code path.".to_string())
     }
@@ -131,10 +134,22 @@ fn source(root: str, name: str): Result<Option<String>, String> {
     if !real(path.as_str(), false, true)? {
         return Result.Ok(Option.None)
     }
+    Result.Ok(Option.Some(path))
+}
+/// Read the source exactly as saved, or None for a missing leaf.
+fn source(root: str, name: str): Result<Option<String>, String> {
+    let Option.Some(path) = locate(root, name)? else {
+        return Result.Ok(Option.None)
+    }
     Result.Ok(Option.Some(read_text(path.as_str(), MAX_TEXT)?))
 }
 priv fn id(name: str): String {
-    format("{}.draft", recovery_digest(name))
+    let key = if target.os == target.Os.Windows {
+        recovery_digest(name.to_ascii_lowercase().as_str())
+    } else {
+        recovery_digest(name)
+    }
+    format("{}.draft", key)
 }
 priv fn hex(s: str): bool {
     s.len() == 64 && s.as_bytes().iter().all(|b| (b >= 48 && b <= 57) || (b >= 97 && b <= 102))
@@ -185,26 +200,58 @@ fn scan(root: str): Result<Catalog, String> {
     list.entries.sort_by(|a, b| a.relative.cmp(&b.relative))
     Result.Ok(list)
 }
+// A file containing only newlines has up to four million tiny lines. Index
+// byte offsets into the two owned strings instead of allocating two sets of
+// per-line strings. The extra endpoint includes a virtual final newline.
+priv fn offsets(text: str): List<u32> {
+    let mut list = List<u32>.from([0])
+    for (i, b) in text.as_bytes().iter().enumerate() {
+        if b == 10 {
+            list.push((i + 1) as u32)
+        }
+    }
+    list.push((text.len() + 1) as u32)
+    list
+}
+priv fn line_at(text: str, positions: [u32], index: usize): str {
+    text[(positions[index] as usize)..((positions[index + 1] - 1) as usize)]
+}
+Review {
+    fn old_line(&self, n: usize): str {
+        line_at(self.disk.as_str(), self.before.as_slice(), n)
+    }
+    fn new_line(&self, n: usize): str {
+        line_at(self.draft.as_str(), self.after.as_slice(), n)
+    }
+}
 fn inspect(root: str, entry: &Entry): Result<Review, String> {
     let folder = dir(root, false)?.ok_or("Code draft disappeared.".to_string())?
     let (fresh, h, draft) = read_record(folder.as_str(), id(entry.relative.as_str()).as_str())?
     if fresh.receipt != entry.receipt {
         return Result.Err("The code draft changed. Refresh the list.".to_string())
     }
-    let disk = source(root, entry.relative.as_str())?
-    let saved = disk.clone() orelse String.new()
-    let changed = disk.is_none() || recovery_digest(saved.as_str()) != h.base
-    let mut before: List<String> = saved.as_str().split("\n").map(|line: str| line.to_string()).collect()
-    let mut after: List<String> = draft.as_str().split("\n").map(|line: str| line.to_string()).collect()
+    let saved = source(root, entry.relative.as_str())?
+    let missing = saved.is_none()
+    let disk = saved orelse String.new()
+    let changed_base = missing || recovery_digest(disk.as_str()) != h.base
+    let before = offsets(disk.as_str())
+    let after = offsets(draft.as_str())
+    let mut before_end: usize = if missing { 0 } else { before.len() - 1 }
+    let mut after_end = after.len() - 1
     let mut first: usize = 0
-    while first < before.len() && first < after.len() && before[first] == after[first] {
+    while first < before_end
+        && first < after_end
+        && line_at(disk.as_str(), before.as_slice(), first) == line_at(draft.as_str(), after.as_slice(), first) {
         first += 1
     }
-    while before.len() > first && after.len() > first && before[before.len() - 1] == after[after.len() - 1] {
-        let _ = before.pop()
-        let _ = after.pop()
+    while before_end > first
+        && after_end > first
+        && line_at(disk.as_str(), before.as_slice(), before_end - 1) ==
+            line_at(draft.as_str(), after.as_slice(), after_end - 1) {
+        before_end -= 1
+        after_end -= 1
     }
-    Result.Ok(Review { entry: fresh, disk, draft, changed_base: changed, first, before, after })
+    Result.Ok(Review { entry: fresh, disk, missing, draft, changed_base, first, before_end, after_end, before, after })
 }
 
 priv struct WriteOrder {
@@ -229,6 +276,12 @@ Slot {
     /// Serialize saves/retirements per tab. File locking and exact receipts
     /// also prevent different Studio processes overwriting unseen drafts.
     fn apply(&self, sequence: u64, change: Option<(String, String)>): Result<(), String> {
+        match change {
+            Option.Some((base, text)) => self.update(sequence, true, base.as_str(), text.as_str()),
+            Option.None => self.update(sequence, false, "", ""),
+        }
+    }
+    priv fn update(&self, sequence: u64, writing: bool, base: str, text: str): Result<(), String> {
         self.state.get().lock(|s|: Result<(), String> {
                 if sequence <= s.sequence {
                     return Result.Ok(())
@@ -237,10 +290,10 @@ Slot {
                 if !safe_relative(self.relative.as_str()) {
                     return Result.Err("Invalid recovery path.".to_string())
                 }
-                if change.is_none() && s.expected.is_none() {
+                if !writing && s.expected.is_none() {
                     return Result.Ok(())
                 }
-                let Option.Some(folder) = dir(self.root.as_str(), change.is_some())? else {
+                let Option.Some(folder) = dir(self.root.as_str(), writing)? else {
                     return Result.Ok(())
                 }
                 let key = id(self.relative.as_str())
@@ -261,35 +314,29 @@ Slot {
                         format("A different recovery for {} is pending. Review it before replacing it.", self.relative),
                     )
                 }
-                match change.clone() {
-                    Option.Some(pair) => {
-                        let base = &pair.0
-                        let text = &pair.1
-
-                        // Verify the canonical parent even if the source was deleted.
-                        let _ = source(self.root.as_str(), self.relative.as_str())?
-                        if text.len() > MAX_TEXT {
-                            return Result.Err("The code draft exceeds the file limit.".to_string())
-                        }
-                        let h = Header {
-                            format_version: 1,
-                            relative: self.relative.clone(),
-                            base: recovery_digest(base.as_str()),
-                            digest: recovery_digest(text.as_str()),
-                        }
-                        let head = json.to_string(&h).map_err(|e| format("Encode code draft: {}", e))?
-                        let raw = format("{}\n{}", head, text)
-                        let mut tmp = TempFile.new_in(folder.as_str()).map_err(|e| format("Create code draft: {}", e))?
-                        tmp.write_all(raw.as_bytes()).map_err(|e| format("Write code draft: {}", e))?
-                        tmp.persist_closed(path.as_str()).map_err(|e| format("Publish code draft: {}", e))?
-                        s.expected = Option.Some(recovery_digest(raw.as_str()))
+                if writing {
+                    // Verify the canonical parent even if the source was deleted.
+                    let _ = locate(self.root.as_str(), self.relative.as_str())?
+                    if text.len() > MAX_TEXT {
+                        return Result.Err("The code draft exceeds the file limit.".to_string())
                     }
-                    Option.None => {
-                        if actual.is_some() {
-                            fs.remove_file(path.as_str()).map_err(|e| format("Retire code draft: {}", e))?
-                        }
-                        s.expected = Option.None
+                    let h = Header {
+                        format_version: 1,
+                        relative: self.relative.clone(),
+                        base: recovery_digest(base),
+                        digest: recovery_digest(text),
                     }
+                    let head = json.to_string(&h).map_err(|e| format("Encode code draft: {}", e))?
+                    let raw = format("{}\n{}", head, text)
+                    let mut tmp = TempFile.new_in(folder.as_str()).map_err(|e| format("Create code draft: {}", e))?
+                    tmp.write_all(raw.as_bytes()).map_err(|e| format("Write code draft: {}", e))?
+                    tmp.persist_closed(path.as_str()).map_err(|e| format("Publish code draft: {}", e))?
+                    s.expected = Option.Some(recovery_digest(raw.as_str()))
+                } else {
+                    if actual.is_some() {
+                        fs.remove_file(path.as_str()).map_err(|e| format("Retire code draft: {}", e))?
+                    }
+                    s.expected = Option.None
                 }
                 drop(guard)
                 Result.Ok(())
@@ -334,7 +381,7 @@ Work {
             Work.Verify(root, prior) => {
                 let r = prior.get()
                 let result: Result<Shared<Review>, String> = match inspect(root.as_str(), &r.entry) {
-                    Result.Ok(next) if next.disk == r.disk => Result.Ok(Shared.new(next)),
+                    Result.Ok(next) if next.missing == r.missing && next.disk == r.disk => Result.Ok(Shared.new(next)),
                     Result.Ok(_) => Result.Err("The saved file changed. Review the difference again.".to_string()),
                     Result.Err(why) => Result.Err(why),
                 }
@@ -370,8 +417,8 @@ test "code drafts isolate two files, reject stale writes and never write project
     assert_eq(found.entries[0].relative.as_str(), "src/a.ct")?
     assert_eq(found.entries[1].relative.as_str(), "src/b.ct")?
     let one = inspect(root.as_str(), &found.entries[0]).unwrap()
-    assert_eq(one.before[0].as_str(), "seed")?
-    assert_eq(one.after[0].as_str(), "green 🌱")?
+    assert_eq(one.old_line(0), "seed")?
+    assert_eq(one.new_line(0), "green 🌱")?
     assert_eq(one.draft.as_str(), "green 🌱\n")?
     assert(!one.changed_base)?
     assert_eq(source(root.as_str(), "src/a.ct").unwrap().unwrap().as_str(), "seed\n")?
@@ -412,7 +459,7 @@ test "code draft decisions reject disk edits, changed receipts, bad paths and da
     assert_eq(source(root.as_str(), "one.ct").unwrap().unwrap().as_str(), "external\n")?
     fs.remove_file(dir.join("one.ct").as_str()).unwrap()
     let newest = scan(root.as_str()).unwrap().entries[0].clone()
-    assert(inspect(root.as_str(), &newest).unwrap().disk.is_none())?
+    assert(inspect(root.as_str(), &newest).unwrap().missing)?
     let journal = under(under(root.as_str(), DIR).as_str(), id("one.ct").as_str())
     fs.write(journal.as_str(), "incomplete".as_bytes()).unwrap()
     let invalid = scan(root.as_str()).unwrap()
