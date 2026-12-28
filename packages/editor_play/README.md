@@ -101,6 +101,8 @@ caused by the failed write, and restores the previous mask. It does not
 ignore signals process-wide or change the game's inherited disposition.
 Windows retains the existing OS error return.
 
+On pinned Carrot `9a1bbdf13357`, a standalone unguarded write after
+`Child.wait()` reproduced exit 141 (SIGPIPE) on Linux.
 The native `check_child.py` acceptance probe kills and reaps 32 of its own
 children before attempting a real pipe write, then checks the probe process
 survived and observed every error. A separate unit test closes 16 actual
