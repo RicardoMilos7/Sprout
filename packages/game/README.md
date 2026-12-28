@@ -131,7 +131,12 @@ that: `#[system, after("walk")]`. Systems run one after another, on one thread.
 
 Sprout rebuilds the code when a file changes and carries every entity, component and
 resource over by the names of their fields. A new field starts with its default, and a
-build that fails leaves the old code running. Events still under way are lost.
+build that fails leaves the old code running, and Studio's console names the line that
+stopped it with a button that opens it. Events nobody has heard yet come along the same
+way, and each reader still hears them once.
+
+A field that was renamed or changed its type starts with its default. The console says
+which component it was in and which value was dropped.
 
 Sprout owns `src/lib.ct`: it is written again from the annotations. Write in the other
 files. `sprout game glue DIRECTORY` writes it without Studio.

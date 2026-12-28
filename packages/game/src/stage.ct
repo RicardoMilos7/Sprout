@@ -13,7 +13,7 @@ priv use fixed.{ClockSave, DEFAULT_STEP_LIMIT, DEFAULT_STEP_NS, FixedTime, SimCl
 priv use local.SavedLocal
 priv use notes.Phase
 priv use observers.{Bus, MAX_OBSERVER_CALLS, MAX_OBSERVER_EVENTS, TriggerKind}
-priv use params.Mail
+priv use params.{MAX_EVENTS, Mail, SavedMail, SavedReader}
 priv use parts.{Area, Entered, Input, Left, Look, Name, Random, Rang, Tags, Time, Timer, Transform}
 priv use poses.{all_poses, all_poses_from, local_to, valid, world_pose}
 priv use slots.{SaveArea, SlotData, SlotEntity, SlotOp, SlotRequest, selected}
@@ -32,6 +32,7 @@ priv use wire.{
     LogLine,
     MAX_ENTITIES,
     Moved,
+    Param,
     Part,
     Placement,
     Poke,
@@ -77,6 +78,26 @@ priv struct Saved : Clone, Serialize, Deserialize {
     #[default] notifications: List<observers.Notice>,
     #[default] missing_resources: List<String>,
     #[default] physics_contacts: List<physics_step.Touch>,
+    #[default] mail: List<SavedMail>,
+    #[default] readers: List<SavedReader>,
+}
+
+/// What a saved part belongs to.
+priv enum Owner : Copy, Clone, Eq {
+    Component,
+    Resource,
+    Event,
+}
+/// A field whose value a new build could not take over.
+priv struct Loss {
+    part: String,
+    field: String,
+    /// What the new build starts the field with, or none when it has no such field.
+    now: Option<String>,
+    // The first value lost and whose it was; empty while only defaults were.
+    value: String,
+    whose: String,
+    count: usize,
 }
 
 /// A running game.
@@ -99,6 +120,8 @@ struct Stage {
     priv group_cache: List<Option<bool>>,
     priv group_keys: List<String>,
     priv phases: [(usize, usize); 5],
+    // Only while a saved game is taken over.
+    priv losses: List<Loss>,
 }
 
 // The previous world poses are already in durable ID order. Recovery is an
@@ -120,6 +143,10 @@ priv fn previous_transform(rows: [Body], id: u64): Option<Transform> {
     Option.Some(Transform { position: b.position, rotation: b.rotation, scale: b.scale })
 }
 
+/// Where `Cell.reader` puts the cursor of the `n`th reader of a system.
+priv fn reader_seat(owner: usize, n: usize): u64 {
+    ((owner as u64 + 1) << 32) | (n as u64 + 1)
+}
 priv fn phase_slot(p: Phase): usize {
     match p {
         Phase.Startup => 0,
@@ -254,6 +281,7 @@ Stage {
                 group_cache,
                 group_keys,
                 phases,
+                losses: .new(),
             },
         )
     }
@@ -1438,6 +1466,7 @@ Stage {
         for book in self.home.get().books.iter() {
             book.save(&mut locals).map_err(|e| StageError.Save(e))?
         }
+        let (mail, readers) = self.save_mail()
         let core = self.home.get()
         let mut contact_keys = List<u128>.new()
         for (key, _) in core.physics_contacts.iter() {
@@ -1467,14 +1496,16 @@ Stage {
                     notifications: core.bus.saved(),
                     missing_resources,
                     physics_contacts,
+                    mail,
+                    readers,
                 },
             )?,
         )
     }
     /// Continue a saved game in this build. A field keeps its value unless it
     /// still had its default; then it takes the new default, so editing one in
-    /// code shows at once. What no longer fits is reported in the log. Events on
-    /// their way are lost.
+    /// code shows at once. Events that a system has yet to hear are carried over the
+    /// same way. What no longer fits is reported in the log.
     fn restore(app: App, text: str): Result<Stage> {
         let saved = json.from_str<Saved>(text).map_err(|e| StageError.Save(format("{}", e)))?
         if saved.version != 1 && saved.version != SAVE_VERSION {
@@ -1542,7 +1573,7 @@ Stage {
         }
         for old in saved.resources.iter() {
             if let Option.Some(i) = stage.app.shelf(old.name.as_str()) {
-                let part = stage.carry(&old, &saved.blank_resources, &now.resources, old.name.as_str())
+                let part = stage.carry(&old, &saved.blank_resources, &now.resources, old.name.as_str(), Owner.Resource)
                 let shelf = &stage.app.shelves[i]
                 let _ = shelf.give(stage.home.get_mut(), &part)
             }
@@ -1567,10 +1598,12 @@ Stage {
                 whose = field(&e.parts[i], "text") orelse whose
             }
             for old in e.parts.iter() {
-                let part = stage.carry(&old, &saved.blank_components, &now.components, whose.as_str())
+                let part = stage.carry(&old, &saved.blank_components, &now.components, whose.as_str(), Owner.Component)
                 stage.give(e.id, h, &part, whose.as_str())
             }
         }
+        stage.load_mail(&saved)?
+        stage.report_losses(&saved, &now)
         let mut families = List<(u64, u64)>.new()
         for e in saved.entities.iter() {
             if e.parent != 0 {
@@ -1592,28 +1625,210 @@ Stage {
         Result.Ok(stage)
     }
     // The fields of `old` that differ from what they started with and that the
-    // new build still has.
-    priv fn carry(&mut self, old: &Part, before: &List<Part>, now: &List<Part>, whose: str): Part {
+    // new build can still hold. The others are noted for `report_losses`.
+    priv fn carry(&mut self, old: &Part, before: &List<Part>, now: &List<Part>, whose: str, owner: Owner): Part {
         let Option.Some(n) = part_named(now, old.name.as_str()) else {
             return (*old).clone()
         }
         let was = part_named(before, old.name.as_str())
+        let mut known = Part.new(old.name.as_str())
         let mut out = Part.new(old.name.as_str())
         for p in old.fields.iter() {
             let start = match was {
                 Option.Some(i) => field(&before[i], p.name.as_str()),
                 Option.None => Option.None,
             }
-            if start == Option.Some(p.value.clone()) {
-                continue
-            }
+            let plain = start == Option.Some(p.value.clone())
             if field(&now[n], p.name.as_str()).is_none() {
-                self.complain(format("{}: {} no longer has {}", whose, old.name, p.name).as_str())
+                self.lose(old.name.as_str(), &p, whose, plain, Option.None)
                 continue
             }
-            out.fields.push(p.clone())
+            known.fields.push(p.clone())
+            if !plain {
+                out.fields.push(p.clone())
+            }
+        }
+        if self.fits(owner, &known) {
+            return out
+        }
+        // Rare: find the fields that changed their type.
+        for p in known.fields.iter() {
+            let mut one = Part.new(old.name.as_str())
+            one.fields.push(p.clone())
+            if !self.fits(owner, &one) {
+                let kept = out.fields.iter().position(|f| f.name == p.name)
+                if let Option.Some(at) = kept {
+                    let _ = out.fields.remove(at)
+                }
+                self.lose(old.name.as_str(), &p, whose, kept.is_none(), field(&now[n], p.name.as_str()))
+            }
         }
         out
+    }
+    priv fn fits(&self, owner: Owner, part: &Part): bool {
+        let name = part.name.as_str()
+        match owner {
+            .Component => self.app.kind(name).map(|i| self.app.kinds[i].validate(part).is_empty()) orelse true,
+            .Resource => self.app.shelf(name).map(|i| self.app.shelves[i].validate(part).is_empty()) orelse true,
+            .Event => self.app.post(name).map(|i| self.app.posts[i].validate(part).is_empty()) orelse true,
+        }
+    }
+    priv fn lose(&mut self, part: str, p: &Param, whose: str, plain: bool, now: Option<String>) {
+        let at =
+            self.losses.iter().position(|l| l.part.as_str() == part && l.field == p.name)
+            orelse {
+                self.losses.push(Loss {
+                    part: part.to_string(),
+                    field: p.name.clone(),
+                    now,
+                    value: String.new(),
+                    whose: String.new(),
+                    count: 0,
+                })
+                self.losses.len() - 1
+            }
+        if plain {
+            return
+        }
+        let loss = &mut self.losses[at]
+        if loss.count == 0 {
+            loss.value = p.value.clone()
+            loss.whose = whose.to_string()
+        }
+        loss.count += 1
+    }
+    // One line for each field, however many entities have it.
+    priv fn report_losses(&mut self, saved: &Saved, now: &Catalog) {
+        for loss in mem.replace(&mut self.losses, List<Loss>.new()).into_iter() {
+            let mut text = match loss.now {
+                Option.Some(_) => format("{}.{} changed its type", loss.part, loss.field),
+                Option.None => format("{} no longer has {}", loss.part, loss.field),
+            }
+            if loss.count == 0 {
+                text.push_str("; it still had its default, so nothing was lost")
+            } else {
+                text.push_str(format("; its value {:?}", loss.value).as_str())
+                if loss.whose != loss.part {
+                    text.push_str(format(" on {}", loss.whose).as_str())
+                }
+                if loss.count > 1 {
+                    text.push_str(format(" and {} more", loss.count - 1).as_str())
+                }
+                text.push_str(if loss.count == 1 { " was dropped" } else { " were dropped" })
+            }
+            if let Option.Some(start) = loss.now {
+                text.push_str(format(". It starts with {:?} now", start).as_str())
+            } else {
+                // A renamed field shows as one that went and one that came.
+                let mut fresh = List<String>.new()
+                for (before, after) in [
+                    (&saved.blank_components, &now.components),
+                    (&saved.blank_resources, &now.resources),
+                ] {
+                    if let (Option.Some(a), Option.Some(b)) = (
+                        part_named(before, loss.part.as_str()),
+                        part_named(after, loss.part.as_str()),
+                    ) {
+                        for f in after[b].fields.iter() {
+                            if field(&before[a], f.name.as_str()).is_none() {
+                                fresh.push(f.name.clone())
+                            }
+                        }
+                    }
+                }
+                if !fresh.is_empty() {
+                    text.push_str(format(". New in {}: {}", loss.part, fresh.join(", ")).as_str())
+                }
+            }
+            self.complain(text.as_str())
+        }
+    }
+    // The events still around, and how far each reader has read.
+    priv fn save_mail(&mut self): (List<SavedMail>, List<SavedReader>) {
+        let mut mail = List<SavedMail>.new()
+        let mut names = Map<String, usize>.new()
+        for (i, post) in self.app.posts.iter().enumerate() {
+            mail.push(post.save(self.home.get_mut()))
+            names.insert(post.path(), i)
+        }
+        let core = self.home.get()
+        let mut readers = List<SavedReader>.new()
+        for (owner, book) in core.books.iter().enumerate() {
+            for (n, of) in book.hears.iter().enumerate() {
+                let Option.Some(path) = (*of).clone() else {
+                    continue
+                }
+                let Option.Some(post) = names.get(&path) else {
+                    continue
+                }
+                let seen = core.read.get(&reader_seat(owner, n)).map(|s| *s)
+                let box = &mut mail[*post]
+                let heard = (seen orelse 0).max(box.first) - box.first
+                box.waiting = box.waiting.max(box.items.len() - heard as usize)
+                if let Option.Some(seen) = seen {
+                    let turn = book.hears[0..n].iter().filter(|h| **h == *of).count()
+                    readers.push(
+                        SavedReader { owner: book.name.clone(), event: box.name.clone(), turn, seen },
+                    )
+                }
+            }
+        }
+        (mail, readers)
+    }
+    priv fn load_mail(&mut self, saved: &Saved): Result<()> {
+        let mut events = List<Part>.new()
+        for post in self.app.posts.iter() {
+            events.push(post.blank())
+        }
+        let mut paths = Map<String, String>.new()
+        for box in saved.mail.iter() {
+            if box.old > box.items.len() || box.items.len() > MAX_EVENTS {
+                return refuse(StageError.Save(format("invalid events {}", box.name)))
+            }
+            let Option.Some(i) = self.app.post(box.name.as_str()) else {
+                if box.waiting > 0 {
+                    self.complain(
+                        format(
+                            "there is no event {} any more; {} not heard yet were dropped",
+                            box.name,
+                            box.waiting,
+                        ).as_str(),
+                    )
+                }
+                continue
+            }
+            let mut items = List<Part>.with_capacity(box.items.len())
+            for item in box.items.iter() {
+                // An event says what happened, so a value equal to a default stays.
+                items.push(self.carry(&item, &List<Part>.new(), &events, "an event", Owner.Event))
+            }
+            let post = &self.app.posts[i]
+            post.load(self.home.get_mut(), &box, items.as_slice())
+            paths.insert(box.name.clone(), post.path())
+        }
+        let core = self.home.get_mut()
+        for r in saved.readers.iter() {
+            // Events that did not come over are numbered from the start again.
+            let Option.Some(path) = paths.get(&r.event) else {
+                continue
+            }
+            for (owner, book) in core.books.iter().enumerate() {
+                if book.name != r.owner {
+                    continue
+                }
+                let mut turn: usize = 0
+                for (n, of) in book.hears.iter().enumerate() {
+                    if *of != Option.Some((*path).clone()) {
+                        continue
+                    }
+                    if turn == r.turn {
+                        core.read.insert(reader_seat(owner, n), r.seen)
+                    }
+                    turn += 1
+                }
+            }
+        }
+        Result.Ok(())
     }
 
     priv fn ids(&self): List<u64> {

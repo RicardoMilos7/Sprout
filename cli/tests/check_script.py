@@ -108,6 +108,8 @@ def check_new_and_live(binary, cwd):
         source.write_text(counting.replace("mover.count += 1", "mover.count += nonsense"))
         refused, _ = live.until(reload("refused"))
         assert "nonsense" in refused["detail"], refused
+        at = 1 + counting[:counting.index("mover.count += 1")].count("\n")
+        assert refused["detail"].startswith(f"The build stopped at src/game.ct:{at}:"), refused
         before, _ = live.until(logged("one "))
         # A good edit keeps the count, takes the new default speed and new text.
         source.write_text(counting.replace("speed: 3.0", "speed: 7.0").replace('"one {}', '"two {}'))
