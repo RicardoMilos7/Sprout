@@ -162,20 +162,10 @@ def check_failures(binary, cwd):
     assert done.returncode == 1 and "src/a.ct:4: A is also defined in a.ct:2" in done.stdout + done.stderr, done
 
 
-def check_soak(cwd, cycles, release=False):
-    if cycles < 10 or cycles % 10:
-        raise ValueError("cycles must be a positive multiple of ten")
-    images = cwd / "images"
-    images.mkdir()
-    soak, first, second = cwd / "soak.exe", images / f"a{EXT}", images / f"b{EXT}"
-    builds = [["packages/script_host", "--example", "reload_soak", "-o", str(soak)],
-              [str(DEMO), "-o", str(first)], [str(DEMO), "-o", str(second)]]
-    # The walkthrough builds the same game meanwhile, and the compiler links all
-    # builds of a library at one place in the target folder.
-    env = dict(os.environ, CARROT_TARGET_DIR=str(cwd / "target"))
-    for args in builds:
-        subprocess.run(["carrot", "build", *args, "--locked", *(["--release"] if release else [])], cwd=ROOT, env=env, check=True, capture_output=True, timeout=300)
-    p = subprocess.Popen([str(soak), str(first), str(second), str(cycles)], stdin=subprocess.PIPE,
+def tenths(command, cycles, images, pair):
+    """Run a program that swaps two images, and measure it after every tenth."""
+    first, second = pair
+    p = subprocess.Popen(command, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, text=True)
     sizes = []
     received = queue.Queue()
@@ -199,12 +189,39 @@ def check_soak(cwd, cycles, release=False):
         if p.poll() is None:
             p.kill()
             p.wait(timeout=10)
+    return sizes
+
+
+def check_soak(cwd, cycles, release=False):
+    if cycles < 10 or cycles % 10:
+        raise ValueError("cycles must be a positive multiple of ten")
+    images = cwd / "images"
+    images.mkdir()
+    soak, first, second = cwd / "soak.exe", images / f"a{EXT}", images / f"b{EXT}"
+    builds = [["packages/script_host", "--example", "reload_soak", "-o", str(soak)],
+              [str(DEMO), "-o", str(first)], [str(DEMO), "-o", str(second)]]
+    # The walkthrough builds the same game meanwhile, and the compiler links all
+    # builds of a library at one place in the target folder.
+    env = dict(os.environ, CARROT_TARGET_DIR=str(cwd / "target"))
+    for args in builds:
+        subprocess.run(["carrot", "build", *args, "--locked", *(["--release"] if release else [])], cwd=ROOT, env=env, check=True, capture_output=True, timeout=300)
+    sizes = tenths([str(soak), str(first), str(second), str(cycles)], cycles, images, (first, second))
     key = "private_kib" if "private_kib" in sizes[0] else "rss_kib"
     series = [s[key] for s in sizes]
-    print(f"{cycles} swaps, {key} per tenth: {series}")
+    print(f"{cycles} swaps, {key} per tenth: {series}", flush=True)
+    growth = series[-1] - series[0]
+    if sys.platform == "darwin":
+        # dyld keeps a little of every load. Only what comes on top is Sprout's.
+        control = cwd / "control"
+        subprocess.run(["cc", "-O1", "-Wall", "-Werror", "-o", str(control),
+                        str(ROOT / "cli/tests/reload_control.c")], check=True, timeout=120)
+        sizes = tenths([str(control), str(first), str(second), str(cycles)], cycles, images, (first, second))
+        series = [s[key] for s in sizes]
+        print(f"the system loader alone, {key} per tenth: {series}", flush=True)
+        growth -= max(0, series[-1] - series[0])
     # First tenth warms the allocator. The allowed drift is fixed rather than
     # growing with cycle count, so a linear leak cannot pass a longer soak.
-    assert series[-1] - series[0] <= GROWTH_KIB, "memory grew after the warmup"
+    assert growth <= GROWTH_KIB, f"memory grew by {growth} KiB after the warmup"
 
 
 def main():
