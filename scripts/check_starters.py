@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 
 from check_game_export import make as export_and_inspect
+from check_project_versions import check_selected_engine
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTS = {"platformer": ("my_hop", "hop"), "top-down": ("my_seed", "seed"),
@@ -46,6 +47,7 @@ def tutorial_variant(project, kind):
 
 def play(sprout, carrot, parent, kinds, exports=None, edits=False):
     route = parent / ("play-physics.exe" if os.name == "nt" else "play-physics")
+    check_selected_engine(sprout, parent)
     if set(kinds) & {"platformer", "third-person"}:
         run([carrot, "build", "packages/script_host", "--example", "play_physics",
              "--locked", "--offline", "-o", route], ROOT)
