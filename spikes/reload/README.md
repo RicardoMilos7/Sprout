@@ -81,6 +81,10 @@ are genuine reloads of independently copied binaries, not 1,000 compilations or 
   of swaps is then made by [`control.c`](control.c), a bare C program, with the same images. The
   limit below is for the growth of the Carrot host beyond that of the control. Both curves are
   in the report.
+  First [measured](https://github.com/RicardoMilos7/Sprout/actions/runs/52204985024) on 2026-12-28:
+  the control grew by 48 KiB in both profiles, the host by 64 KiB in debug and 80 KiB in release.
+  Pages are 16 KiB there, so release is **at** the limit: one page more fails. Whether those last
+  two pages are a leak needs a longer run on a Mac.
 
 The Darwin image-name observer compares the borrowed NUL-terminated bytes from
 dyld in place; it does not allocate a `String` per loaded image. Run
@@ -89,8 +93,8 @@ with `CARROT_NO_VERDICT_CACHE=1`. At Carrot `9a1bbdf13357`, 1,000 exact
 comparisons of a 71-byte staged path dropped from 1,000 heap requests / 71,000
 bytes to zero on Linux. That measures the portable comparison, **not macOS
 RSS**: the Apple Silicon [baseline job](https://github.com/RicardoMilos7/Sprout/actions/runs/52174054449/job/161335702485)
-observed a +48 KiB quarter-to-quarter RSS increase. The native RSS limit and
-both per-swap mapping checks remain in force.
+observed a +48 KiB quarter-to-quarter RSS increase, which the C control later
+showed too. The RSS limit and both per-swap mapping checks remain in force.
 
 Each JSON records the raw memory samples (every tenth swap), timing quantiles, actual compiler,
 and observed results. A rise of more than 32 KiB between the first and last quarter's median
