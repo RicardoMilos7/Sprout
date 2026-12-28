@@ -8,11 +8,12 @@ priv use notes.Phase
 priv use params.Mail
 priv use parts.{Area, Camera, Entered, Input, Left, Look, Name, Random, Rang, Tags, Time, Timer, Transform}
 priv use slots.{SaveArea, SlotData, SlotRule, SlotStore, Slots}
+priv use plan.{SystemGroup, schedule_plan}
 priv use states.{GameState, StateDef, StateMoment}
 priv use value.{Component, fields_of, set_field}
 priv use wire.{Catalog, Part, StageError, SystemNote, refuse}
 
-/// How many parameters a system can have.
+/// Legacy numbered adapters; annotated systems and App.bind have no arity cap.
 const SYSTEM_PARAMS: usize = 8
 
 /// One component type, without its type.
@@ -147,8 +148,33 @@ struct System {
     note: SystemNote,
     access: Access,
     run: FnMut(&Cell),
+    group: Option<usize>,
+    condition: Option<usize>,
 }
 
+struct Predicate {
+    name: String,
+    access: Access,
+    check: FnMut(&Cell): bool,
+}
+/// Only a bool can be returned from a run condition.
+priv interface TestValue {
+    fn truth(self): bool
+}
+bool : TestValue {
+    fn truth(self): bool {
+        self
+    }
+}
+priv fn result<T: TestValue>(x: T): bool {
+    x.truth()
+}
+priv fn declare<P: SystemParam>(access: &mut Access) {
+    P.access(access)
+}
+priv fn fetch<P: SystemParam>(cell: &Cell): P {
+    P.fetch(cell)
+}
 struct App {
     kinds: List<any Kind>,
     shelves: List<any Shelf>,
@@ -161,6 +187,9 @@ struct App {
     systems: List<System>,
     states: List<StateDef>,
     slots: Slots,
+    groups: List<SystemGroup>,
+    checks: List<Predicate>,
+    group_checks: List<Option<usize>>,
     // The kind and full type name of everything known.
     priv known: List<String>,
 }
@@ -179,6 +208,9 @@ App {
             systems: .new(),
             states: .new(),
             slots: Slots.new(),
+            groups: .new(),
+            checks: .new(),
+            group_checks: .new(),
             known: .new(),
         }
         app.component<Name>("Name")
@@ -239,7 +271,45 @@ App {
         self.posts.push(PostOf<T> { name: name.to_string() })
     }
     priv fn enlist(&mut self, note: SystemNote, access: Access, run: FnMut(&Cell)) {
-        self.systems.push(System { note, access, run })
+        self.systems.push(System { note, access, run, group: Option.None, condition: Option.None })
+    }
+    /// Register a named group. Its ordering is independent of declaration order.
+    fn group(&mut self, group: SystemGroup) {
+        self.groups.push(group)
+    }
+    /// Resolve a function's parameter types through Carrot reflection. A real
+    /// call is emitted with one typed fetch per argument, with no arity table.
+    fn bind<F>(&mut self, note: SystemNote, handler: F) {
+        const assert(F.kind == TypeKind.Fn, "a system must be a function")
+        let mut access = Access.new()
+        for p in F.params {
+            declare<p.Type>(&mut access)
+        }
+        self.enlist(note, access, |cell: &Cell| {
+            let _ = handler(for p in F.params { fetch<p.Type>(&cell.beside(p.index as u64)) })
+        })
+    }
+    /// Register a typed boolean predicate. Its own access list is checked;
+    /// its parameters never overlap the lifetime of those of the gated system.
+    fn condition<F>(&mut self, name: str, handler: F) {
+        const assert(F.kind == TypeKind.Fn, "a condition must be a function")
+        let mut access = Access.new()
+        for p in F.params {
+            declare<p.Type>(&mut access)
+        }
+        self.checks.push(Predicate {
+            name: name.to_string(),
+            access,
+            check: |cell: &Cell|: bool {
+                let value = handler(for p in F.params { fetch<p.Type>(&cell.beside(p.index as u64)) })
+                if implements<F.Return, TestValue>() {
+                    result(value)
+                } else {
+                    const assert(false, "a run condition must return bool")
+                    false
+                }
+            },
+        })
     }
     fn system0<Run: FnMut()>(&mut self, note: SystemNote, system: Run) {
         let mut go = system
@@ -518,7 +588,37 @@ App {
                 }
             }
         }
-        let order = self.order()?
+        let mut names = List<String>.new()
+        for c in self.checks.iter() {
+            if names.contains(&c.name) {
+                return refuse(StageError.Twice(c.name.clone()))
+            }
+            if let Option.Some(problem) = c.access.clash() {
+                return refuse(StageError.Clash(c.name.clone(), problem))
+            }
+            for want in c.access.wanted().iter() {
+                if !self.known.contains(&want) {
+                    return refuse(StageError.Field(format("condition {} uses unregistered {}", c.name, want)))
+                }
+            }
+            names.push(c.name.clone())
+        }
+        let mut notes = List<SystemNote>.new()
+        for s in self.systems.iter() {
+            notes.push(s.note.clone())
+        }
+        let order = match schedule_plan(notes.as_slice(), self.groups.as_slice(), names.as_slice()) {
+            Result.Ok(o) => o,
+            Result.Err(e) => return refuse(StageError.Field(e.message)),
+        }
+        self.group_checks.clear()
+        for g in self.groups.iter() {
+            self.group_checks.push(names.iter().position(|v| *v == g.run_if))
+        }
+        for s in self.systems.iter_mut() {
+            s.condition = names.iter().position(|v| *v == s.note.run_if)
+            s.group = self.groups.iter().position(|g| g.name == s.note.group)
+        }
         let mut waiting = List<Option<System>>.new()
         for s in std.mem.replace(&mut self.systems, List<System>.new()).into_iter() {
             waiting.push(Option.Some(s))
@@ -527,52 +627,6 @@ App {
             self.systems.push(waiting[i].take().unwrap())
         }
         Result.Ok(())
-    }
-    // Phase by phase; within one, the first system whose predecessors are done.
-    priv fn order(&self): Result<List<usize>> {
-        let n = self.systems.len()
-        let mut first = List<(usize, usize)>.new()
-        for i in 0..n {
-            let note = &self.systems[i].note
-            for name in note.after.iter() {
-                first.push((self.peer(i, name.as_str())?, i))
-            }
-            for name in note.before.iter() {
-                first.push((i, self.peer(i, name.as_str())?))
-            }
-        }
-        let mut out = List<usize>.new()
-        for phase in [Phase.Startup, Phase.First, Phase.Fixed, Phase.Update, Phase.Last] {
-            loop {
-                let mut next: Option<usize> = Option.None
-                let mut left: Option<usize> = Option.None
-                for i in 0..n {
-                    if self.systems[i].note.phase != phase || out.contains(&i) {
-                        continue
-                    }
-                    left = left.or(Option.Some(i))
-                    if next.is_none() && !first.iter().any(|p| p.1 == i && !out.contains(&p.0)) {
-                        next = Option.Some(i)
-                    }
-                }
-                match (next, left) {
-                    (Option.Some(i), _) => out.push(i),
-                    (Option.None, Option.Some(i)) => return refuse(
-                        StageError.Order(self.systems[i].note.name.clone()),
-                    ),
-                    _ => break,
-                }
-            }
-        }
-        Result.Ok(out)
-    }
-    priv fn peer(&self, of: usize, name: str): Result<usize> {
-        for i in 0..self.systems.len() {
-            if self.systems[i].note.name.as_str() == name && self.systems[i].note.phase == self.systems[of].note.phase {
-                return Result.Ok(i)
-            }
-        }
-        refuse(StageError.NoPeer(self.systems[of].note.name.clone(), name.to_string()))
     }
     fn kind(&self, name: str): Option<usize> {
         self.kind_names.iter().position(|n| n.as_str() == name)
@@ -588,6 +642,7 @@ App {
             events: .new(),
             systems: .new(),
             states: self.states.clone(),
+            groups: self.groups.clone(),
         }
         for k in self.kinds.iter() {
             out.components.push(k.blank())
