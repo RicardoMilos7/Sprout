@@ -1,0 +1,364 @@
+//! Durable per-system change windows. ECS taps report mutable *loans*. We compare
+//! the final value before publishing a modification, so simply taking &mut never
+//! wakes a Changed<T> query. No dense entity sweep is performed.
+priv use json
+priv use sprout_core.WorldId
+priv use sprout_ecs.{ChangeKind, Edit, World}
+
+priv use core.{Access, Cell, SystemParam, WORLD}
+priv use local.Book
+priv use vector.Entity
+
+/// Override value comparison for non-serializable component internals. Return
+/// a stable, lossless encoding of the part of the value that counts as a change.
+interface ChangeKey {
+    fn change_key(&self): String
+}
+
+priv fn image<T>(v: &T): String {
+    if implements<T, ChangeKey>() {
+        v.change_key()
+    } else if implements<T, Serialize>() {
+        match json.to_string(v) {
+            Result.Ok(text) => text,
+            Result.Err(e) => {
+                if implements<T, Debug>() {
+                    format("{:?}", v)
+                } else {
+                    panic(format("cannot compare {}: {}; implement ChangeKey", T.path, e).as_str())
+                }
+            }
+        }
+    } else if T.kind == TypeKind.Struct || T.kind == TypeKind.Tuple {
+        let mut out = String.new()
+        for f in T.fields {
+            let item = image(&v.{f.name})
+            out.push_str(format("{}:", item.len()).as_str())
+            out.push_str(item.as_str())
+        }
+        out
+    } else {
+        const assert(false, "derive Serialize or implement ChangeKey for a value tracked by Changed/Res.changed")
+        panic("unreachable")
+    }
+}
+
+interface Probe {
+    fn name(&self): String
+    fn resource(&self): bool
+    fn values(&self): bool
+    fn removed(&self): bool
+    fn arm(&self, world: &mut World, slot: usize)
+    fn snapshot(&self, world: &World, id: u64): Option<String>
+    fn duplicate(&self): any Probe
+}
+
+struct Lens<T> {
+    res: bool,
+    values: bool,
+    removed: bool,
+}
+Lens<T> : Probe {
+    fn name(&self): String {
+        T.path.to_string()
+    }
+    fn resource(&self): bool {
+        self.res
+    }
+    fn values(&self): bool {
+        self.values
+    }
+    fn removed(&self): bool {
+        self.removed
+    }
+    fn arm(&self, world: &mut World, slot: usize) {
+        if self.res {
+            world.tap_resource<T>(slot)
+        } else {
+            world.tap_component<T>(slot)
+        }
+    }
+    fn snapshot(&self, world: &World, id: u64): Option<String> {
+        if self.res {
+            return Option.Some(image(world.resource_ref<T>()?))
+        }
+        let h = world.find(WorldId.new(WORLD, id)?)?
+        Option.Some(image(world.component_ref<T>(h)?))
+    }
+    fn duplicate(&self): any Probe {
+        Lens<T> { res: self.res, values: self.values, removed: self.removed }
+    }
+}
+
+struct RowStamp : Clone, Serialize, Deserialize {
+    entity: u64,
+    added: u64,
+    changed: u64,
+    image: String,
+}
+struct Lost : Copy, Clone, Serialize, Deserialize {
+    entity: u64,
+    when: u64,
+}
+struct SavedTrack : Clone, Serialize, Deserialize {
+    path: String,
+    resource: bool,
+    rows: List<RowStamp>,
+    lost: List<Lost>,
+}
+struct Cursor : Clone, Serialize, Deserialize {
+    name: String,
+    seen: u64,
+}
+struct SavedChanges : Clone, Serialize, Deserialize {
+    serial: u64,
+    types: List<SavedTrack>,
+    readers: List<Cursor>,
+}
+
+priv struct History {
+    path: String,
+    res: bool,
+    values: bool,
+    removals: bool,
+    lens: any Probe,
+    rows: Map<u64, RowStamp>,
+    lost: List<Lost>,
+}
+struct Changes {
+    serial: u64,
+    priv types: List<History>,
+    priv batch: List<Edit>,
+    priv consumed: Map<u64, u64>,
+}
+Changes {
+    fn new(): Changes {
+        Changes { serial: 0, types: .new(), batch: .new(), consumed: .new() }
+    }
+    fn find(&self, name: str, resource: bool): Option<usize> {
+        self.types.iter().position(|v| v.res == resource && v.path.as_str() == name)
+    }
+    fn install(&mut self, world: &mut World, specs: &List<any Probe>) {
+        for p in specs.iter() {
+            let path = p.name()
+            if let Option.Some(i) = self.find(path.as_str(), p.resource()) {
+                self.types[i].values = self.types[i].values || p.values()
+                self.types[i].removals = self.types[i].removals || p.removed()
+            } else {
+                p.arm(world, self.types.len())
+                self.types.push(
+                    History {
+                        path,
+                        res: p.resource(),
+                        values: p.values(),
+                        removals: p.removed(),
+                        lens: p.duplicate(),
+                        rows: .new(),
+                        lost: .new(),
+                    },
+                )
+            }
+        }
+    }
+    priv fn next(&mut self): u64 {
+        if self.serial == u64.MAX {
+            panic("game change counter exhausted")
+        }
+        self.serial += 1
+        self.serial
+    }
+    fn flush(&mut self, world: &mut World) {
+        if !world.has_edits() {
+            return
+        }
+        world.drain_edits(&mut self.batch)
+        for i in 0..self.batch.len() {
+            let e = self.batch[i]
+            if e.slot >= self.types.len() {
+                continue
+            }
+            let at = e.slot
+            if e.kind == ChangeKind.Removed {
+                let _ = self.types[at].rows.remove(&e.entity)
+                if self.types[at].removals {
+                    let when = self.next()
+                    self.types[at].lost.push(Lost { entity: e.entity, when })
+                }
+                continue
+            }
+            if e.kind == ChangeKind.Modified && !self.types[at].values {
+                continue
+            }
+            let img = if self.types[at].values {
+                self.types[at].lens.snapshot(&*world, e.entity) orelse continue
+            } else {
+                String.new()
+            }
+            if e.kind == ChangeKind.Added || !self.types[at].rows.contains_key(&e.entity) {
+                let now = self.next()
+                self
+                    .types[at]
+                    .rows
+                    .insert(e.entity, RowStamp { entity: e.entity, added: now, changed: now, image: img })
+            } else if self.types[at].rows.get(&e.entity).unwrap().image != img {
+                let now = self.next()
+                let row = self.types[at].rows.get_mut(&e.entity).unwrap()
+                row.changed = now
+                row.image = img
+            }
+        }
+    }
+    fn matches(&self, slot: usize, id: u64, since: u64, added: bool): bool {
+        if let Option.Some(row) = self.types[slot].rows.get(&id) {
+            (if added { row.added } else { row.changed }) > since
+        } else {
+            false
+        }
+    }
+    fn resource_changed<T>(&self, seen: u64): bool {
+        if let Option.Some(i) = self.find(T.path.as_str(), true) {
+            self.matches(i, 0, seen, false)
+        } else {
+            false
+        }
+    }
+    fn removals<T>(&mut self, seen: u64, seat: u64): List<Entity> {
+        let mut out = List<Entity>.new()
+        if seen >= self.serial {
+            return out
+        }
+        if let Option.Some(old) = self.consumed.get(&seat) {
+            if *old == self.serial {
+                return out
+            }
+        }
+        let i = self.find(T.path.as_str(), false).unwrap()
+        for r in self.types[i].lost.iter() {
+            if r.when > seen {
+                out.push(Entity { id: r.entity })
+            }
+        }
+        self.consumed.insert(seat, self.serial)
+        out
+    }
+    /// Discard a removal only when every registered consumer of this type has
+    /// advanced. A disabled or run-if-skipped system holds its window open.
+    fn trim(&mut self, books: &List<Book>) {
+        for h in self.types.iter_mut() {
+            if h.lost.is_empty() {
+                continue
+            }
+            let mut cutoff = self.serial
+            for b in books.iter() {
+                if b.removes.contains(&h.path) {
+                    cutoff = cutoff.min(b.seen)
+                }
+            }
+            if h.lost[0].when <= cutoff {
+                h.lost.retain(|v| v.when > cutoff)
+            }
+        }
+    }
+    fn save(&self, books: &List<Book>): SavedChanges {
+        let mut types = List<SavedTrack>.new()
+        for h in self.types.iter() {
+            let mut rows = List<RowStamp>.new()
+            for (_, r) in h.rows.iter() {
+                rows.push((*r).clone())
+            }
+            rows.sort_by(|a, b| a.entity.cmp(&b.entity))
+            types.push(SavedTrack { path: h.path.clone(), resource: h.res, rows, lost: h.lost.clone() })
+        }
+        let mut readers = List<Cursor>.new()
+        for b in books.iter() {
+            if !b.name.is_empty() {
+                readers.push(Cursor { name: b.name.clone(), seen: b.seen })
+            }
+        }
+        SavedChanges { serial: self.serial, types, readers }
+    }
+    /// World construction has already rebuilt the current value images. Match
+    /// old versions by stable type path and entity, never by registration slot.
+    fn restore(&mut self, s: &SavedChanges, books: &mut List<Book>): Result<(), String> {
+        if s.serial == u64.MAX {
+            return Result.Err("invalid saved change counter".to_string())
+        }
+        let new = s.serial + 1
+        self.serial = s.serial
+        for h in self.types.iter_mut() {
+            let mut old = Map<u64, usize>.new()
+            let (name, res) = (h.path.clone(), h.res)
+            let source = s.types.iter().find(|t| t.path == name && t.resource == res)
+            if let Option.Some(t) = source {
+                for (i, r) in t.rows.iter().enumerate() {
+                    if r.added > r.changed || r.changed > s.serial || old.contains_key(&r.entity) {
+                        return Result.Err("invalid saved change stamp".to_string())
+                    }
+                    old.insert(r.entity, i)
+                }
+                h.lost.clear()
+                if h.removals {
+                    let mut prior = 0 as u64
+                    for r in t.lost.iter() {
+                        if r.when <= prior || r.when > s.serial || r.entity == 0 {
+                            return Result.Err("invalid saved removal history".to_string())
+                        }
+                        h.lost.push(r)
+                        prior = r.when
+                    }
+                }
+            }
+            let mut ids = List<u64>.new()
+            for (id, _) in h.rows.iter() {
+                ids.push(*id)
+            }
+            for id in ids.iter() {
+                let row = h.rows.get_mut(&id).unwrap()
+                row.added = new
+                row.changed = new
+                if let Option.Some(ix) = old.get(&id) {
+                    let previous = &source.unwrap().rows[*ix]
+                    row.added = previous.added
+                    if row.image == previous.image {
+                        row.changed = previous.changed
+                    }
+                }
+                if row.changed == new {
+                    self.serial = new
+                }
+            }
+        }
+        for b in books.iter_mut() {
+            if let Option.Some(v) = s.readers.iter().find(|c| c.name == b.name) {
+                if v.seen > s.serial {
+                    return Result.Err("invalid saved system change cursor".to_string())
+                }
+                b.seen = v.seen
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+/// Removed instances retain their stable entity ID even after despawn. Entries
+/// are returned in command order, consumed once per reader, including when a
+/// system did not run for several frames.
+struct Removed<T> {
+    priv cell: Cell,
+}
+Removed<T> : SystemParam {
+    fn access(out: &mut Access) {
+        out.track<T>(false, false, true)
+    }
+    fn fetch(cell: &Cell): Removed<T> {
+        Removed<T> { cell: cell.reader() }
+    }
+}
+Removed<T> {
+    fn read(&self): List<Entity> {
+        let (owner, seat) = (self.cell.owner(), self.cell.seat())
+        let c = self.cell.core()
+        let since = c.books[owner].seen
+        c.changes.removals<T>(since, seat)
+    }
+}

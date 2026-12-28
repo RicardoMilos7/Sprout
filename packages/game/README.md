@@ -411,3 +411,42 @@ check the relation again), run from the Sprout workspace with the pinned
 ```sh
 carrot run packages/script_host --example relation_game --locked --offline -- packages/game
 ```
+
+## React only to work that changed
+
+```carrot
+#[system]
+fn refresh_ui(new: Query<Entity, Added<Health>>,
+              dirty: Query<(Entity, &Health), Changed<Health>>,
+              gone: Removed<Health>, settings: Res<Settings>) {
+    for entity in new.iter() { show_bar(entity) }
+    for (entity, hp) in dirty.iter() { set_bar(entity, hp.value) }
+    for entity in gone.read() { hide_bar(entity) }
+    if settings.changed() { recolor_bars(settings.value) }
+}
+```
+
+Insertion also counts as a change. Merely fetching a mutable component or a
+`ResMut<T>`, reading it, or leaving its final value unchanged does not. Filters
+compose with `With` and `Without` and apply to exact `get`, `single`, `has`,
+`count` and iteration. `Res.changed()` and `ResMut.changed()` refer to the
+start of this call. Each system and condition owns its own window: an earlier
+reader sees a later write next time, whereas a later reader sees it this frame.
+Disabled systems keep their unread removals across frames and reloads. Reading
+a removal queue twice in one invocation consumes it only once. Removed records
+carry the original persistent entity ID, even after despawn. Multiple writes
+to a component within one system are coalesced using its final value. A removal
+followed by reinsertion reports both operations.
+
+Ordinary fields are compared by value; for opaque component internals,
+implement `ChangeKey.change_key()` using a stable lossless representation.
+No OS or GPU is required for the [runnable headless example](examples/changes.ct):
+
+```sh
+carrot run packages/game --example changes --locked --offline
+carrot test packages/game --locked --offline
+```
+
+The example grows, observes, reloads and despawns a tomato. It asserts the
+four resulting `added / changed / removed` counts: `1/1/0`, `0/1/0`,
+`0/0/0`, `0/0/1`.

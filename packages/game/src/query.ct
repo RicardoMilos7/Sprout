@@ -11,6 +11,10 @@ priv const NONE: usize = usize.MAX
 struct With<T> {}
 /// Only entities that do not have `T`.
 struct Without<T> {}
+/// Only entities to which T was added since this system last ran.
+struct Added<T> {}
+/// Only entities whose T was inserted or whose value actually changed.
+struct Changed<T> {}
 /// No further condition.
 struct All {}
 
@@ -37,6 +41,8 @@ struct Query<Q, F = All> {
     priv lane5: Lane,
     priv need: List<usize>,
     priv ban: List<usize>,
+    priv windows: List<(usize, bool)>,
+    priv seen: u64,
     // False when some component does not exist in this world yet.
     priv possible: bool,
 }
@@ -58,6 +64,7 @@ struct Rows<S> {
 struct Search {
     need: List<usize>,
     ban: List<usize>,
+    windows: List<(usize, bool)>,
     possible: bool,
 }
 
@@ -93,7 +100,7 @@ Piece<&T> : Fetch<&T> {
         seek_part<T>(core, out)
     }
     fn at(lane: &Lane, table: usize, row: usize): &T {
-        &*cell_of<T>(lane, table, row)
+        lane.cell.core().world.row_ref<T>(lane.key, table, row).unwrap()
     }
 }
 Piece<&mut T> : Fetch<&mut T> {
@@ -118,10 +125,7 @@ Piece<Option<&T>> : Fetch<Option<&T>> {
         if lane.key == NONE {
             return Option.None
         }
-        match lane.cell.core().world.row_mut<T>(lane.key, table, row) {
-            Option.Some(v) => Option.Some(&*v),
-            Option.None => Option.None,
-        }
+        lane.cell.core().world.row_ref<T>(lane.key, table, row)
     }
 }
 Piece<Option<&mut T>> : Fetch<Option<&mut T>> {
@@ -178,6 +182,26 @@ priv interface Rule {
     fn claim(out: &mut Access)
     fn seek(core: &Core, out: &mut Search)
 }
+Added<T> : Rule {
+    fn claim(out: &mut Access) {
+        out.must_have<T>()
+        out.track<T>(false, false, false)
+    }
+    fn seek(core: &Core, out: &mut Search) {
+        let _ = seek_part<T>(core, out)
+        out.windows.push((core.changes.find(T.path.as_str(), false).unwrap(), true))
+    }
+}
+Changed<T> : Rule {
+    fn claim(out: &mut Access) {
+        out.must_have<T>()
+        out.track<T>(false, true, false)
+    }
+    fn seek(core: &Core, out: &mut Search) {
+        let _ = seek_part<T>(core, out)
+        out.windows.push((core.changes.find(T.path.as_str(), false).unwrap(), false))
+    }
+}
 With<T> : Rule {
     fn claim(out: &mut Access) {
         out.must_have<T>()
@@ -204,7 +228,7 @@ priv fn claim_rule<F>(out: &mut Access) {
     if implements<F, Rule>() {
         F.claim(out)
     } else {
-        const assert(false, "the second part of a query is With<T>, Without<T> or a tuple of those")
+        const assert(false, "the query filters are With<T>, Without<T>, Added<T>, Changed<T>, or a tuple of them")
     }
 }
 priv fn seek_rule<F>(core: &Core, out: &mut Search) {
@@ -235,7 +259,7 @@ Query<Q, F> : SystemParam {
     }
     fn fetch(cell: &Cell): Query<Q, F> {
         let core = &*cell.core()
-        let mut found = Search { need: .new(), ban: .new(), possible: true }
+        let mut found = Search { need: .new(), ban: .new(), windows: .new(), possible: true }
         let mut keys = [NONE; 6]
         if Q.kind == TypeKind.Tuple {
             for f in Q.fields {
@@ -260,6 +284,8 @@ Query<Q, F> : SystemParam {
             lane5: Lane { cell: cell.share(), key: keys[5] },
             need: found.need,
             ban: found.ban,
+            windows: found.windows,
+            seen: core.books[cell.owner()].seen,
             possible: found.possible,
         }
     }
@@ -272,6 +298,19 @@ Query<Q, F> {
         let end = if self.possible { self.lane0.cell.core().world.archetype_count() } else { 0 }
         Rows<&Query<Q, F>> { source: self, table: 0, row: 0, end }
     }
+    priv fn eligible(&self, table: usize, row: usize): bool {
+        if self.windows.is_empty() {
+            return true
+        }
+        let c = self.lane0.cell.core()
+        let id = c.world.row_id(table, row).object()
+        for (slot, added) in self.windows.iter() {
+            if !c.changes.matches(slot, id, self.seen, added) {
+                return false
+            }
+        }
+        true
+    }
     priv fn at(&self, entity: Entity): Rows<&Query<Q, F>> {
         let world = &self.lane0.cell.core().world
         let mut rows = Rows<&Query<Q, F>> { source: self, table: 0, row: 0, end: 0 }
@@ -282,7 +321,7 @@ Query<Q, F> {
             return rows
         }
         if let Option.Some((table, row)) = world.place_of(h) {
-            if world.table_fits(table, self.need.as_slice(), self.ban.as_slice()) {
+            if world.table_fits(table, self.need.as_slice(), self.ban.as_slice()) && self.eligible(table, row) {
                 rows.table = table
                 rows.row = row
                 rows.end = table + 1
@@ -297,7 +336,15 @@ Query<Q, F> {
         if self.possible {
             for t in 0..world.archetype_count() {
                 if world.table_fits(t, self.need.as_slice(), self.ban.as_slice()) {
-                    n += world.table_len(t)
+                    if self.windows.is_empty() {
+                        n += world.table_len(t)
+                    } else {
+                        for row in 0..world.table_len(t) {
+                            if self.eligible(t, row) {
+                                n += 1
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -318,7 +365,10 @@ Query<Q, F> {
                 && (*row > 0 || world.table_fits(here, self.need.as_slice(), self.ban.as_slice())) {
                 let at = *row
                 *row += 1
-                return Option.Some((here, at))
+                if self.eligible(here, at) {
+                    return Option.Some((here, at))
+                }
+                continue
             }
             *table += 1
             *row = 0
@@ -506,6 +556,27 @@ Query<&mut T, Only> {
     }
     /// The component of the only entity there is, or None for none or several.
     fn single(&self): Option<&mut T> {
+        if self.count() != 1 {
+            return Option.None
+        }
+        let mut rows = self.iter()
+        rows.next()
+    }
+}
+unsafe Rows<&Query<Entity, Only>> : Iterator<Entity> {
+    fn next(&mut self): Option<Entity> {
+        let (table, row) = self.source.step(&mut self.table, &mut self.row, self.end)?
+        Option.Some(item<Entity>(&self.source.lane0, table, row))
+    }
+}
+Query<Entity, Only> {
+    /// The component of one entity, if it is among those asked for.
+    fn get(&self, entity: Entity): Option<Entity> {
+        let mut rows = self.at(entity)
+        rows.next()
+    }
+    /// The component of the only entity there is, or None for none or several.
+    fn single(&self): Option<Entity> {
         if self.count() != 1 {
             return Option.None
         }
