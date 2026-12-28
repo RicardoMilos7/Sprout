@@ -6,6 +6,7 @@ Use the same pinned compiler and Jolt link setup as the Exported games workflow.
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -26,7 +27,23 @@ def run(argv, cwd, ok=True, timeout=900):
     return child.stdout
 
 
-def play(sprout, carrot, parent, kinds, exports=None):
+def tutorial_variant(project, kind):
+    """Make the exact edit described in the published 2D and 3D tutorials.
+    Only operates on the disposable project created by this smoke test."""
+    copy = project.with_name(project.name + "_slow")
+    shutil.copytree(project, copy, ignore=shutil.ignore_patterns("target", ".sprout"))
+    file, old, new = {
+        "platformer": ("hop.ct", "input.value.stick().x * hopper.speed", "input.value.stick().x * hopper.speed * 0.5"),
+        "third-person": ("room.ct", "push.scaled(walker.speed)", "push.scaled(walker.speed * 0.5)"),
+    }[kind]
+    source = copy / "src" / file
+    text = source.read_text(encoding="utf-8")
+    assert text.count(old) == 1, f"the documented edit no longer matches {source.name}"
+    source.write_text(text.replace(old, new), encoding="utf-8")
+    return copy
+
+
+def play(sprout, carrot, parent, kinds, exports=None, edits=False):
     route = parent / ("play-physics.exe" if os.name == "nt" else "play-physics")
     if set(kinds) & {"platformer", "third-person"}:
         run([carrot, "build", "packages/script_host", "--example", "play_physics",
@@ -53,7 +70,10 @@ def play(sprout, carrot, parent, kinds, exports=None):
         run(command, parent, ok=False)
         assert before == {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
         if kind in {"platformer", "third-person"}:
-            body = run([route, target], parent)
+            variant = [tutorial_variant(target, kind)] if edits else []
+            body = run([route, target, *variant], parent, timeout=1500)
+            if variant:
+                print(next(line for line in body.splitlines() if "live tutorial edit kept every body in place" in line), flush=True)
             assert "played to its end" in body, body
             print(f"{kind}: {body.strip().splitlines()[-1]}", flush=True)
         else:
@@ -79,7 +99,8 @@ if __name__ == "__main__":
     parser.add_argument("--carrot", default=os.environ.get("CARROT_BIN", "carrot"))
     parser.add_argument("--only", choices=STARTERS, action="append", help="test one starter (repeatable)")
     parser.add_argument("--exports", type=Path, help="also export and inspect all three playable games here")
+    parser.add_argument("--tutorial-edits", action="store_true", help="swap to the actual documented code edit and measure movement")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sprout starter games ") as clean:
         play(args.sprout.resolve(strict=True), args.carrot, Path(clean).resolve(), args.only or STARTERS,
-             args.exports.resolve() if args.exports else None)
+             args.exports.resolve() if args.exports else None, args.tutorial_edits)

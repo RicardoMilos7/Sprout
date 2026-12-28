@@ -145,6 +145,7 @@ folder with real key presses; CI does so on machines without Sprout.
 ```sh
 sprout export desktop --project-root games/pong --output pong-release.zip
 sprout export web --project-root games/sprites-web --file verify.mjs --output web-release.zip
+sprout export web --project-root games/pong/web --file host.mjs --output pong-web.zip
 ```
 
 The supported native desktop target is the **current supported host** (Linux,

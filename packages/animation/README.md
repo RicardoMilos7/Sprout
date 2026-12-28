@@ -121,3 +121,36 @@ timeline: 4,096 retained, **33,550,336 omitted**. They also preserve a
 quarter-second phase after one billion event-free loops and compare 128
 seeded stalls against fine-grained advances including tied timestamps and
 events at both boundaries.
+
+### Bind and sample a rig
+
+`RigClip` binds translation, rotation, scale and morph tracks to explicit
+indices once, not to strings each frame. Missing channels keep their bind
+transform or authored morph default. Duplicate targets and keys outside the
+clip duration are rejected. A failed sample exposes **neither** a partial pose
+nor partial weights; correcting the time and sampling again works.
+
+```carrot
+// rest is a validated Skeleton; movement and bulge are Vec3Track and ScalarTrack.
+let defaults: [f32; 1] = [0.0]
+let mut clip = RigClip.new(&rest, 1.0, false, defaults[0..1])?
+clip.bind_translation(0, movement)?
+clip.bind_morph(0, bulge)?
+let mut palette = SkinningWorkspace.new(rest.len())?
+let inverse = rest.inverse_bind_matrices()?
+clip.sample(0.5)?
+palette.evaluate(clip.pose().unwrap(), &rest, inverse.as_slice())?
+let vertex = point.deform(deltas.as_slice(), clip.morph_weights().unwrap(),
+                          palette.skinning_matrices().unwrap())?
+```
+
+`SkinPoint` supports up to four weighted joints. Signed morph deltas are applied
+in local space **before** the joint palette; use Z=0 for a cutout mesh. It is
+a portable CPU reference, not a GPU draw call. A native test reconstructs the
+[original animated GLB fixture's](../asset_import/src/fixtures/README.md)
+one-joint leaf from its numeric values and checks the top vertex at **101**
+times; a separate two-joint test distinguishes morph-before-skin from the
+wrong transform order. This does **not** claim the upstream GLB decoder can
+read the fixture. The Release metric probes for one vs 1,000 bound-pose,
+palette and deformation frames both used **20 heap requests / 1,782 bytes**
+including setup (buffer copies are not zero).

@@ -103,15 +103,29 @@ the same numbers as the native Linux run. A step took about 0.003 ms on average
 over 600 ticks, most of them with the boxes asleep. Jolt's SIMD code and its
 threads are not used there.
 
-### Recorded scope on Carrot `831b822ad5d1`
+### Independently observed target results (December 28, 2026)
 
-| Target | Observed here | Still needs |
-| --- | --- | --- |
-| Linux x86-64 | Four Carrot tests and the eight-box demo passed in both compiler profiles; native C ABI and concurrent-caller tests passed. | Native run on each new toolchain pin. |
-| Windows x64, macOS Apple Silicon | Actual Carrot relocatable archives export the smoke function and import the Jolt C bridge. | Native MSVC and Apple Silicon executions of `verify.py`. |
-| Android ARM64, x86-64 | NDK r27d compiled Jolt and the wrapper for each ABI and linked both full API 29 Carrot executables. Each has the Android loader, 16 KiB-compatible load segments, and no shared Jolt or C++ runtime dependency. | Run the final binaries on a device and emulator. |
-| iOS ARM64 device and Simulator | Both Carrot archives have the right CPU, distinct platform tags, minimum OS 15.0, and the correct C symbols. | The corresponding Xcode SDK links and actual runtime checks. |
-| Browser | That compiler refused C code. Carrot 0.13.1 links it, and the boxes fall and settle in Chrome (see above). | Nothing for this spike. |
+All six linked job logs print **Carrot 0.13.1, commit `9a1bbdf13357`**.
+These are receipts for the pinned M0 Jolt 5.3.0 **falling-box spike**, not
+claims about every physics-engine feature, the current status of every CI job,
+or the performance of hardware we did not run.
+
+| Native/hosted target | Actual result |
+| --- | --- |
+| [Linux x86-64](https://github.com/RicardoMilos7/Sprout/actions/runs/52372533464/job/162010727718) | Native ABI/concurrent callers and Carrot test/demo in debug and release. |
+| [Windows x64 MSVC](https://github.com/RicardoMilos7/Sprout/actions/runs/52372533464/job/162010728470) | Native ABI/concurrent callers and Carrot test/demo in debug and release. |
+| [macOS Apple Silicon](https://github.com/RicardoMilos7/Sprout/actions/runs/52319465058/job/161848299438) | Native ABI/concurrent callers and Carrot test/demo in debug and release; not Intel macOS. |
+| [Android](https://github.com/RicardoMilos7/Sprout/actions/runs/52395099388/job/162069174431) | NDK produced both ARM64 and x86-64 executables; the x86-64 executable actually ran on the Android emulator and passed the fall/contact/sleep oracle. No physical ARM64 device run. |
+| [iOS](https://github.com/RicardoMilos7/Sprout/actions/runs/52395099388/job/162069174813) | Xcode linked separate device and Simulator ARM64 executables; the Simulator executed the correct binary and passed the same oracle. Device linking is not physical iPhone execution. |
+| [Web: Node and Chrome](https://github.com/RicardoMilos7/Sprout/actions/runs/52391473011/job/162058476002) | Both debug and release ran the real linked Wasm Jolt bridge; Chrome reported 8/8 asleep. The earlier web object/archive restriction [Carrot #2117](https://github.com/RicardoMilos7/carrot/issues/2117) is closed. |
+
+All three desktop logs show 4/4 Carrot tests in each profile, 2/2 CTests,
+and the same eight-body trace: the lowest box moved from 4.0 m at tick 0 to
+3.4312334 m at tick 20, settling at 0.47999972 m with all eight asleep at
+tick 120 and 240. The browser's Node trace matched, and Chrome independently
+checked the heights. The mobile command returns zero only if the physical
+checks pass. Simulator, emulator and browser runs do not establish device
+performance or a production browser-physics feature beyond this bounded spike.
 
 ## Boundary and scope
 

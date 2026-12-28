@@ -64,6 +64,7 @@ def no_staging(root):
 tag=uuid.uuid4().hex[:12]
 native=REPO/"games/pong"
 browser=REPO/"games/sprites-web"
+arcade=REPO/"games/pong/web"
 # Paths are unique and owned by this test, so cleanup cannot remove a real
 # user's source or existing package.
 asset_dir=native/f".probe-assets-{tag}"
@@ -71,6 +72,7 @@ asset_dir.mkdir()
 pack_name=f"probe-assets-{tag}.spk"
 native_zip=f"probe-desktop-{tag}.zip"
 web_zip=f"probe-web-{tag}.zip"
+arcade_zip=f"probe-arcade-{tag}.zip"
 try:
     palette=REPO/"games/pong-desktop/src/art/court.srg"
     # An asset notice remains separate and retains its exact author-specified bytes.
@@ -128,8 +130,23 @@ try:
         else:
             print("Real browser execution not requested; archive structure only")
     no_staging(browser)
+
+    # Real external-style bundle: the verification module is NOT a game asset.
+    # Inject it only into the isolated extracted copy and serve the original
+    # game code, glue, host and HTML from the exported tree.
+    arcade_receipt=command(arcade,["export","web","--output",arcade_zip,"--file","host.mjs"])
+    with tempfile.TemporaryDirectory() as temp:
+        tmp=Path(temp); dest=tmp/"site"; dest.mkdir()
+        _,raw=verify_zip(arcade,arcade_zip,arcade_receipt,dest)
+        assert not (dest/"verify.mjs").exists()
+        assert (dest/"host.mjs").read_bytes()==(arcade/"host.mjs").read_bytes()
+        print(f"Playable Pong archive: {len(raw)} bytes; Wasm {(dest/'sprout.wasm').stat().st_size} bytes; glue {(dest/'sprout.mjs').stat().st_size} bytes", flush=True)
+        if a.chromium:
+            runpy.run_path(str(REPO/"spikes/platforms/web/check.py"))["browser_check"](
+                dest,a.chromium,a.isolated_container,tmp,verifier=arcade/"verify.mjs",need_gpu=False)
+    no_staging(arcade)
 finally:
-    for root,name in [(native,pack_name),(native,native_zip),(browser,web_zip)]:
+    for root,name in [(native,pack_name),(native,native_zip),(browser,web_zip),(arcade,arcade_zip)]:
         path=root/name
         if path.exists(): path.unlink()
     shutil.rmtree(asset_dir)

@@ -33,3 +33,7 @@ out-of-range axes and more than 36,000 total ticks. The parsed recording is
 validated before simulation. [Renderer's separate 100,000-sprite GPU
 benchmark and acceptance criteria](https://github.com/RicardoMilos7/Sprout/issues/26)
 are not performance claims about this small match.
+
+[Play or export Pong in a web browser](web/README.md): the browser adapter
+statically links these same rules and replay; its Canvas2D host also works
+without a GPU or audio device.
