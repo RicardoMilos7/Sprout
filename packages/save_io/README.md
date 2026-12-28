@@ -34,3 +34,5 @@ after a successful replacement and distinguishes a post-replace sync failure
 from a failure before publication. Newly created folder ancestry, Windows power
 loss, disk corruption, or hardware which ignores flushes have no broader guarantee.
 Use app-owned folders, not paths controlled by other local users.
+
+For web games, see the [browser SlotStore and fresh-instance test](../../spikes/save-web/).

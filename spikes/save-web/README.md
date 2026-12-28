@@ -1,0 +1,43 @@
+# Save and continue in a browser
+
+`App.for_game("org.example.orchard")` selects Sprout's browser adapter on
+`wasm32-browser`. Game code still uses `Commands.save_slot("checkpoint")`,
+`load_slot`, `save_settings` and `load_settings`; it cannot read arbitrary keys
+or another game's data. The page owner must explicitly grant storage and use the
+same stable namespace as the game. No module accesses ambient storage on load.
+
+Copy `packages/game/browser/save-slots.mjs` and the official Carrot file
+`packages/javascript/browser/interop.mjs` alongside the browser build (locally
+named `interop.mjs` here). The generated `my-game.mjs` provides `instantiate`:
+
+```js
+import {instantiate} from './my-game.mjs';
+import {gameSaveFunctions} from './save-slots.mjs';
+import {textFunction} from './interop.mjs';
+
+const functions = gameSaveFunctions('org.example.orchard', localStorage, textFunction);
+const game = await instantiate(undefined, {functions});
+// Mount and run the game as usual.
+```
+
+Saves and settings occupy separate keys under `sprout/slots/v1/<game>/` for
+this web origin and browser profile. A write uses one `Storage.setItem`, so a
+quota failure cannot partially replace the previous value. The official JS /
+Wasm transport accepts at most 1 MiB of UTF-8 per message (including the
+namespace header on writes); the origin's storage quota may be smaller.
+Browsers may evict origin data and private sessions can discard it. This is
+not a cloud backup or cross-origin synchronization. `sessionStorage` may be
+used instead if data should deliberately expire with the tab.
+
+**Real browser check** (set `CARROT_PACKAGES` to the official packages directory):
+
+```sh
+python3 spikes/save-web/check.py --chromium /path/to/chrome
+```
+
+The fixture mounts a fresh compiled Wasm instance for every command. With a
+real isolated origin it saves 37 seeds and volume 11, restores both instead of
+the new game's deliberately different defaults, then proves a missing save,
+a denied namespace, an injected quota failure, and a damaged checksum are not
+accepted. Only the two fixture keys are removed after the test. The browser
+profile, page, and compiled output are temporary.

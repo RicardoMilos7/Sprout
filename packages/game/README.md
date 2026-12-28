@@ -355,6 +355,12 @@ operations still use one guest round trip per frame. A linked native game can us
 `sprout_save_io.DiskSlots` explicitly. See [storage and durability](../save_io/)
 and [the two-process Seed Run example](../../games/script-demo/#continue-a-saved-run).
 
+In the browser, call the same `Commands` methods. The page grants one game's
+namespace access to Web Storage; it does not expose the origin's storage object
+to the game. The [browser setup and runnable check](../../spikes/save-web/)
+show how. Missing or denied storage, quota overflow, a future schema and corrupt
+contents are errors, never grounds to erase the last good save.
+
 ### Directed relationships
 
 A `#[relation]` is an ordinary component with one `target: Entity` field.
