@@ -224,3 +224,20 @@ for its exact public API before using it):
 - **Networking, tooling & delivery**: `sprout_remote`, `sprout_net`,
   `sprout_script_abi`, `sprout_diagnostics`, `sprout_playtest`,
   `sprout_build_cache`, `sprout_patching`, `sprout_templates`.
+
+### Scripted schedules and hot reload
+
+See [the public game API](../../packages/game/README.md) for enum states, fixed
+simulation, ordered groups, run conditions and grouped parameters. Use the
+generated `sprout_conditions` module for checked predicate keys. A
+`Local<T>` belongs to the named system and survives runtime replacement;
+authored scene fields and opt-in player saves are separate. A runtime resource
+that can be absent should use `#[resource(optional: true)]` and
+`Option<Res<T>>` in consumers. Verify an actual two-image swap, not only
+snapshot serialization, with the pinned compiler on PATH:
+
+```sh
+carrot test packages/game --locked --offline
+carrot test packages/script_host --locked --offline
+carrot run packages/script_host --example state_reload --locked --offline -- games/script-demo
+```

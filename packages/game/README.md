@@ -278,3 +278,44 @@ phase. An individual system may also have its own `run_if("name")`; this runs
 only if its group already passed. A group's predicate is evaluated once per
 phase or fixed substep, not once per member. Unknown names, duplicate items and
 cycles include their source file and line in the glue/Studio preflight.
+
+### Private memory, optional resources and grouped parameters
+
+`Local<T>` holds one private, mutable value per **system and concrete type**.
+Use `*count.value += 1` for `Local<u64>`. It starts from `Default`; the type
+must also implement `Serialize` and `Deserialize`. A successful live reload
+restores the value by named system and type path, never schedule order.
+Renaming the owner or changing the type starts a fresh local; an incompatible
+payload for a retained type rejects the candidate build. Locals are never part
+of authored scene or player-save data.
+
+```carrot
+priv use sprout_game.{Commands, Local, Log, Res, resource, system, system_params}
+
+#[resource(optional: true)]
+struct Bonus { points: i32 }
+
+#[system_params]
+struct Round { rounds: Local<u32>, bonus: Option<Res<Bonus>>, log: Log }
+
+#[system]
+fn report(p: Round) {
+    *p.rounds.value += 1
+    if let Option.Some(bonus) = p.bonus { p.log.info(format("Bonus: {}", bonus.value.points).as_str()) }
+}
+```
+
+Install or replace an optional resource with `commands.insert_resource(Bonus {
+points: 20 })`, and remove it with `commands.remove_resource<Bonus>()`. Changes
+are deferred until the calling system returns, so current borrows stay valid.
+Ordinary required resources and built-in resources cannot be removed through
+Commands. `Option<ResMut<T>>` is available too and obeys the same alias checks.
+An unregistered type can be used as a temporary resource, but you must mark it
+`#[resource]` or `#[resource(optional: true)]` to preserve it on reload.
+
+There is no eight-argument limit on annotated systems. `#[system_params]`
+bundles can nest; all fields participate in the same access check. For an
+operation that needs raw ECS access, a system can take just `world: Exclusive`
+and call `world.world()` on a mutable binding. It must not take any other
+parameter, and the World panel labels it **Exclusive**. Use commands and typed
+parameters for normal gameplay.
