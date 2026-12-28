@@ -1,0 +1,172 @@
+//! Named player saves are deliberately separate from whole-stage reload snapshots.
+priv use json
+
+priv use wire.{MAX_ENTITIES, Part}
+
+/// Progress slots live in the per-user data directory. Settings live in config.
+enum SaveArea : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    Progress,
+    Settings,
+}
+
+/// One persistent entity, addressed by the same durable id used by a scene.
+struct SlotEntity : Clone, Debug, Serialize, Deserialize {
+    id: u64,
+    parts: List<Part>,
+}
+
+/// The on-disk contract. All payload fields are named, never memory offsets.
+/// A migration may rename fields, supply computed defaults, or reject a version.
+struct SlotData : Clone, Debug, Serialize, Deserialize {
+    format: u32,
+    game: String,
+    schema: u32,
+    area: SaveArea,
+    entities: List<SlotEntity>,
+    resources: List<Part>,
+}
+
+// Accidental corruption detection only, not authentication or encryption.
+priv struct SlotEnvelope : Serialize, Deserialize {
+    checksum: u64,
+    state: SlotData,
+}
+priv fn checksum(text: str): u64 {
+    let mut hash: u64 = 0xcbf29ce484222325
+    for b in text.as_bytes() {
+        hash = (hash ^ b as u64).wrapping_mul(0x100000001b3)
+    }
+    hash
+}
+
+const MAX_SLOT_BYTES: usize = 8 * 1024 * 1024
+const MAX_SLOT_REQUESTS: usize = 16
+
+/// Slots are portable single path components, not user-supplied filenames.
+/// Lowercase only prevents case aliases on some desktop filesystems.
+fn valid_slot(name: str): bool {
+    if name.is_empty() || name.len() > 48 {
+        return false
+    }
+    for (i, b) in name.as_bytes().iter().enumerate() {
+        let alnum = b >= 97 && b <= 122 || b >= 48 && b <= 57
+        if !alnum && (i == 0 || b != 45 && b != 95) {
+            return false
+        }
+    }
+    true
+}
+
+/// Provide this interface to use a host-owned sandbox or a memory-based store.
+/// `write` must replace the value in one step and leave its predecessor on failure.
+interface SlotStore {
+    fn read(&mut self, area: SaveArea, name: str): Result<String, String>
+    fn write(&mut self, area: SaveArea, name: str, text: str): Result<(), String>
+}
+
+enum SlotOp : Copy, Clone, Eq, Debug {
+    Save,
+    Load,
+}
+struct SlotRequest : Clone, Debug {
+    op: SlotOp,
+    area: SaveArea,
+    name: String,
+    system: String,
+}
+
+/// A named type's opt-in. By default neither component nor resource is saved.
+struct SlotRule : Clone {
+    name: String,
+    area: SaveArea,
+}
+
+struct Slots {
+    game: String,
+    schema: u32,
+    components: List<SlotRule>,
+    resources: List<SlotRule>,
+    migration: Fn(&mut SlotData): Result<(), String>,
+    storage: Option<any SlotStore>,
+}
+Slots {
+    fn new(): Slots {
+        Slots {
+            game: String.new(),
+            schema: 1,
+            components: .new(),
+            resources: .new(),
+            migration: |_doc: &mut SlotData|: Result<(), String> { Result.Ok(()) },
+            storage: Option.None,
+        }
+    }
+}
+fn selected(rules: &List<SlotRule>, name: str, area: SaveArea): bool {
+    rules.iter().any(|r| r.area == area && r.name.as_str() == name)
+}
+SlotData {
+    fn decode(text: str): Result<SlotData, String> {
+        if text.len() > MAX_SLOT_BYTES {
+            return Result.Err("save exceeds 8 MiB".to_string())
+        }
+        let envelope = json.from_str<SlotEnvelope>(text).map_err(|e| format("invalid save JSON: {}", e))?
+        let doc = envelope.state
+        let exact = json.to_string(&doc).map_err(|e| format("invalid save data: {}", e))?
+        if checksum(exact.as_str()) != envelope.checksum {
+            return Result.Err("save checksum mismatch".to_string())
+        }
+        doc.check_shape()?
+        Result.Ok(doc)
+    }
+    fn encode(&self): Result<String, String> {
+        self.check_shape()?
+        let state = json.to_string(self).map_err(|e| format("cannot encode save: {}", e))?
+        if state.len() > MAX_SLOT_BYTES {
+            return Result.Err("save exceeds 8 MiB".to_string())
+        }
+        let envelope = SlotEnvelope { checksum: checksum(state.as_str()), state: (*self).clone() }
+        let text = json.to_string(&envelope).map_err(|e| format("cannot encode save: {}", e))?
+        if text.len() > MAX_SLOT_BYTES {
+            return Result.Err("save exceeds 8 MiB".to_string())
+        }
+        Result.Ok(text)
+    }
+    fn check_shape(&self): Result<(), String> {
+        if self.game.is_empty() || self.game.len() > 128 {
+            return Result.Err("invalid persistent game identity".to_string())
+        }
+        if self.format != 1 || self.schema == 0 {
+            return Result.Err(format("unsupported save format {} / schema {}", self.format, self.schema))
+        }
+        if self.entities.len() > MAX_ENTITIES {
+            return Result.Err("too many saved entities".to_string())
+        }
+        let mut ids = Map<u64, bool>.new()
+        check_parts(&self.resources)?
+        for ent in self.entities.iter() {
+            if ent.id == 0 || ent.id == u64.MAX || ids.contains_key(&ent.id) {
+                return Result.Err(format("invalid or duplicate saved entity {}", ent.id))
+            }
+            ids.insert(ent.id, true)
+            check_parts(&ent.parts)?
+        }
+        Result.Ok(())
+    }
+}
+priv fn check_parts(parts: &List<Part>): Result<(), String> {
+    let mut names = Map<String, bool>.new()
+    for part in parts.iter() {
+        if part.name.is_empty() || names.contains_key(&part.name) {
+            return Result.Err(format("empty or duplicate saved type {:?}", part.name))
+        }
+        names.insert(part.name.clone(), true)
+        let mut fields = Map<String, bool>.new()
+        for f in part.fields.iter() {
+            if f.name.is_empty() || fields.contains_key(&f.name) {
+                return Result.Err(format("empty or duplicate field in {}", part.name))
+            }
+            fields.insert(f.name.clone(), true)
+        }
+    }
+    Result.Ok(())
+}

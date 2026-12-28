@@ -207,3 +207,34 @@ observed state and lets you request a different one; this does not edit the
 scene on disk. Live reload keeps active and pending variant **names**, entered
 flags and entity scopes. Removing a live variant refuses the new build instead
 of silently mapping by ordinal. Try the **Walking** control in Seed Run.
+
+## Player saves are not reload snapshots
+
+`Stage.save()` is the development reload snapshot; it includes transient
+state. Named player slots instead persist only registered types the game opts
+in. For a manually assembled `App`, call `app.keep_component("Player")` or
+`app.keep_resource("Score")` after registration. Use
+`app.keep_resource("Volume", SaveArea.Settings)` for a separate, per-player
+configuration document. Attach a stable game id and a `SlotStore` using
+`app.slot_store(id, store)`.
+
+In a system, `commands.save_slot("checkpoint")` and
+`commands.load_slot("checkpoint")` enqueue work for the end of the frame.
+`save_settings()` and `load_settings()` use a separate area, defaulting to
+the profile `player`. Calls return whether a request was queued; subsequent
+storage and validation errors are reported in the frame log with the asking
+system's name. Up to 16 requests are serviced per frame in order; an idle
+frame does no persistence work. Names are 1–48 lowercase ASCII letters/digits
+(then optionally `-` or `_`), never paths.
+
+A slot stores named fields and stable entity ids. Loading replaces opted-in
+component membership and values; it never replaces transient components or
+resources. A missing persistent entity is recreated with only its saved
+components: opt into `Name`, `Look` and `Transform` as needed, or construct
+the base scene before loading. Parent relationships and the simulation clock
+belong to full reload snapshots, not to the named-slot contract. New fields start
+with their current typed default. Use `app.save_schema(version, converter)` to
+rename or transform older saved fields before validation. Format/version/area
+or game mismatch, bad checksums, duplicate ids/fields, invalid field values and
+capacity errors refuse the whole load without partially applying it. Checksums
+detect accidental damage; they're not authentication.

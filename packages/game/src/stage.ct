@@ -1,4 +1,5 @@
 //! Runs a game frame by frame and moves its state between two builds of it.
+priv use std.mem
 priv use std.serialize.default
 
 priv use json
@@ -12,6 +13,7 @@ priv use notes.Phase
 priv use params.Mail
 priv use parts.{Area, Entered, Input, Left, Look, Name, Random, Rang, Tags, Time, Timer, Transform}
 priv use poses.{all_poses, local_to, valid, world_pose}
+priv use slots.{SaveArea, SlotData, SlotEntity, SlotOp, selected}
 priv use states.{StateMoment, StateScope, StateValue}
 priv use vector.{Controls, Entity, Vec3}
 priv use wire.{
@@ -118,6 +120,10 @@ priv fn field(part: &Part, name: str): Option<String> {
     Option.None
 }
 
+priv fn trim_old_fields(part: &mut Part, now: &Part) {
+    part.fields.retain(|p| { now.fields.iter().any(|f| f.name == p.name) })
+}
+
 Stage {
     priv fn empty(app: App): Result<Stage> {
         let mut app = app
@@ -138,6 +144,7 @@ Stage {
             world: World.new(WORLD, MAX_ENTITIES as u32).unwrap(),
             queue: .new(),
             player_requests: .new(),
+            slots: .new(),
             next_id: FIRST_SPAWNED_ID,
             frame: 0,
             system: String.new(),
@@ -345,6 +352,7 @@ Stage {
         self.run_phase(Phase.Update)
         self.run_phase(Phase.Last)
         self.home.get_mut().system.clear()
+        self.flush_slots()
         self.follow()
         self.report()
     }
@@ -559,6 +567,187 @@ Stage {
             }
         }
         0.0
+    }
+
+    /// Capture only the types opted into this persistence area. Hot reload's
+    /// separate whole-stage snapshot is intentionally unchanged.
+    fn encode_slot(&mut self, area: SaveArea): Result<String, String> {
+        if self.app.slots.game.is_empty() {
+            return Result.Err("no persistent game identity".to_string())
+        }
+        let mut data = SlotData {
+            format: 1,
+            game: self.app.slots.game.clone(),
+            schema: self.app.slots.schema,
+            area,
+            entities: .new(),
+            resources: .new(),
+        }
+        for rule in self.app.slots.resources.iter() {
+            if rule.area != area {
+                continue
+            }
+            let i =
+                self.app.shelf(rule.name.as_str())
+                orelse return Result.Err(format("unregistered saved resource {}", rule.name))
+            let shelf = &self.app.shelves[i]
+            data.resources.push(shelf.read(self.home.get_mut()))
+        }
+        let ids = self.ids()
+        for id in ids.iter() {
+            let h = self.home.get().handle(Entity { id }).unwrap()
+            let mut parts = List<Part>.new()
+            for rule in self.app.slots.components.iter() {
+                if rule.area != area {
+                    continue
+                }
+                let i =
+                    self.app.kind(rule.name.as_str())
+                    orelse return Result.Err(format("unregistered saved component {}", rule.name))
+                let kind = &self.app.kinds[i]
+                if let Option.Some(p) = kind.read(self.home.get_mut(), h) {
+                    parts.push(p)
+                }
+            }
+            if !parts.is_empty() {
+                data.entities.push(SlotEntity { id, parts })
+            }
+        }
+        data.encode()
+    }
+    /// Validate the complete document, migration, typed fields and available
+    /// entity capacity before mutating this stage. Transient data is never read
+    /// from a player-controlled save.
+    fn apply_slot(&mut self, area: SaveArea, text: str): Result<(), String> {
+        let mut doc = SlotData.decode(text)?
+        if doc.game != self.app.slots.game || doc.area != area {
+            return Result.Err("save belongs to a different game or area".to_string())
+        }
+        if doc.schema > self.app.slots.schema {
+            return Result.Err(format("save schema {} is newer than {}", doc.schema, self.app.slots.schema))
+        }
+        let old = doc.schema < self.app.slots.schema
+        if old {
+            (self.app.slots.migration)(&mut doc)?
+            doc.check_shape()?
+            if doc.game != self.app.slots.game || doc.area != area {
+                return Result.Err("migration changed game identity or area".to_string())
+            }
+        }
+        let mut wanted = Map<u64, usize>.new()
+        let mut missing = List<WorldId>.new()
+        let mut next = self.home.get().next_id
+        for p in doc.resources.iter_mut() {
+            if !selected(&self.app.slots.resources, p.name.as_str(), area) {
+                return Result.Err(format("resource {} is not saved in this area", p.name))
+            }
+            let i = self.app.shelf(p.name.as_str()) orelse return Result.Err(format("unknown resource {}", p.name))
+            if old {
+                trim_old_fields(p, &self.app.shelves[i].blank())
+            }
+            let wrong = self.app.shelves[i].validate(&*p)
+            if !wrong.is_empty() {
+                return Result.Err(wrong.join("; "))
+            }
+        }
+        for (index, ent) in doc.entities.iter_mut().enumerate() {
+            if ent.parts.is_empty() {
+                return Result.Err(format("empty saved entity {}", ent.id))
+            }
+            wanted.insert(ent.id, index)
+            if self.home.get().handle(Entity { id: ent.id }).is_none() {
+                missing.push(WorldId.new(WORLD, ent.id).unwrap())
+            }
+            next = next.max(ent.id + 1)
+            for p in ent.parts.iter_mut() {
+                if !selected(&self.app.slots.components, p.name.as_str(), area) {
+                    return Result.Err(format("component {} is not saved in this area", p.name))
+                }
+                let i = self.app.kind(p.name.as_str()) orelse return Result.Err(format("unknown component {}", p.name))
+                if old {
+                    trim_old_fields(p, &self.app.kinds[i].blank())
+                }
+                let wrong = self.app.kinds[i].validate(&*p)
+                if !wrong.is_empty() {
+                    return Result.Err(wrong.join("; "))
+                }
+            }
+        }
+        // This ECS operation rolls back the entire batch if a slot cannot be allocated.
+        let _ =
+            self.home.get_mut().world.spawn_batch(missing.as_slice())
+            orelse return Result.Err("save exceeds available entity capacity".to_string())
+        self.home.get_mut().next_id = next
+        // No fallible data conversions remain. New fields start with today's
+        // typed default, old values win by field name, and transient parts live on.
+        for rule in self.app.slots.resources.iter() {
+            if rule.area != area {
+                continue
+            }
+            let i = self.app.shelf(rule.name.as_str()).unwrap()
+            let blank = self.app.shelves[i].blank()
+            let p = match part_named(&doc.resources, rule.name.as_str()) {
+                Option.Some(j) => &doc.resources[j],
+                Option.None => &blank,
+            }
+            let shelf = &self.app.shelves[i]
+            let _ = shelf.give(self.home.get_mut(), p)
+        }
+        for id in self.ids().iter() {
+            let h = self.home.get().handle(Entity { id }).unwrap()
+            for rule in self.app.slots.components.iter() {
+                if rule.area != area {
+                    continue
+                }
+                let present = match wanted.get(&id) {
+                    Option.Some(j) => part_named(&doc.entities[*j].parts, rule.name.as_str()).is_some(),
+                    Option.None => false,
+                }
+                if !present {
+                    let kind = &self.app.kinds[self.app.kind(rule.name.as_str()).unwrap()]
+                    kind.take(self.home.get_mut(), h)
+                }
+            }
+        }
+        for ent in doc.entities.iter() {
+            let h = self.home.get().handle(Entity { id: ent.id }).unwrap()
+            for p in ent.parts.iter() {
+                let i = self.app.kind(p.name.as_str()).unwrap()
+                let kind = &self.app.kinds[i]
+                let _ = kind.give(self.home.get_mut(), h, &p)
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv fn flush_slots(&mut self) {
+        if self.home.get().slots.is_empty() {
+            return
+        }
+        let requests = mem.replace(&mut self.home.get_mut().slots, .new())
+        for req in requests.into_iter() {
+            let core = self.home.get_mut()
+            core.system = req.system
+            let Option.Some(mut store) = self.app.slots.storage.take() else {
+                core.write(LogLevel.Error, "game has no save store; supply a stable game id and storage")
+                continue
+            }
+            let result = match req.op {
+                SlotOp.Save => match self.encode_slot(req.area) {
+                    Result.Ok(text) => store.write(req.area, req.name.as_str(), text.as_str()),
+                    Result.Err(why) => Result.Err(why),
+                }
+                SlotOp.Load => match store.read(req.area, req.name.as_str()) {
+                    Result.Ok(text) => self.apply_slot(req.area, text.as_str()),
+                    Result.Err(why) => Result.Err(why),
+                }
+            }
+            self.app.slots.storage = Option.Some(store)
+            if let Result.Err(why) = result {
+                self.home.get_mut().write(LogLevel.Error, format("slot {}: {}", req.name, why).as_str())
+            }
+        }
+        self.home.get_mut().system.clear()
     }
 
     /// Everything needed to continue later, or in another build of the game.
