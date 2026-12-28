@@ -91,6 +91,25 @@ the pipe-worker reply before substituting a generic exit error, so an
 immediate child exit does not hide a precise scene validation failure.
 Without scripts, no child traceback, file path or secret is forwarded.
 
+### Closed child pipes
+
+All three editor-to-child input paths (preview commands, game-window orders,
+and game description) return a transport error rather than terminating the
+editor if the child has already closed stdin. On Unix, the writer scopes
+SIGPIPE blocking to the calling thread, consumes only a newly pending signal
+caused by the failed write, and restores the previous mask. It does not
+ignore signals process-wide or change the game's inherited disposition.
+Windows retains the existing OS error return.
+
+The native `check_child.py` acceptance probe kills and reaps 32 of its own
+children before attempting a real pipe write, then checks the probe process
+survived and observed every error. A separate unit test closes 16 actual
+child pipes naturally, and the existing process-isolation probe checks a
+crashed preview's precise OS failure status. These checks do not substitute
+for keeping an actual Studio window open on macOS and Linux while a game
+crashes with unsaved edits; that remains a desktop acceptance check for
+[#100](https://github.com/RicardoMilos7/Sprout/issues/100).
+
 ### Scripted games
 
 `PlayHost.start(exe, scene, Option.Some(folder))` makes the child build the

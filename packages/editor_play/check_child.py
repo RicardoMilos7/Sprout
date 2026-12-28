@@ -78,3 +78,7 @@ try:
 finally:
     if p.poll() is None: p.kill(); p.wait()
 print("preview child strict UTF-8, malformed/duplicate/replayed messages, explicit invalid-scene diagnostic, real EOF and unexpected OS child exit verified")
+
+# Deterministically kill/reap before writing, repeatedly, without a timing race.
+verified = subprocess.run([exe, "--dead-pipe"], check=True, capture_output=True, timeout=60)
+assert b"32 killed-child pipe writes returned errors" in verified.stdout
