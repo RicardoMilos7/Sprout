@@ -41,6 +41,14 @@ get a separate, local recovery copy after 1.5 seconds of inactivity. Reading
 or navigating a project does not create recovery files. An invalid saved scene
 opens read-only with its error instead of silently substituting the demo.
 
+**Parented objects.** In the Inspector’s **Transform** card, choose **World**
+to edit where an object appears in the scene, or **Local** to enter offsets
+from its parent. Turn or resize a parent and its descendants follow in both
+scene views and during play. Reparenting keeps the world pose; Undo restores
+the exact previous records. For example, a child at local X=2 under a parent
+turned 90° around Z and scaled to (3,1,1) appears six units along world Y.
+Existing scene files still store world coordinates; no resave is needed.
+
 **Recovering an interrupted session.** On restart, **Restore copy** opens the
 recovered scene as modified without overwriting the saved file. **Keep disk
 version** dismisses only the displayed recovery copy. If the saved file has
