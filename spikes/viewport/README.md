@@ -43,7 +43,26 @@ $env:SPROUT_VIEWPORT_HZ = "60" # Use the monitor's actual refresh rate.
 .\viewport.exe
 ```
 
-### Recorded evidence
+* `SPROUT_VIEWPORT_ALONE=1` beside `SPROUT_VIEWPORT_MEASURE=1` draws the same scene over the whole window without Radish, to compare its pacing with the embedded one. `SPROUT_VIEWPORT_COST=1 ./viewport` compares them without a window: 1,000 frames of each at 960×600, taken in turn, each timed from its first command until the GPU has finished it.
+
+### Physical Windows result (2026-12-28)
+
+Windows 11 Pro 26300, AMD Radeon RX 7800 XT, DirectX 12, 165 Hz display, 960×600 logical window, release build with Carrot 0.13.2, wgpu-native v29.0.1.1. The offscreen oracle passed on the same GPU.
+
+| On screen, 1,000 successful presents each | p50 | p99 | Worst | Above 6,250 µs |
+| --- | ---: | ---: | ---: | ---: |
+| Scene alone, runs 1 and 2 | 6,069 / 6,069 µs | 6,174 / 6,208 µs | 8,891 / 9,576 µs | 3 / 7 |
+| Embedded in Radish, runs 1 and 2 | 6,069 / 6,068 µs | 6,197 / 6,184 µs | 9,448 / 6,474 µs | 8 / 1 |
+
+| Until the GPU has finished, 1,000 frames each | p50 | p99 | Worst |
+| --- | ---: | ---: | ---: |
+| Scene alone | 198 µs | 698 µs | 998 µs |
+| Embedded, only the scene moves | 305 µs | 884 µs | 1,627 µs |
+| Embedded, Radish repaints its controls | 318 µs | 880 µs | 1,366 µs |
+
+Both follow the display; embedding adds about 0.1 ms to a frame. The running window (125% display scale) was then resized 200 times in about two seconds, minimized, restored and closed through Win32 calls: the marker and the scene were in the window's pixels after each step, it used 0 ms of CPU while minimized for 1.5 s, and it exited with code 0.
+
+### First recorded evidence
 
 On Linux x86-64, Carrot dev 0.12.1 (`831b822ad5d1`, LLVM 23.1.8) built this native executable against its matching official packages. Both offscreen frames went through wgpu-native v29.0.1.1 and Mesa lavapipe 25.0.7 (`llvmpipe (LLVM 19.1.7, 256 bits)`, Vulkan, **software adapter**). At 256×192 the left and right probes exchanged the expected green marker and dark scene RGBA values, and every pixel above the pane stayed unchanged. With no display the normal executable exited 1; forcing the headless window backend also exited 1 with `Headless window has no native GPU surface`, not a fallback or successful presentation.
 
