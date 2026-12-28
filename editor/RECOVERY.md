@@ -143,3 +143,14 @@ To run the native journal and Studio restart tests on a disposable project:
 ```sh
 carrot test editor/desktop --locked --filter 'code draft'
 ```
+
+**#128 verification (Linux x86-64, Carrot 9a1bbdf1):** the journal and
+CodeDesk model were run natively with actual temporary project files.
+The 34-test scoped suite passed with verdict reuse disabled. It included
+idle delivery at the specified 750 ms, restart with external edits,
+receipt and path rejection, UTF-8/CRLF and empty lines, explicit save,
+and a delayed worker delivered after discard. The complete desktop package
+source/type check passed with tests enabled. The full Radish driver test
+is in `code_ui_tests.ct`; its local full-desktop native link exceeded
+the shared runner's memory. This receipt does not claim that driver
+test, physical desktop interaction, Windows or macOS execution.
