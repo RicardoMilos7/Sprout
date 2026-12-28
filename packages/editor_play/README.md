@@ -111,10 +111,10 @@ The native `check_child.py` acceptance probe kills and reaps 32 of its own
 children before attempting a real pipe write, with a second thread running, then checks the probe process
 survived and observed every error. A separate unit test closes 16 actual
 child pipes naturally, and the existing process-isolation probe checks a
-crashed preview's precise OS failure status. These checks do not substitute
-for keeping an actual Studio window open on macOS and Linux while a game
-crashes with unsaved edits; that remains a desktop acceptance check for
-[#100](https://github.com/RicardoMilos7/Sprout/issues/100).
+crashed preview's precise OS failure status. `python scripts/check_crash.py`
+runs Studio itself, without a window: it kills the running game four times while
+orders are on their way to it, and checks that the unsaved scene and code are
+still there. The **Desktop** workflow runs it on Linux, macOS and Windows.
 
 ### Scripted games
 

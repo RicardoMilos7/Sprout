@@ -166,6 +166,14 @@ def main():
         shutil.copyfile(ROOT / "target/carrot" / args.profile / "bin" / ("sprout-preview-probe" + binary.suffix), binary)
         binary.chmod(0o755)
         run(binary)
+        # Children that end while they are written to depend on timing, so crowd the machine.
+        for _ in range(3):
+            crowd = [subprocess.Popen([binary, *mode], cwd=ROOT, env=env, stdout=subprocess.DEVNULL)
+                     for mode in ([], ["--dead-pipe"]) for _ in range(4)]
+            codes = [child.wait(timeout=120) for child in crowd]
+            if any(codes):
+                raise SystemExit(f"preview probes failed under load: {codes}")
+        print("24 preview probes passed, eight at a time", flush=True)
         run(binary, "--games")
         run(binary, "--scripts", ROOT / "games/script-demo")
         run(sys.executable, ROOT / "packages/editor_play/check_child.py", binary)
