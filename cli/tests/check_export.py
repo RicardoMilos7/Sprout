@@ -44,6 +44,7 @@ def verify_zip(root, filename, receipt, extract_dir):
         assert len(names)==receipt["files"] and names==sorted(names)
         assert all(not Path(n).is_absolute() and ".." not in Path(n).parts for n in names)
         assert z.testzip() is None
+        assert z.read("licenses/Sprout-MIT.txt") == (REPO/"LICENSE").read_bytes()
         m=json.loads(z.read("sprout-export.json"))
         assert m["entry"]==receipt["entry"] and m["target"]==receipt["target"] and m["profile"]=="release"
         assert set(names)=={d["path"] for d in m["files"]}|{"sprout-export.json"}
@@ -72,13 +73,16 @@ native_zip=f"probe-desktop-{tag}.zip"
 web_zip=f"probe-web-{tag}.zip"
 try:
     palette=REPO/"games/pong-desktop/src/art/court.srg"
+    # An asset notice remains separate and retains its exact author-specified bytes.
+    asset_notice=asset_dir/"CREDITS.txt"
+    asset_notice.write_bytes(b"Example game art notice; not the Sprout engine license.\n")
     shutil.copyfile(palette,asset_dir/"court.srg")
     shutil.copyfile(str(palette)+".sproutmeta",asset_dir/"court.srg.sproutmeta")
     imp=command(native,["import","--output",pack_name,f"{asset_dir.name}/court.srg"])
     assert imp["assets"]==1
     pack_bytes=(native/pack_name).read_bytes()
     # Real project compile, not a fixture binary copied into the archive.
-    native_receipt=command(native,["export","desktop","--output",native_zip,"--asset-pack",pack_name,"--file","README.md"])
+    native_receipt=command(native,["export","desktop","--output",native_zip,"--asset-pack",pack_name,"--file","README.md","--file",f"{asset_dir.name}/CREDITS.txt"])
     with tempfile.TemporaryDirectory() as temp:
         dest=Path(temp)
         m,original=verify_zip(native,native_zip,native_receipt,dest)
@@ -86,6 +90,7 @@ try:
         p=subprocess.run([str(entry)],cwd=dest,capture_output=True,timeout=20)
         assert p.returncode==0 and b"tick=487 score=3:1" in p.stdout, (p.returncode,p.stdout,p.stderr)
         assert (dest/pack_name).read_bytes()==pack_bytes
+        assert (dest/asset_dir.name/"CREDITS.txt").read_bytes()==asset_notice.read_bytes()
         check=command(native,["export","desktop","--output",native_zip],success=False)
         assert check["code"]=="output_exists" and (native/native_zip).read_bytes()==original
         print("Native exported Pong ran exact 487-tick score 3:1")
@@ -95,7 +100,16 @@ try:
     assert denied["code"]=="path_containment" and not (native/f"unsafe-{tag}.zip").exists()
     no_staging(native)
 
-    web_receipt=command(browser,["export","web","--output",web_zip,"--file","verify.mjs"])
+    for project,opts,code in [
+        (REPO/"games/hop-demo", [], "web_scene_runtime"),
+        (native, [], "web_host"),
+        (browser, ["--engine", str(native)], "export_engine"),
+    ]:
+        denied=command(project,["export","web","--output",f"blocked-{tag}.zip",*opts],success=False)
+        assert denied["code"]==code,(denied,code)
+        assert not (project/f"blocked-{tag}.zip").exists()
+        no_staging(project)
+    web_receipt=command(browser,["export","web","--output",web_zip,"--engine",str(REPO),"--file","verify.mjs"])
     with tempfile.TemporaryDirectory() as temp:
         tmp=Path(temp); dest=tmp/"site"; dest.mkdir()
         m,raw=verify_zip(browser,web_zip,web_receipt,dest)

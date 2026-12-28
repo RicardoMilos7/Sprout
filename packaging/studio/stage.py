@@ -51,9 +51,9 @@ def checked_copy(src, dest, executable=False):
     dest.chmod(0o755 if executable else 0o644)
 
 
-def tracked(root, dest, roots, strip=None):
+def tracked(root, dest, roots, strip=None, *, revision="HEAD"):
     """Use Git's committed blobs, even if a local tracked file has changed."""
-    entries = git(root, "ls-tree", "-rz", "HEAD", "--", *roots).split(b"\0")
+    entries = git(root, "ls-tree", "-rz", revision, "--", *roots).split(b"\0")
     # One cat-file subprocess, not a new process for every source file.
     with sp.Popen(["git", "-C", root, "cat-file", "--batch"], stdin=sp.PIPE, stdout=sp.PIPE) as blobs:
         try:

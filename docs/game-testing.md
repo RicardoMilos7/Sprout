@@ -85,6 +85,18 @@ worker pool keep the inline path. `Stage.parallel_stats()` reports completed
 parallel batches and the worker bitmask, not an estimated speedup. Copying
 and publishing rows has a cost, so use the ordinary query API for cheap work.
 
+The [greenhouse example](../spikes/game-scale/src/rows.ct) runs the same
+two independent systems and a dependent harvest on native and browser targets:
+
+```sh
+carrot run spikes/game-scale --example rows --locked
+python3 spikes/game-scale/check_browser.py --chromium /path/to/chrome
+```
+
+With a native pool the four frames run four parallel batches; the actual
+headless-Chromium Wasm run executes no native batch even when four workers
+are requested. Both produce growth 12, heat 24 and harvest 30.
+
 ## Whole-game scale gate
 
 ```sh

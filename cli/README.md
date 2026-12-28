@@ -155,6 +155,16 @@ the game's own root `index.html`. Build the host to load the generated
 does. This tool deliberately does not invent a generic asynchronous WebGPU
 host or rewrite the game's HTML. Include each required host script, stylesheet,
 image or other resource with repeatable `--file PROJECT_RELATIVE_PATH`.
+A Studio project containing only a native game-script library is **not** a
+browser program. Use a static browser entry and host, or export that game for
+desktop. The CLI reports a missing web host or native-only game before compiling.
+When exporting a game outside the source tree, pass `--engine /path/to/Sprout`
+or set `SPROUT_ROOT` to that directory. The generic package includes the engine’s
+original text under `licenses/Sprout-MIT.txt`. A generated project’s
+`Sprout-LICENSE.txt` is used when no engine source is available. This notice
+covers Sprout, not your code or art; include the asset creators’ own notices with
+`--file`.
+
 Use repeatable `--asset-pack PROJECT_RELATIVE_SPK` for explicitly selected,
 integrity/graph-validated shipping packs created by `sprout import`. Their
 project-relative names are preserved. No project tree, hidden files or

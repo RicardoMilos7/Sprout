@@ -87,3 +87,37 @@ Pooled p50 **72.479 → 49.564 µs** (31.6% lower) and p99
 The host was shared and one pair's after p99 was worse than its before value.
 This measures CPU-side skinning preparation, not a graphics frame.
 [All raw samples](bench/trs-linux-2026-12-26.csv). Native tests: 23/23 both profiles.
+
+### Cubic rotation tracks
+
+For authored XYZW rotation tangents use `QuatTrack.from_cubic(keys.as_slice())`.
+Each `CubicQuatKeyframe` carries a timestamp in seconds, an in-tangent,
+a unit rotation and an out-tangent. The tangents are signed derivatives of
+four components, **not rotations**. Sampling applies the actual key interval
+and normalizes the interpolated result, as specified by
+[glTF 2.0 Appendix C.5](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#interpolation-cubic).
+This does not require the official glTF file parser to support animations;
+file import is tracked separately in [Carrot #2169](https://github.com/RicardoMilos7/carrot/issues/2169).
+
+Use `track.try_sample(t)?` to validate external data: a curve that interpolates
+through the all-zero quaternion returns an error. For live playback, `sample`
+and `sample_nlerp` hold the previous valid key at that instant. `Linear` still
+chooses the shortest arc. With no supplied tangents, `CubicHermite` uses zero
+derivatives rather than applying a spherical easing function.
+
+### Catching up timeline events after a stall
+
+`ClipPlayer.advance` delivers **all** events or returns `TooManyEvents`
+without moving the cursor. It cannot silently lose gameplay callbacks after
+a long stall; a caller that needs each callback can retry in smaller steps.
+When an exact count is enough, `advance_detailed` advances the cursor,
+returns the earliest `MAX_EVENTS` (4,096) in their original order, and reports
+how many later events were omitted. Playback does not traverse each missed
+loop. Impossibly large deltas/counts that cannot be represented precisely are
+errors, not wrapped integers.
+
+The native tests take a single step spanning 32,768 loops of a 1,024-event
+timeline: 4,096 retained, **33,550,336 omitted**. They also preserve a
+quarter-second phase after one billion event-free loops and compare 128
+seeded stalls against fine-grained advances including tied timestamps and
+events at both boundaries.

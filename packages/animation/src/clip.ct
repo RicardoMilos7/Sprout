@@ -337,6 +337,9 @@ struct AdvanceInfo : Clone, Debug {
     curr_time: f32,
     wrapped: bool,
     loop_count: u64,
+    /// Number of exact later events omitted after the per-advance MAX_EVENTS
+    /// output limit. The prefix in events is always chronological.
+    omitted_events: u64,
 }
 
 /// Stateful playback cursor that advances an `AnimationClip` deterministically
@@ -349,21 +352,19 @@ struct ClipPlayer : Copy, Clone, Debug {
     started: bool,
 }
 
-priv fn collect_events(
-    clip: &AnimationClip,
-    out: &mut List<TimelineEvent>,
-    lo: f32,
-    hi: f32,
-    include_lo: bool,
-    include_hi: bool,
-) {
+/// Count every matching event, but clone only the bounded chronological prefix.
+priv fn collect_events(clip: &AnimationClip, out: &mut List<TimelineEvent>, lo: f32, hi: f32, include_lo: bool): u64 {
+    let mut matched: u64 = 0
     for ev in clip.events.iter() {
         let ge_lo = if include_lo { ev.time >= lo } else { ev.time > lo }
-        let le_hi = if include_hi { ev.time <= hi } else { ev.time < hi }
-        if ge_lo && le_hi {
-            out.push(ev.clone())
+        if ge_lo && ev.time <= hi {
+            matched += 1
+            if out.len() < MAX_EVENTS {
+                out.push(ev.clone())
+            }
         }
     }
+    matched
 }
 
 ClipPlayer {
@@ -405,7 +406,12 @@ ClipPlayer {
     }
 
     fn advance(&mut self, clip: &AnimationClip, dt: f32): Result<List<TimelineEvent>, AnimationError> {
-        let info = self.advance_detailed(clip, dt)?
+        let mut next = *self
+        let info = next.advance_detailed(clip, dt)?
+        if info.omitted_events != 0 {
+            return Result.Err(AnimationError.TooManyEvents)
+        }
+        *self = next
         Result.Ok(info.events)
     }
 
@@ -413,93 +419,146 @@ ClipPlayer {
         if !(dt.is_finite() && dt >= 0.0) {
             return Result.Err(AnimationError.InvalidDeltaTime)
         }
+        if clip.events.len() > MAX_EVENTS {
+            return Result.Err(AnimationError.TooManyEvents)
+        }
+        if !(clip.duration.is_finite() && clip.duration >= 0.0 && self.time.is_finite() && self.time >= 0.0) {
+            return Result.Err(AnimationError.InvalidTime)
+        }
         let prev_time = self.time
         let mut events: List<TimelineEvent> = .new()
         if !self.playing || self.finished {
-            return Result.Ok(AdvanceInfo { events, prev_time, curr_time: self.time, wrapped: false, loop_count: 0 })
+            return Result.Ok(
+                AdvanceInfo {
+                    events,
+                    prev_time,
+                    curr_time: self.time,
+                    wrapped: false,
+                    loop_count: 0,
+                    omitted_events: 0,
+                },
+            )
         }
 
         let step = (dt as f64) * (self.speed as f64)
-        if !step.is_finite() {
+        if !step.is_finite() || step < 0.0 {
             return Result.Err(AnimationError.InvalidDeltaTime)
         }
 
         if clip.duration <= 0.0 {
             if !self.started {
-                collect_events(clip, &mut events, 0.0, 0.0, true, true)
+                let _ = collect_events(clip, &mut events, 0.0, 0.0, true)
                 self.started = true
             }
             if !clip.looping {
                 self.finished = true
             }
             self.time = 0.0
-            return Result.Ok(AdvanceInfo { events, prev_time, curr_time: 0.0, wrapped: false, loop_count: 0 })
+            return Result.Ok(
+                AdvanceInfo { events, prev_time, curr_time: 0.0, wrapped: false, loop_count: 0, omitted_events: 0 },
+            )
         }
 
         let dur = clip.duration as f64
         if !clip.looping {
             let include_lo = !self.started
             let target = ((self.time as f64) + step).min(dur) as f32
-            collect_events(clip, &mut events, self.time, target, include_lo, true)
+            let _ = collect_events(clip, &mut events, self.time, target, include_lo)
             self.started = true
             self.time = target
             if (target as f64) >= dur {
                 self.finished = true
             }
-            return Result.Ok(AdvanceInfo { events, prev_time, curr_time: self.time, wrapped: false, loop_count: 0 })
+            return Result.Ok(
+                AdvanceInfo {
+                    events,
+                    prev_time,
+                    curr_time: self.time,
+                    wrapped: false,
+                    loop_count: 0,
+                    omitted_events: 0,
+                },
+            )
         }
 
-        // Looping playback: handle exact duration hits, partial wraps, and
-        // multi-loop steps without skipping or double-firing boundary events.
-        let mut cur = self.time as f64
-        let mut rem = step
-        let mut started = self.started
-        let mut wrapped = false
-        let mut loop_count: u64 = 0
-        let mut emitted_loops: usize = 0
-
-        if rem == 0.0 {
-            if !started {
-                collect_events(clip, &mut events, cur as f32, cur as f32, true, true)
-                started = true
+        // Divide the step independently from the existing cursor: adding a
+        // small cursor to a very large dt first can erase its sub-loop phase.
+        // Over 2^53 complete loops f64 cannot distinguish adjacent integers.
+        // Reject that range instead of overflowing or claiming an exact count.
+        if self.time > clip.duration {
+            return Result.Err(AnimationError.InvalidTime)
+        }
+        let whole = (step / dur).floor()
+        if whole >= 9007199254740992.0 {
+            return Result.Err(AnimationError.InvalidDeltaTime)
+        }
+        let mut tail = (step % dur) + self.time as f64
+        let mut wraps = whole as u64
+        if tail >= dur {
+            wraps += 1
+            tail -= dur
+        }
+        if step == 0.0 {
+            if !self.started {
+                let _ = collect_events(clip, &mut events, self.time, self.time, true)
+                self.started = true
             }
-            self.started = started
-            return Result.Ok(AdvanceInfo { events, prev_time, curr_time: self.time, wrapped: false, loop_count: 0 })
+            return Result.Ok(
+                AdvanceInfo {
+                    events,
+                    prev_time,
+                    curr_time: self.time,
+                    wrapped: false,
+                    loop_count: 0,
+                    omitted_events: 0,
+                },
+            )
         }
-
-        let max_loops_emitted: usize = MAX_EVENTS
-        while rem > 0.0 {
-            let to_end = dur - cur
-            if rem >= to_end {
-                collect_events(clip, &mut events, cur as f32, clip.duration, !started, true)
-                rem = rem - to_end
-                if rem < 1e-12 * dur {
-                    rem = 0.0
-                }
-                cur = 0.0
-                started = false
-                wrapped = true
-                loop_count = loop_count + 1
-                emitted_loops = emitted_loops + 1
-                if emitted_loops >= max_loops_emitted && rem >= dur {
-                    let skip_loops = (rem / dur).floor()
-                    loop_count = loop_count + (skip_loops as u64)
-                    rem = rem - skip_loops * dur
-                    if rem < 1e-12 * dur {
-                        rem = 0.0
+        let mut total: u64 = 0
+        if wraps == 0 {
+            total = collect_events(clip, &mut events, self.time, tail as f32, !self.started)
+        } else {
+            total = collect_events(clip, &mut events, self.time, clip.duration, !self.started)
+            let cycles = wraps - 1
+            if cycles != 0 && !clip.events.is_empty() {
+                let room = MAX_EVENTS - events.len()
+                let mut eligible = List<usize>.new()
+                let mut per_cycle: u64 = 0
+                for i in 0..clip.events.len() {
+                    let t = clip.events[i].time
+                    if t >= 0.0 && t <= clip.duration {
+                        per_cycle += 1
+                        if eligible.len() < room {
+                            eligible.push(i)
+                        }
                     }
                 }
-            } else {
-                let next = cur + rem
-                collect_events(clip, &mut events, cur as f32, next as f32, !started, true)
-                cur = next
-                rem = 0.0
-                started = true
+                // O(authored events + retained events), independent of how
+                // many loops elapsed, even if an event-free clip loops billions.
+                let repeated = cycles.checked_mul(per_cycle).ok_or(AnimationError.InvalidDeltaTime)?
+                total = total.checked_add(repeated).ok_or(AnimationError.InvalidDeltaTime)?
+                let copies = repeated.min(room as u64) as usize
+                for i in 0..copies {
+                    events.push(clip.events[eligible[i % eligible.len()]].clone())
+                }
+            }
+            if tail > 0.0 {
+                let last = collect_events(clip, &mut events, 0.0, tail as f32, true)
+                total = total.checked_add(last).ok_or(AnimationError.InvalidDeltaTime)?
             }
         }
-
-        self.time = cur as f32
-        self.started = started
-        Result.Ok(AdvanceInfo { events, prev_time, curr_time: self.time, wrapped, loop_count })
+        let omitted_events = total - events.len() as u64
+        self.time = tail as f32
+        self.started = wraps == 0 || tail > 0.0
+        Result.Ok(
+            AdvanceInfo {
+                events,
+                prev_time,
+                curr_time: self.time,
+                wrapped: wraps > 0,
+                loop_count: wraps,
+                omitted_events,
+            },
+        )
     }
 }

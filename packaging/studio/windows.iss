@@ -24,3 +24,7 @@ Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cr
 
 [Icons]
 Name: "{group}\Sprout Studio"; Filename: "{app}\bin\sprout-studio.exe"
+Name: "{group}\Set up native game-code tools"; Filename: "{app}\bin\sprout.exe"; Parameters: "--setup-native-tools"
+
+[Run]
+Filename: "{app}\bin\sprout.exe"; Parameters: "--setup-native-tools"; Description: "Review installation of Microsoft C++ build tools and Windows SDK (requires Internet; may use several GB)"; Flags: postinstall unchecked skipifsilent

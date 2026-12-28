@@ -119,7 +119,18 @@ def make(payload,out_dir):
         natives=[*root.joinpath('bin').iterdir(),*root.joinpath('programs').iterdir(),
                  root/'toolchain/bin/carrot',root/'lib/libwgpu_native.dylib',exe]
         sign=['codesign','--force','--sign',identity,'--timestamp','--options','runtime']
-        for binary in link_closure(natives,root/'lib'):
+        closed=link_closure(natives,root/'lib')
+        # The newest actual deployment minimum across editor/compiler/providers
+        # governs this bundle, not a guessed macOS version.
+        minima=[]
+        for binary in closed:
+            info=read(['xcrun','vtool','-show-build',binary])
+            found=re.findall(r'^\s*minos (\d+(?:\.\d+){1,2})\s*$',info,re.M)
+            if not found: raise ValueError(f'no macOS deployment minimum in {binary}')
+            minima.extend(tuple(map(int,v.split('.'))) for v in found)
+        plist=contents/'Info.plist';data=plistlib.loads(plist.read_bytes())
+        data['LSMinimumSystemVersion']='.'.join(map(str,max(minima)));plist.write_bytes(plistlib.dumps(data))
+        for binary in closed:
             extra=['--entitlements',ent] if binary.parent==root/'programs' else []
             run([*sign,*extra,binary]);run(['codesign','--verify','--strict',binary])
         run([*sign,app]);run(['codesign','--verify','--deep','--strict',app])

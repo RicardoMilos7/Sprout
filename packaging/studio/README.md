@@ -124,3 +124,26 @@ renderer readback has nonzero camera changes and no changes from chrome alone;
 this works offscreen with a supported provider. `--require-notices` verifies
 the installed copies against the originals and their digest manifest. Both
 options are mandatory in tagged clean-runner jobs.
+
+### Native prerequisites on a new personal computer
+
+`sprout --check-native-tools` only inspects the local toolchain. It never
+downloads software or changes PATH. If link tools are missing, you can still
+open Studio and edit a project. To opt in to setup:
+
+- **Windows x64:** run `sprout --setup-native-tools` from the installed
+  `bin` directory, or choose **Set up native game-code tools** in the Start
+  menu. It asks the OS package manager to show Microsoft's interactive C++
+  Build Tools workload installer (including the Windows SDK). No agreements
+  are accepted on your behalf. The same offer at the end of interactive
+  installation is unchecked by default and absent from unattended installs.
+- **Apple Silicon:** run `"/Applications/Sprout Studio.app/Contents/Resources/engine/bin/sprout" --setup-native-tools`
+  to open Apple's Command Line Tools installer. You choose whether to proceed.
+- **Debian/Ubuntu:** the native package declares the build tools as package
+  dependencies. If you extracted it manually, the setup command prints the
+  command to review; it does not use sudo on your behalf.
+
+For the *compiler's* currently unresolved redistribution terms, see
+[Carrot #2170](https://github.com/RicardoMilos7/carrot/issues/2170). Sprout's own
+MIT license is already chosen. It is not a license grant for the separate
+pinned compiler, standard library or official Carrot packages.

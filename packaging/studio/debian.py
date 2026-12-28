@@ -7,12 +7,32 @@ all three platform downloads once they pass the clean-install gates.
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
 from stage import version
+
+
+def dependencies(payload):
+    # Do not let an installer accept an old glibc that cannot load its
+    # program. Derive the minimum from the actual shipped ELF version needs;
+    # deferred libraries (Vulkan/X11) and the linker are explicit runtime deps.
+    versions=[];sonames=set()
+    for f in [*(payload/'bin').iterdir(),*(payload/'programs').iterdir(),payload/'toolchain/bin/carrot',payload/'lib/libwgpu_native.so']:
+        info=subprocess.check_output(['readelf','--version-info',f],text=True)
+        versions += [tuple(map(int,v.split('.'))) for v in re.findall(r'Name: GLIBC_(\d+\.\d+(?:\.\d+)?)',info)]
+        dyn=subprocess.check_output(['readelf','-d',f],text=True)
+        sonames.update(re.findall(r'\(NEEDED\).*?\[([^\]]+)\]',dyn))
+    if not versions: raise ValueError('no native glibc version requirements found')
+    deps=['build-essential','libc6 (>= '+'.'.join(map(str,max(versions)))+')','libstdc++6','libssl-dev',
+          'zlib1g','libzstd1','libx11-6','libvulkan1']
+    for lib,pkg in [('libz3.so.4','libz3-4'),('libxml2.so.2','libxml2'),('libedit.so.2','libedit2'),
+                    ('libffi.so.8','libffi8'),('libtinfo.so.6','libtinfo6')]:
+        if lib in sonames: deps.append(pkg)
+    return ', '.join(deps)
 
 
 def make(payload, output_dir):
@@ -37,7 +57,7 @@ def make(payload, output_dir):
             f'Package: sprout-studio\nVersion: {v.replace("-","~",1)}\nArchitecture: amd64\n'
             'Section: devel\nPriority: optional\nMaintainer: Sprout contributors\n'
             'Homepage: https://github.com/RicardoMilos7/Sprout\n'
-            'Depends: build-essential, libc6, libstdc++6, libssl-dev, zlib1g, libzstd1, libx11-6, libvulkan1\n'
+            f'Depends: {dependencies(installed)}\n'
             'Recommends: mesa-vulkan-drivers\nDescription: Sprout Studio and its pinned Carrot game SDK\n'
             ' Build and edit Sprout games, including native game code, offline.\n',encoding='utf-8')
         desktop = root/'usr/share/applications/org.sprout.Studio.desktop'
