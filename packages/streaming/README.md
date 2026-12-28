@@ -66,3 +66,6 @@ frame does no catalog work or allocation. Crossings, predictive-region or
 radius changes and unfinished work still take the normal path. Immediate
 entity registration and unregistration preserve attachment invariants.
 [Matched traversal and settled-world benchmark](bench/README.md).
+
+For per-camera selection at scale, see the [world-scale LOD sweep](bench/LOD.md)
+with verified output, before/after timings and process memory.
