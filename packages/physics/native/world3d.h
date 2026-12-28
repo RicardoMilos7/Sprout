@@ -114,11 +114,24 @@ typedef struct sp3_character_state {
     uint32_t ground_state, overflow;
 } sp3_character_state;
 enum sp3_ground_state { SP3_ON_GROUND=0, SP3_STEEP=1, SP3_UNSUPPORTED=2, SP3_IN_AIR=3 };
-int32_t sp3_character_create(sp3_world *world, const sp3_character_desc *desc, sp2_handle *out);
-int32_t sp3_character_remove(sp3_world *world, const sp2_handle *character);
-int32_t sp3_character_state_read(sp3_world *world, const sp2_handle *character, sp3_character_state *out);
-int32_t sp3_character_move(sp3_world *world, const sp2_handle *character, const sp3_vec *desired_horizontal, float jump_speed, sp3_character_state *out);
-int32_t sp3_character_teleport(sp3_world *world, const sp2_handle *character, const sp3_vec *feet);
+/* 2D and 3D controllers share copied C vector/shape layouts; the 2D bridge
+   rejects off-plane inputs. Body and controller handles remain world checked. */
+int32_t sp2_character_create(sp2_world *w,const sp3_character_desc *desc,sp2_handle *out);
+int32_t sp2_character_remove(sp2_world *w,const sp2_handle *id);
+int32_t sp2_character_state_read(sp2_world *w,const sp2_handle *id,sp3_character_state *out);
+int32_t sp2_character_teleport(sp2_world *w,const sp2_handle *id,const sp3_vec *feet);
+int32_t sp2_character_set_velocity(sp2_world *w,const sp2_handle *id,const sp3_vec *velocity);
+int32_t sp2_character_set_filter(sp2_world *w,const sp2_handle *id,uint32_t layers,uint32_t mask);
+int32_t sp2_character_move(sp2_world *w,const sp2_handle *id,const sp3_vec *wish,float jump,sp3_character_state *out);
+int32_t sp2_character_move_seconds(sp2_world *w,const sp2_handle *id,const sp3_vec *wish,float jump,float dt,sp3_character_state *out);
+int32_t sp3_character_create(sp3_world *w,const sp3_character_desc *desc,sp2_handle *out);
+int32_t sp3_character_remove(sp3_world *w,const sp2_handle *id);
+int32_t sp3_character_state_read(sp3_world *w,const sp2_handle *id,sp3_character_state *out);
+int32_t sp3_character_teleport(sp3_world *w,const sp2_handle *id,const sp3_vec *feet);
+int32_t sp3_character_set_velocity(sp3_world *w,const sp2_handle *id,const sp3_vec *velocity);
+int32_t sp3_character_set_filter(sp3_world *w,const sp2_handle *id,uint32_t layers,uint32_t mask);
+int32_t sp3_character_move(sp3_world *w,const sp2_handle *id,const sp3_vec *wish,float jump,sp3_character_state *out);
+int32_t sp3_character_move_seconds(sp3_world *w,const sp2_handle *id,const sp3_vec *wish,float jump,float dt,sp3_character_state *out);
 #ifdef __cplusplus
 }
 #endif

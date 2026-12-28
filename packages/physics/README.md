@@ -307,3 +307,32 @@ to one world, not for serializing game identities. `step(ticks)` keeps the
 existing 60 Hz simulation; `step_seconds(seconds)` advances a single fixed
 step of a specified duration from 1 µs through 1 s. Use a constant timestep
 suited to your game; changing it every rendered frame is not deterministic.
+
+### Moving a virtual character
+
+Planar `World2D` now supports the same Jolt `CharacterVirtual` solver as
+`World3D`. Controllers handle walkable slopes, steps, moving support, jumping
+and pushing. They aren't rigid bodies; use `CharacterHandle2D` or
+`CharacterHandle3D` to address them. The 2D world rejects off-plane input and
+constrains feet/velocity to XY (+Y up), even after a collision. Rigid 2D capsule
+colliders use `BodyDesc.capsule_at(x, y, radius, half_cylinder)`, with a circle
+when the cylinder length is zero.
+
+```carrot
+let mut world = World2D.new(WorldConfig.standard()).unwrap()
+let hero = world.spawn_character(CharacterDesc2D.capsule_at(0.0, 3.0, 0.3, 0.4)).unwrap()
+let dt: f32 = 1.0 / 90.0
+world.set_character_filter(hero, 2, u32.MAX).unwrap()
+let pose = world.move_character_seconds(hero, 2.0, 0.0, dt).unwrap()
+let _ = world.step_seconds(dt).unwrap()
+```
+
+Pass horizontal speed in m/s and nonzero jump speed only on the jump edge.
+A jump is applied only on grounded support. Check `pose.complete()` for a
+truncated native contact query, `pose.ground()` for support, and
+`pose.ground_body()` for the optional current body handle. Keep the final
+`pose.feet` and `pose.velocity` in a save/reload; recreate the controller at
+those feet, then call `set_character_velocity` before the next tick to avoid
+resetting midair movement. Use 3D vectors for these same operations on
+`World3D`. Controller layers apply to other controllers and rigid colliders;
+triggers do not become supporting walls.

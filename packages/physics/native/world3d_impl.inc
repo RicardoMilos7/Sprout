@@ -48,34 +48,10 @@ static_assert(sizeof(sp3_vec) == 12 && sizeof(sp3_quat) == 16);
 static_assert(sizeof(sp3_config) == 24 && sizeof(sp3_body_desc) == 104);
 static_assert(sizeof(sp3_body_state) == 60 && sizeof(sp3_contact) == 72);
 static_assert(sizeof(sp3_joint_desc) == 80 && sizeof(sp3_hit) == 48);
-namespace sprout_jolt_detail {
-struct CharacterSlot {
-    JPH::Ref<JPH::CharacterVirtual> character;
-    uint32_t generation = 0;
-    float step_up = 0, stick_down = 0;
-    JPH::Vec3 effective_velocity = JPH::Vec3::sZero();
-};
-}
 struct sp3_world final : NativeWorld<Contacts3D> {
-    // Virtual characters are not body IDs and have their own bounded handle
-    // slots. This simple collision checker is explicitly coordinator-only.
-    std::vector<CharacterSlot> characters;
-    JPH::CharacterVsCharacterCollisionSimple character_collisions;
-    uint32_t next_character_id = 1;
+    static constexpr bool planar = false;
     explicit sp3_world(const sp3_config &c) : sp3_world(c,default_limits(c.bodies)) {}
-    sp3_world(const sp3_config &c,const sp2_limits &limits) : NativeWorld<Contacts3D>(common_config(c),limits,c.gravity.z),
-        characters(std::min(c.bodies,256U)) { character_collisions.mCharacters.reserve(characters.size()); }
-    ~sp3_world() {
-        for (auto &slot : characters) if (slot.character) {
-            character_collisions.Remove(slot.character);
-            slot.character = nullptr;
-        }
-    }
-    CharacterSlot *character(const sp2_handle &h) {
-        if (h.world != registration.id || h.slot >= characters.size()) return nullptr;
-        auto &slot=characters[h.slot];
-        return slot.character && slot.generation==h.generation ? &slot : nullptr;
-    }
+    sp3_world(const sp3_config &c,const sp2_limits &limits) : NativeWorld<Contacts3D>(common_config(c),limits,c.gravity.z) {}
 };
 
 int32_t sp3_create(const sp3_config *config, sp3_world **out) {
@@ -367,122 +343,7 @@ int32_t sp3_cast_filtered(sp3_world *world,const sp3_vec *origin,const sp3_vec *
     return SP2_OK;
 }
 
-static_assert(sizeof(sp3_character_desc)==40 && sizeof(sp3_character_state)==72);
-namespace sprout_jolt_detail {
-bool valid_character(const sp3_character_desc &d) {
-    return valid_vec(d.feet,100000) && between(d.radius,.05f,10) && between(d.half_cylinder,0,20)
-        && between(d.max_slope_radians,0,pi*.499f) && between(d.step_up,0,5) && between(d.stick_down,0,5)
-        && between(d.mass,.001f,100000) && between(d.max_strength,0,1000000);
-}
-void refresh_character(sp3_world *world, JPH::CharacterVirtual &character) {
-    const Query3DFilter filter(false,JPH::BodyID());
-    character.RefreshContacts(world->system.GetDefaultBroadPhaseLayerFilter(moving_layer),
-        world->system.GetDefaultLayerFilter(moving_layer),filter,{},world->scratch);
-    world->scratch.retain_peak();
-}
-sp3_character_state read_character(sp3_world *world, const CharacterSlot &slot) {
-    const auto &character=*slot.character;
-    sp3_character_state out{};
-    // GetGroundBodyID may be stale after remove; the native handle resolver
-    // validates the current world/body sequence and never revives a retired ID.
-    out.ground_body=world->handle(character.GetGroundBodyID());
-    out.feet=plain3(character.GetPosition());
-    out.velocity=plain3(character.GetLinearVelocity());
-    out.effective_velocity=plain3(slot.effective_velocity);
-    out.ground_normal=plain3(character.GetGroundNormal());
-    switch (character.GetGroundState()) {
-        case JPH::CharacterVirtual::EGroundState::OnGround: out.ground_state=SP3_ON_GROUND; break;
-        case JPH::CharacterVirtual::EGroundState::OnSteepGround: out.ground_state=SP3_STEEP; break;
-        case JPH::CharacterVirtual::EGroundState::NotSupported: out.ground_state=SP3_UNSUPPORTED; break;
-        case JPH::CharacterVirtual::EGroundState::InAir: out.ground_state=SP3_IN_AIR; break;
-    }
-    out.overflow=uint32_t(character.GetMaxHitsExceeded());
-    return out;
-}
-}
-int32_t sp3_character_create(sp3_world *world,const sp3_character_desc *desc,sp2_handle *out) {
-    if (!world || !desc || !out || world->parallel_workers || !valid_character(*desc)) return SP2_ARGUMENT;
-    size_t i=0;
-    while (i<world->characters.size() && (world->characters[i].character || world->characters[i].generation==UINT32_MAX)) ++i;
-    if (i==world->characters.size() || world->next_character_id==JPH::CharacterID::cInvalidCharacterID) return SP2_LIMIT;
-    const auto &d=*desc;
-    try {
-        JPH::CharacterVirtualSettings settings;
-        // Identity is deterministic within one world and never recycled.
-        settings.mID=JPH::CharacterID(world->next_character_id);
-        if (d.half_cylinder>0) settings.mShape=new JPH::CapsuleShape(d.half_cylinder,d.radius);
-        else settings.mShape=new JPH::SphereShape(d.radius);
-        settings.mShapeOffset=JPH::Vec3(0,d.radius+d.half_cylinder,0);
-        settings.mSupportingVolume=JPH::Plane(JPH::Vec3::sAxisY(),-d.radius);
-        settings.mMaxSlopeAngle=d.max_slope_radians;
-        settings.mMass=d.mass;settings.mMaxStrength=d.max_strength;
-        // The pad must remain small relative to the smallest supported
-        // character so the collision skin never consumes its radius.
-        settings.mCharacterPadding=std::min(.02f,d.radius*.1f);
-        JPH::Ref<JPH::CharacterVirtual> character=new JPH::CharacterVirtual(&settings,position3(d.feet),JPH::Quat::sIdentity(),&world->system);
-        character->SetCharacterVsCharacterCollision(&world->character_collisions);
-        refresh_character(world,*character);
-        world->character_collisions.Add(character);
-        auto &slot=world->characters[i];
-        slot.character=character;slot.step_up=d.step_up;slot.stick_down=d.stick_down;slot.effective_velocity=JPH::Vec3::sZero();
-        ++slot.generation;++world->next_character_id;
-        *out={world->registration.id,uint32_t(i),slot.generation};
-        return SP2_OK;
-    } catch (...) { return SP2_NATIVE; }
-}
-int32_t sp3_character_remove(sp3_world *world,const sp2_handle *handle) {
-    if (!world || !handle || world->parallel_workers) return SP2_ARGUMENT;
-    auto *slot=world->character(*handle);if (!slot) return SP2_STALE;
-    world->character_collisions.Remove(slot->character);slot->character=nullptr;
-    return SP2_OK;
-}
-int32_t sp3_character_state_read(sp3_world *world,const sp2_handle *handle,sp3_character_state *out) {
-    if (!world || !handle || !out || world->parallel_workers) return SP2_ARGUMENT;
-    auto *slot=world->character(*handle);if (!slot) return SP2_STALE;
-    *out=read_character(world,*slot);
-    return SP2_OK;
-}
-int32_t sp3_character_move(sp3_world *world,const sp2_handle *handle,const sp3_vec *desired,float jump,sp3_character_state *out) {
-    if (!world || !handle || !desired || !out || world->parallel_workers || !valid_vec(*desired,1000)
-        || desired->y!=0 || !between(jump,0,1000)) return SP2_ARGUMENT;
-    auto *slot=world->character(*handle);if (!slot) return SP2_STALE;
-    auto &character=*slot->character;
-    // The coordinator refreshes contact support before using a possible old
-    // ground body. A platform removed this tick cannot grant a stale jump.
-    refresh_character(world,character);
-    // Do not move or jump on a support query Jolt itself marked truncated.
-    if (character.GetMaxHitsExceeded()) {
-        slot->effective_velocity=JPH::Vec3::sZero();
-        *out=read_character(world,*slot);return SP2_OK;
-    }
-    character.UpdateGroundVelocity();
-    const auto old=character.GetPosition();
-    const auto ground=character.GetGroundVelocity();
-    const float vy=character.GetLinearVelocity().GetY();
-    const auto gravity=world->system.GetGravity();
-    auto velocity=JPH::Vec3(0,vy,0);
-    const bool grounded=character.GetGroundState()==JPH::CharacterVirtual::EGroundState::OnGround && vy-ground.GetY()<.1f;
-    if (grounded) velocity=ground+JPH::Vec3(0,jump,0);
-    velocity+=gravity*tick_seconds+vector3(*desired);
-    character.SetLinearVelocity(velocity);
-    JPH::CharacterVirtual::ExtendedUpdateSettings update;
-    update.mStickToFloorStepDown=JPH::Vec3(0,-slot->stick_down,0);
-    update.mWalkStairsStepUp=JPH::Vec3(0,slot->step_up,0);
-    const Query3DFilter filter(false,JPH::BodyID());
-    character.ExtendedUpdate(tick_seconds,gravity,update,world->system.GetDefaultBroadPhaseLayerFilter(moving_layer),
-        world->system.GetDefaultLayerFilter(moving_layer),filter,{},world->scratch);
-    world->scratch.retain_peak();
-    slot->effective_velocity=JPH::Vec3(character.GetPosition()-old)/tick_seconds;
-    *out=read_character(world,*slot);
-    return SP2_OK;
-}
-int32_t sp3_character_teleport(sp3_world *world,const sp2_handle *handle,const sp3_vec *feet) {
-    if (!world || !handle || !feet || world->parallel_workers || !valid_vec(*feet,100000)) return SP2_ARGUMENT;
-    auto *slot=world->character(*handle);if (!slot) return SP2_STALE;
-    slot->character->SetPosition(position3(*feet));slot->character->SetLinearVelocity(JPH::Vec3::sZero());
-    slot->effective_velocity=JPH::Vec3::sZero();refresh_character(world,*slot->character);
-    return SP2_OK;
-}
+#include "character_impl.inc"
 
 static_assert(sizeof(sp3_debug_triangle)==56);
 namespace sprout_jolt_detail {

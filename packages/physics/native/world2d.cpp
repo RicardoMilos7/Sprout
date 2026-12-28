@@ -373,6 +373,19 @@ bool valid_limits(const sp2_limits &l) {
 }
 
 namespace sprout_jolt_detail {
+struct CharacterSlot {
+    JPH::Ref<JPH::CharacterVirtual> character;
+    uint32_t generation = 0;
+    float step_up = 0, stick_down = 0;
+    JPH::Vec3 effective_velocity = JPH::Vec3::sZero();
+};
+class CharacterLayers final : public JPH::CharacterContactListener {
+public:
+    bool OnCharacterContactValidate(const JPH::CharacterVirtual *a,const JPH::CharacterVirtual *b,const JPH::SubShapeID &) override {
+        const uint64_t x=a->GetUserData(), y=b->GetUserData();
+        return (uint32_t(x>>32) & uint32_t(y)) && (uint32_t(y>>32) & uint32_t(x));
+    }
+};
 // Default bodies keep Jolt's null group filter. If either body opts into a
 // mask, Jolt asks the non-null filter before contacts (including CCD).
 // Do not consume Body::userData: it is reserved for generational handles.
@@ -410,6 +423,18 @@ struct NativeWorld {
     std::vector<BodySlot> bodies;
     std::vector<JointSlot> joints;
     std::vector<uint32_t> retired_slots;
+    // Lazily allocate the bounded roster on first character. Pure rigid-body
+    // worlds do not pay for 256 unused geometry/controller records.
+    std::vector<CharacterSlot> characters;
+    JPH::CharacterVsCharacterCollisionSimple character_collisions;
+    CharacterLayers character_layers;
+    uint32_t next_character_id=1;
+    CharacterSlot *character(const sp2_handle &h) {
+        if (h.world!=registration.id || h.slot>=characters.size()) return nullptr;
+        auto &slot=characters[h.slot];
+        return slot.character && slot.generation==h.generation ? &slot : nullptr;
+    }
+
     uint64_t tick = 0;
     uint32_t mesh_triangles = 0;
 
@@ -430,6 +455,10 @@ struct NativeWorld {
         system.SetContactListener(&contacts);
     }
     ~NativeWorld() {
+        for (auto &slot : characters) if (slot.character) {
+            character_collisions.Remove(slot.character);
+            slot.character = nullptr;
+        }
         system.SetContactListener(nullptr);
         for (auto &joint : joints) {
             if (joint.constraint) {
@@ -466,6 +495,7 @@ struct NativeWorld {
 };
 
 struct sp2_world final : NativeWorld<Contacts> {
+    static constexpr bool planar = true;
     using NativeWorld<Contacts>::NativeWorld;
 };
 
