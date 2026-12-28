@@ -265,3 +265,9 @@ represents **object/camera motion**, not per-vertex deformation history.
 
 See the [real GPU leaf example and its measured oracle](../../games/skin-demo/).
 It builds the rig explicitly in Carrot; it is **not** a glTF animation importer.
+
+An unchanged valid palette and morph sample reuses the computed stream and
+does not invalidate the cached shadow draw. Use `GpuMesh.deform_if_changed`
+if you need to know whether a submit occurred. If your own pass overwrites the
+raw buffer, call `mesh.invalidate_deformation()` before sampling the same
+pose. Invalid input never changes the last successfully submitted sample.

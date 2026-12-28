@@ -88,7 +88,11 @@ transaction, checks the backup against the tagged bytes, and both source-checks 
 links Seed Run with the candidate's exact pinned compiler and packages. Studio
 then reopens each project in a new process and must Play, pause, advance one
 frame, resume, restart and stop a real game child without changing the
-authored files. On main, the engine version might not yet have been bumped;
+authored files. An old `src/lib.ct` or `src/sprout_conditions.ct` can
+regenerate only when both the old and new copies carry Sprout's generator
+marker. The receipt lists such regenerated files; every backed-up byte must
+still match, including old generated files. On main, the engine version might
+not yet have been bumped;
 in that case the project is still reopened and played, but no unnecessary
 backup is expected. The `previous-projects` receipt records the two commits,
 compiler, actual native Play receipts and which source/backup checks ran.

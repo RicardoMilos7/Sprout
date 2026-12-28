@@ -30,3 +30,20 @@ On Linux **Mesa Vulkan llvmpipe (LLVM 19.1.7)**, the 64×64 attachment had
 This is a software WebGPU/Vulkan rendering receipt, not physical-adapter
 timing, browser/mobile coverage, or evidence of animated GLB decoding.
 Upstream animated-file support is tracked by [Carrot #2169](https://github.com/RicardoMilos7/carrot/issues/2169).
+
+### Repeated-pose cost
+
+A paused or stepped animation reuses the already deformed buffer. Neither a
+new GPU submission nor a sun-shadow invalidation is needed for an identical
+validated frame. To reproduce the isolated cost on the same release binary,
+run once with `SPROUT_SKIN_BENCH=forced` and once with
+`SPROUT_SKIN_BENCH=cached`; the former explicitly invalidates on every
+application. Each `idle` CSV row contains CPU submission and total fenced
+microseconds for **128 repeated applications**, not one frame.
+
+On the shared Linux llvmpipe adapter, four interleaved release runs per mode,
+two warmup and eight measured batches each, had fenced batch medians
+**17,982 µs forced vs 8 µs cached** (32 batches per mode; all four pairs
+favored caching). Both paths kept identical GPU readbacks and the same two
+silhouettes. This isolates an already-stationary three-corner mesh; it is
+**not** an active-animation/GPU-frame speedup or a hardware performance claim.

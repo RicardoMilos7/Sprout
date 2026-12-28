@@ -27,6 +27,13 @@ STABLE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", re.AS
 PLAY = re.compile(r"Studio played ([1-9]\d*) objects in process ([1-9]\d*), paused, stepped one "
                   r"frame, resumed, restarted and stopped it; the edit scene is unchanged\.")
 RECORD = "sprout.project.json"
+# These are the only paths the current generator owns. A hand-written file
+# using the same name is still authored source and must never be exempted.
+GENERATED_PREFIX = {
+    "src/lib.ct": b"//! Joins this game to Sprout. Written by Sprout",
+    "src/sprout_conditions.ct": b"//! Checked condition names. Written by Sprout",
+}
+
 
 
 def git_text(repo, *args):
@@ -75,7 +82,17 @@ def digest_tree(project):
     return result
 
 
-def same_authored(project, snapshot, *, changed_record=False):
+def generator_owned(project, path):
+    mark = GENERATED_PREFIX.get(path)
+    here = project / path
+    if mark is None or here.is_symlink() or not here.is_file():
+        return False
+    with here.open("rb") as stream:
+        return stream.read(len(mark)) == mark
+
+
+def same_authored(project, snapshot, *, changed_record=False, may_refresh=()):
+    refreshed = []
     for path, want in snapshot.items():
         if changed_record and path == RECORD:
             continue
@@ -84,7 +101,11 @@ def same_authored(project, snapshot, *, changed_record=False):
             raise ValueError(f"Authored file was removed or redirected: {path}")
         with here.open("rb") as f:
             if hashlib.file_digest(f, "sha256").hexdigest() != want:
-                raise ValueError(f"Authored bytes changed: {path}")
+                if path in may_refresh and generator_owned(project, path):
+                    refreshed.append(path)
+                else:
+                    raise ValueError(f"Authored bytes changed: {path}")
+    return sorted(refreshed)
 
 
 def run(argv, cwd, env):
@@ -98,6 +119,7 @@ def run(argv, cwd, env):
 def exercise(project, *, studio, compiler, root, env, old, current, source_check, run_cmd=run):
     """The backup, restarted scene, and child process must all return receipts."""
     before = digest_tree(project)
+    owned = {path for path in before if generator_owned(project, path)}
     if "scene.sprout.json" not in before or (source_check and "carrot.toml" not in before):
         raise ValueError(f"Required authored sample no longer present in the selected tag: {project.name}")
     def ensure_record(folder, ver):
@@ -122,6 +144,9 @@ def exercise(project, *, studio, compiler, root, env, old, current, source_check
     elif backup != "":
         raise ValueError("Unchanged versions made a spurious backup")
     ensure_record(project, current)
+    # The Hub step only changes the engine selection. Even generated files
+    # are still required to be byte-identical before a real build regenerates them.
+    same_authored(project, before, changed_record=True)
     if source_check:
         cmd = [compiler, "check", ".", "--offline"]
         if "carrot.lock" in before:
@@ -140,9 +165,9 @@ def exercise(project, *, studio, compiler, root, env, old, current, source_check
     completed = [m for line in output.splitlines() if (m := PLAY.fullmatch(line.strip()))]
     if len(completed) != 1:
         raise ValueError("Studio did not open, play, pause, step, resume, restart and stop a real game process")
-    same_authored(project, before, changed_record=True)
+    refreshed = same_authored(project, before, changed_record=True, may_refresh=owned)
     ensure_record(project, current)
-    return dict(trackedFiles=len(before), checkedCarrotSource=source_check, linkedCarrotGuest=source_check, checkedBackup=old != current,
+    return dict(trackedFiles=len(before), regeneratedGlue=refreshed, checkedCarrotSource=source_check, linkedCarrotGuest=source_check, checkedBackup=old != current,
                 objects=int(completed[0].group(1)), playReceipt=completed[0].group(0))
 
 

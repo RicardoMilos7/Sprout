@@ -113,6 +113,31 @@ class OldProjects(unittest.TestCase):
             with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, message):
                 self.exercise(reject=failure)
 
+    def test_only_previously_owned_glue_can_regenerate_and_never_in_backup(self):
+        tree = Path(self.home.name) / "game"
+        (tree / "src").mkdir(parents=True)
+        for path, prefix in previous.GENERATED_PREFIX.items():
+            (tree / path).write_bytes(prefix + b"; old generated body")
+        custom = tree / "src/custom.ct"
+        custom.write_bytes(previous.GENERATED_PREFIX["src/lib.ct"] + b"; still a user file")
+        before = previous.digest_tree(tree)
+        owned = {p for p in before if previous.generator_owned(tree, p)}
+        self.assertEqual(owned, set(previous.GENERATED_PREFIX))
+        (tree / "src/lib.ct").write_bytes(previous.GENERATED_PREFIX["src/lib.ct"] + b"; new generated body")
+        self.assertEqual(previous.same_authored(tree, before, may_refresh=owned), ["src/lib.ct"])
+        with self.assertRaisesRegex(ValueError, "Authored bytes changed"):
+            previous.same_authored(tree, before)  # Backup has no exemptions.
+        (tree / "src/lib.ct").write_bytes(b"fn hand_written() {}")
+        with self.assertRaisesRegex(ValueError, "Authored bytes changed"):
+            previous.same_authored(tree, before, may_refresh=owned)
+        # A previous hand-written lib.ct does not become disposable if a
+        # future generator (incorrectly) replaces it with a marked file.
+        old = previous.digest_tree(tree)
+        eligible = {p for p in old if previous.generator_owned(tree, p)}
+        (tree / "src/lib.ct").write_bytes(previous.GENERATED_PREFIX["src/lib.ct"])
+        with self.assertRaisesRegex(ValueError, "Authored bytes changed"):
+            previous.same_authored(tree, old, may_refresh=eligible)
+
     def test_mistagged_predecessor_is_an_error_not_an_excuse_to_skip(self):
         self.git("tag", "v0.10.9", self.old)
         with self.assertRaisesRegex(ValueError, "does not match"):
