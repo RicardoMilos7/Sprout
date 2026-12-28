@@ -497,3 +497,56 @@ Invalid transitions keep the old world and report an error tagged with the
 requesting system. Hot reload keeps the catalog, each live object's membership
 and IDs, and the active/additive names. `Stage.mounted_scenes()`,
 `scene_entities(name)` and `Frame.scene_revision` expose this to a host.
+
+## React to lifecycle and entity events
+
+```carrot
+#[observer]
+fn place_health_bar(added: OnAdded<Health>, hp: Query<&Health>, log: Log) {
+    if let Option.Some(value) = hp.get(added.entity) {
+        log.info(format("health starts at {}", value.current).as_str())
+    }
+}
+#[observer]
+fn choose(note: OnEvent<Activate>, menus: Query<&Menu>, commands: Commands) {
+    if menus.has(note.current) {
+        commands.entity(note.current).with(Open {})
+        note.stop()
+    }
+}
+```
+
+- `OnAdded<T>`, `OnRemoved<T>` and `OnDespawned` receive the original
+  persistent entity ID. Component replacement is not insertion. Subtrees
+  despawn child-first; component removals precede each entity's despawn.
+- `EventWriter<Activate>.send_to(button, Activate { ... })` delivers at
+  `button` first and then up its parent chain. Pass `false` as the third
+  argument to deliver only to the target. `note.target` never changes;
+  `note.current` is the current step. `stop()` finishes peers at that step
+  but skips the rest of the route. Targeted events do not also broadcast.
+- The trigger is a typed system parameter. Queries, resources, locals, logs,
+  commands and parameter bundles otherwise work as usual. Register manually
+  with `app.observe("name", function)`, or let `#[observer]` generate it.
+  Exactly one trigger is required. Studio's **World → Observers** lists
+  the trigger and opens its declaration.
+- Observer order is registration order (file/declaration order in generated
+  games). Deferred commands apply between callbacks. New signals wait at the
+  back of the queue, not on the current call stack. A chain stops and logs
+  an error after 1,024 signals or 4,096 callbacks at a single boundary.
+
+The [Seed Run observers](../../games/script-demo/src/observers.ct) can be run
+in a native game without a display:
+
+```sh
+carrot run packages/script_host --example observers --locked --offline -- games/script-demo
+```
+
+The example checks registration, component insertion and the ordered route
+`Player(42) → Garden(99)`. Additional game tests check stopping, peer order,
+target-only delivery, removal/despawn order, and deliberate feedback cycles.
+
+The queue also bounds unpublished targeted messages and the combined size of
+their ancestor routes. An over-limit game reports a visible diagnostic even
+when its ordinary log is full, drops the remaining chain, and can continue.
+Pending structural notifications (for instance an editor removal made between
+frames) survive a hot reload without replaying the reconstructed world.
