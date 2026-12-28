@@ -186,6 +186,12 @@ routes and reusable value storage; no JSON, scene edit strings, or unsafe
 offsets. `f32` / `f64`, `Vec3f` / `[f32; 3]`, and `Quatf` / XYZW
 `[f32; 4]` have built-in adapters. Implement `TimelineScalar`, `TimelineVec3`
 or `TimelineQuat` on your own value type for units or constrained properties.
+Plain XYZ (or XYZW) records containing precisely those public floating-point
+fields also work out of the box. Fields are matched by name, never by layout:
+a vector curve can drive `sprout_game.Transform.position` directly even though
+the gameplay ABI uses its own `Vec3`. Extra fields, private axes, nonnumeric
+axes and mismatched vector/rotation arity are rejected. An explicit adapter
+always takes precedence.
 Setters receive a validated value and must be infallible. List indices and
 optional fields are resolved against each live component before **any** write.
 For example, `lights.1.energy` addresses the second element of a
