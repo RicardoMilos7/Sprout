@@ -123,3 +123,19 @@ test "the player follows the stick" {
 ```
 
 See the [sample game](../../games/script-demo/README.md) for all of it together.
+
+### Fixed-step simulation
+
+Use `#[system(Phase.Fixed)]` for physics and simulation. The game runs Startup
+once, First, zero or more Fixed ticks, Update, then Last. Within Fixed,
+`Res<Time>.value.delta` and `.elapsed` are simulation time; Update and Last
+see the original render-frame delta. A slow frame catches up at most eight
+60-Hz steps by default. From a headless driver, call
+`stage.configure_fixed(10_000_000, 4)?` before the first tick for 100 Hz with a
+four-step cap. Remaining *whole* steps are dropped and counted; fractional time
+carries forward. Save/reload preserves that remainder, tick number and policy.
+
+In a draw system, use `Res<FixedTime>.value.alpha` (0 up to, but not including,
+1) to blend the previous and current simulation samples. `tick`, `delta`,
+`elapsed` and `dropped` are also available. Use the actual fixed samples for
+collision and gameplay, not the interpolated draw position.
