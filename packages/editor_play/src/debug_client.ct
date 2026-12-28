@@ -226,6 +226,9 @@ struct DebugSession {
     priv pid: i32,
     priv root: String,
     priv epoch: usize,
+    // Selecting a frame advances epoch, but does not resume a stopped thread.
+    // Only the Continue request for this stop can dismiss its stack/variables.
+    priv continue_id: usize,
     priv seq: usize,
     priv query: List<Ticket>,
     priv send: List<String>,
@@ -248,6 +251,7 @@ DebugSession {
             pid: 0,
             root: String.new(),
             epoch: 0,
+            continue_id: 0,
             seq: 0,
             query: .new(),
             send: .new(),
@@ -278,6 +282,7 @@ DebugSession {
     }
     priv fn clear_stop(&mut self) {
         self.epoch += 1
+        self.continue_id = 0
         self.paused = false
         self.thread = 0
         self.active_frame = 0
@@ -371,6 +376,9 @@ DebugSession {
         }
     }
     priv fn send_points(&mut self, file: str) {
+        // DAP replaces a whole file's set. An older response can arrive *after*
+        // the latest one was consumed, so retire superseded tickets when sent.
+        self.query.retain(|q| q.cmd.as_str() != "setBreakpoints" || q.name.as_str() != file)
         let mut lines = List<usize>.new()
         let mut entries = List<String>.new()
         for p in self.points.iter_mut() {
@@ -404,11 +412,15 @@ DebugSession {
         self.request("configurationDone", r#"{}"#, "", .new())
     }
     fn resume(&mut self) {
-        if !self.paused || self.thread == 0 {
+        if !self.paused || self.thread == 0 || self.continue_id != 0 {
             return
         }
         let msg = format("{{\"threadId\":{}}}", self.thread)
+        let previous = self.seq
         self.request("continue", msg.as_str(), "", .new())
+        if self.seq != previous {
+            self.continue_id = self.seq
+        }
         self.flush()
     }
     fn choose_frame(&mut self, id: usize) {
@@ -521,6 +533,22 @@ DebugSession {
         if ticket.cmd != w.command {
             return
         }
+        // A new stop can arrive before an earlier Continue reply. Stale
+        // successes and errors must not overwrite the new pause or its UI.
+        if ticket.cmd.as_str() == "continue" {
+            if ticket.id != self.continue_id {
+                return
+            }
+            self.continue_id = 0
+        } else if ticket.epoch != self.epoch
+            && (
+                ticket.cmd.as_str() == "threads"
+                    || ticket.cmd.as_str() == "stackTrace"
+                    || ticket.cmd.as_str() == "scopes"
+                    || ticket.cmd.as_str() == "variables"
+            ) {
+            return
+        }
         if !w.success {
             let why = if w.message.is_empty() { "request failed".to_string() } else { w.message }
             let why = format("Debugger {}: {}", w.command, why)
@@ -548,9 +576,6 @@ DebugSession {
             }
             "setBreakpoints" => {
                 let body = w.body orelse return
-                if self.query.iter().any(|q| q.cmd == ticket.cmd && q.name == ticket.name && q.id > ticket.id) {
-                    return
-                }
                 for (n, line) in ticket.lines.iter().enumerate() {
                     if n >= body.breakpoints.len() {
                         break
@@ -663,4 +688,45 @@ test "DAP client preserves request identity, clears last file breakpoint, and ig
         r#"{"type":"response","command":"variables","request_seq":9,"success":true,"body":{"variables":[{"name":"sap","value":"wrong","variablesReference":0}]}}"#,
     )
     assert(d.values.is_empty())?
+}
+
+test "DAP late replies cannot clear a newer breakpoint or replace its verified lines" {
+    let mut d = DebugSession.new()
+    d.ready = true
+    d.toggle("/fruit/src/seed.ct", 4)
+    d.toggle("/fruit/src/peer.ct", 7)
+    d.toggle("/fruit/src/seed.ct", 9)
+    // The latest replacement for seed wins, even after its ticket was consumed.
+    d.receive(
+        r#"{"type":"response","command":"setBreakpoints","request_seq":3,"success":true,"body":{"breakpoints":[{"id":30,"verified":true,"line":5},{"id":31,"verified":true,"line":10}]}}"#,
+    )
+    d.receive(
+        r#"{"type":"response","command":"setBreakpoints","request_seq":1,"success":true,"body":{"breakpoints":[{"id":10,"verified":false,"line":4}]}}"#,
+    )
+    d.receive(
+        r#"{"type":"response","command":"setBreakpoints","request_seq":2,"success":true,"body":{"breakpoints":[{"id":20,"verified":true,"line":7}]}}"#,
+    )
+    assert(d.points[0].verified && d.points[1].verified && d.points[2].verified)?
+    assert_eq((d.points[0].handle, d.points[0].resolved), (30 as usize, 5 as usize))?
+    d.receive(r#"{"type":"event","event":"stopped","body":{"threadId":7}}"#)
+    d.resume()
+    let n = d.seq
+    d.resume()
+    assert_eq(d.seq, n)?
+    // Immediately hit another breakpoint, including its frame, before the old
+    // Continue or stack response arrives. Adapters need not serialize replies.
+    d.receive(r#"{"type":"event","event":"stopped","body":{"threadId":8}}"#)
+    d.receive(
+        r#"{"type":"response","command":"stackTrace","request_seq":6,"success":true,"body":{"stackFrames":[{"id":22,"name":"next"}]}}"#,
+    )
+    d.receive(r#"{"type":"response","command":"continue","request_seq":5,"success":true}"#)
+    d.receive(r#"{"type":"response","command":"stackTrace","request_seq":4,"success":false,"message":"old thread"}"#)
+    assert(d.paused && d.state.contains("paused"))?
+    assert_eq(d.location.clone().unwrap().id, 22 as usize)?
+    d.resume()
+    d.receive(r#"{"type":"response","command":"continue","request_seq":8,"success":false,"message":"retry"}"#)
+    assert(d.paused && d.state.contains("retry"))?
+    d.resume()
+    d.receive(r#"{"type":"response","command":"continue","request_seq":9,"success":true}"#)
+    assert(!d.paused && d.frames.is_empty())?
 }

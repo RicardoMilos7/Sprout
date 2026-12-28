@@ -969,3 +969,22 @@ zero `Changed<T>` matches. These are operation counts, not frame-rate claims.
 An observer may take `Exclusive` as its **only** non-trigger parameter; it
 cannot also borrow an overlapping query or resource. The trigger payload
 belongs to the dispatcher, not the ECS world.
+
+
+### Choosing the live entity budget
+
+A stage reserves 16,384 generational handle slots by default. Larger simulations
+can set a different hard limit (1 to 1,000,000) **before** constructing the stage:
+
+```carrot
+let mut app = App.new()
+app.set_entity_capacity(100_000)?
+let mut stage = Stage.new(app, .new(), Setup.new())?
+```
+
+Set the same or a sufficient capacity when registering the app for reload;
+restoring more live entities than it permits fails rather than dropping entities.
+The world reserves handle storage at startup but allocates component storage
+as needed. This setting does **not** raise the bounds on documents and named
+prefab/scene assets, player saves, or host transport messages. Those are input
+validation limits, not limits on how many entities systems can simulate.

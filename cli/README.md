@@ -94,6 +94,10 @@ Run the real subprocess fixture:
 python3 cli/tests/check_import.py target/carrot/debug/bin/sprout
 ```
 
+## Start from a complete game
+
+From a writable projects folder, use `sprout game new my_game --starter platformer --engine "/path/to/Sprout"`. The same four starters appear in Studio's Project Hub: `platformer`, `top-down`, `third-person`, and `empty`. Omit `--starter` for the older Mover example. Existing folders are never overwritten. [Tutorials and verified routes](../docs/guide/README.md).
+
 ## Export a game made in Studio
 
 ```sh

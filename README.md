@@ -21,6 +21,10 @@ carrot run packages/core --example fixed_clock
 
 [Core source](packages/core/src/clock.ct) · [Runnable example](packages/core/examples/fixed_clock.ct) · [Development setup](docs/development.md)
 
+## Make a game
+
+Start with the [2D platformer](docs/guide/cliff-hop.md) or [third-person 3D puzzle](docs/guide/crate-room.md). The [game-making guide](docs/guide/README.md) takes you from the Project Hub to an exported desktop build.
+
 ## Try Sprout Studio
 
 The native Radish editor has a dark workspace by default with

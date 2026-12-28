@@ -1,0 +1,453 @@
+//! Compact World tools. Only one page of nodes is mounted, regardless of the
+//! project's size. The graph is the runtime's validated order, not a second
+//! topological sort or an implication that every pair runs in sequence.
+priv use std.time.Instant
+
+priv use radish
+priv use radish.{Align, Element, column_of, row_of, text_input}
+priv use sprout_game.{Insight, SystemInfo}
+priv use sprout_script_host.{Found, FoundKind}
+
+priv use kit.Kit
+priv use plugin_list.means
+priv use studio.{Msg, Studio}
+
+const PAGE: usize = 16
+enum View : Copy, Clone, Eq, Debug {
+    Outline,
+    Order,
+    Checks,
+    Costs,
+}
+enum Action : Clone, Debug {
+    Mode(View),
+    Page(usize),
+    Focus(String),
+    Start(String),
+    Remove(String, String, String),
+    Undo,
+}
+/// Wall-clock time of observation, not simulated game time. Keep a bounded
+/// history of samples the child actually sent (normally five per second).
+priv struct Sample {
+    at: u64,
+    frame: u64,
+    systems: List<SystemInfo>,
+}
+priv const WINDOW: u64 = 3000
+priv const MAX_SAMPLES: usize = 32
+struct Desk {
+    view: View,
+    page: usize,
+    focus: String,
+    from: String,
+    note: String,
+    undo: Option<(String, u64)>,
+    priv origin: Instant,
+    priv history: List<Sample>,
+}
+Desk {
+    fn new(): Desk {
+        Desk {
+            view: .Outline,
+            page: 0,
+            focus: String.new(),
+            from: .new(),
+            note: .new(),
+            undo: Option.None,
+            origin: Instant.now(),
+            history: .new(),
+        }
+    }
+    fn clear_samples(&mut self) {
+        self.history.clear()
+    }
+    fn observe(&mut self, insight: &Insight) {
+        let at = self.origin.elapsed().as_millis() as u64
+        self.sample(at, insight.frame, insight.systems.as_slice())
+    }
+    fn sample(&mut self, at: u64, frame: u64, systems: [SystemInfo]) {
+        if let Option.Some(prev) = self.history.last() {
+            if frame < prev.frame || at < prev.at {
+                self.history.clear()
+            } else if frame == prev.frame {
+                return
+            }
+        }
+        while !self.history.is_empty() && (at - self.history[0].at > WINDOW || self.history.len() >= MAX_SAMPLES) {
+            let _ = self.history.remove(0)
+        }
+        self.history.push(Sample { at, frame, systems: systems.to_list() })
+    }
+    /// Name, mean microseconds per observed frame and actual sample count.
+    fn costs(&self, now: u64): List<(String, f64, usize)> {
+        let mut totals = Map<String, (f64, usize)>.new()
+        for sample in self.history.iter() {
+            if now.saturating_sub(sample.at) > WINDOW {
+                continue
+            }
+            for s in sample.systems.iter() {
+                if s.on && s.micros.is_finite() && s.micros >= 0.0 {
+                    let tally = totals.get_or_insert(s.name.clone(), (0.0 as f64, 0 as usize))
+                    tally.0 += s.micros as f64
+                    tally.1 += 1
+                }
+            }
+        }
+        let mut out = List<(String, f64, usize)>.new()
+        for (name, value) in totals.iter() {
+            out.push(((*name).clone(), value.0 / value.1 as f64, value.1))
+        }
+        out.sort_by(|a, b| b.1.total_cmp(a.1).then(a.0.cmp(&b.0)))
+        out
+    }
+}
+fn handle(ui: &mut Studio, action: Action) {
+    match action {
+        Action.Mode(v) => {
+            ui.world_tools.view = v
+            ui.world_tools.page = 0
+        }
+        Action.Page(index) => ui.world_tools.page = index,
+        Action.Start(name) => {
+            if !ui.recovery.pending_decision() {
+                ui.world_tools.from = name
+            }
+        }
+        Action.Focus(name) => {
+            let from = mem.take(&mut ui.world_tools.from)
+            ui.world_tools.focus = name.clone()
+            if !from.is_empty() && from != name && !ui.recovery.pending_decision() {
+                let r = connect(ui, from.as_str(), name.as_str())
+                report(ui, r)
+            }
+        }
+        Action.Remove(name, dir, peer) => {
+            if ui.recovery.pending_decision() {
+                return
+            }
+            if let Option.Some(f) = ui.code.game.named(FoundKind.System, name.as_str()) {
+                let r = ui.code.order_edge(&f, dir.as_str(), peer.as_str(), false)
+                report(ui, r)
+            }
+        }
+        Action.Undo => {
+            if ui.recovery.pending_decision() {
+                return
+            }
+            if let Option.Some((file, version)) = ui.world_tools.undo.clone() {
+                match ui.code.undo_world_order(file.as_str(), version) {
+                    Result.Ok(()) => {
+                        ui.world_tools.undo = Option.None
+                        ui.world_tools.note = "Order edit undone.".to_string()
+                    }
+                    Result.Err(why) => ui.world_tools.note = why,
+                }
+            }
+        }
+    }
+}
+priv fn report(ui: &mut Studio, r: Result<(String, u64), String>) {
+    match r {
+        Result.Ok(undo) => {
+            ui.world_tools.undo = Option.Some(undo)
+            ui.world_tools.note = "Saved the order in game source.".to_string()
+        }
+        Result.Err(why) => ui.world_tools.note = why,
+    }
+}
+priv fn connect(ui: &mut Studio, from: str, to: str): Result<(String, u64), String> {
+    let game = &ui.code.game
+    if !game.schedule_valid {
+        return Result.Err("Repair the invalid schedule in Code first.".to_string())
+    }
+    let systems = game.of(FoundKind.System)
+    let a =
+        systems.iter().position(|f| f.name.as_str() == from)
+        orelse return Result.Err("System no longer exists.".to_string())
+    let b =
+        systems.iter().position(|f| f.name.as_str() == to)
+        orelse return Result.Err("System no longer exists.".to_string())
+    if a == b || systems[a].phase != systems[b].phase {
+        return Result.Err("Choose two different systems in the same phase.".to_string())
+    }
+    let mut visited = Set<usize>.new()
+    let mut todo = [b].to_list()
+    while !todo.is_empty() {
+        let i = todo.pop().unwrap()
+        if i == a {
+            return Result.Err("Adding that order would create a cycle; nothing was written.".to_string())
+        }
+        if visited.insert(i) {
+            todo.extend(game.schedule.next[i].clone())
+        }
+    }
+    if systems[b].package.is_empty() {
+        ui.code.order_edge(&systems[b], "after", from, true)
+    } else {
+        ui.code.order_edge(&systems[a], "before", to, true)
+    }
+}
+priv fn act(what: Action): Msg {
+    Msg.WorldTools(what)
+}
+fn toolbar(ui: &Studio, kit: &Kit): Element<Msg> {
+    let mut buttons = List<Element<Msg>>.new()
+    for (mode, label) in [
+        (View.Outline, "List"),
+        (View.Order, "Order"),
+        (View.Checks, "Checks"),
+        (View.Costs, "Cost"),
+    ] {
+        buttons.push(
+            kit.choice(label, act(.Mode(mode)), format("world-mode:{}", label).as_str(), ui.world_tools.view == mode),
+        )
+    }
+    radish.wrap_of(buttons).spacing(2.0).shrink(0.0)
+}
+priv fn matches(label: str, sought: str): bool {
+    sought.is_empty() || label.to_lowercase().contains(sought)
+}
+priv fn why(a: &Found, b: &Found): String {
+    if means(&a.before, b) {
+        return format("{} declares before", a.name)
+    }
+    if means(&b.after, a) {
+        return format("{} declares after", b.name)
+    }
+    format("group {} → {}", a.group, b.group)
+}
+priv fn reason(kit: &Kit, what: str): Element<Msg> {
+    radish.paragraph<Msg>(what).styled(radish.Style.new().foreground(kit.skin.muted).font_size(12.0)).shrink(0.0)
+}
+priv fn order(ui: &Studio, kit: &Kit, sought: str, rows: &mut List<Element<Msg>>): usize {
+    let game = &ui.code.game
+    if !game.schedule_valid {
+        rows.push(reason(kit, "The schedule is not valid. Open List for the source error."))
+        return 0
+    }
+    let locked = ui.recovery.pending_decision()
+    if !ui.world_tools.from.is_empty() {
+        rows.push(reason(kit, format("Choose the system to run after {}.", ui.world_tools.from).as_str()))
+        rows.push(kit.choice("Cancel connection", act(.Start(String.new())), "graph-cancel", false))
+    }
+    if !ui.world_tools.note.is_empty() {
+        rows.push(reason(kit, ui.world_tools.note.as_str()))
+    }
+    if ui.world_tools.undo.is_some() {
+        rows.push(kit.choice("Undo order edit", act(.Undo), "graph-undo", false, !locked))
+    }
+    let graph = &game.schedule
+    let systems = game.of(FoundKind.System)
+    let mut count: usize = 0
+    let start = ui.world_tools.page * PAGE
+    let mut phase = String.new()
+    for i in graph.order.iter() {
+        let f = &systems[i]
+        if !matches(f.name.as_str(), sought) && !matches(f.group.as_str(), sought) {
+            continue
+        }
+        if count >= start && count - start < PAGE {
+            if phase != f.phase {
+                phase = f.phase.clone()
+                rows.push(kit.title(phase.as_str()))
+            }
+            rows.push(
+                kit.line(
+                    "system",
+                    kit.skin.accent,
+                    f.name.as_str(),
+                    "",
+                    act(.Focus(f.name.clone())),
+                    format("graph:{}", f.name).as_str(),
+                    ui.world_tools.focus == f.name,
+                ),
+            )
+            if ui.world_tools.focus == f.name {
+                rows.push(kit.choice("Connect to…", act(.Start(f.name.clone())), "graph-connect", false, !locked))
+                if f.package.is_empty() {
+                    for (dir, peers) in [("after", &f.after), ("before", &f.before)] {
+                        for peer in peers.iter() {
+                            rows.push(
+                                kit.choice(
+                                    format("Remove {} {}", dir, peer).as_str(),
+                                    act(.Remove(f.name.clone(), dir.to_string(), peer.clone())),
+                                    format("graph-remove:{}:{}", dir, peer).as_str(),
+                                    false,
+                                    !locked,
+                                ),
+                            )
+                        }
+                    }
+                }
+                let mut edges = Set<String>.new()
+                for j in 0..systems.len() {
+                    let other = &systems[j]
+                    if graph.next[j].contains(&i) {
+                        let key = format("← {} · {}", other.name, why(other, f))
+                        if edges.insert(key.clone()) {
+                            rows.push(reason(kit, key.as_str()))
+                        }
+                    }
+                    if graph.next[i].contains(&j) {
+                        let key = format("→ {} · {}", other.name, why(f, other))
+                        if edges.insert(key.clone()) {
+                            rows.push(reason(kit, key.as_str()))
+                        }
+                    }
+                }
+                if edges.is_empty() {
+                    rows.push(reason(kit, "No explicit edge. Declaration order breaks ties in this phase."))
+                }
+            }
+        }
+        count += 1
+    }
+    count
+}
+priv fn checks(ui: &Studio, kit: &Kit, sought: str, rows: &mut List<Element<Msg>>): usize {
+    let notes = &ui.code.game.advice
+    let start = ui.world_tools.page * PAGE
+    let mut count: usize = 0
+    if let Option.Some(live) = ui.insight {
+        for sys in live.systems.iter() {
+            if !sys.on
+                || sys.empty_queries == 0
+                || (!matches(sys.name.as_str(), sought) && !matches("no matching entities", sought)) {
+                continue
+            }
+            if count >= start && count - start < PAGE {
+                rows.push(
+                    kit.line(
+                        "system",
+                        kit.skin.warn,
+                        sys.name.as_str(),
+                        "Live",
+                        Msg.OpenPart(sys.name.clone()),
+                        format("world-empty:{}", sys.name).as_str(),
+                        false,
+                    ),
+                )
+                rows.push(
+                    reason(
+                        kit,
+                        format(
+                            "No matching entities for {} query parameter(s) at this snapshot.",
+                            sys.empty_queries,
+                        ).as_str(),
+                    ),
+                )
+            }
+            count += 1
+        }
+    }
+    for (i, n) in notes.items.iter().enumerate() {
+        if !matches(n.item.as_str(), sought) && !matches(n.detail.as_str(), sought) {
+            continue
+        }
+        if count >= start && count - start < PAGE {
+            rows.push(
+                kit.line(
+                    "warning",
+                    kit.skin.warn,
+                    n.item.as_str(),
+                    "Source",
+                    Msg.OpenPart(n.item.clone()),
+                    format("world-advice:{}", i).as_str(),
+                    false,
+                ),
+            )
+            rows.push(reason(kit, n.detail.as_str()))
+        }
+        count += 1
+    }
+    if notes.more > 0 {
+        rows.push(reason(kit, format("{} more findings; showing the first 128.", notes.more).as_str()))
+    }
+    count
+}
+fn panel(ui: &Studio, kit: &Kit): Element<Msg> {
+    let sought = ui.world_filter.to_lowercase()
+    let mut rows = List<Element<Msg>>.new()
+    let count = match ui.world_tools.view {
+        View.Order => order(ui, kit, sought.as_str(), &mut rows),
+        View.Checks => checks(ui, kit, sought.as_str(), &mut rows),
+        View.Costs => {
+            rows.push(reason(kit, "Mean sampled time over the last 3 seconds, slowest first. Play to collect samples."))
+            let start = ui.world_tools.page * PAGE
+            let mut found: usize = 0
+            let costs = ui.world_tools.costs(ui.world_tools.origin.elapsed().as_millis() as u64)
+            for (name, us, n) in costs.iter() {
+                if !matches(name.as_str(), sought.as_str()) {
+                    continue
+                }
+                if found >= start && found - start < PAGE {
+                    rows.push(
+                        kit
+                            .line(
+                                "system",
+                                kit.skin.ink,
+                                name.as_str(),
+                                format("{:.1} µs", us).as_str(),
+                                Msg.OpenPart(name.clone()),
+                                format("world-cost:{}", name).as_str(),
+                                false,
+                            )
+                            .tooltip(format("{} samples", n).as_str()),
+                    )
+                }
+                found += 1
+            }
+            found
+        }
+        View.Outline => 0,
+    }
+    if count == 0 {
+        rows.push(kit.caption("No matching rows."))
+    }
+    let pages = (count + PAGE - 1) / PAGE
+    let mut body = List<Element<Msg>>.from([
+        toolbar(ui, kit),
+        text_input<Msg>(ui.world_filter.as_str(), "Filter World")
+            .on_input(Msg.WorldFilter)
+            .key("world-filter")
+            .height(28.0)
+            .shrink(0.0),
+    ])
+    if pages > 1 || ui.world_tools.page > 0 {
+        body.push(row_of(List<Element<Msg>>.from([
+                    kit.choice(
+                        "Back",
+                        act(.Page(ui.world_tools.page.saturating_sub(1))),
+                        "world-page-back",
+                        false,
+                        ui.world_tools.page > 0,
+                    ),
+                    kit.caption(format("{} / {}", ui.world_tools.page + 1, pages.max(1)).as_str()),
+                    kit.choice(
+                        "Next",
+                        act(.Page(ui.world_tools.page + 1)),
+                        "world-page-next",
+                        false,
+                        ui.world_tools.page + 1 < pages,
+                    ),
+                ])).spacing(3.0).align_children(Align.Center))
+    }
+    body.push(kit.scroll(column_of(rows).spacing(3.0).align_children(Align.Stretch)).key("world-tools-scroll").grow())
+    column_of(body).spacing(4.0).padding(6.0).align_children(Align.Stretch)
+}
+
+test "system cost uses independent enabled observations in a bounded real-time window" {
+    let a = |name: str, micros: f32, on: bool| SystemInfo { name: name.to_string(), micros, on, empty_queries: 0 }
+    let mut desk = Desk.new()
+    desk.sample(100, 1, [a("slow", 100.0, true), a("off", 900.0, false)].to_list().as_slice())
+    desk.sample(150, 1, [a("slow", 500.0, true)].to_list().as_slice())
+    desk.sample(300, 2, [a("slow", 20.0, true), a("fast", 10.0, true)].to_list().as_slice())
+    let all = desk.costs(450)
+    assert_eq((all[0].0.as_str(), all[0].1, all[0].2), ("slow", 60.0 as f64, 2 as usize))?
+    assert_eq(all.len(), 2)?
+    assert_eq(desk.costs(3200)[0].1, 20.0 as f64)?
+    assert(desk.costs(4000).is_empty())?
+    desk.sample(4001, 1, [a("restarted", 3.0, true)].to_list().as_slice())
+    assert_eq(desk.costs(4002)[0].0.as_str(), "restarted")?
+}

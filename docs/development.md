@@ -97,15 +97,22 @@ method and same-machine comparison](reference-hardware.md).
 ### What the desktop gates cover
 
 `Desktop` runs the CLI, isolated child-process tests and native package tests on
-all three supported systems. `M0 spike gates` additionally opens Studio and the
-separate game window on Linux using Xvfb/Mesa. Its `--play-smoke`, `--window-smoke`
-and `--game-smoke` come from the actual Studio executable. At this revision there
-is **no native interactive Studio window/play/game CI smoke on Windows or macOS**:
-no validated visible-window/GPU session is configured on those runners. Native
-package checks there and Linux software rendering do not establish this coverage.
-On a desktop with the native GPU provider, use the commands in the
-[Studio smoke step](../.github/workflows/spikes.yml) for the corresponding mode;
-`xvfb-run` is Linux-only.
+all three supported systems. Its macOS and Windows debug jobs build Studio once,
+then run the four modes of `python scripts/check_studio.py --suite all`: crash
+recovery, Play controls, presentation of the editor's 2D/3D/code windows, and
+an independently opened, presented and closed game window. The runner must
+have a native display and the checksum-pinned wgpu provider. The harness
+requires each mode's own completion line as well as a successful exit; an
+early quit is not a pass. These are configured gates, not a claim that the
+present revision already passed them. Linux runs the headless crash smoke in
+`Desktop`; `M0 spike gates` runs the window checks under Xvfb/Mesa. Physical
+input, scanout and interactive latency are not measured by these jobs.
+
+To reproduce, set `CARROT_WGPU_LIBRARY` using the pinned compiler's
+`packages/gpu/tools/provider.py` as in the workflows. From a signed-in graphical
+session run `python scripts/check_studio.py --suite all`; add `--studio PATH` to
+use an already-built executable. `python scripts/check_crash.py` remains the
+headless crash-only entry point. All probes work on temporary fixture copies.
 
 The Windows bootstrap restores the compressed official LLVM archive and verifies
 the pinned SHA-256 on both hits and downloads before extraction. It logs which

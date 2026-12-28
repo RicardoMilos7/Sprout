@@ -61,3 +61,26 @@ sample: the retired library must be unmapped and exactly the expected image
 must remain. A repeat 1,000-swap run passed all 10 mapping checks and drifted
 +148 KiB (6,352 to 6,500 private KiB). This rules out accumulated *library
 image mappings* in that test, not all forms of retained heap memory.
+
+## Parallel game systems
+
+Register a **pure row map** to let Sprout run independent, CPU-heavy component
+updates together. The world stays on the Stage thread. Each worker receives
+owned copies of the input rows; the Stage commits results in schedule order
+before dependent systems run. Both component types must be `Copy + Send`.
+Return the updated first component. Do not rely on side effects in the callback:
+neither thread identity nor the order of two independent callbacks is stable.
+
+```carrot
+app.set_workers(4)? // set to 0 or 1 to run the same code inline
+app.parallel_rows<Heat, Sun>(SystemNote.new("warm"), |h, sun| Heat { n: h.n + sun.n })
+app.parallel_rows<Growth, Sun>(SystemNote.new("grow"), |g, sun| Growth { n: g.n + sun.n })
+```
+
+These two maps can overlap: both read Sun, but each writes a different type.
+A later map that reads Heat waits for `warm`. Explicit dependencies, groups,
+state gates, conditions, ordinary callbacks with arbitrary game parameters,
+and observer delivery stay serial. Browser targets and apps without a usable
+worker pool keep the inline path. `Stage.parallel_stats()` reports completed
+parallel batches and the worker bitmask, not an estimated speedup. Copying
+and publishing rows has a cost, so use the ordinary query API for cheap work.

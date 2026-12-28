@@ -156,6 +156,8 @@ runtime ECS. Each individual command JSON is bounded to 4 KiB.
 
 ## Game code
 
+A complete playable project can also be created from a [Hub starter](../../docs/guide/README.md): `sprout game new NAME --starter platformer --engine ROOT`. Other IDs are `top-down`, `third-person` and `empty`. The ordinary game run, test and export commands apply to the generated project.
+
 `sprout game new NAME --engine ROOT --json` creates a game package and a
 `scene.sprout.json` that uses it. Write `#[component]`, `#[resource]` and `#[event]`
 structs and `#[system]` functions in any file of `src/`; `src/lib.ct` is generated from

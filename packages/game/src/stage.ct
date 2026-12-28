@@ -33,7 +33,6 @@ priv use wire.{
     LiveObject,
     LogLevel,
     LogLine,
-    MAX_ENTITIES,
     Moved,
     Param,
     Part,
@@ -131,6 +130,9 @@ struct Stage {
     priv group_cache: List<Option<bool>>,
     priv group_keys: List<String>,
     priv phases: [(usize, usize); 5],
+    priv batch_width: List<usize>,
+    priv runner: Option<kernels.Runner>,
+    priv worker_stats: (u64, u64),
     // Only while a saved game is taken over.
     priv losses: List<Loss>,
 }
@@ -213,6 +215,8 @@ Stage {
             backend.push(driver)
         }
         let lanes = mem.replace(&mut app.lanes, List<any NodeLane>.new())
+        let world =
+            World.new(WORLD, app.entity_capacity() as u32) orelse return refuse(StageError.Full(app.entity_capacity()))
         let mut core = Core {
             physics_backend: backend,
             physics_contacts: .new(),
@@ -228,7 +232,7 @@ Stage {
             states,
             names: app.names.clone(),
             relations: std.mem.replace(&mut app.relations, List<relations.Lane>.new()),
-            world: World.new(WORLD, MAX_ENTITIES as u32).unwrap(),
+            world,
             queue: .new(),
             player_requests: .new(),
             switches: .new(),
@@ -287,6 +291,12 @@ Stage {
             group_cache.push(Option.None)
             group_keys.push(format("group:{}", g.name))
         }
+        let batch_width = kernels.widths(app.systems.as_slice(), app.observers.is_empty() && app.worker_count() >= 2)
+        let mut max_width: usize = 1
+        for width in batch_width.iter() {
+            max_width = max_width.max(width)
+        }
+        let runner = kernels.Runner.new(app.worker_count(), max_width)
         Result.Ok(
             Stage {
                 home,
@@ -303,6 +313,9 @@ Stage {
                 group_cache,
                 group_keys,
                 phases,
+                batch_width,
+                runner,
+                worker_stats: (0, 0),
                 losses: .new(),
             },
         )
@@ -608,8 +621,8 @@ Stage {
     }
     priv fn born(&mut self, id: u64): Result<RuntimeHandle> {
         let core = self.home.get_mut()
-        if core.world.len() >= MAX_ENTITIES {
-            return refuse(StageError.Full(MAX_ENTITIES))
+        if core.world.len() >= core.world.capacity() {
+            return refuse(StageError.Full(core.world.capacity()))
         }
         let wid = WorldId.new(WORLD, id) orelse return refuse(StageError.Taken(id))
         match core.world.spawn(wid) {
@@ -785,7 +798,16 @@ Stage {
             return
         }
         self.reset_conditions()
-        for i in start..end {
+        let mut at = start
+        while at < end {
+            let i = at
+            let width = self.batch_width[i]
+            if width > 1 && self.runner.is_some() && self.off.is_empty() {
+                self.run_batch(i, width)
+                at += width
+                continue
+            }
+            at += 1
             let note = &self.app.systems[i].note
             if let Option.Some(gate) = note.gate {
                 if gate.moment != StateMoment.During
@@ -795,6 +817,36 @@ Stage {
             }
             self.run_system(i)
         }
+    }
+    /// The published order never depends on which worker finished first.
+    /// These callbacks receive owned Copy rows only, not a Cell or World.
+    priv fn run_batch(&mut self, first: usize, count: usize) {
+        self.home.get_mut().flush_changes()
+        let cutoff = self.home.get().changes.serial
+        let mut runner = self.runner.take().unwrap()
+        runner.begin()
+        for i in first..first + count {
+            let mut work = self.app.systems[i].work.take().unwrap()
+            work.prepare(&self.home.get().world)
+            runner.submit(work)
+        }
+        runner.execute()
+        for j in 0..count {
+            let i = first + j
+            let work = runner.take(j)
+            work.publish(&mut self.home.get_mut().world)
+            self.micros[i] += work.elapsed()
+            self.app.systems[i].work = Option.Some(work)
+            self.dirty_after(i, false)
+            self.home.get_mut().books[i].seen = cutoff
+            self.home.get_mut().refresh_relations()
+        }
+        self.worker_stats = (runner.batches, runner.mask)
+        self.runner = Option.Some(runner)
+    }
+    /// Completed multi-system batches, and every native worker used by them.
+    fn parallel_stats(&self): (u64, u64) {
+        self.worker_stats
     }
     /// Take requests once after Startup and before First, never while a frame's
     /// gameplay systems run. Requests made by a transition hook wait a frame.
@@ -930,8 +982,15 @@ Stage {
         let since = time.Instant.now()
         self.home.get_mut().flush_changes()
         let cutoff = self.home.get().changes.serial
-        let cell = self.home.cell((i as u64 + 1) << 32)
-        (self.app.systems[i].run)(&cell)
+        if let Option.Some(mut work) = self.app.systems[i].work.take() {
+            work.prepare(&self.home.get().world)
+            work.compute()
+            work.publish(&mut self.home.get_mut().world)
+            self.app.systems[i].work = Option.Some(work)
+        } else {
+            let cell = self.home.cell((i as u64 + 1) << 32)
+            (self.app.systems[i].run)(&cell)
+        }
         self.dirty_after(i, false)
 
         self.home.get_mut().books[i].seen = cutoff
@@ -1120,7 +1179,17 @@ Stage {
                         false
                     }
                 )
-            out.systems.push(SystemInfo { name, on, micros: self.micros[i] })
+            let probes = &self.app.systems[i].access.queries
+            let mut empty_queries: usize = 0
+            if on && !probes.is_empty() {
+                let cell = self.home.probe_cell((i as u64 + 1) << 32)
+                for q in probes.iter() {
+                    if q(&cell) {
+                        empty_queries += 1
+                    }
+                }
+            }
+            out.systems.push(SystemInfo { name, on, micros: self.micros[i], empty_queries })
         }
         for o in self.app.observers.iter() {
             let trigger = &o.access.triggers[0]
@@ -2201,4 +2270,25 @@ test "load v1 absolute game save with transformless groups and reordered rows; v
     assert(restored.local_transform(5).is_none())?
     let again = Stage.restore(App.new(), restored.save().unwrap().as_str()).unwrap()
     assert_eq(again.world_transform(1).unwrap().position, Vec3.new(13.0, 0.0))?
+}
+
+test "runtime entity budget is checked on construction, spawning, and reload" {
+    let mut app = App.new()
+    assert_eq(app.entity_capacity(), 16_384 as usize)?
+    assert(app.set_entity_capacity(0).is_err())?
+    assert(app.set_entity_capacity(1_000_001).is_err())?
+    app.set_entity_capacity(100_000).unwrap()
+    assert_eq(app.entity_capacity(), 100_000 as usize)?
+    app.set_entity_capacity(2).unwrap()
+    let mut stage = Stage.new(app, .new(), Setup.new()).unwrap()
+    let _ = stage.place(Placement.new("first", Vec3.zero())).unwrap()
+    let _ = stage.place(Placement.new("second", Vec3.zero())).unwrap()
+    assert(stage.place(Placement.new("third", Vec3.zero())).is_err())?
+    assert_eq(stage.home.get().world.len(), 2 as usize)?
+    let saved = stage.save().unwrap()
+    let mut smaller = App.new()
+    smaller.set_entity_capacity(1).unwrap()
+    assert(Stage.restore(smaller, saved.as_str()).is_err())?
+    let restored = Stage.restore(App.new(), saved.as_str()).unwrap()
+    assert_eq(restored.home.get().world.len(), 2 as usize)?
 }

@@ -34,6 +34,8 @@ carrot run editor/desktop --locked
 carrot run editor/desktop --locked -- --project editor/demo
 ```
 
+**Project Hub → New project** offers Cliff Hop (2D platformer), Seed Run (top-down), Crate Room (third-person 3D), and an empty coded game. Each creates an editable scene and a real Carrot package, not just a preview. [Make, change and export a starter](../docs/guide/README.md).
+
 Open your own directory by changing `--project`. Its canonical edit scene is
 `scene.sprout.json`. If that file does not exist the studio shows an editable
 Garden starter. Only **Save** writes `scene.sprout.json`; ordinary scene edits
@@ -81,7 +83,9 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
 - The **Inspector** edits position, rotation, scale, mesh, colour and the
   [components](#make-a-game) of everything selected. Type a value and press Enter, or click
   elsewhere, to apply it. A rejected value changes nothing. Fields show a dash
-  where the selected objects differ.
+  where the selected objects differ. To rename one object, edit its name at the top
+  and press Enter or click the tick. The tick appears only for a different,
+  non-empty name; submitting an unchanged name does not add an undo step.
 - **Settings**, at the right end of the top bar, has the theme (Midnight, Graphite, Daylight), accent, scene
   lighting, shadows, edge smoothing, grid, snapping and step sizes, and lists
   the shortcuts. Changes apply at once. They are stored for your user account,
@@ -138,6 +142,33 @@ has [its own shortcuts](#write-code).
   running game reports about itself: frame rate, frame time, and mean and slowest
   simulation step. The last report and the exit code stay visible after the game
   ends. Errors from the game and from editing appear in **Console**.
+
+### Studio update checks
+
+In the editor or Project Hub, open **Settings → Updates** (below About).
+**Stable** looks for a newer published semantic version; **Nightly** also
+considers tagged prereleases such as `v0.2.0-rc.3`. Drafts and unversioned
+tags are never offered. The default is Stable, checked daily. Switch to
+**On launch**, **Weekly** or **Never** without restarting. Never also disables
+**Check now** and cancels any further pages of a check in progress.
+
+Checks read only the [public Sprout release list](https://github.com/RicardoMilos7/Sprout/releases)
+on a worker. Studio sends no account details, project path or telemetry. GitHub
+receives a normal HTTPS request, which reveals the network's IP, with a fixed
+user-agent and GitHub's cache validator. Checks use a short timeout and bounded
+pages. **Check now** reports when a check is still within the selected
+interval or rate-limited. If GitHub is unreachable or returns malformed data,
+Studio keeps working and Settings explains what happened.
+
+A non-modal banner shows the version and an excerpt of its notes. **Remind me
+later** hides it for 24 hours; **Skip this version** suppresses that version
+across restarts without suppressing a newer one. **Install…** in a source
+build opens the official release page for manual instructions; it does not
+replace your checkout, silently fetch an installer or claim an update was
+installed. Native signed installer/update integration requires
+[#131](https://github.com/RicardoMilos7/Sprout/issues/131). Check history,
+channel, interval and dismissals live in the per-user settings file, not in games.
+Tests, captures, smoke modes and exported games never check for Studio updates.
 
 ### Nodes
 
@@ -275,7 +306,9 @@ its value: the wait of stop 2 changes and its place stays. A name in orange says
 values differ. An object without a stop 2 is left alone, and Studio says how many
 changed. Everything here can be undone, and each change of a list is one step.
 
-**Add component** lists the components of the game and the built-in `Timer` and
+At the foot of the Inspector, after the object's cards, **Add component**
+opens a picker below the **Add component** and **New** buttons. It lists
+the components of the game and the built-in `Timer` and
 `Area`. **New** writes one: give it a name, pick what it starts as and Studio makes the
 file, opens it and gives the component to the selected objects. **World** does the same
 for systems, resources and events. A project without game code gets a `game` folder at
@@ -561,8 +594,10 @@ carrot build packages/script_host --example live_world --locked -o ./sprout-worl
 1. Install the Carrot toolchain and its LLDB DAP backend (`lldb-dap` on PATH,
    or use `CARROT_DAP_BACKEND` to name it). Start the project with **Play**.
 2. In **Code**, save the source. Put the caret on an executable line, then press
-   **F9** or choose **Debug → Toggle breakpoint at caret**. The gutter and the
-   Debugger panel show the requested line. A pending point is **not** verified;
+   **F9** or choose **Debug → Toggle breakpoint at caret**. You can also click
+   the left gutter beside any line without moving the caret. Click again to
+   remove it. A hollow dot is pending; a filled dot is verified by the adapter.
+   The Debugger panel shows the same status and the resolved line;
    the backend may move a breakpoint on a blank/comment line.
 3. Choose **Debug → Attach debugger to running game**. Studio attaches only to
    the game process it launched. A breakpoint pauses that process (not Studio).
