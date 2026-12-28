@@ -111,7 +111,11 @@ painting the loading UI in **51.88 ms**. It accepted edits while preparing;
 returning to the already-open tab took **4.34 ms**. The first 3D queue wait
 was **9.41 s** cold versus **140 ms** after cache reuse. Creating the WGSL
 module itself took **4.23 ms** cold. These are medians of three independent
-pairs on a shared host, not a speedup over an older Studio revision.
+pairs on a shared host, not a speedup over an older Studio revision. A separate
+`--pairs 1 --mesa-stats` run recorded 5 disk shader-cache hits and 39 misses
+on first launch versus 44 hits and zero misses on second launch. These are
+driver-reported counts across the full process; they do not assign each
+individual compile to an API call.
 
 [Raw samples, build flags, hardware and check commands](../benches/baselines/studio-first-3d-linux-vulkan.json).
 All six runs used the original device, rendered a real scene and invalidated it

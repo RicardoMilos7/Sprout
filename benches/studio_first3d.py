@@ -7,6 +7,7 @@ observed; no speedup is manufactured when native cache reuse is unavailable.
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import statistics
 import subprocess
@@ -21,9 +22,11 @@ def metrics(output, prefix):
     return {name: (int(value) if value.isdecimal() else value) for name, value in record}
 
 
-def measure(binary, project, cache):
+def measure(binary, project, cache, mesa_stats=False):
     env = os.environ.copy()
     env["MESA_SHADER_CACHE_DIR"] = str(cache)
+    if mesa_stats:
+        env["MESA_SHADER_CACHE_SHOW_STATS"] = "true"
     result = subprocess.run(
         [str(binary), "--project", str(project), "--profile-3d-startup"],
         env=env, text=True, capture_output=True, timeout=100, check=False,
@@ -35,7 +38,14 @@ def measure(binary, project, cache):
     if (tab["owner_input"], tab["same_device"], tab["surface"]) != ("accepted", "verified", "offscreen"):
         raise ValueError("the owner-input, same-device or real offscreen oracle was not reported")
     adapter = next(line for line in result.stdout.splitlines() if line.startswith("FIRST_3D_ADAPTER "))
-    return dict(adapter=adapter, **tab, **stages)
+    row = dict(adapter=adapter, **tab, **stages)
+    if mesa_stats:
+        # Mesa can print one line per internal cache at process exit. Never
+        # mistake an unsupported driver or suppressed statistics for zero misses.
+        counters = re.findall(r"disk shader cache:\s+hits\s*=\s*(\d+),\s*misses\s*=\s*(\d+)",
+                              result.stdout + "\n" + result.stderr)
+        row["mesa_disk_caches"] = [dict(hits=int(h), misses=int(m)) for h, m in counters] or None
+    return row
 
 
 def main():
@@ -43,6 +53,8 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--project", type=Path, default=Path("editor/demo"))
     parser.add_argument("--pairs", type=int, default=3)
+    parser.add_argument("--mesa-stats", action="store_true",
+                        help="include Mesa’s own disk shader cache hits/misses, if the driver reports them")
     args = parser.parse_args()
     if not 1 <= args.pairs <= 30:
         parser.error("--pairs must be between 1 and 30")
@@ -50,7 +62,7 @@ def main():
     for pair in range(args.pairs):
         with tempfile.TemporaryDirectory(prefix="sprout-shader-cache-") as cache:
             for launch in ("first", "second"):
-                row = measure(args.binary.resolve(), args.project.resolve(), cache)
+                row = measure(args.binary.resolve(), args.project.resolve(), cache, args.mesa_stats)
                 rows.append(dict(pair=pair + 1, launch=launch, **row))
     medians = {
         launch: {metric: statistics.median(r[metric] for r in rows if r["launch"] == launch)
