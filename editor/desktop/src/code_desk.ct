@@ -17,6 +17,7 @@ priv use templates.{Template, all_templates, save_template, template_text}
 const MAX_FILE: usize = 4000000
 
 enum CodeEvent : Clone {
+    Draft(code_recovery.Event),
     /// News of one run of the server. Older runs are ignored.
     News(usize, News),
     Open(String),
@@ -62,6 +63,7 @@ enum CodeEvent : Clone {
     CheckDisk,
 }
 enum Want : Clone {
+    Draft(code_recovery.Work),
     After(String, u64, CodeEvent),
     Focus(String),
     Copy(String),
@@ -89,6 +91,10 @@ struct CodeFile {
     readonly: bool,
     /// What the file held when it was last read or written.
     priv disk: String,
+    priv missing: bool,
+    priv draft_slot: Option<code_recovery.Slot>,
+    priv draft_seq: u64,
+    priv retired_at: Option<u64>,
     /// Someone else changed it while it also has changes here.
     conflict: bool,
     /// First row and column shown.
@@ -118,6 +124,10 @@ CodeFile {
             colours,
             readonly,
             disk: text.to_string(),
+            missing: false,
+            draft_slot: Option.None,
+            draft_seq: 0,
+            retired_at: Option.None,
             conflict: false,
             top: 0.0,
             left: 0.0,
@@ -417,6 +427,11 @@ priv struct Ticket : Clone {
 }
 
 struct CodeDesk {
+    drafts: List<code_recovery.Entry>,
+    draft_review: Option<Shared<code_recovery.Review>>,
+    draft_pick: String,
+    draft_page: usize,
+    draft_list_page: usize,
     root: String,
     /// The Carrot package the server looks after.
     package: Option<String>,
@@ -484,6 +499,11 @@ CodeDesk {
     fn new(root: str, package: Option<String>): CodeDesk {
         CodeDesk {
             root: clean_path(root),
+            drafts: .new(),
+            draft_review: Option.None,
+            draft_pick: String.new(),
+            draft_page: 0,
+            draft_list_page: 0,
             package: package.map(|p: String| clean_path(p.as_str())),
             program: "carrot".to_string(),
             files: .new(),
@@ -864,7 +884,7 @@ CodeDesk {
         }
         match project.read_text(path.as_str(), MAX_FILE) {
             Result.Ok(text) => {
-                let mine = path.starts_with(format("{}/", self.root).as_str())
+                let mine = code_recovery.relative_to(self.root.as_str(), path.as_str()).is_some()
                 let mut f = CodeFile.new(path.as_str(), base_name(path.as_str()), text.as_str(), !mine)
                 if let Option.Some(list) = self.heard.get(&path) {
                     f.problems = (*list).clone()
@@ -899,6 +919,9 @@ CodeDesk {
                 return
             }
         }
+        if !self.forget_draft(i) {
+            return
+        }
         let gone = self.files.remove(i)
         if self.ready() && gone.sent.is_some() {
             self.lsp[0].closed(gone.path.as_str())
@@ -923,14 +946,19 @@ CodeDesk {
         if self.files[i].readonly {
             return Result.Err(format("{} belongs to the toolchain and is read only.", self.files[i].name))
         }
-        if !over && fs.exists(path.as_str()) {
-            let now = project.read_text(path.as_str(), MAX_FILE) orelse self.files[i].disk.clone()
-            if now != self.files[i].disk {
-                self.files[i].conflict = true
-                let why = format("{} was also changed outside Studio. Choose which to keep.", self.files[i].name)
-                self.say(true, why.clone())
-                return Result.Err(why)
-            }
+        let name = code_recovery
+            .relative_to(self.root.as_str(), path.as_str())
+            .ok_or("Not a writable project file.".to_string())?
+        let now = code_recovery.source(self.root.as_str(), name.as_str())?
+        let agrees = match now {
+            Option.Some(text) => !self.files[i].missing && text == self.files[i].disk,
+            Option.None => self.files[i].missing,
+        }
+        if !over && !agrees {
+            self.files[i].conflict = true
+            let why = format("{} was also changed outside Studio. Choose which to keep.", self.files[i].name)
+            self.say(true, why.clone())
+            return Result.Err(why)
         }
         let text = self.files[i].text.encode()
         let done = write_whole(path.as_str(), text.as_str())
@@ -940,7 +968,11 @@ CodeDesk {
                 let mark = f.text.mark()
                 f.text.mark_saved(mark)
                 f.disk = text
+                f.missing = false
                 f.conflict = false
+                if !self.forget_draft(i) {
+                    return Result.Err("Source saved, but its recovery copy could not be retired.".to_string())
+                }
                 self.stale = true
                 if self.ready() && self.files[i].carrot() {
                     self.flush()
@@ -1000,6 +1032,7 @@ CodeDesk {
         let mark = self.files[i].text.mark()
         self.files[i].text.mark_saved(mark)
         self.files[i].disk = now
+        self.files[i].missing = false
         self.stale = true
         self.files[i].conflict = false
         self.edited(i)
@@ -1021,6 +1054,172 @@ CodeDesk {
         }
         self.active = was
         self.after("code-sync", 60, CodeEvent.Sync)
+    }
+    /// A successful explicit save or discard cannot be followed by an older
+    /// worker publishing a stale draft. Retire only the exact adopted copy.
+    priv fn forget_draft(&mut self, i: usize): bool {
+        let f = &mut self.files[i]
+        f.retired_at = Option.Some(f.text.version)
+        let Option.Some(slot) = f.draft_slot.clone() else {
+            return true
+        }
+        f.draft_seq += 1
+        if let Result.Err(e) = slot.apply(f.draft_seq, Option.None) {
+            self.say(true, e)
+            return false
+        }
+        f.draft_slot = Option.None
+        true
+    }
+    fn forget_open_drafts(&mut self): bool {
+        for i in 0..self.files.len() {
+            if !self.forget_draft(i) {
+                return false
+            }
+        }
+        true
+    }
+    priv fn draft_event(&mut self, e: code_recovery.Event) {
+        match e {
+            code_recovery.Event.Idle(path, version) => {
+                let Option.Some(i) = self.index_of(path.as_str()) else {
+                    return
+                }
+                let root = self.root.clone()
+                let f = &mut self.files[i]
+                if f.readonly || f.text.version != version || f.retired_at == Option.Some(version) {
+                    return
+                }
+                let Option.Some(name) = code_recovery.relative_to(root.as_str(), path.as_str()) else {
+                    return
+                }
+                if !f.text.dirty() && f.draft_slot.is_none() {
+                    return
+                }
+                let slot = match f.draft_slot.clone() {
+                    Option.Some(old) => old,
+                    Option.None => code_recovery.Slot.new(root.as_str(), name.as_str(), Option.None),
+                }
+                f.draft_seq += 1
+                let content = if f.text.dirty() { Option.Some((f.disk.clone(), f.text.encode())) } else { Option.None }
+                f.draft_slot = Option.Some(slot.clone())
+                let seq = f.draft_seq
+                self.wants.push(Want.Draft(code_recovery.Work.Write(slot, seq, content)))
+            }
+            code_recovery.Event.Wrote(root, result) if root == self.root => {
+                if let Result.Err(why) = result {
+                    self.say(true, format("Could not protect unsaved code: {}", why))
+                }
+            }
+            code_recovery.Event.Catalogued(root, result) if root == self.root => {
+                match result {
+                    Result.Ok(list) => {
+                        self.drafts = list.entries
+                        self.draft_list_page = 0
+                        for w in list.warnings {
+                            self.say(true, w.clone())
+                        }
+                    }
+                    Result.Err(why) => self.say(true, why),
+                }
+            }
+            code_recovery.Event.ReviewFile(entry) => {
+                self.draft_pick = entry.receipt.clone()
+                self.draft_review = Option.None
+                self.wants.push(Want.Draft(code_recovery.Work.Read(self.root.clone(), entry)))
+            }
+            code_recovery.Event.Reviewed(root, pick, result) if root == self.root && pick == self.draft_pick => {
+                match result {
+                    Result.Ok(r) => {
+                        self.draft_review = Option.Some(r)
+                        self.draft_page = 0
+                    }
+                    Result.Err(e) => self.say(true, e),
+                }
+            }
+            code_recovery.Event.Restore => {
+                if let Option.Some(r) = self.draft_review.clone() {
+                    self.wants.push(Want.Draft(code_recovery.Work.Verify(self.root.clone(), r)))
+                }
+            }
+            code_recovery.Event.Restored(root, pick, result) if root == self.root && pick == self.draft_pick => {
+                match result {
+                    Result.Ok(r) => self.restore_draft(r.get()),
+                    Result.Err(e) => self.say(true, e),
+                }
+            }
+            code_recovery.Event.Discard => {
+                if let Option.Some(r) = self.draft_review.clone() {
+                    self.wants.push(Want.Draft(code_recovery.Work.Remove(self.root.clone(), r.get().entry.clone())))
+                }
+            }
+            code_recovery.Event.Removed(root, pick, result) if root == self.root => {
+                match result {
+                    Result.Ok(()) => self.drop_offer(pick.as_str()),
+                    Result.Err(e) => self.say(true, e),
+                }
+            }
+            code_recovery.Event.Page(p) => self.draft_page = p,
+            code_recovery.Event.ListPage(p) => self.draft_list_page = p,
+            code_recovery.Event.Back => {
+                self.draft_pick.clear()
+                self.draft_review = Option.None
+            }
+            code_recovery.Event.Refresh => {
+                self.draft_pick.clear()
+                self.draft_review = Option.None
+                self.wants.push(Want.Draft(code_recovery.Work.Scan(self.root.clone())))
+            }
+            _ => {}
+        }
+    }
+    priv fn drop_offer(&mut self, receipt: str) {
+        if let Option.Some(n) = self.drafts.iter().position(|v| v.receipt.as_str() == receipt) {
+            let _ = self.drafts.remove(n)
+        }
+        if self.draft_pick.as_str() == receipt {
+            self.draft_review = Option.None
+            self.draft_pick.clear()
+            self.draft_page = 0
+        }
+        self.draft_list_page = self.draft_list_page.min(self.drafts.len().saturating_sub(1) / 4)
+    }
+    priv fn restore_draft(&mut self, r: &code_recovery.Review) {
+        let path = code_recovery.under(self.root.as_str(), r.entry.relative.as_str())
+        let missing = r.disk.is_none()
+        let disk = r.disk.clone() orelse String.new()
+        let i = match self.index_of(path.as_str()) {
+            Option.Some(i) => {
+                if self.files[i].text.dirty() {
+                    self.say(true, "This tab also has unsaved changes. Save or close it first.".to_string())
+                    return
+                }
+                self.reload(i, disk.clone())
+                i
+            }
+            Option.None => {
+                self.files.push(CodeFile.new(path.as_str(), base_name(path.as_str()), disk.as_str(), false))
+                self.files.len() - 1
+            }
+        }
+        let root = self.root.clone()
+        self.active = i
+        let f = &mut self.files[i]
+        let end = f.text.end()
+        let edit = Edit { from: Pos.new(0, 0), to: end, text: r.draft.replace("\r\n", "\n") }
+        f.text.apply(List<Edit>.from([edit]))
+        f.text.crlf = r.draft.contains("\r\n")
+        // A missing empty file, or only different line endings, still needs Save.
+        if missing || (r.draft != disk && !f.text.dirty()) {
+            f.text.mark_saved(u64.MAX)
+        }
+        f.missing = missing
+        f.draft_slot = Option.Some(
+            code_recovery.Slot.new(root.as_str(), r.entry.relative.as_str(), Option.Some(r.entry.receipt.clone())),
+        )
+        self.edited(i)
+        self.drop_offer(r.entry.receipt.as_str())
+        self.say(false, "Recovered into the tab. The saved source was not changed.".to_string())
     }
     /// The project's sources, for opening one by name.
     fn sources(&self): List<String> {
@@ -1064,6 +1263,12 @@ CodeDesk {
     priv fn edited(&mut self, i: usize) {
         let touched = self.files[i].settle()
         if touched {
+            if !self.files[i].readonly {
+                let file = &self.files[i]
+                let event = code_recovery.Event.Idle(file.path.clone(), file.text.version)
+                let key = format("code-draft:{}", file.path)
+                self.after(key.as_str(), 750, CodeEvent.Draft(event))
+            }
             self.refind()
             self.after("code-sync", 60, CodeEvent.Sync)
         }
@@ -1871,6 +2076,7 @@ CodeDesk {
                     self.card = Option.None
                 }
             }
+            CodeEvent.Draft(event) => self.draft_event(event),
             CodeEvent.CheckDisk => self.check_disk(),
             CodeEvent.Sync => self.study(),
             CodeEvent.Do(command) => self.run_command(command.as_str()),
