@@ -409,6 +409,28 @@ The `editor` library remains window-independent, with `EditorModel`, the shared
 command palette, prefab overrides, task queue and recovery model. Shipped game
 packages do not depend on the editor.
 
+### Inspect a running game
+
+While playing a project with game code, open **Scene → Inspect running world** to see
+entities as they exist in the game process, rather than its original editable scene.
+Filter by exact component type (case-insensitive), page through 32 objects at a time,
+then select an object and click a reflected field to watch its last 32 changed samples.
+Spawned objects have their own durable runtime IDs. Samples are taken on editor polls,
+not on every game instruction. Returning to the edited scene leaves its selection intact.
+
+The game library is built with source symbols. If a game system panics, Studio keeps
+the original panic site and its enclosing registered system even when a long stack
+trace follows. It opens the source line and column when they are inside the current
+game's source tree; the Console row can reopen it. Plain OS exits and stripped/external
+frames do **not** invent a file or a system. Run the native guest smoke (including a
+second invocation that is *supposed to fail* at `seed.ct:8:19`) with:
+
+```sh
+carrot build packages/script_host --example live_world --locked -o ./sprout-world-probe
+./sprout-world-probe packages/game
+./sprout-world-probe packages/game crash
+```
+
 ### The game window
 
 ![The game window with its toolbar, a running game and the full statistics panel](studio-game.png)
