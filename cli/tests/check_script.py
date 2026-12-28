@@ -172,7 +172,7 @@ def told(*command, lines=60):
     print(f"\n--- {' '.join(command)}", *(line[:240] for line in text[:lines]), sep="\n", flush=True)
 
 
-def explain_growth(command, cycles, images, pair):
+def explain_growth(command, cycles, images, pair, env):
     """Name what grew on macOS: regions, kinds of blocks, and who made the lost ones."""
     def look(pid, tenth):
         if tenth in (1, 10):
@@ -183,7 +183,7 @@ def explain_growth(command, cycles, images, pair):
             told("malloc_history", str(pid), "-allBySize", lines=120)
 
     # Each stack is recorded, which takes long, so there are fewer swaps.
-    env = dict(os.environ, MallocStackLogging="1")
+    env = dict(env, MallocStackLogging="1")
     tenths([*command, str(cycles)], cycles, images, pair, env, look)
 
 
@@ -232,22 +232,28 @@ def check_soak(cwd, cycles, release=False):
     env = dict(os.environ, CARROT_TARGET_DIR=str(cwd / "target"))
     for args in builds:
         subprocess.run(["carrot", "build", *args, "--locked", *(["--release"] if release else [])], cwd=ROOT, env=env, check=True, capture_output=True, timeout=300)
-    sizes = tenths([str(soak), str(first), str(second), str(cycles)], cycles, images, (first, second))
-    key = "private_kib" if "private_kib" in sizes[0] else "rss_kib"
-    series = [s[key] for s in sizes]
-    print(f"{cycles} swaps, {key} per tenth: {series}", flush=True)
-    growth = series[-1] - series[0]
+    def grown(program, what, env=None):
+        sizes = tenths([str(program), str(first), str(second), str(cycles)], cycles, images, (first, second), env)
+        key = "private_kib" if "private_kib" in sizes[0] else "rss_kib"
+        series = [s[key] for s in sizes]
+        print(f"{what}, {key} per tenth: {series}", flush=True)
+        return series[-1] - series[0]
+
+    growth = grown(soak, f"{cycles} swaps")
     if sys.platform == "darwin":
-        # dyld keeps a little of every load. Only what comes on top is Sprout's.
+        # The loader keeps a little of every load, and so does the C library of the
+        # exit hook in each library that Carrot builds. Only the rest is Sprout's.
+        hooks = cwd / "hooks.dylib"
+        subprocess.run(["cc", "-O1", "-Wall", "-Werror", "-dynamiclib", "-o", str(hooks),
+                        str(ROOT / "cli/tests/reload_hooks.c")], check=True, timeout=120)
+        env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(hooks))
+        growth = grown(soak, "without the exit hooks of the games", env)
         control = cwd / "control"
         subprocess.run(["cc", "-O1", "-Wall", "-Werror", "-o", str(control),
                         str(ROOT / "cli/tests/reload_control.c")], check=True, timeout=120)
-        sizes = tenths([str(control), str(first), str(second), str(cycles)], cycles, images, (first, second))
-        series = [s[key] for s in sizes]
-        print(f"the system loader alone, {key} per tenth: {series}", flush=True)
-        growth -= max(0, series[-1] - series[0])
+        growth -= max(0, grown(control, "the system loader alone, without them too", env))
         if growth > GROWTH_KIB:
-            explain_growth([str(soak), str(first), str(second)], min(cycles, 2000), images, (first, second))
+            explain_growth([str(soak), str(first), str(second)], min(cycles, 2000), images, (first, second), env)
     # First tenth warms the allocator. The allowed drift is fixed rather than
     # growing with cycle count, so a linear leak cannot pass a longer soak.
     assert growth <= GROWTH_KIB, f"memory grew by {growth} KiB after the warmup"
