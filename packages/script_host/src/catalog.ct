@@ -1,0 +1,386 @@
+//! Project scene/prefab library. Names come from authors, but never become
+//! filesystem paths. The index refers to immutable UUID directories; the
+//! original single-scene layout remains valid until a project needs more.
+priv use std.fs
+priv use std.fs.File
+priv use std.io.IoErrorKind
+priv use std.path.Path
+priv use std.serialize.deny_unknown_fields
+
+priv use filelock.{FileLock, LockMode}
+priv use json
+priv use sprout_commands.{MAX_SCENE_BYTES, Session, load_scene}
+priv use sprout_game.{NamedScene, SceneLibrary, valid_scene_name}
+priv use tempfile.TempFile
+priv use uuid.Uuid
+
+priv use scene.placements
+
+priv const INDEX: str = "sprout.scenes.json"
+priv const FILE: str = "scene.sprout.json"
+priv const MAX_INDEX: usize = 128 * 1024
+priv const MAX_LIBRARY_BYTES: usize = 64 * 1024 * 1024
+
+#[deny_unknown_fields]
+struct SceneFile : Clone, Serialize, Deserialize {
+    name: String,
+    /// Empty only for the historical root document.
+    key: String,
+}
+#[deny_unknown_fields]
+priv struct Index : Clone, Serialize, Deserialize {
+    version: u32,
+    start: String,
+    scenes: List<SceneFile>,
+    prefabs: List<SceneFile>,
+}
+
+/// One opened catalog. Edits use a lock and reject a stale index; only the
+/// index is atomically swapped. Removing an entry never destroys the user's
+/// file or its pending recovery journal.
+struct SceneBook : Clone {
+    root: String,
+    priv data: Index,
+    priv before: Option<String>,
+}
+priv fn join(dir: str, file: str): String {
+    Path.new(dir).join(file).as_str().to_string()
+}
+priv fn inspect(path: str, folder: bool): Result<bool, String> {
+    let meta = match fs.metadata(path) {
+        Result.Ok(v) => v,
+        Result.Err(e) if e.kind() == IoErrorKind.NotFound => return Result.Ok(false),
+        Result.Err(e) => return Result.Err(format("Inspect {}: {}", path, e)),
+    }
+    if meta.is_symlink()
+        || (folder && !meta.is_dir())
+        || (!folder && !meta.is_file())
+        || fs.canonicalize(path).map_err(|e| format("Resolve {}: {}", path, e))?.as_str() != path {
+        return Result.Err(
+            format("Expected an ordinary project {} at {}.", if folder { "directory" } else { "file" }, path),
+        )
+    }
+    Result.Ok(true)
+}
+priv fn read_index(root: str): Result<Option<String>, String> {
+    let path = join(root, INDEX)
+    if !inspect(path.as_str(), false)? {
+        return Result.Ok(Option.None)
+    }
+    let mut file = File.open(path.as_str()).map_err(|e| format("Open scene index: {}", e))?
+    let mut bytes = List<u8>.new()
+    loop {
+        let remaining = (MAX_INDEX + 1 - bytes.len()).min(8192)
+        let n = file.read(&mut bytes, remaining).map_err(|e| format("Read scene index: {}", e))?
+        if bytes.len() > MAX_INDEX {
+            return Result.Err("Scene index is too large.".to_string())
+        }
+        if n == 0 {
+            break
+        }
+    }
+    Result.Ok(Option.Some(encoding.from_utf8(bytes.as_slice()).map_err(|_| "Scene index is not UTF-8.".to_string())?))
+}
+priv fn initial(): Index {
+    Index {
+        version: 1,
+        start: "Main".to_string(),
+        scenes: [SceneFile { name: "Main".to_string(), key: String.new() }].to_list(),
+        prefabs: .new(),
+    }
+}
+priv fn valid(index: &Index): Result<(), String> {
+    if index.version != 1 || index.scenes.is_empty() || index.scenes.len() + index.prefabs.len() > 512 {
+        return Result.Err("Unsupported or oversized scene index.".to_string())
+    }
+    let mut keys = Set<String>.new()
+    for (entries, prefab) in [(&index.scenes, false), (&index.prefabs, true)] {
+        let mut names = Set<String>.new()
+        for item in entries.iter() {
+            if !valid_scene_name(item.name.as_str())
+                || !names.insert(item.name.clone())
+                || !keys.insert(item.key.clone()) {
+                return Result.Err("Invalid or duplicate scene/prefab identity.".to_string())
+            }
+            if item.key.is_empty() {
+                if prefab {
+                    return Result.Err("A prefab cannot use the root scene.".to_string())
+                }
+            } else {
+                let key = Uuid.parse(item.key.as_str()).map_err(|_| "Invalid scene file key.".to_string())?
+                if format("{}", key) != item.key {
+                    return Result.Err("Noncanonical scene file key.".to_string())
+                }
+            }
+        }
+    }
+    if !index.scenes.iter().any(|e| e.name == index.start) {
+        return Result.Err("The startup scene does not exist.".to_string())
+    }
+    Result.Ok(())
+}
+priv fn replace_file(folder: str, name: str, text: str): Result<(), String> {
+    let path = join(folder, name)
+    let _ = inspect(path.as_str(), false)?
+    let mut tmp = TempFile.new_in(folder).map_err(|e| format("Create temporary {}: {}", name, e))?
+    tmp.write_all(text.as_bytes()).map_err(|e| format("Write {}: {}", name, e))?
+    tmp.persist_closed(path.as_str()).map_err(|e| format("Publish {}: {}", name, e))
+}
+
+SceneBook {
+    /// A legacy project is read-only on open. Its one unnamed file is exposed
+    /// as Main; the first real catalog edit publishes its name into the index.
+    fn open(root: str): Result<SceneBook, String> {
+        let dir = fs.canonicalize(root).map_err(|e| format("Open scene library: {}", e))?
+        if !inspect(dir.as_str(), true)? {
+            return Result.Err("Missing scene project.".to_string())
+        }
+        let before = read_index(dir.as_str())?
+        let data = match before.clone() {
+            Option.Some(text) => json.from_str<Index>(text.as_str()).map_err(|e| format("Read scene index: {}", e))?,
+            Option.None => initial(),
+        }
+        valid(&data)?
+        Result.Ok(SceneBook { root: dir, data, before })
+    }
+    /// Independent authored world namespace for each new scene.
+    fn blank(): Result<Session, String> {
+        let compact = format("{}", Uuid.v4()).replace("-", "")
+        Session.new(compact.as_str()[0..16]).map_err(|e| e.message)
+    }
+    fn enabled(&self): bool {
+        self.before.is_some()
+    }
+    fn start(&self): str {
+        self.data.start.as_str()
+    }
+    fn entries(&self, prefabs: bool = false): [SceneFile] {
+        if prefabs {
+            self.data.prefabs.as_slice()
+        } else {
+            self.data.scenes.as_slice()
+        }
+    }
+    fn entry(&self, name: str, prefab: bool = false): Result<SceneFile, String> {
+        for item in self.entries(prefab) {
+            if item.name.as_str() == name {
+                return Result.Ok(item.clone())
+            }
+        }
+        Result.Err(format("No such {}: {}", if prefab { "prefab" } else { "scene" }, name))
+    }
+    /// Accepted names are resolved through the validated registry every time.
+    /// Even a manually planted symlink or junction fails closed.
+    fn directory(&self, name: str, prefab: bool = false): Result<String, String> {
+        let item = self.entry(name, prefab)?
+        if item.key.is_empty() {
+            return Result.Ok(self.root.clone())
+        }
+        let base = join(self.root.as_str(), if prefab { "prefabs" } else { "scenes" })
+        let path = join(base.as_str(), item.key.as_str())
+        if !inspect(base.as_str(), true)? || !inspect(path.as_str(), true)? {
+            return Result.Err(format("Missing document directory for {}.", name))
+        }
+        Result.Ok(path)
+    }
+    fn document(&self, name: str, prefab: bool = false): Result<Session, String> {
+        let dir = self.directory(name, prefab)?
+        let path = join(dir.as_str(), FILE)
+        if !inspect(path.as_str(), false)? {
+            return Result.Err(format("No saved document for {}.", name))
+        }
+        let mut file = File.open(path.as_str()).map_err(|e| format("Open {}: {}", name, e))?
+        load_scene(&mut file).map_err(|e| format("Read {}: {}", name, e.message))
+    }
+    /// Serialize every named graph into one portable catalog. `current` is the
+    /// unsaved Studio scene, when supplied. Packaged games use `startup`.
+    fn library(&self, current: Option<&Session>, name: str): Result<SceneLibrary, String> {
+        let mut out = SceneLibrary.new()
+        out.start = if current.is_some() { name.to_string() } else { self.data.start.clone() }
+        let mut bytes: usize = 0
+        for prefab in [false, true] {
+            for item in self.entries(prefab) {
+                let rows = if !prefab && current.is_some() && name == item.name.as_str() {
+                    placements(current.unwrap()).map_err(|e| e.message)?
+                } else {
+                    let dir = self.directory(item.name.as_str(), prefab)?
+                    let path = join(dir.as_str(), FILE)
+                    if !inspect(path.as_str(), false)? {
+                        return Result.Err(format("Save {} before playing the project.", item.name))
+                    }
+                    let n = fs.metadata(path.as_str()).map_err(|e| format("Inspect scene file: {}", e))?.size
+                    if n > MAX_SCENE_BYTES as u64 || n > (MAX_LIBRARY_BYTES - bytes) as u64 {
+                        return Result.Err("Scene library exceeds the read budget.".to_string())
+                    }
+                    bytes += n as usize
+                    placements(&self.document(item.name.as_str(), prefab)?).map_err(|e| e.message)?
+                }
+                let asset = NamedScene.new(item.name.as_str(), rows)
+                if prefab {
+                    out.prefabs.push(asset)
+                } else {
+                    out.scenes.push(asset)
+                }
+            }
+        }
+        out.validate().map_err(|e| format("Invalid scene library: {}", e))?
+        Result.Ok(out)
+    }
+    priv fn lock(&self): Result<FileLock, String> {
+        let path = join(self.root.as_str(), ".sprout-scenes.lock")
+        let _ = inspect(path.as_str(), false)?
+        let lock = FileLock
+            .try_lock(path.as_str(), LockMode.Exclusive)
+            .map_err(|e| format("Lock scene index: {}", e))?
+            .ok_or("Scene index is busy.".to_string())?
+        if read_index(self.root.as_str())? != self.before {
+            return Result.Err("The scene index changed in another editor; reopen the project.".to_string())
+        }
+        Result.Ok(lock)
+    }
+    priv fn publish(&mut self, data: Index): Result<(), String> {
+        valid(&data)?
+        let text = json.to_string_pretty(&data).map_err(|e| format("Encode scenes: {}", e))?
+        if text.len() > MAX_INDEX {
+            return Result.Err("Scene index is too large.".to_string())
+        }
+        replace_file(self.root.as_str(), INDEX, text.as_str())?
+        self.before = Option.Some(text)
+        self.data = data
+        Result.Ok(())
+    }
+    /// Create from a validated document; no existing asset file is replaced.
+    fn add(&mut self, name: str, doc: &Session, prefab: bool = false): Result<(), String> {
+        let _lock = self.lock()?
+        let mut data = self.data.clone()
+        let key = format("{}", Uuid.v4())
+        let row = SceneFile { name: name.to_string(), key: key.clone() }
+        if prefab {
+            data.prefabs.push(row)
+        } else {
+            data.scenes.push(row)
+        }
+        valid(&data)?
+        let text = doc.snapshot().map_err(|e| e.message)?
+        if text.len() > MAX_SCENE_BYTES {
+            return Result.Err("Scene exceeds the file limit.".to_string())
+        }
+        let base = join(self.root.as_str(), if prefab { "prefabs" } else { "scenes" })
+        if !inspect(base.as_str(), true)? {
+            fs.create_dir(base.as_str()).map_err(|e| format("Create document collection: {}", e))?
+        }
+        if !inspect(base.as_str(), true)? {
+            return Result.Err("Missing document collection.".to_string())
+        }
+        let dir = join(base.as_str(), key.as_str())
+        fs.create_dir(dir.as_str()).map_err(|e| format("Create document directory: {}", e))?
+        if !inspect(dir.as_str(), true)? {
+            return Result.Err("Missing new document directory.".to_string())
+        }
+        replace_file(dir.as_str(), FILE, text.as_str())?
+        self.publish(data)
+    }
+    fn rename(&mut self, old: str, name: str, prefab: bool = false): Result<(), String> {
+        let _lock = self.lock()?
+        let found = self.entry(old, prefab)?
+        let mut data = self.data.clone()
+        if prefab {
+            for item in data.prefabs.iter_mut() {
+                if item.key == found.key {
+                    item.name = name.to_string()
+                }
+            }
+        } else {
+            for item in data.scenes.iter_mut() {
+                if item.key == found.key {
+                    item.name = name.to_string()
+                }
+            }
+        }
+        if !prefab && data.start.as_str() == old {
+            data.start = name.to_string()
+        }
+        self.publish(data)
+    }
+    /// Remove it from the playable project, but keep the authored document as
+    /// a recoverable orphan. The user must choose another startup scene first.
+    fn remove(&mut self, name: str, prefab: bool = false): Result<(), String> {
+        let _lock = self.lock()?
+        let _ = self.entry(name, prefab)?
+        if !prefab && self.start() == name {
+            return Result.Err("Choose a different startup scene before deleting this one.".to_string())
+        }
+        let mut data = self.data.clone()
+        if prefab {
+            data.prefabs.retain(|r: &SceneFile| r.name.as_str() != name)
+        } else {
+            data.scenes.retain(|r: &SceneFile| r.name.as_str() != name)
+        }
+        self.publish(data)
+    }
+    fn startup(&mut self, name: str): Result<(), String> {
+        let _lock = self.lock()?
+        let _ = self.entry(name)?
+        let mut data = self.data.clone()
+        data.start = name.to_string()
+        self.publish(data)
+    }
+    /// Change one asset without rebuilding the catalog or another document.
+    fn save(&self, name: str, doc: &Session, prefab: bool = false): Result<(), String> {
+        let _lock = self.lock()?
+        let dir = self.directory(name, prefab)?
+        let text = doc.snapshot().map_err(|e| e.message)?
+        if text.len() > MAX_SCENE_BYTES {
+            return Result.Err("Scene exceeds the file limit.".to_string())
+        }
+        replace_file(dir.as_str(), FILE, text.as_str())
+    }
+}
+
+test "project scene book persists startup renames and named prefabs without reviving a deleted scene" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let mut book = SceneBook.open(dir.path()).unwrap()
+    assert(!book.enabled())?
+    let main = Session.new("0000000000000001").unwrap()
+    book.save("Main", &main).unwrap()
+    let mut cave = Session.new("0000000000000002").unwrap()
+    cave
+        .dispatch(
+            "create_entity",
+            r#"{"id":"0000000000000008","name":"Bat","parent":null,"position":{"x":2,"y":0,"z":0}}"#,
+        )
+        .unwrap()
+    book.add("Cave", &cave).unwrap()
+    let path = book.directory("Cave").unwrap()
+    book.add("Flock", &cave, true).unwrap()
+    let mut stale = SceneBook.open(dir.path()).unwrap()
+    book.rename("Cave", "Night cave").unwrap()
+    assert(stale.startup("Main").is_err())?
+    assert_eq(book.directory("Night cave").unwrap(), path)?
+    book.startup("Night cave").unwrap()
+    assert(book.remove("Night cave").is_err())?
+    assert(book.add("../bad", &cave).is_err())?
+    assert(book.add("Main", &cave).is_err())?
+    let opened = SceneBook.open(dir.path()).unwrap()
+    let data = opened.library(Option.None, "").unwrap()
+    assert_eq(data.start.as_str(), "Night cave")?
+    assert_eq(data.scenes[1].objects[0].name.as_str(), "Bat")?
+    assert_eq(data.prefabs[0].objects[0].id, 8 as u64)?
+    let data = opened.library(Option.Some(&main), "Night cave").unwrap()
+    assert_eq(data.scenes[1].objects.len(), 0 as usize)?
+    book.startup("Main").unwrap()
+    book.remove("Night cave").unwrap()
+    assert(book.entry("Night cave").is_err())?
+    assert(fs.metadata(join(path.as_str(), FILE).as_str()).unwrap().is_file())?
+}
+test "a malformed scene catalog cannot replace or read other files" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let path = dir.join(INDEX)
+    fs
+        .write(
+            path.as_str(),
+            r#"{"version":1,"start":"Bad","scenes":[{"name":"Bad","key":"../not-a-document"}],"prefabs":[]}"#.as_bytes(),
+        )
+        .unwrap()
+    assert(SceneBook.open(dir.path()).is_err())?
+}
