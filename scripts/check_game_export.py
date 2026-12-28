@@ -24,6 +24,16 @@ import time
 import zipfile
 
 MANIFEST = "sprout-export.json"
+# The exact upstream notices are checked in at the compiler pin.
+CARROT_NOTICES = {
+    "wgpu-MIT.txt": "gpu/native/LICENSE.MIT",
+    "wgpu-APACHE.txt": "gpu/native/LICENSE.APACHE",
+    "WebGPU-BSD.txt": "gpu/native/LICENSE.webgpu",
+    "AccessKit-MIT.txt": "radish/native/LICENSE.accesskit",
+    "DejaVu-fonts.txt": "fonts/LICENSE-DEJAVU.txt",
+    "Inter-font.txt": "fonts/LICENSE-INTER.txt",
+    "Unicode.txt": "unicode/LICENSE-UNICODE.txt",
+}
 # Packages that only Studio has. A linked file leaves its path in the program.
 EDITOR = [b"editor_play", b"sprout_editor", b"editor3d", b"script_host", b"editor/desktop", b"editor\\desktop"]
 
@@ -46,6 +56,19 @@ def inspect(package):
         assert not found, f"code of the editor is in the game: {found}"
         assert not any(n.endswith((".ct", "carrot.toml")) for n in names), "source code is in the package"
     return manifest
+
+
+def inspect_notices(package, carrot_packages):
+    """Check every supplied notice byte-for-byte, not just its archive name."""
+    engine = Path(__file__).resolve().parents[1] / "packages"
+    expected = {name: carrot_packages / path for name, path in CARROT_NOTICES.items()}
+    expected["Jolt-MIT.txt"] = engine / "physics" / "licenses" / "Jolt-MIT.txt"
+    with zipfile.ZipFile(package) as archive:
+        for name, source in expected.items():
+            matches = [path for path in archive.namelist() if path == f"licenses/{name}"
+                       or path.endswith(f".app/Contents/Resources/licenses/{name}")]
+            assert len(matches) == 1, (name, matches)
+            assert archive.read(matches[0]) == source.read_bytes(), name
 
 
 def system_only(package, manifest):
@@ -79,6 +102,8 @@ def make(sprout, project, package):
     manifest = inspect(package)
     assert manifest["entry"] == receipt["entry"] and len(manifest["files"]) + 1 == receipt["files"]
     assert receipt["missing"] == [], receipt
+    packages = Path(os.environ.get("CARROT_PACKAGES", Path(__file__).resolve().parents[1] / ".toolchain/carrot/packages"))
+    inspect_notices(package, packages)
     system_only(package, manifest)
     # An export never takes the place of a file without being told to.
     again = subprocess.run([*base, "--output", str(package), "--json"], capture_output=True, timeout=300)
