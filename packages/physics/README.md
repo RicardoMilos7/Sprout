@@ -94,6 +94,15 @@ Mobile builds require like-target Jolt archives and native SDK linking;
 the M0 Android linked proof is not an M3 device execution. Keep target
 checks and hosted CI distinct from native runtime claims.
 
+## Determinism
+
+The same build, world and inputs give the same bodies and contacts, with any number of workers:
+tests compare one thread with the engine's workers, and `games/physics-bench -- 3d` does so for
+1,000 bodies over 780 steps. That needs the same order of spawning and removing, and a fixed step:
+send inputs with their tick, not with the time of a drawn frame. Jolt is built with its
+cross-platform option, but equal results on different systems or processors are not promised.
+A step that reports an error may be half done, so do not go on from it in a replay.
+
 ## Evidence and budget
 
 Initial 12 native semantic tests passed, including real gravity and sleeping,
@@ -105,9 +114,10 @@ executed on pump threads in a 256-body scene.
 
 The `games/physics-bench` workspace consumer measures 5,000 active bodies,
 201 timed frames, peak contacts, XY constraint, p50/p99/worst and missed
-16.67 ms frames including batched readback. The first serial version failed
-the budget; see its recorded numbers. Do not equate a synthetic scene or
-shared-host sample with universal 60 FPS.
+16.67 ms frames including batched readback, and 1,000 active 3D bodies. On the
+[reference PC](../../docs/reference-hardware.md) both budgets are met with the
+engine's workers; 5,000 bodies on one thread are not. A synthetic scene says
+little about a particular game.
 
 ## Unrestricted native 3D rigid bodies
 
