@@ -242,3 +242,9 @@ The agent quickstart includes the corresponding add and edit operations.
 Authoring documents accept up to **16,384 entities** and **8 MiB** of JSON.
 These are shared scene limits, not limits on a smaller transport page or the
 runtime ECS. Each individual command JSON is bounded to 4 KiB.
+
+For the second mobile game, [Pea Steps](../games/platformer/mobile), use
+`"jolt": true` and prepare target-specific physics archives under
+`SPROUT_MOBILE_JOLT`. The real game and its native C++ solver are statically
+linked per ABI, with the original Jolt and appropriate SDK notices.
+**No Jolt provider is needed for Pong.**

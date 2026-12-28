@@ -15,7 +15,9 @@ import uuid
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-GAME = ROOT / "games/pong/mobile"
+GAMES = {name: ROOT / "games" / name / "mobile" for name in ("pong", "platformer")}
+GAME = GAMES["pong"]
+META = None
 NATIVE = {
     "open", "close", "frame", "touch", "active", "width", "height", "abi",
 }
@@ -64,16 +66,25 @@ def symbols(data):
     assert names == NATIVE, names
 
 
-def portable(tmp):
+def portable(tmp, jolt):
     # The game's public ABI is called by separately compiled C, with no mobile
     # OS mocked. Only claim native behavior on this (Linux) host.
     run(["carrot", "test", GAME, "--locked", "--offline"])
     output = tmp / "game.a"
     run(["carrot", "build", GAME, "--locked", "--offline", "--release", "-j1", "-o", output])
     test = tmp / "game-check"
-    run([os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror",
-         "-I" + str(ROOT / "cli/src/mobile_sdk"), ROOT / "scripts/fixtures/mobile_game_smoke.c",
-         output, "-lm", "-ldl", "-lpthread", "-o", test])
+    if META.get("jolt"):
+        if not jolt:
+            raise SystemExit("--jolt-native-lib required: path to your existing Linux libsprout_physics2d.a / libJolt.a")
+        obj = tmp / "check.o"
+        run([os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror",
+             "-I" + str(ROOT / "cli/src/mobile_sdk"), "-c", ROOT / "scripts/fixtures/mobile_platformer_smoke.c", "-o", obj])
+        run([os.getenv("CXX", "c++"), obj, output, jolt / "libsprout_physics2d.a", jolt / "libJolt.a",
+             "-lm", "-ldl", "-lpthread", "-o", test])
+    else:
+        run([os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror",
+             "-I" + str(ROOT / "cli/src/mobile_sdk"), ROOT / "scripts/fixtures/mobile_game_smoke.c",
+             output, "-lm", "-ldl", "-lpthread", "-o", test])
     print(run([test]).stdout.decode().strip())
     for triple, machine in [("aarch64-linux-android", 183), ("x86_64-linux-android", 62),
                             ("aarch64-apple-ios", 2), ("aarch64-apple-ios-sim", 7)]:
@@ -100,9 +111,13 @@ def android(path, z, tmp):
     assert dex[:4] == b"dex\n" and b"Lorg/sprout/engine/GameScreen;" in dex
     assert z.read("assets/licenses/Sprout-MIT.txt") == (ROOT / "LICENSE").read_bytes()
     assert z.read("assets/README.md") == (GAME / "README.md").read_bytes()
+    if META.get("jolt"):
+        assert z.read("assets/licenses/Jolt-MIT.txt") == (ROOT / "packages/physics/licenses/Jolt-MIT.txt").read_bytes()
+        for name in ("Android-NDK.txt", "Android-NDK-toolchain.txt"):
+            assert len(z.read("assets/licenses/" + name)) > 1000
     badging = run([sdk / "aapt2", "dump", "badging", path]).stdout.decode()
-    for expected in ["package: name='org.sprout.pong' versionCode='1' versionName='0.1.0'",
-                     "minSdkVersion:'29'", "targetSdkVersion:'35'", "application: label='Sprout Pong'",
+    for expected in [f"package: name='{META['application_id']}' versionCode='1' versionName='0.1.0'",
+                     "minSdkVersion:'29'", "targetSdkVersion:'35'", f"application: label='{META['title']}'",
                      "launchable-activity: name='org.sprout.engine.GameScreen'", "native-code: 'arm64-v8a' 'x86_64'"]:
         assert expected in badging, (expected, badging)
     run([sdk / "zipalign", "-c", "-P", "16", "4", path])
@@ -130,7 +145,7 @@ def apple(kind, z):
     sim = kind == "ios-simulator"
     base = "SproutGame.app/" if sim else "Payload/SproutGame.app/"
     plist = plistlib.loads(z.read(base + "Info.plist"))
-    assert plist["CFBundleIdentifier"] == "org.sprout.pong" and plist["CFBundleDisplayName"] == "Sprout Pong"
+    assert plist["CFBundleIdentifier"] == META["application_id"] and plist["CFBundleDisplayName"] == META["title"]
     assert plist["CFBundleShortVersionString"] == "0.1.0" and plist["MinimumOSVersion"] == "15.0"
     assert plist["CFBundleSupportedPlatforms"] == ["iPhoneSimulator" if sim else "iPhoneOS"]
     name = base + plist["CFBundleExecutable"]
@@ -139,6 +154,8 @@ def apple(kind, z):
     assert all(not n.endswith("embedded.mobileprovision") and "/_CodeSignature/" not in n for n in z.namelist())
     assert z.read(base + "resources/licenses/Sprout-MIT.txt") == (ROOT / "LICENSE").read_bytes()
     assert z.read(base + "resources/README.md") == (GAME / "README.md").read_bytes()
+    if META.get("jolt"):
+        assert z.read(base + "resources/licenses/Jolt-MIT.txt") == (ROOT / "packages/physics/licenses/Jolt-MIT.txt").read_bytes()
     print(f"{kind}: unsigned ARM64 platform-specific Mach-O, executable permissions, Info.plist and resources")
 
 
@@ -153,7 +170,7 @@ def export(cli, kind, tmp, destination):
         raw = path.read_bytes()
         assert receipt["sha256"] == hashlib.sha256(raw).hexdigest() and receipt["bytes"] == len(raw)
         assert receipt["signing"] == "unsigned" and not receipt["installed"] and not receipt["executed"]
-        assert receipt["target"] == kind and receipt["application_id"] == "org.sprout.pong"
+        assert receipt["target"] == kind and receipt["application_id"] == META["application_id"]
         assert not receipt["cleanup_pending"]
         with zipfile.ZipFile(path) as z:
             assert z.testzip() is None
@@ -167,7 +184,7 @@ def export(cli, kind, tmp, destination):
         print(f"{kind}: {len(raw):,} bytes; sha256 {receipt['sha256']}")
         if destination:
             destination.mkdir(parents=True, exist_ok=True)
-            out = destination / ("sprout-pong-" + kind + ext)
+            out = destination / ("sprout-" + GAME.parent.name + "-" + kind + ext)
             with out.open("xb") as file:
                 file.write(raw)
             (destination / (out.name + ".receipt.json")).write_text(json.dumps(receipt, indent=2) + "\n")
@@ -176,15 +193,20 @@ def export(cli, kind, tmp, destination):
 
 
 def main():
+    global GAME, META
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=["portable", "android", "apple"])
     parser.add_argument("--cli", type=Path)
+    parser.add_argument("--game", choices=sorted(GAMES), default="pong")
+    parser.add_argument("--jolt-native-lib", type=Path, help="host build/stage/lib for the platformer's portable gate")
     parser.add_argument("--out", type=Path, help="copy audited unsigned packages here; refuses existing files")
     args = parser.parse_args()
+    GAME = GAMES[args.game]
+    META = json.loads((GAME / "sprout.mobile.json").read_text())
     with tempfile.TemporaryDirectory(prefix="sprout-native-game-") as work:
         tmp = Path(work)
         if args.platform == "portable":
-            portable(tmp)
+            portable(tmp, args.jolt_native_lib)
         else:
             if not args.cli:
                 parser.error("--cli must point to a built Sprout executable")
