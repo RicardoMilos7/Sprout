@@ -319,3 +319,24 @@ viewing it from the side, and returning: 2 children → 1 facing proxy → 2
 children. An unaligned side-on proxy is explicitly required to produce a
 different image. This is runtime selection/drawing of supplied meshes, not an
 offline automatic simplifier or atlas baker.
+
+### Generate a terrain LOD at import or stream time
+
+`simplify_heightfield(width, depth, spacing_x, spacing_z, heights, stride)`
+takes row-major regular height samples in metres and returns actual uploadable
+`MeshData`, triangle count, and a conservative world-space geometric error.
+Stride 1 gives the original surface. A higher stride must divide both cell
+counts. Interior cells become two triangles; an outer rim fans to the **original
+boundary vertices even when the neighbouring patch uses a different level**.
+Flat patches have zero positional error; a non-flat coarse cell uses a safe
+(upward-rounded) bound from its full height range, so steep smooth ramps can be
+assigned more error than strictly necessary. Drop redundant levels when two
+error bounds coincide. Source-derived normals/UVs are retained at surviving
+vertices; independently authored boundary normals can still need stitching to
+match lighting, even when geometry is watertight. Reject holes, multiple
+heights per XZ point and arbitrary skinned/material-split meshes rather than
+assuming they are heightfields. Supply those meshes' own authored LODs.
+
+The native regression ray-checks 1,089 positions on a jagged patch, including
+all four mixed-resolution boundaries; compares full/coarse hit depth to the
+declared bound; tests flat, nonfinite, over-limit and nondivisible inputs.

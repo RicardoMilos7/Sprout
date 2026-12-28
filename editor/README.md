@@ -162,12 +162,24 @@ Studio keeps working and Settings explains what happened.
 
 A non-modal banner shows the version and an excerpt of its notes. **Remind me
 later** hides it for 24 hours; **Skip this version** suppresses that version
-across restarts without suppressing a newer one. **Install…** in a source
-build opens the official release page for manual instructions; it does not
-replace your checkout, silently fetch an installer or claim an update was
-installed. Native signed installer/update integration requires
-[#131](https://github.com/RicardoMilos7/Sprout/issues/131). Check history,
-channel, interval and dismissals live in the per-user settings file, not in games.
+across restarts without suppressing a newer one. **Install manually…** opens
+the official release page for that version. This is the current behavior of
+both source builds and locally packaged SDKs: nothing is downloaded or run by
+Studio, no checkout is replaced, and no restart is requested.
+
+An in-app installer needs an **already trusted release identity**; a
+`sprout-install.json` receipt or a checksum downloaded beside an installer
+does not establish the publisher's identity. [The official packaging
+contract](../packaging/studio/README.md#tag-and-signing-contract) requires
+owner-reviewed redistribution notices, a trusted public signing key and its
+independently published full fingerprint, native publisher verification and
+a protected release build. Do not fetch a key from the candidate release or
+enter a private signing key in Studio. Until a trusted prior installation and
+a public signed successor exist, the manual route stays in place. The
+remaining transactional replacement, rollback and opt-in restart checks are
+tracked in [#136](https://github.com/RicardoMilos7/Sprout/issues/136);
+producing the signed artifacts is [#131](https://github.com/RicardoMilos7/Sprout/issues/131).
+Check history, channel, interval and dismissals live in the per-user settings file, not in games.
 Tests, captures, smoke modes and exported games never check for Studio updates.
 
 ### Nodes
