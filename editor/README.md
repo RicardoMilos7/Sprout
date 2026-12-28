@@ -164,6 +164,25 @@ edit, animations and particles stand still, and sounds are played only in the ga
 There are no physics bodies, interface controls or animation tracks. A child
 follows the position of its parent, but not its rotation or scale.
 
+### Scenes and prefabs
+
+The **Project** panel lists the scenes of the project: create, open, rename and delete them, and choose the
+one that starts. Below them are the prefabs, objects saved once to be used many times:
+
+- Select objects under one parent and choose **Save as prefab**, in the panel or with a right click. A name
+  typed above is used, or that of the object. The selection becomes the first copy.
+- **Place** puts another copy in the middle of the view. Change it like any other objects.
+- Click a prefab to edit it as a document of its own, save it, and open a scene again. The copies take over
+  what changed, all in one step for Undo. What you changed in a copy stays, field by field and seen from the
+  parent, so a copy that was moved or turned is still the same copy.
+- In the Inspector, below Hierarchy, **Reset copy** drops the changes of the selected copy and leaves it
+  where it stands, **Edit prefab** opens its prefab, and **Detach** makes it independent.
+
+Copies follow when their scene is opened in Studio, so open and save the other scenes that use a prefab
+before you run or ship the game without Studio. A prefab cannot be put in itself, and copies of a deleted
+prefab stay as they are. In code, `commands.prefab("Moth")` spawns one by name
+([more](../packages/game/README.md#scene-changes-and-named-prefabs)).
+
 ### Make a game
 
 ![The World panel beside the Scene tree, with one component open and the systems that use it lit](studio-world.png)
