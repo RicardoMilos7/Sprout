@@ -149,15 +149,16 @@ def apple(kind, z):
     assert plist["CFBundleIdentifier"] == META["application_id"] and plist["CFBundleDisplayName"] == META["title"]
     assert plist["CFBundleShortVersionString"] == "0.1.0" and plist["MinimumOSVersion"] == "15.0"
     assert plist["CFBundleSupportedPlatforms"] == ["iPhoneSimulator" if sim else "iPhoneOS"]
+    assert not any(n.lower().startswith((base + "resources/").lower()) for n in z.namelist()), "macOS reads Resources/ as an old bundle"
     name = base + plist["CFBundleExecutable"]
     assert stat.S_IMODE(z.getinfo(name).external_attr >> 16) & 0o111
     macho(z.read(name), 7 if sim else 2, executable=True)
     assert all(not n.endswith("embedded.mobileprovision") and "/_CodeSignature/" not in n for n in z.namelist())
-    assert z.read(base + "resources/licenses/Sprout-MIT.txt") == (ROOT / "LICENSE").read_bytes()
-    assert z.read(base + "resources/licenses/Carrot-MIT.txt") == (ROOT / "packages/export/src/licenses/Carrot-MIT.txt").read_bytes()
-    assert z.read(base + "resources/README.md") == (GAME / "README.md").read_bytes()
+    assert z.read(base + "game/licenses/Sprout-MIT.txt") == (ROOT / "LICENSE").read_bytes()
+    assert z.read(base + "game/licenses/Carrot-MIT.txt") == (ROOT / "packages/export/src/licenses/Carrot-MIT.txt").read_bytes()
+    assert z.read(base + "game/README.md") == (GAME / "README.md").read_bytes()
     if META.get("jolt"):
-        assert z.read(base + "resources/licenses/Jolt-MIT.txt") == (ROOT / "packages/physics/licenses/Jolt-MIT.txt").read_bytes()
+        assert z.read(base + "game/licenses/Jolt-MIT.txt") == (ROOT / "packages/physics/licenses/Jolt-MIT.txt").read_bytes()
     print(f"{kind}: unsigned ARM64 platform-specific Mach-O, executable permissions, Info.plist and resources")
 
 

@@ -96,8 +96,9 @@ class Pong:
         (a, b), scale = bars, (bars[1][0] - bars[0][0]) / 292
         if any(abs((x[3] - x[1]) / scale - 34) > 2 for x in bars):
             return None
-        # The game draws the dashes of the net from y = 2, every 10.
-        net = [m for m in Mask(picture, (84, 104, 100)).blobs() if a[2] < m[0] < b[0]]
+        # The game draws the dashes of the net in the middle, from y = 2, every 10. The edges of
+        # the clock at the top of the screen can have their colour.
+        net = [m for m in Mask(picture, (84, 104, 100)).blobs() if abs((m[0] + m[2] - a[0] - b[2]) / 2) < 3 * scale]
         if not net:
             return None
         top = min(m[1] for m in net) - 2 * scale
