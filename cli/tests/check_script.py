@@ -274,16 +274,20 @@ def check_platformer(binary, cwd):
     try:
         wait(lambda e: logged("at ")(e) and e["log"]["frame"] >= 60)
         # A new component with its systems joins at a frame boundary.
+        saved = time.monotonic()
         (game / "src/echo.ct").write_text(ECHO, encoding="utf-8")
-        times.append(wait(reload("swapped"))["detail"])
+        wait(reload("swapped"))
+        times.append(time.monotonic() - saved)
         wait(logged("echo 30"))
         # A syntax error, and code for another engine, leave the old game playing.
         source.write_text(original.replace("body.wish = Vec3.new(", "body.wish = = Vec3.new("), encoding="utf-8")
         refused = wait(reload("refused"))["detail"]
         assert refused.startswith("The build stopped at src/hop.ct:"), refused
         wait(logged("echo "))
+        saved = time.monotonic()
         source.write_text(original, encoding="utf-8")
-        times.append(wait(reload("swapped"))["detail"])
+        wait(reload("swapped"))
+        times.append(time.monotonic() - saved)
         shutil.copytree(ROOT / "packages", engine, ignore=shutil.ignore_patterns("target", "*.lock", "script_host"))
         guest = engine / "game/src/guest.ct"
         code = guest.read_text(encoding="utf-8")
@@ -295,10 +299,12 @@ def check_platformer(binary, cwd):
         assert "built for another version of sprout_game" in refused, refused
         echo = int(wait(logged("echo "))["log"]["text"].split()[1])
         # The engine it was made for is back, with an edit of a system.
+        saved = time.monotonic()
         source.write_text(original.replace("stick().x * hopper.speed", "stick().x * hopper.speed * 2.0"),
                           encoding="utf-8")
         manifest.write_text(text, encoding="utf-8")
-        times.append(wait(reload("swapped"))["detail"])
+        wait(reload("swapped"))
+        times.append(time.monotonic() - saved)
         assert int(wait(logged("echo "))["log"]["text"].split()[1]) > echo, "the new component lost its value"
         edited = places[-1][0]
         wait(lambda e: logged("at ")(e) and e["log"]["frame"] >= edited + 30)
@@ -319,8 +325,8 @@ def check_platformer(binary, cwd):
         assert abs(b[1] - a[1]) < 0.03 and b[3] >= a[3], f"the hopper lost its place: {a}, {b}"
     assert places[0][2] == 0.1 and places[-1][2] == 0.2, f"the edited system does not run: {places[-1]}"
     assert places[-1][3] == 1, f"no coin was carried over the edits: {places[-1]}"
-    slow = [t for t in times if int(t.split()[0]) > 3000]
-    print(f"edits reached the running platformer in {', '.join(times)}"
+    slow = [t for t in times if t > 3]
+    print(f"edits reached the running platformer in {', '.join(f'{t:.1f} s' for t in times)} after they were saved"
           + (f"; {len(slow)} over the 3 s limit" if slow else ""))
 
 
@@ -442,11 +448,12 @@ def main():
         folders = [Path(tmp, name) for name in ("live", "bad", "soak", "hop", "debug")]
         for f in folders:
             f.mkdir()
+        # Alone, because it measures how long an edit takes.
+        check_platformer(binary, folders[3])
         # Independent processes in directories of their own.
-        with ThreadPoolExecutor(5) as pool:
+        with ThreadPoolExecutor(4) as pool:
             jobs = [pool.submit(check_new_and_live, binary, folders[0]),
                     pool.submit(lambda: (check_demo(binary), check_failures(binary, folders[1]))),
-                    pool.submit(check_platformer, binary, folders[3]),
                     pool.submit(check_debug_switch, folders[4]),
                     pool.submit(check_soak, folders[2], args.cycles, args.release)]
             for job in jobs:

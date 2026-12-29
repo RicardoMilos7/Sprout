@@ -65,7 +65,8 @@ def main():
         play = [str(host), str(repo / "packages/game"), "debug", str(game)]
         # Once without a debugger, so the library is built before the time below starts.
         subprocess.run(play, check=True, timeout=300, input=b"go\n")
-        subprocess.run([str(check), str(game), "src/seed.ct", "13", "growth", "1", *play], check=True, timeout=60, env=env)
+        subprocess.run([str(check), str(game), "src/seed.ct", "13", "growth", "1", *play], check=True, timeout=90,
+                       env={**env, "SPROUT_DEBUG_READY": str(root / "ready")})
     finally:
         leave(root)
 
