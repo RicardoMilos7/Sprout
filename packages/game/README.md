@@ -227,7 +227,10 @@ always world-space; hosts must not apply the parent a second time.
 `#[system(Phase.Startup)]` runs once before the first frame. Every frame runs
 `Phase.First`, `Phase.Update` (the usual one) and `Phase.Last`. In a phase, systems run
 in the order of their files and lines; `after("walk")` and `before("walk")` change
-that: `#[system, after("walk")]`. Systems run one after another, on one thread.
+that: `#[system, after("walk")]`. Marks such as `after` are imported from `sprout_game`
+like everything else. Systems run one after another. One that
+goes through many entities can use several threads with
+[`parallel_rows`](../../docs/game-testing.md#parallel-game-systems).
 
 ## Already there
 
@@ -341,7 +344,8 @@ What a file may hold:
 
 - GLB (glTF 2.0 binary) with its buffers and PNG or JPEG pictures inside. No `.gltf` with
   files beside it, no Draco, Meshopt or KTX2, and no glTF extensions or `extras`.
-- Triangles that stand still: no skeletons, morph targets, animations or vertex colours.
+- Triangles without vertex colours. Joints, morph targets and animations make it a
+  [character](#animated-characters).
 - At most 100,000 triangles, 300,000 vertices, 64 MB, and pictures of 4096 pixels a side.
 
 Models and materials are drawn in 3D scenes only. Metal reflects lights but not its

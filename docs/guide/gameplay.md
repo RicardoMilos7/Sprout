@@ -1,5 +1,7 @@
 # Read a Sprout game
 
+This page helps you read a game that exists. To write one from nothing, follow [Firefly Night](firefly-night.md).
+
 Start with `my_game/src/`, not the generated `lib.ct`. The scene records which objects exist and what components they start with. Carrot files define what those components mean during Play.
 
 | In a game | Where to see it |

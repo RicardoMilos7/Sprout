@@ -148,6 +148,9 @@ def main():
                        check=True, cwd=ROOT, env=env)
         subprocess.run([sys.executable, ROOT / "cli/tests/check_import.py", binary],
                        check=True, cwd=ROOT, env=env)
+        # Follow the guide that starts from an empty file.
+        subprocess.run([sys.executable, ROOT / "scripts/check_guide_code.py", binary],
+                       check=True, cwd=ROOT, env=env)
         # Edit a game while it runs, and swap them 1,000 times.
         subprocess.run([sys.executable, ROOT / "cli/tests/check_script.py", binary],
                        check=True, cwd=ROOT, env=env)

@@ -1,6 +1,6 @@
 # Make your first Sprout game
 
-Make a playable project of your own, change a rule, and give someone a desktop build. Start with [Cliff Hop (2D)](cliff-hop.md) or [Crate Room (3D)](crate-room.md). Both use the same scene, components and systems in Studio, the headless game runner and the exported application.
+Make a playable project of your own, change a rule, and give someone a desktop build. Start with [Cliff Hop (2D)](cliff-hop.md) or [Crate Room (3D)](crate-room.md). To learn how game code is built, write [Firefly Night](firefly-night.md) from an empty file. Both use the same scene, components and systems in Studio, the headless game runner and the exported application.
 
 ## Install the tools
 
@@ -39,6 +39,7 @@ Look for the `escaped after` log and `Score.seeds = 2` in the final values. The 
 ## What to open next
 
 - [Build Cliff Hop](cliff-hop.md) · [Build Crate Room](crate-room.md)
+- [Firefly Night](firefly-night.md): components, systems, a resource, an event, order, a state and a test, one file at a time.
 - [How the game fits together](gameplay.md): data, schedules, tests, and a glossary for Bevy, Godot or Unity developers.
 - [Coming from Bevy, Godot or Unity](other-engines.md) · [First-use release checklist](first-play.md)
 - [Game API with real code](../../packages/game/README.md) · [Play and persistence tests](../game-testing.md) · [Studio guide](../../editor/README.md)
