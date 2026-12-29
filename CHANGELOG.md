@@ -22,6 +22,9 @@ qualification.
 
 ### Changed
 
+- An edit of a game's code reaches a game played from Studio about three times as
+  fast: builds carry debug information only for a breakpoint, an attached debugger
+  or the game after a crash.
 - The original per-object scripting API has become the ECS game API. Write
   `#[component]` structs and `#[system]` functions; the generator produces
   the glue. Use [the game API](packages/game/README.md).

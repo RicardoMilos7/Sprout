@@ -618,9 +618,11 @@ then select an object and click a reflected field to watch its last 32 changed s
 Spawned objects have their own durable runtime IDs. Samples are taken on editor polls,
 not on every game instruction. Returning to the edited scene leaves its selection intact.
 
-The game library is built with source symbols. If a game system panics, Studio keeps
-the original panic site and its enclosing registered system even when a long stack
-trace follows. It opens the source line and column when they are inside the current
+If a game system panics, Studio keeps the original panic site and its enclosing
+registered system even when a long stack trace follows. The game's code is built
+without debug information, which makes an edit arrive about three times as fast. A panic
+names its place either way; a trace that names the lines of all callers needs a
+debug build, which the game started after a crash gets by itself. It opens the source line and column when they are inside the current
 game's source tree; the Console row can reopen it. Plain OS exits and stripped/external
 frames do **not** invent a file or a system. Run the native guest smoke (including a
 second invocation that is *supposed to fail* at `seed.ct:8:19`) with:
@@ -650,7 +652,14 @@ carrot build packages/script_host --example live_world --locked -o ./sprout-worl
 4. Production signing and OS debugging permissions still apply. If attachment
    is denied, Studio reports the backend error and leaves gameplay alone. It
    never changes system ptrace or code-signing settings. Optimized-away values
-   may be unavailable; Studio builds the game library in debug mode with `-g`.
+   may be unavailable.
+
+A breakpoint or an attached debugger needs debug information in the game's code.
+Studio builds with it while there is a breakpoint, while the debugger is attached,
+and after a crash. If you set the first breakpoint while the game runs, Studio
+builds the code again and swaps it in with the game's state; the Console says so,
+and the breakpoint stays pending until then. Remove all breakpoints and detach to
+get the faster builds back.
 
 Run `python scripts/check-debugger.py` on a desktop that permits native debugger
 attachment. It builds and starts its own fixture, binds a real source line,

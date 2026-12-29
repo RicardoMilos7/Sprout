@@ -421,6 +421,20 @@ def check_soak(cwd, cycles, release=False):
     assert growth <= GROWTH_KIB, f"memory grew by {growth} KiB after the warmup"
 
 
+def check_debug_switch(cwd):
+    """The code of a running game is built again when a debugger is to follow it."""
+    host = cwd / "debug_switch.exe"
+    # Not the target folder of the soak, which builds at the same time.
+    env = dict(os.environ, CARROT_TARGET_DIR=str(cwd / "target"))
+    subprocess.run(["carrot", "build", "packages/script_host", "--example", "debug_switch", "--locked", "-o", str(host)],
+                   cwd=ROOT, env=env, check=True, capture_output=True, timeout=300)
+    # Four builds of a game, which share the machine with the other checks.
+    done = subprocess.run([str(host), str(ROOT / "packages/game")], cwd=cwd, capture_output=True, text=True,
+                          encoding="utf-8", timeout=400)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    print(done.stdout.strip(), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, nargs="?")
@@ -436,18 +450,19 @@ def main():
         parser.error("a CLI binary is required unless --soak-only is used")
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory(prefix="sprout-game-") as tmp:
-        folders = [Path(tmp, name) for name in ("live", "bad", "soak", "hop")]
+        folders = [Path(tmp, name) for name in ("live", "bad", "soak", "hop", "debug")]
         for f in folders:
             f.mkdir()
         # Independent processes in directories of their own.
-        with ThreadPoolExecutor(4) as pool:
+        with ThreadPoolExecutor(5) as pool:
             jobs = [pool.submit(check_new_and_live, binary, folders[0]),
                     pool.submit(lambda: (check_demo(binary), check_failures(binary, folders[1]))),
                     pool.submit(check_platformer, binary, folders[3]),
+                    pool.submit(check_debug_switch, folders[4]),
                     pool.submit(check_soak, folders[2], args.cycles, args.release)]
             for job in jobs:
                 job.result()
-    print("Game code: scaffold, live edit, edited platformer, refused build, kept state, failures and reload soak passed.")
+    print("Game code: scaffold, live edit, edited platformer, refused build, kept state, switch to a debug build, failures and reload soak passed.")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,10 @@ A swap saves the old game, starts the new library from that state, and only then
 unloads the old one. If the build fails, or the new library refuses the state, the old
 code keeps running and the reason is reported.
 
+Builds carry no debug information, so an edit arrives sooner. `LiveScripts.debuggable`
+asks for builds that a debugger can follow; the running code is then built again once
+and swapped in like an edit.
+
 Loading is for desktop development on Windows, Linux and macOS. `carrot` must be
 on `PATH`. A loaded game is native code with the host's full rights: only run
 games you trust.
@@ -28,6 +32,7 @@ games you trust.
 
 `python cli/tests/check_script.py PATH_TO_SPROUT` edits a package while the real
 CLI plays it: a broken edit is refused, a good one keeps the state, and no frame
-is lost. It then swaps two builds 1,000 times with
+is lost. [`debug_switch`](examples/debug_switch.ct) asks for a debug build of a
+running game. The check then swaps two builds 1,000 times with
 [`reload_soak`](examples/reload_soak.ct) and fails if memory grows by more than
 1 MiB. `scripts/check_cli.py` runs it.
