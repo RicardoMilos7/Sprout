@@ -16,6 +16,7 @@ import tempfile
 import tomllib
 
 from notices import first_party
+import windows_runtime
 
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = {"linux-x64": ("linux", "x86_64", "libwgpu_native.so"),
@@ -138,6 +139,9 @@ def stage(args):
         if family == 'win32':
             if args.llvm_dll is None or args.llvm_dll.name != 'LLVM-C.dll': raise ValueError("LLVM-C.dll is required for the Windows compiler")
             checked_copy(args.llvm_dll, out/'toolchain/bin/LLVM-C.dll')
+            if args.runtime_dll is None or args.runtime_dll.name != windows_runtime.NAME: raise ValueError(f"{windows_runtime.NAME} is required for Windows")
+            for place in windows_runtime.PLACES: checked_copy(args.runtime_dll, out/place/windows_runtime.NAME)
+            windows_runtime.check(out)
         info={'schema':1,'product':'Sprout Studio','installed':True,'version':release,'platform':args.platform,
               'engineCommit':engine_rev,'compilerCommit':pin['commit'],
               'compilerVersion':pin['version'],'llvmVersion':details['llvm']}
@@ -154,6 +158,7 @@ def parser():
     for arg in ['output','carrot-source','studio','cli','launcher','compiler','graphics','reader','physics']:
         p.add_argument('--'+arg,type=Path,required=True)
     p.add_argument('--llvm-dll',type=Path)
+    p.add_argument('--runtime-dll',type=Path)
     return p
 
 

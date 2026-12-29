@@ -9,6 +9,7 @@ import sys
 
 from stage import ROOT, parser, stage, version
 from notices import first_party, llvm_notices, rust_notices, rust_std_notices
+from windows_runtime import find
 
 
 def call(args, **kw): sp.run(args,check=True,**kw)
@@ -49,7 +50,7 @@ def build(v, output, scratch):
     args=['--engine',str(ROOT),'--version',v,'--platform',target,'--output',str(output),
           '--carrot-source',str(src),'--studio',str(app),'--cli',str(cli),'--launcher',str(launcher),
           '--compiler',str(compiler),'--graphics',gpu,'--reader',reader,'--physics',str(libs)]
-    if win: args+=['--llvm-dll',str(Path(env['LLVM_SYS_231_PREFIX'])/'bin/LLVM-C.dll')]
+    if win: args+=['--llvm-dll',str(Path(env['LLVM_SYS_231_PREFIX'])/'bin/LLVM-C.dll'),'--runtime-dll',str(find())]
     stage(parser().parse_args(args))
     first_party(output,strict=True)
     rust_notices(output,src,target)

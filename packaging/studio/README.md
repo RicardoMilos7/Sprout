@@ -85,6 +85,20 @@ publisher checks nor notarization, and the macOS one runs without the hardened
 runtime, because Apple Silicon starts only signed programs and an ad hoc
 signature has no publisher. Do not give these files to players or users.
 
+## What to review
+
+`python packaging/studio/review.py SDK contents.md` lists every native file of
+an SDK with its size, digest and the libraries it asks the system for, and
+every notice beside it. A rehearsal attaches one list for each system
+(`contents-*`) and shows it in its summary. It decides nothing: read the three
+lists, then write `notices/DISTRIBUTION.md`.
+
+The Windows SDK also carries Microsoft's `vcruntime140.dll`, from the folder of
+the build tools that is meant to be passed on. A new Windows does not have it,
+and the compiler and the graphics library do not start without it. The packager
+stops when a program needs a part of that runtime which is not beside it; the
+hosted machines have their own copy and would hide that.
+
 **Owner prerequisites (never commit private keys):** review all redistribution
 terms, retain Sprout's chosen MIT `LICENSE`, ensure `docs/third-party-notices.md` is
 current, and add the reviewed notices under `packaging/studio/notices/`,
