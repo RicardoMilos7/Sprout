@@ -28,7 +28,7 @@ Stage-A forward 3D rendering building blocks for Sprout. Uses right-handed world
 | `5` | `storage, read` | `array<PointLight>` (48 bytes/light) |
 | `6` | `storage, read` | `array<SpotLight>` (64 bytes/light) |
 
-The portable pipeline uses one RGBA8 color pass and, when requested, a separate velocity pass with its own depth. Group 1 supplies sun-shadow state, group 2 the five material maps and their settings; group 3 only supplies the current shadow-cascade matrix in the caster pass.
+The portable pipeline uses one RGBA8 color pass and, when requested, a separate velocity pass with its own depth. Group 1 supplies sun-shadow state, group 2 the five material maps and their settings; group 3 only supplies the current shadow-cascade matrix in the caster pass. Colour pipelines are compiled for what a renderer uses: `set_ssao`, `set_irradiance_probes` and `update_light_clusters` build theirs, and the first draw without any of them builds the plain one. On Direct3D 12 each takes about a second, so turn on what a scene needs before its first frame.
 
 ## Verification
 

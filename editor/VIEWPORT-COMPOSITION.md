@@ -129,6 +129,17 @@ now one fetch in a loop, with the same filtering.
 The second launch is no faster because FXC runs again each time. The driver's
 own cache was not purged. [Raw samples and limits](../benches/baselines/studio-first-3d-windows-dx12.json).
 
+Two more costs went on 29 December 2026. The renderer always compiled its plain
+colour pipeline, which a view with ambient occlusion never draws with; now the
+first frame that needs it does. And a lit shader calls `sample_map` from one
+place, in a loop over its five maps, instead of five times. On the same machine
+`fs_color` compiles in 0.7 s instead of 1.1 s (best of 3). The exported
+third-person starter, which opens a second device for its check picture, went from
+5.0 s to 2.7 s between its window and its end (medians of 3). Its pictures stayed
+identical, as did 72 pictures with every wrap and filter mode, at three distances,
+with none, one, four or five maps, with and without occlusion. Drawing them at
+1600×900 took as long as before. Studio's own first 3D frame was not measured again.
+
 ### What the Linux profile found
 
 On Mesa 25.0.7 llvmpipe/Vulkan, the first 3D tab took a median **10.79 s**

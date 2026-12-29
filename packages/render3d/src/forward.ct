@@ -1,7 +1,9 @@
 //! Portable native/browser WebGPU forward rasterization. The CPU queue owns
 //! culling, sorting and instancing; this type actually uploads/draws it.
+
 priv use gpu.{
     BindGroup,
+    BindGroupLayout,
     Binding,
     BlendMode,
     Buffer,
@@ -43,7 +45,7 @@ priv use pipeline.{ExposureSettings, Render3dConfig, STAGE_A_WGSL, ToneMapMode}
 priv use post.{BloomConfig, HdrMemory, HdrPost, radiance_target}
 priv use scene.{INSTANCE_STRIDE_BYTES, OpaqueBatch, RenderQueue, RetainedCommands, TransparentDraw}
 priv use scene.DrawInstance
-priv use shadows.{ShadowStats, SunShadows, sample_layout}
+priv use shadows.{ShadowStats, SunShadows, sample_layout, tile_layout}
 priv use skin.SkinPipeline
 priv use skybox.SkyBackground
 priv fn reject(message: str): GpuError {
@@ -169,7 +171,8 @@ priv struct HdrTargets {
 }
 /// CPU wall microseconds inside the three initial API stages. A driver can
 /// defer native compilation beyond pipeline creation until the first submit;
-/// these are API boundaries, not private driver or GPU timestamps.
+/// these are API boundaries, not private driver or GPU timestamps. Color
+/// pipelines belong to the lighting features or the first draw, not to these.
 struct PipelineStartup : Copy, Clone {
     resources_us: u64,
     shader_module_us: u64,
@@ -184,12 +187,14 @@ struct ForwardRenderer {
     priv hdr: Option<HdrTargets>,
     priv z: Texture,
     priv motion: Option<FlowImages>,
-    priv solid: RenderPipeline,
-    priv blend: RenderPipeline,
+    // Shading without clusters, probes or occlusion, built by the first frame that
+    // uses it. A renderer with SSAO never does, and it costs a second on Direct3D.
+    priv plain: Mutex<Option<Shared<ColorPipelines>>>,
+    priv layouts: Shared<[BindGroupLayout; 4]>,
     // All forward variants use the same validated, device-local WGSL module.
     priv shader: ShaderModule,
     priv flow: Option<RenderPipeline>,
-    priv feature_pipes: [Option<ColorPipelines>; 4],
+    priv feature_pipes: [Option<Shared<ColorPipelines>>; 4],
     priv ao_prepass: Option<AmbientDepthPipes>,
     priv group: BindGroup,
     priv queue: Queue,
@@ -243,7 +248,6 @@ ForwardRenderer {
         } else {
             Option.None
         }
-        let format = scene_format(&settings)
         let z = attachment(device, settings.width, settings.height)?
         let motion = if settings.motion_vectors_enabled {
             Option.Some(flow_images(device, settings.width, settings.height)?)
@@ -277,8 +281,11 @@ ForwardRenderer {
         b.buffer(6, &spots)?
         let group = b.finish()?
         let sl = sample_layout(device)?
-        let sun = SunShadows.new(device, &sl)?
         let images = map_layout(device)?
+        let caster = [bindings, sl, images, tile_layout(device)?]
+        let caster_layout = device.pipeline_layout(caster[0..4])?
+        let [bindings, sl, images, _] = caster
+        let sun = SunShadows.new(device, &sl, caster_layout)?
         let maps = MaterialMaps.new(device, &images, max_materials)?
         let cl = cluster_layout(device)?
         let clusters = LightClusters.new(device, &cl)?
@@ -287,8 +294,6 @@ ForwardRenderer {
         let resources_us = clock.elapsed().as_micros()
         let shader = device.shader(STAGE_A_WGSL)?
         let module_end = clock.elapsed().as_micros()
-        let solid = build_pipe(device, &shader, &layout, format, "fs_color", false)?
-        let blend = build_pipe(device, &shader, &layout, format, "fs_color", true)?
         let flow = if settings.motion_vectors_enabled {
             Option.Some(build_pipe(device, &shader, &layout, .Rgba8Unorm, "fs_motion", false)?)
         } else {
@@ -308,8 +313,8 @@ ForwardRenderer {
             hdr,
             z,
             motion,
-            solid,
-            blend,
+            plain: Mutex.new(Option.None),
+            layouts: Shared.new(layouts),
             shader,
             flow,
             feature_pipes: [Option.None, Option.None, Option.None, Option.None],
@@ -349,7 +354,8 @@ ForwardRenderer {
     /// Draw the current light rig's hemisphere and sun at infinite distance.
     /// No background draw is issued unless one of the sky APIs is called.
     fn set_procedural_sky(&mut self, device: &Device): Result<(), GpuError> {
-        self.sky.procedural(device, &self.shader, &self.solid, scene_format(&self.settings))
+        let kinds = self.layouts.clone()
+        self.sky.procedural(device, &self.shader, kinds.get(), scene_format(&self.settings))
     }
     /// Draw an opaque equirectangular sRGB panorama. Latitude clamps at the
     /// poles; longitude repeats across the seam. Opacity is ignored.
@@ -357,7 +363,8 @@ ForwardRenderer {
         (),
         GpuError,
     > {
-        self.sky.image(device, &self.shader, &self.solid, scene_format(&self.settings), image, filter)
+        let kinds = self.layouts.clone()
+        self.sky.image(device, &self.shader, kinds.get(), scene_format(&self.settings), image, filter)
     }
     fn clear_sky_background(&mut self) {
         self.sky.disable()
@@ -476,6 +483,7 @@ ForwardRenderer {
     /// Allocates every changed target first; on failure the previous size
     /// stays usable. Vertex buffers, lights, materials and pipelines survive.
     fn resize(&mut self, device: &Device, w: u32, h: u32): Result<(), GpuError> {
+        let kinds = self.layouts.clone()
         if w == self.settings.width && h == self.settings.height {
             return Result.Ok(())
         }
@@ -495,7 +503,7 @@ ForwardRenderer {
         }
         if let Option.Some(occ) = self.clusters.ambient_depth() {
             let settings = occ.config
-            self.clusters.enable_ao(device, &self.solid.bind_group_layout(3)?, w, h, settings)?
+            self.clusters.enable_ao(device, &kinds.get()[3], w, h, settings)?
         }
         self.color = color
         if let Option.Some(mut t) = self.hdr {
@@ -583,8 +591,9 @@ ForwardRenderer {
         (),
         GpuError,
     > {
-        let layout = self.solid.bind_group_layout(2)?
-        self.maps.set(device, &layout, id, kind, tex, opts, strength)?
+        let kinds = self.layouts.clone()
+        let layout = &kinds.get()[2]
+        self.maps.set(device, layout, id, kind, tex, opts, strength)?
         self.map_changed(id, kind)
         Result.Ok(())
     }
@@ -674,13 +683,6 @@ ForwardRenderer {
             return Result.Err(reject("unsupported lighting pipeline variant"))
         }
         if self.feature_pipes[mask - 1].is_none() {
-            let b = [
-                self.solid.bind_group_layout(0)?,
-                self.solid.bind_group_layout(1)?,
-                self.solid.bind_group_layout(2)?,
-                self.solid.bind_group_layout(3)?,
-            ]
-            let l = d.pipeline_layout(b[0..4])?
             let entry = if mask == 1 {
                 "fs_clustered_color"
             } else if mask == 2 {
@@ -690,19 +692,35 @@ ForwardRenderer {
             } else {
                 "fs_ssao_color"
             }
-            let color = scene_format(&self.settings)
-            self.feature_pipes[mask - 1] = Option.Some(
-                ColorPipelines {
-                    solid: build_pipe(d, &self.shader, &l, color, entry, false)?,
-                    blend: build_pipe(d, &self.shader, &l, color, entry, true)?,
-                },
-            )
+            self.feature_pipes[mask - 1] = Option.Some(Shared.new(self.color_pipes(d, entry)?))
         }
         Result.Ok(())
+    }
+    priv fn color_pipes(&self, d: &Device, entry: str): Result<ColorPipelines, GpuError> {
+        let kinds = self.layouts.clone()
+        let layout = d.pipeline_layout(kinds.get()[0..4])?
+        let color = scene_format(&self.settings)
+        Result.Ok(
+            ColorPipelines {
+                solid: build_pipe(d, &self.shader, &layout, color, entry, false)?,
+                blend: build_pipe(d, &self.shader, &layout, color, entry, true)?,
+            },
+        )
+    }
+    priv fn plain_pipes(&self, d: &Device): Result<Shared<ColorPipelines>, GpuError> {
+        self.plain.lock(|slot|: Result<Shared<ColorPipelines>, GpuError> {
+            if let Option.Some(ready) = *slot {
+                return Result.Ok(ready.clone())
+            }
+            let made = Shared.new(self.color_pipes(d, "fs_color")?)
+            *slot = Option.Some(made.clone())
+            Result.Ok(made)
+        })
     }
     /// Sample only the current frame's opaque+cutout depth to attenuate
     /// ambient lighting. Transparent occluders and offscreen geometry do not contribute.
     fn set_ssao(&mut self, d: &Device, cfg: SsaoConfig): Result<(), GpuError> {
+        let kinds = self.layouts.clone()
         if !cfg.valid() {
             return Result.Err(reject("invalid SSAO configuration"))
         }
@@ -711,34 +729,31 @@ ForwardRenderer {
             // The official vertex-only depth path has no fragment alpha test.
             // Reuse the main color attachment as scratch (cleared for real
             // shading); only the separate Depth24Plus image is sampled.
-            let g = [
-                self.solid.bind_group_layout(0)?,
-                self.solid.bind_group_layout(1)?,
-                self.solid.bind_group_layout(2)?,
-            ]
-            let l = d.pipeline_layout(g[0..3])?
-            let only = d.pipeline_layout(g[0..1])?
+            let l = d.pipeline_layout(kinds.get()[0..3])?
+            let only = d.pipeline_layout(kinds.get()[0..1])?
             self.ao_prepass = Option.Some(AmbientDepthPipes {
                 cutout: build_pipe(d, &self.shader, &l, scene_format(&self.settings), "fs_ao_depth", false, false)?,
                 one_sided: opaque_depth_pipeline(d, &self.shader, &only, false)?,
                 two_sided: opaque_depth_pipeline(d, &self.shader, &only, true)?,
             })
         }
-        self.clusters.enable_ao(d, &self.solid.bind_group_layout(3)?, self.settings.width, self.settings.height, cfg)
+        self.clusters.enable_ao(d, &kinds.get()[3], self.settings.width, self.settings.height, cfg)
     }
     /// Release the depth target and remove the extra prepass and all samples.
     fn clear_ssao(&mut self): Result<(), GpuError> {
-        self.clusters.disable_ao(&self.solid.bind_group_layout(3)?)
+        let kinds = self.layouts.clone()
+        self.clusters.disable_ao(&kinds.get()[3])
     }
     /// Install precomputed/artist-authored RGB SH radiance. Its diffuse
     /// irradiance replaces the hemisphere ambient; direct lights and emissive
     /// remain additive. Returns uploaded coefficient bytes (112 per probe).
     fn set_irradiance_probes(&mut self, d: &Device, g: &ProbeGrid, strength: f32 = 1.0): Result<usize, GpuError> {
+        let kinds = self.layouts.clone()
         self.ensure_features(d, 2)?
         if self.feature_pipes[0].is_some() {
             self.ensure_features(d, 3)?
         }
-        self.clusters.upload_probes(d, &self.solid.bind_group_layout(3)?, g, strength)
+        self.clusters.upload_probes(d, &kinds.get()[3], g, strength)
     }
     /// Upload exactly one probe without rebuilding the volume or light grid.
     fn update_irradiance_probe(&self, x: usize, y: usize, z: usize, sh: &ShCoeffs): Result<usize, GpuError> {
@@ -746,7 +761,8 @@ ForwardRenderer {
     }
     /// Release the active volume and restore the original ambient path.
     fn clear_irradiance_probes(&mut self): Result<(), GpuError> {
-        self.clusters.clear_probes(&self.solid.bind_group_layout(3)?)
+        let kinds = self.layouts.clone()
+        self.clusters.clear_probes(&kinds.get()[3])
     }
     /// Optional GPU forward+ setup. Static camera/rig uses the retained grid
     /// until explicitly refreshed. Unmatched camera/viewport/light edits use
@@ -761,13 +777,14 @@ ForwardRenderer {
         ClusterLayout,
         GpuError,
     > {
+        let kinds = self.layouts.clone()
         self.ensure_features(device, 1)?
         if self.clusters.has_probes() {
             self.ensure_features(device, 3)?
         }
         self.clusters.build(
             device,
-            &self.solid.bind_group_layout(3)?,
+            &kinds.get()[3],
             camera,
             self.settings.width,
             self.settings.height,
@@ -802,6 +819,7 @@ ForwardRenderer {
         caster_reach: f32 = 20.0,
         normalized_bias: f32 = 0.001,
     ): Result<ShadowStats, GpuError> {
+        let kinds = self.layouts.clone()
         if sun_index >= self.dir_count || !self.casts[sun_index] {
             return Result.Err(reject("directional light is missing or not marked as casting shadows"))
         }
@@ -816,17 +834,16 @@ ForwardRenderer {
         if q.instance_count() > 0 {
             self.queue.write_f32(&self.instances, 0, q.instance_f32())?
         }
-        let l = self.solid.bind_group_layout(1)?
+        let l = &kinds.get()[1]
         self.sun.render(
             device,
-            &l,
+            l,
             camera,
             cfg,
             &split,
             sun_index,
             normalized_bias,
             &self.shader,
-            &self.solid,
             &self.group,
             &self.maps,
             q.batches(),
@@ -906,6 +923,15 @@ ForwardRenderer {
         self.queue.submit(p.end()?.finish()?)?
         Result.Ok((batches.len(), cutout))
     }
+    priv fn choose(&self, pass: &mut RenderPass, color: Option<&ColorPipelines>, blend: bool): Result<(), GpuError> {
+        if let Option.Some(pipes) = color {
+            return pass.set_pipeline(if blend { &pipes.blend } else { &pipes.solid })
+        }
+        match self.flow {
+            Option.Some(value) => pass.set_pipeline(&value),
+            Option.None => Result.Err(reject("motion pipeline not enabled")),
+        }
+    }
     priv fn submit(
         &self,
         pass: RenderPass,
@@ -914,27 +940,13 @@ ForwardRenderer {
         group: &BindGroup,
         shadow_group: &BindGroup,
         cluster_group: &BindGroup,
-        features: usize,
-        motion: bool,
+        // Colour pipelines; without them the pass writes motion.
+        color: Option<&ColorPipelines>,
         gpu: Option<&GpuScene>,
     ): Result<(), GpuError> {
         let mut p = pass
         if !batches.is_empty() {
-            if motion {
-                let flow = match self.flow {
-                    Option.Some(value) => &value,
-                    Option.None => return Result.Err(reject("motion pipeline not enabled")),
-                }
-                p.set_pipeline(flow)?
-            } else if features != 0 {
-                let pipes = match self.feature_pipes[features - 1] {
-                    Option.Some(value) => &value,
-                    Option.None => return Result.Err(reject("lighting pipeline missing")),
-                }
-                p.set_pipeline(&pipes.solid)?
-            } else {
-                p.set_pipeline(&self.solid)?
-            }
+            self.choose(&mut p, color, false)?
             p.set_bind_group(0, group)?
             p.set_bind_group(1, shadow_group)?
             p.set_bind_group(3, cluster_group)?
@@ -952,25 +964,11 @@ ForwardRenderer {
                 }
             }
         }
-        if !motion {
+        if color.is_some() {
             self.sky.render(&mut p, group, shadow_group, self.maps.fallback())?
         }
         if !transparent.is_empty() {
-            if motion {
-                let flow = match self.flow {
-                    Option.Some(value) => &value,
-                    Option.None => return Result.Err(reject("motion pipeline not enabled")),
-                }
-                p.set_pipeline(flow)?
-            } else if features != 0 {
-                let pipes = match self.feature_pipes[features - 1] {
-                    Option.Some(value) => &value,
-                    Option.None => return Result.Err(reject("lighting pipeline missing")),
-                }
-                p.set_pipeline(&pipes.blend)?
-            } else {
-                p.set_pipeline(&self.blend)?
-            }
+            self.choose(&mut p, color, true)?
             p.set_bind_group(0, group)?
             p.set_bind_group(1, shadow_group)?
             p.set_bind_group(3, cluster_group)?
@@ -1003,6 +1001,7 @@ ForwardRenderer {
     /// payload is released and only sorted draw ranges and a view stamp stay.
     /// Calling prepare again reuses already-reserved device storage if possible.
     fn prepare(&mut self, device: &Device, q: RenderQueue): Result<usize, GpuError> {
+        let kinds = self.layouts.clone()
         self.validate_queue(&q)?
         let bytes = q.instance_count() * INSTANCE_STRIDE_BYTES
         let reuse = match self.resident {
@@ -1022,8 +1021,8 @@ ForwardRenderer {
             return Result.Ok(bytes)
         }
         let data = device.buffer((bytes.max(INSTANCE_STRIDE_BYTES)) as u64, BufferUsage.storage())?
-        let layout = self.solid.bind_group_layout(0)?
-        let group = self.instance_group(&layout, &data)?
+        let layout = &kinds.get()[0]
+        let group = self.instance_group(layout, &data)?
         if bytes > 0 {
             self.queue.write_f32(&data, 0, q.instance_f32())?
         }
@@ -1048,6 +1047,7 @@ ForwardRenderer {
         GpuCullMemory,
         GpuError,
     > {
+        let kinds = self.layouts.clone()
         if instances.len() > self.max_instances {
             return Result.Err(reject("GPU scene exceeds renderer instance capacity"))
         }
@@ -1101,7 +1101,7 @@ ForwardRenderer {
         memory.scratch_bytes = scratch
         let mut buckets = List<GpuBatch>.new()
         let camera = d.buffer(96, BufferUsage.uniform())?
-        let layout = self.solid.bind_group_layout(0)?
+        let layout = &kinds.get()[0]
         start = 0
         for draw in draws.iter() {
             let n = draw.instance_count as usize
@@ -1110,7 +1110,7 @@ ForwardRenderer {
                 append_instance(&mut words, &instances[ids[i]])
             }
             let out = d.buffer(n as u64 * 144, BufferUsage.storage())?
-            let color = self.instance_group(&layout, &out)?
+            let color = self.instance_group(layout, &out)?
             buckets.push(
                 pipeline.bind(
                     d,
@@ -1273,6 +1273,21 @@ ForwardRenderer {
         )?
         let ao = self.clusters.ambient_depth().is_some()
         let cluster_group = self.clusters.sampled(camera)
+        let mut features: usize = 0
+        if ao {
+            features = 4
+        } else {
+            features += if self.clusters.applies(camera) { 1 } else { 0 }
+            features += if self.clusters.has_probes() { 2 } else { 0 }
+        }
+        let color = if features == 0 {
+            self.plain_pipes(device)?
+        } else {
+            match self.feature_pipes[features - 1] {
+                Option.Some(pipes) => pipes.clone(),
+                Option.None => return Result.Err(reject("lighting pipeline missing")),
+            }
+        }
         self.submit(
             device
                 .command_encoder()?
@@ -1282,13 +1297,7 @@ ForwardRenderer {
             group,
             shadow_group,
             cluster_group,
-            if ao {
-                4
-            } else {
-                (if self.clusters.applies(camera) { 1 as usize } else { 0 as usize }) +
-                    (if self.clusters.has_probes() { 2 as usize } else { 0 as usize })
-            },
-            false,
+            Option.Some(color.get()),
             gpu,
         )?
         let calls = batches.len() + transparent.len()
@@ -1301,8 +1310,7 @@ ForwardRenderer {
                 group,
                 shadow_group,
                 cluster_group,
-                0,
-                true,
+                Option.None,
                 gpu,
             )?
             motion_draws = calls
