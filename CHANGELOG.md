@@ -10,6 +10,9 @@ qualification.
 
 ### Added
 
+- A game can keep balances in exact millionths, seed separate repeatable random streams,
+  and trace its simulation by tick, entity and field. See [deterministic games](docs/guide/deterministic-games.md).
+
 - Exported 3D games and Studio's game window have smooth edges that stay steady while
   things move, for less time than before. Under **File → Project settings… → Picture** a project
   can choose another way (`supersampled`, `smaa`, `fxaa`, `off`), draw 3D smaller than the

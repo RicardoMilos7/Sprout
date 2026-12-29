@@ -1015,3 +1015,7 @@ The world reserves handle storage at startup but allocates component storage
 as needed. This setting does **not** raise the bounds on documents and named
 prefab/scene assets, player saves, or host transport messages. Those are input
 validation limits, not limits on how many entities systems can simulate.
+
+## Deterministic simulation
+
+Use [fixed-point amounts, seeded streams, and state traces](../../docs/guide/deterministic-games.md) to compare a game tick by tick across machines.
