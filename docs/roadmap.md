@@ -26,7 +26,7 @@ a float HDR target (#97), with all five glTF material maps.
 | [Desktop debug/release CI (#4)](https://github.com/RicardoMilos7/Sprout/issues/4) | [Web/Android/iOS triangle, input and sound (#8)](https://github.com/RicardoMilos7/Sprout/issues/8) |
 | [Build and iteration times (#5)](https://github.com/RicardoMilos7/Sprout/issues/5) | [Carrot-driven Jolt falling boxes (#9)](https://github.com/RicardoMilos7/Sprout/issues/9) |
 
-The `[M…] Gate:` links are **tracking issues**, not GitHub milestone objects. Assign them and their children to the corresponding GitHub milestones when those objects are available; keep [#3](https://github.com/RicardoMilos7/Sprout/issues/3) open until that is done. Reuse existing issues instead of recreating them.
+The `[M…] Gate:` links are **tracking issues**. Each milestone below is also a [GitHub milestone](https://github.com/RicardoMilos7/Sprout/milestones?state=open&sort=title), numbered in execution order. `python scripts/roadmap.py` checks that they match this page, that every gate depends on the one before it and that it lists its own issues; `--apply` creates and assigns what is missing. It never creates issues.
 
 ## M1: what can run in parallel?
 
