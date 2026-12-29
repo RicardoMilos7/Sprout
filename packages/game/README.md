@@ -300,6 +300,29 @@ fn furnish(commands: Commands) {
 }
 ```
 
+### Animated characters
+
+A GLB file with joints, morph targets and animations is a character. `Model3D` plays
+the animation that `animation` names, and a system says what it wants every frame:
+
+```carrot
+#[system]
+fn animate(heroes: Query<(&mut Model3D, &Hero)>) {
+    for (model, hero) in heroes.iter() {
+        model.play(if hero.running { "Run" } else { "Idle" })
+    }
+}
+```
+
+`play` does nothing if that animation already plays, and otherwise fades to it over
+`fade` seconds. `play(name, false)` plays it once and holds the last pose. `restart()`,
+`stop()` and `resume()` do what they say, and `Model3D.new(file).playing(name)` starts a
+new object with one. An empty name is the pose at rest, and so is a name that the file
+does not have; the node card in Studio lists the names and says when one is wrong. The
+time is part of the game, so equal input gives equal poses. The game does not know how
+long an animation is: use a `Timer` for what should happen at its end.
+[The room](../../games/room-demo/README.md) has a plant that greets the walker.
+
 | Field of `Material` | |
 | --- | --- |
 | `color_map` | A picture, multiplied with the colour of `Look` |

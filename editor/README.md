@@ -220,6 +220,10 @@ choose **Add to scene**. It becomes a `Model3D` node; the folder button in the n
 chooses another file. A click in the 3D view picks a model by its triangles. The 2D view
 shows its outline only.
 
+A file with animations lists them in the node's card, one click each. **Start at**, **Speed**
+and **Repeat** say how it plays, and **Fade** how long it takes when code changes to another
+one. The scene view shows one moment of it; press **Play** to see it move.
+
 A model brings its own materials. For a shape, or to replace those of a model, choose
 **Add component → Material**: colour, metal and roughness, normal and emissive maps, glow
 and opacity. The colour itself is that of the object.

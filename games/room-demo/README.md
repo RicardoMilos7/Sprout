@@ -17,9 +17,11 @@ something lies on it.
 | Way out | `Area` | Hears `Entered` |
 | Crates | `Model3D` with [crate.glb](art/crate.glb) | Nothing |
 | North walls | `Material` with colour, surface and normal maps | Nothing |
+| Sapling | `Model3D` with [sapling.glb](art/sapling.glb): joints, a morph target and three animations | `greet` plays "Sway", "Wave" when the walker comes and "Hop" beside it |
 | Lamps, prize | `Model3D`, and a `Material` for the prize | `furnish` spawns them |
 
-Everything in [art](art) is drawn by [make_sample_models.py](../../scripts/make_sample_models.py).
+Everything in [art](art) is original and drawn by [make_sample_models.py](../../scripts/make_sample_models.py),
+the sapling by [sapling.py](../../packages/asset_import/src/fixtures/sapling.py).
 
 **Picture and window → Colliders** in the game window shows what is solid. This plays the
 scene to its end without a window, and swaps in a second build of the code while the ball
