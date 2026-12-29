@@ -273,10 +273,14 @@ def main():
                 receipt["times_ms"][name] = summary(raw, limit)
                 print(f"{words}: {receipt['times_ms'][name]}", flush=True)
         if "window" in wanted:
-            rows = bench.window()
-            receipt["window"] = {"cold_start_s": [r["workspace_shown_s"] for r in rows],
-                                 **{k: rows[-1][k] for k in ("idle_seconds", "idle_percent_of_one_core", "worst_second", "resident_mib")}}
-            print(receipt["window"], flush=True)
+            try:
+                rows = bench.window()
+                receipt["window"] = {"cold_start_s": [r["workspace_shown_s"] for r in rows],
+                                     **{k: rows[-1][k] for k in ("idle_seconds", "idle_percent_of_one_core", "worst_second", "resident_mib")}}
+                print(receipt["window"], flush=True)
+            except SystemExit as why:
+                # Somebody touched the computer. The rest of the receipt is still good.
+                receipt["not_measured"] = {"window": str(why)}
         if "memory" in wanted:
             receipt["empty_game_mib"] = {view: bench.empty_game(view) for view in ("2d", "3d")}
             print(receipt["empty_game_mib"], flush=True)
@@ -285,6 +289,8 @@ def main():
     if args.table:
         args.table.write_text(table(receipt), encoding="utf-8", newline="\n")
     print(table(receipt))
+    for name, why in receipt.get("not_measured", {}).items():
+        print(f"NOT MEASURED: {name}: {why}")
     errors = broken(receipt) + (compare(json.loads(args.baseline.read_text()), receipt) if args.baseline else [])
     if errors:
         raise SystemExit("\n".join(errors))
