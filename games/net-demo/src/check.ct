@@ -1,0 +1,168 @@
+//! Two players and a dedicated server on this computer, over the real sockets,
+//! with a bad network on top. Nobody presses keys: a script does.
+priv use std.atomic.AtomicBool
+priv use std.thread
+priv use std.time.{Duration, Instant}
+
+priv use sprout_net.{ClientState, NetEntityState, NetSimConfig}
+priv use sprout_net_link.GameLink
+priv use tls.TrustStore
+
+priv use field.{WIDTH, apart}
+priv use seat.Seat
+priv use table.{STEP_NS, Table, own_certificate}
+
+error enum CheckError {
+    Failed(String) "{0}",
+}
+priv fn need(ok: bool, what: str): Result<()> {
+    if ok {
+        println("PASS: {what}")
+        return Result.Ok(())
+    }
+    Result.Err(CheckError.Failed(what.to_string()))
+}
+/// Follow a point that circles the hedge. The second player is a little behind.
+priv fn steer(own: NetEntityState, step: u64, who: usize): (i8, i8) {
+    let at = ((step + 40 - who as u64 * 25) * 120 % 58_000) as i32
+    let (x, y): (i32, i32) = if at < 16_000 {
+        (8_000 + at, 2_500)
+    } else if at < 29_000 {
+        (24_000, 2_500 + at - 16_000)
+    } else if at < 45_000 {
+        (24_000 - (at - 29_000), 15_500)
+    } else {
+        (8_000, 15_500 - (at - 45_000))
+    }
+    (toward(own.x, x), toward(own.y, y))
+}
+priv fn toward(from: i32, to: i32): i8 {
+    if to > from + 150 {
+        1
+    } else if to < from - 150 {
+        -1
+    } else {
+        0
+    }
+}
+fn check(seconds: u64): Result<()> {
+    let (cert, key) = own_certificate("localhost")?
+    let mut trust = TrustStore.empty()
+    trust.add_pem(cert.as_str())?
+    let mut table = Table.open("127.0.0.1:0", cert.as_str(), key.as_str(), true)?
+    let port = table.links.port()
+    let stop = Shared.new(AtomicBool.new(false))
+    let start = Instant.now()
+    let watch = stop.clone()
+    // The server runs by itself, like one in another house.
+    let server = thread.spawn(|| {
+        let mut steps: u64 = 0
+        while !watch.get().load() {
+            let now = start.elapsed()
+            while steps * STEP_NS <= now.as_nanos() {
+                steps += 1
+                let ms = now.as_millis() as u64
+                table.step(ms)
+                table.send(ms, Option.None)
+            }
+            std.time.sleep(Duration.from_millis(1))
+        }
+        table
+    })
+    let network = NetSimConfig.typical_wan(2027)
+    println(
+        "each way: {network.latency_ms} ms, up to {network.jitter_ms} ms more or less, {network.loss_percent}% lost, {network.reorder_percent}% out of order, seed {network.seed}",
+    )
+    let url = format("wss://127.0.0.1:{port}/")
+    let mut other = network
+    other.seed = network.seed + 1
+    let mut seats = List.from([
+        Seat.new("udp", Option.Some(GameLink.connect("127.0.0.1", port, &trust, "")?), Option.Some(network)),
+        Seat.new("web", Option.Some(GameLink.connect_web(url.as_str(), &trust, "")?), Option.Some(other)),
+    ])
+    for i in 0..2 as usize {
+        seats[i].join(start.elapsed().as_millis() as u64)
+    }
+    let cut_at = seconds * 500
+    let mut cut = false
+    let mut back_ms: u64 = 0
+    let mut steps: u64 = start.elapsed().as_nanos() / STEP_NS
+    let end = steps + seconds * 60
+    let mut asked: u64 = 0
+    while steps < end {
+        while steps * STEP_NS <= start.elapsed().as_nanos() && steps < end {
+            steps += 1
+            let now = start.elapsed().as_millis() as u64
+            // Half way the first player's cable is pulled.
+            if !cut && now >= cut_at {
+                cut = true
+                println("the first player's network is gone at {now} ms")
+            }
+            if cut && back_ms == 0 && seats[0].is_lost() {
+                seats[0].rejoin(now, GameLink.connect("127.0.0.1", port, &trust, "")?)
+                back_ms = now
+                println("the first player joins again at {now} ms")
+            }
+            for i in 0..2 as usize {
+                let silent = i == 0 && cut && back_ms == 0
+                if !silent {
+                    seats[i].receive(now)
+                }
+                let quiet = end - steps < 120
+                let own = seats[i].client.own()
+                let (x, y): (i8, i8) = match own {
+                    Option.Some(o) => if quiet { (0, 0) } else { steer(o, steps, i) }
+                    Option.None => (0, 0),
+                }
+                let tag = !quiet && steps % 45 == i as u64 * 20 && seats[i].target(now).is_some()
+                if tag && !silent {
+                    asked += 1
+                }
+                if silent {
+                    seats[i].client.input(now, x, y)
+                    let _ = seats[i].client.outgoing()
+                } else {
+                    let _ = seats[i].step(now, x, y, tag)
+                }
+            }
+        }
+        std.time.sleep(Duration.from_millis(1))
+    }
+    stop.get().store(true)
+    let table = server.join()
+    let now = start.elapsed().as_millis() as u64
+    let referee = &table.referee
+    for i in 0..2 as usize {
+        let c = &seats[i].client
+        let (up, down) = c.traffic()
+        let (often, far) = c.corrections()
+        println(
+            "player {c.player()}: moved back {often} times, at most {far} units; {c.round_trip_ms()} ms there and back",
+        )
+        println("to the server\n{up.table(now)}")
+        println("from the server\n{down.table(now)}")
+    }
+    need(
+        seats[0].client.state() == ClientState.Playing && seats[1].client.state() == ClientState.Playing,
+        "both players are in the game",
+    )?
+    for i in 0..2 as usize {
+        let own = seats[i].client.own().unwrap()
+        need(referee.gap(own) == 0, format("player {own.entity_id} is where the server has them").as_str())?
+        let there = referee.place(own.entity_id).unwrap()
+        let seen = seats[1 - i].client.others(now)
+        need(
+            seen.len() == 1 && apart(seen[0], there) == 0,
+            format("and the other one sees player {own.entity_id} there").as_str(),
+        )?
+        need(seats[i].client.corrections().0 == 0, "no guess of theirs was ever wrong")?
+        need(there.x > 0 && there.x < WIDTH, "inside the field")?
+    }
+    need(back_ms > 0 && referee.players.len() == 2, "the lost player came back to the same place")?
+    // One on its way when the cable is pulled gets no answer. One that is lost
+    // twice comes too late.
+    println("{asked} tags asked, {referee.tags} good, {referee.misses} refused")
+    need(asked > 5 && referee.tags * 5 >= asked * 4, "four of five tags or more hit what the player saw")?
+    need(referee.server.refused_packets() == 0, "every packet made sense to the server")?
+    Result.Ok(())
+}

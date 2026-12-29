@@ -1,0 +1,62 @@
+# `sprout_net_link`
+
+Connections for [`sprout_net`](../net/README.md). One port number, two ways in:
+
+| | Native games | Browsers, and networks without UDP |
+| --- | --- | --- |
+| Joining | TLS, protocol `sprout-game/1` | TLS, then a WebSocket at `wss://` |
+| Packets | UDP, each sealed with ChaCha20-Poly1305 | one binary message for each packet |
+| A lost packet | is lost; the next ones do not wait | is sent again by TCP; the next ones wait |
+
+TLS is Carrot's `tls` package (OpenSSL, or Schannel on Windows), the cipher its `crypto`
+package. When a native player joins, the server makes a random key for each direction
+and sends both over TLS. They serve that one connection. A packet that is forged,
+changed, cut short or repeated is counted in `refused()` and dropped. A player whose
+address changes, such as a phone that leaves the Wi-Fi, stays connected.
+
+```carrot
+let mut links = LinkServer.open("0.0.0.0:7777", tls_config, LinkRules.standard(), admit)?
+let link = GameLink.connect("play.example.org", 7777, &TrustStore.system(), "ticket")?
+let link = GameLink.connect_web("wss://play.example.org:7777/", &TrustStore.system(), "ticket")?
+```
+
+`admit` gets the text a player joins with, such as a ticket from an account service, and
+says whether they may enter. The server's certificate proves who the server is; without
+`admit` checking something, nobody proves who a player is.
+
+## From a web page
+
+`sprout_net` does no I/O, so a game compiled for the web uses the same `NetClient`. The
+page carries its bytes:
+
+```js
+const socket = new WebSocket("wss://play.example.org:7777/");
+socket.binaryType = "arraybuffer";
+socket.onopen = () => socket.send("ticket");      // first the pass, as text
+socket.onmessage = (e) => receive(new Uint8Array(e.data)); // NetClient.receive
+// after every step, for each packet of NetClient.outgoing:
+if (socket.bufferedAmount < 16384) socket.send(packet);    // else drop it, as UDP would
+```
+
+The browser needs a certificate that it trusts; a page cannot be told to trust one.
+[`browser_client.mjs`](tests/browser_client.mjs) joins a server with nothing but this
+interface. It is run in Node, which has the same `WebSocket`, and has not been run inside
+a browser. The Studio's web export does not connect `NetClient` to a socket yet. There is
+no WebTransport: Carrot has no server for it.
+
+## Limits
+
+- At most 64 players join at the same moment, four from one address, and each read of a
+  joining player may take 5 s. That stops a careless client, not a determined attack: put
+  a public server behind a service that filters traffic.
+- Each WebSocket player costs the server two threads.
+- `connect` and `connect_web` wait for the network. In a game with a window, call them on
+  another thread.
+
+## Verification
+
+```sh
+carrot test packages/net_link --locked
+carrot build games/net-demo --locked --release -o net-demo
+python scripts/check_net_demo.py net-demo
+```

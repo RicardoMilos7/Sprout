@@ -1,0 +1,118 @@
+//! A player's end of the connection.
+priv use std.time.{Duration}
+
+priv use sprout_net.MAX_PACKET_BYTES
+priv use tls.{ClientConfig, TlsStream, TrustStore}
+priv use websocket
+
+priv use sealed.{SEAL_BYTES, SealedPath}
+priv use server.{GAME_PROTOCOL, LinkError}
+priv use web.{WebPath, web_config}
+
+priv enum Way {
+    Udp { socket: UdpSocket, server: String, path: SealedPath },
+    Web(WebPath),
+}
+
+/// Every step: `receive`, then the game's `NetClient`, then `send`. The functions
+/// that connect wait for the network; call them on another thread in a game with a
+/// window.
+struct GameLink {
+    priv way: Way,
+    priv buffer: List<u8>,
+}
+priv fn secure_error(e: tls.TlsError): LinkError {
+    LinkError.Secure(format("{e}"))
+}
+priv fn net_error(e: IoError): LinkError {
+    LinkError.Network(format("{e}"))
+}
+
+GameLink {
+    /// Join over TLS at `host` and `port`, then play over UDP. The server must have
+    /// a certificate for `host` that `trust` accepts; `TrustStore.system()` is right
+    /// for a public server. `pass` is what the server's `admit` gets.
+    fn connect(host: str, port: u16, trust: &TrustStore, pass: str): Result<GameLink, LinkError> {
+        let wait = Duration.from_secs(5)
+        let mut tcp = TcpStream
+            .connect_timeout(format("{host}:{port}").as_str(), wait)
+            .map_err(|e: IoError|: LinkError { net_error(e) })?
+        tcp.set_read_timeout(Option.Some(wait))
+        tcp.set_write_timeout(Option.Some(wait))
+        // The same address as TCP found, also where a name has several.
+        let server = tcp.peer_addr().map_err(|e: IoError|: LinkError { net_error(e) })?
+        let protocols = List.from([GAME_PROTOCOL.to_string()])
+        let mut config = ClientConfig.with_trust(trust).map_err(|e: tls.TlsError|: LinkError { secure_error(e) })?
+        config.alpn(&protocols).map_err(|e: tls.TlsError|: LinkError { secure_error(e) })?
+        let name = if host.starts_with("[") { host[1..host.len() - 1] } else { host }
+        let mut stream = TlsStream
+            .connect(tcp, name, &config)
+            .map_err(|e: tls.TlsError|: LinkError { secure_error(e) })?
+        if stream.alpn_protocol() != Option.Some(GAME_PROTOCOL.to_string()) {
+            return Result.Err(LinkError.Secure("this is no game server".to_string()))
+        }
+        let mut hello: List<u8> = .new()
+        hello.push(pass.len() as u8)
+        hello.push((pass.len() >> 8) as u8)
+        hello.extend_from_slice(pass.as_bytes())
+        stream.send_all(hello.as_slice()).map_err(|e: tls.TlsError|: LinkError { secure_error(e) })?
+        let mut ticket: List<u8> = .new()
+        while stream.recv(&mut ticket, 256).map_err(|e: tls.TlsError|: LinkError { secure_error(e) })? > 0
+            && ticket.len() < 256 {}
+        let _ = stream.close()
+        let path = SealedPath.from_ticket(ticket.as_slice()).ok_or(LinkError.Refused)?
+        let here = if server.ip_addr().is_v6() { "[::]:0" } else { "0.0.0.0:0" }
+        let mut socket = UdpSocket.bind(here).map_err(|e: IoError|: LinkError { net_error(e) })?
+        socket.set_read_timeout(Option.Some(Duration.from_nanos(1)))
+        Result.Ok(GameLink { way: .Udp { socket, server: server.to_text(), path }, buffer: .new() })
+    }
+    /// The way browsers take, for networks that let no UDP through. `url` starts
+    /// with `wss://`.
+    fn connect_web(url: str, trust: &TrustStore, pass: str): Result<GameLink, LinkError> {
+        let config = ClientConfig.with_trust(trust).map_err(|e: tls.TlsError|: LinkError { secure_error(e) })?
+        let mut socket = websocket
+            .connect_wss(url, web_config(), &config)
+            .map_err(|e: websocket.WsError|: LinkError { LinkError.Secure(format("{e}")) })?
+        socket.send_text(pass).map_err(|e: websocket.WsError|: LinkError { LinkError.Network(format("{e}")) })?
+        Result.Ok(GameLink { way: .Web(WebPath.new(socket)), buffer: .new() })
+    }
+    /// Always true for UDP, which cannot know; `NetClient.state` can.
+    fn is_open(&self): bool {
+        match self.way {
+            Way.Udp { socket: _s, server: _a, path: _p } => true,
+            Way.Web(w) => w.is_open(),
+        }
+    }
+    fn receive(&mut self): List<List<u8>> {
+        let mut out: List<List<u8>> = .new()
+        match self.way {
+            Way.Udp { socket: mut socket, server: _s, path: mut path } => {
+                for _ in 0..1024 {
+                    self.buffer.clear()
+                    match socket.recv_from(&mut self.buffer, MAX_PACKET_BYTES + SEAL_BYTES + 1) {
+                        Result.Ok(_) => {
+                            if let Option.Some(p) = path.open(self.buffer.as_slice()) {
+                                out.push(p)
+                            }
+                        }
+                        Result.Err(e) => if e.kind() == IoErrorKind.TimedOut { break }
+                    }
+                }
+            }
+            Way.Web(mut w) => {
+                while let Option.Some(p) = w.receive() {
+                    out.push(p)
+                }
+            }
+        }
+        out
+    }
+    fn send(&mut self, packet: List<u8>) {
+        match self.way {
+            Way.Udp { socket, server, path: mut path } => {
+                let _ = socket.send_to(path.seal(packet.as_slice()).as_slice(), server.as_str())
+            }
+            Way.Web(mut w) => { w.send(packet) }
+        }
+    }
+}

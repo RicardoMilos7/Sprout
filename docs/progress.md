@@ -2,6 +2,20 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## December 29 — Two players over a bad network (#58)
+
+Measured on Windows 11 x64. The same check runs on Linux and macOS in the M0 workflow.
+
+- **Code:** `NetServer` and `NetClient` in `sprout_net`, `sprout_net_link` (TLS to join,
+  then sealed UDP or a WebSocket), and `games/net-demo`.
+- **Evidence:** [settings, divergence and bandwidth](../games/net-demo/README.md) at
+  150 ms each way and 5% loss, over real sockets, with a cut connection in the middle.
+- **Found on the way:** the time of a way there and back was taken from the handshake with
+  its repeats, so lost messages waited up to two seconds; only pings counted as a sign of
+  life; noise from strangers took the places of joining players.
+- **Not shown:** two people on two computers, a real bad network, and a web game inside a
+  browser.
+
 ## December 28 — Readiness fixes and release preparation
 
 - **Crash isolation (#100):** real Studio child-crash tests preserved unsaved

@@ -1,0 +1,1064 @@
+//! A whole game server and client without sockets. Give them the packets that
+//! arrived and the time, and send the packets they hand out, through UDP, a
+//! WebSocket, a queue in the same process or a simulated link.
+//!
+//! The server alone decides. A client sends inputs, never positions, and shows
+//! its own guess until the server's answer comes.
+priv use channel.{ReliableChannel, UnreliableChannel, is_acked_by, seq_greater_than}
+
+priv use connection.{Connection, ConnectionConfig, ConnectionRole, ConnectionState, DisconnectReason}
+priv use packet.{
+    ChannelKind,
+    HEADER_BYTES,
+    MAX_PAYLOAD_BYTES,
+    PacketError,
+    decode_packet,
+    push_u32_le,
+    push_u64_le,
+    read_u16_le,
+    read_u32_le,
+    read_u64_le,
+    read_u8_checked,
+}
+priv use replication.{
+    ClientPredictor,
+    InputCommand,
+    NetEntityState,
+    SnapshotInterpolator,
+    WorldHistory,
+    WorldSnapshot,
+    apply_delta,
+    encode_delta,
+    hit_test_circle,
+    prioritize_by_interest,
+}
+priv use rpc.{RpcArg, RpcDirection, RpcError, RpcRegistry, RpcReliability}
+priv use traffic.{TrafficKind, TrafficMeter}
+
+// First byte of an unreliable payload. Connection control uses 1 to 7.
+priv const INPUTS: u8 = 64
+priv const SNAPSHOT: u8 = 65
+priv const LOOSE_CALL: u8 = 66
+// First byte of a reliable message.
+priv const HELLO: u8 = 1
+priv const WELCOME: u8 = 2
+priv const CONTROL_ENTITY: u8 = 3
+priv const CALL: u8 = 4
+priv const REFUSED: u8 = 5
+
+priv const MAX_NAME_BYTES: usize = 64
+priv const VIEWS_KEPT: usize = 64
+/// Inputs a client repeats until the server has used them.
+priv const INPUTS_KEPT: usize = 120
+/// Inputs the server holds for one player. More is a clock that runs too fast.
+priv const INPUTS_WAITING: usize = 30
+/// Inputs that may wait at the server before a client holds back.
+priv const SPARE_INPUTS: u64 = 12
+priv const RELIABLE_WINDOW: usize = 32
+
+/// What server and client must agree on, and the limits of the server.
+struct NetRules : Copy, Clone, Debug {
+    /// Game steps in a second.
+    tick_rate: u32,
+    /// A snapshot goes out every so many steps.
+    snapshot_every: u32,
+    /// How far around its own entity a player hears of others.
+    interest_radius: i32,
+    max_entities: usize,
+    /// The strongest input a player may send for one axis. More is cut.
+    max_move: i8,
+    max_players: usize,
+    /// How long a lost player's place is kept for a return.
+    keep_place_ms: u64,
+    /// How far in the past others are shown, to have two snapshots to go between.
+    interpolation_ms: u64,
+    /// The farthest a shot can look back for what its player saw.
+    max_rewind_ms: u64,
+    connection: ConnectionConfig,
+}
+NetRules {
+    fn standard(server_secret: u64): NetRules {
+        NetRules {
+            tick_rate: 60,
+            snapshot_every: 3,
+            interest_radius: 100_000,
+            max_entities: 128,
+            max_move: 1,
+            max_players: 32,
+            keep_place_ms: 30_000,
+            interpolation_ms: 100,
+            max_rewind_ms: 500,
+            connection: ConnectionConfig.default(server_secret),
+        }
+    }
+}
+
+enum ServerEvent : Clone, Eq, Debug {
+    /// Give the player an entity with `control`.
+    Joined { player: u32, name: String },
+    /// The connection is gone. The place is kept for `keep_place_ms`.
+    Lost { player: u32 },
+    Returned { player: u32 },
+    /// Remove the player's entity.
+    Left { player: u32 },
+}
+struct Call : Clone, Debug {
+    /// Who called. 0 is the server.
+    player: u32,
+    id: u16,
+    args: List<RpcArg>,
+}
+
+/// Both ends of the packets of one connection.
+priv struct Wire {
+    connection: Connection,
+    loose: UnreliableChannel,
+    sure: ReliableChannel,
+    unanswered: List<u16>,
+    out: List<List<u8>>,
+    sent: TrafficMeter,
+    received: TrafficMeter,
+    epoch_ms: u64,
+}
+Wire {
+    priv fn new(role: ConnectionRole, config: ConnectionConfig): Wire {
+        Wire {
+            connection: Connection.new(role, config),
+            loose: UnreliableChannel.new(),
+            sure: ReliableChannel.new(config.initial_rto_ms, RELIABLE_WINDOW),
+            unanswered: .new(),
+            out: .new(),
+            sent: TrafficMeter.new(),
+            received: TrafficMeter.new(),
+            epoch_ms: 0,
+        }
+    }
+    priv fn push(&mut self, now_ms: u64, kind: TrafficKind, packet: List<u8>) {
+        self.sent.record(now_ms, kind, packet.len())
+        self.connection.congestion_mut().on_packet_sent(now_ms, packet.len())
+        self.out.push(packet)
+    }
+    priv fn send_loose(&mut self, now_ms: u64, kind: TrafficKind, payload: [u8]) {
+        if let Result.Ok(packet) = self.loose.encode(payload) {
+            // The far side says which of these arrived; the rest were lost.
+            let seq = read_u16_le(packet.as_slice(), 6) orelse 0
+            self.unanswered.push(seq)
+            self.push(now_ms, kind, packet)
+        }
+    }
+    priv fn answered(&mut self, ack: u16, ack_bits: u32) {
+        let mut waiting: List<u16> = .new()
+        for seq in self.unanswered.iter() {
+            if is_acked_by(seq, ack, ack_bits) {
+                self.connection.congestion_mut().on_packet_acked()
+            } else if seq_greater_than(ack, seq) && ack.wrapping_sub(seq) > 32 {
+                self.connection.congestion_mut().on_packet_lost()
+            } else {
+                waiting.push(seq)
+            }
+        }
+        self.unanswered = waiting
+    }
+    priv fn tick(&mut self, now_ms: u64) {
+        for p in self.connection.poll(now_ms).into_iter() {
+            self.push(now_ms, .Control, p)
+        }
+        if !self.connection.is_connected() {
+            return
+        }
+        if now_ms >= self.epoch_ms + 1000 {
+            self.epoch_ms = now_ms
+            // A long way is not a full link. Only what comes on top of it is.
+            let rtt = self.connection.rtt()
+            let extra = rtt.srtt_ms().saturating_sub(rtt.min_rtt_ms())
+            self.connection.congestion_mut().update_epoch(extra)
+        }
+        let rto = self.connection.rtt().rto_ms()
+        self.sure.set_rto_ms(rto)
+        for p in self.sure.collect_transmissions(now_ms).into_iter() {
+            self.push(now_ms, .Reliable, p)
+        }
+    }
+}
+
+priv enum Arrival {
+    Nothing,
+    Loose(List<u8>),
+    Sure(List<List<u8>>),
+    Closed,
+}
+Wire {
+    priv fn receive(&mut self, now_ms: u64, link: u64, bytes: [u8]): Result<Arrival, PacketError> {
+        let (header, payload) = decode_packet(bytes)?
+        if header.channel == ChannelKind.ReliableOrdered {
+            if !self.connection.is_connected() {
+                return Result.Ok(.Nothing)
+            }
+            self.received.record(now_ms, .Reliable, bytes.len())
+            let list = self.sure.receive_packet(now_ms, bytes)?
+            self.connection.heard(now_ms)
+            return Result.Ok(.Sure(list))
+        }
+        let kind = read_u8_checked(payload.as_slice(), 0).ok_or(PacketError.TooShort)?
+        if kind < INPUTS {
+            self.received.record(now_ms, .Control, bytes.len())
+            let (_event, replies) = self.connection.receive_control(now_ms, link, bytes)?
+            for r in replies.into_iter() {
+                self.push(now_ms, .Control, r)
+            }
+            return Result.Ok(if self.connection.state() == ConnectionState.Closed { .Closed } else { .Nothing })
+        }
+        if !self.connection.is_connected() {
+            return Result.Ok(.Nothing)
+        }
+        self.received.record(
+            now_ms,
+            if kind == INPUTS {
+                TrafficKind.Input
+            } else if kind == SNAPSHOT {
+                TrafficKind.Snapshot
+            } else {
+                TrafficKind.Unreliable
+            },
+            bytes.len(),
+        )
+        self.answered(header.ack, header.ack_bits)
+        let data = self.loose.receive(bytes)?
+        self.connection.heard(now_ms)
+        match data {
+            Option.Some((_seq, data)) => Result.Ok(.Loose(data)),
+            Option.None => Result.Ok(.Nothing),
+        }
+    }
+}
+
+priv struct Player {
+    number: u32,
+    name: String,
+    token: [u64; 2],
+    link: Option<u64>,
+    lost_ms: u64,
+    entity: Option<u32>,
+    waiting: List<InputCommand>,
+    last_input: u32,
+    credit: u32,
+    views: List<WorldSnapshot>,
+    seen: u32,
+    cut_inputs: u64,
+}
+priv struct Peer {
+    link: u64,
+    wire: Wire,
+    player: Option<u32>,
+}
+
+/// The one that decides. The game's loop, once each step:
+/// `receive` every packet, `inputs`, move the world, `publish`, `outgoing`.
+struct NetServer {
+    priv rules: NetRules,
+    priv calls: RpcRegistry,
+    priv peers: Map<u64, Peer>,
+    priv players: List<Player>,
+    priv next_player: u32,
+    priv token_state: u64,
+    priv tick: u32,
+    priv history: WorldHistory,
+    priv events: List<ServerEvent>,
+    priv incoming: List<Call>,
+    priv refused_packets: u64,
+}
+priv fn next_random(state: &mut u64): u64 {
+    *state = (*state).wrapping_add(0x9E3779B97F4A7C15)
+    let mut z = *state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+priv fn newer(a: u32, b: u32): bool {
+    a != b && a.wrapping_sub(b) < 0x80000000
+}
+
+NetServer {
+    /// `random` makes the tokens with which a player returns. Take it from the
+    /// system, never from the clock; only a test may use a fixed one.
+    fn new(rules: NetRules, calls: RpcRegistry, random: u64): NetServer {
+        let kept = (rules.max_rewind_ms * rules.tick_rate as u64 / 1000) as usize + 2
+        NetServer {
+            rules,
+            calls,
+            peers: .new(),
+            players: .new(),
+            next_player: 1,
+            token_state: random,
+            tick: 0,
+            history: WorldHistory.new(kept),
+            events: .new(),
+            incoming: .new(),
+            refused_packets: 0,
+        }
+    }
+    fn tick(&self): u32 {
+        self.tick
+    }
+    fn events(&mut self): List<ServerEvent> {
+        std.mem.replace(&mut self.events, .new())
+    }
+    fn calls(&mut self): List<Call> {
+        std.mem.replace(&mut self.incoming, .new())
+    }
+    /// Players with a place, also those who may still return.
+    fn players(&self): List<u32> {
+        let mut out: List<u32> = .new()
+        for p in self.players.iter() {
+            out.push(p.number)
+        }
+        out
+    }
+    fn is_connected(&self, player: u32): bool {
+        self.players.iter().any(|p| p.number == player && p.link.is_some())
+    }
+    /// Packets that were damaged, forged or made no sense.
+    fn refused_packets(&self): u64 {
+        self.refused_packets
+    }
+    /// Inputs of a player that were cut to the rules or thrown away.
+    fn cut_inputs(&self, player: u32): u64 {
+        self.at(player).map(|i|: u64 { self.players[i].cut_inputs }) orelse 0
+    }
+    /// What was sent to and received from a player on the present connection.
+    fn traffic(&self, player: u32): Option<(TrafficMeter, TrafficMeter)> {
+        let link = self.players[self.at(player)?].link?
+        let peer = self.peers.get(&link)?
+        Option.Some((peer.wire.sent.clone(), peer.wire.received.clone()))
+    }
+    priv fn at(&self, player: u32): Option<usize> {
+        for i in 0..self.players.len() {
+            if self.players[i].number == player {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    /// One packet from the transport's connection number `link`. Anything that is
+    /// not a well-formed packet of a known client is counted and has no effect.
+    fn receive(&mut self, now_ms: u64, link: u64, bytes: [u8]) {
+        if !self.peers.contains_key(&link) {
+            // Places for players, and as many again for those who are joining.
+            if self.peers.len() >= self.rules.max_players * 2 {
+                self.refused_packets += 1
+                return
+            }
+            // Noise from a stranger takes no place.
+            let mut wire = Wire.new(.Server, self.rules.connection)
+            if wire.receive(now_ms, link, bytes).is_err() || wire.out.is_empty() {
+                self.refused_packets += 1
+                return
+            }
+            self.peers.insert(link, Peer { link, wire, player: .None })
+            return
+        }
+        let peer = self.peers.get_mut(&link).unwrap()
+        let arrival = peer.wire.receive(now_ms, link, bytes)
+        let player = peer.player
+        match arrival {
+            Result.Err(_) => { self.refused_packets += 1 }
+            Result.Ok(.Nothing) => {}
+            Result.Ok(.Closed) => { self.drop_link(now_ms, link, true) }
+            Result.Ok(.Loose(data)) => {
+                let good = match player {
+                    Option.Some(p) => self.loose(p, data.as_slice()).is_some(),
+                    Option.None => false,
+                }
+                if !good {
+                    self.refused_packets += 1
+                }
+            }
+            Result.Ok(.Sure(list)) => {
+                for m in list.into_iter() {
+                    if self.sure(now_ms, link, m.as_slice()).is_none() {
+                        self.refused_packets += 1
+                    }
+                }
+            }
+        }
+    }
+    priv fn loose(&mut self, player: u32, data: [u8]): Option<()> {
+        let kind = read_u8_checked(data, 0)?
+        if kind == LOOSE_CALL {
+            return self.called(player, data[1..data.len()], .Unreliable)
+        }
+        if kind != INPUTS {
+            return Option.None
+        }
+        let seen = read_u32_le(data, 1)?
+        let newest = read_u32_le(data, 5)?
+        let count = read_u8_checked(data, 9)? as usize
+        if data.len() != 10 + count * 2 || count > INPUTS_KEPT {
+            return Option.None
+        }
+        let max = self.rules.max_move
+        let now = self.tick
+        let i = self.at(player)?
+        let p = &mut self.players[i]
+        if newer(seen, p.seen) && !newer(seen, now) {
+            p.seen = seen
+        }
+        for k in 0..count {
+            // Oldest first; each is one step after the one before.
+            let tick = newest.wrapping_sub((count - 1 - k) as u32)
+            if !newer(tick, p.last_input) || p.waiting.iter().any(|c| c.tick == tick) {
+                continue
+            }
+            if p.waiting.len() >= INPUTS_WAITING {
+                // It comes again until it is used.
+                break
+            }
+            let (x, y) = (data[10 + k * 2] as i8, data[11 + k * 2] as i8)
+            let cmd = InputCommand { tick, move_x: x.max(0 - max).min(max), move_y: y.max(0 - max).min(max) }
+            if cmd.move_x != x || cmd.move_y != y {
+                p.cut_inputs += 1
+            }
+            let mut to = p.waiting.len()
+            while to > 0 && newer(p.waiting[to - 1].tick, tick) {
+                to -= 1
+            }
+            p.waiting.insert(to, cmd)
+        }
+        Option.Some(())
+    }
+    priv fn called(&mut self, player: u32, frame: [u8], how: RpcReliability): Option<()> {
+        let (id, args) = self.calls.decode_rpc_call(.ClientToServer, frame).ok()?
+        if self.calls.get(id)?.reliability != how {
+            return Option.None
+        }
+        self.incoming.push(Call { player, id, args })
+        Option.Some(())
+    }
+    priv fn sure(&mut self, now_ms: u64, link: u64, data: [u8]): Option<()> {
+        let kind = read_u8_checked(data, 0)?
+        let known = self.peers.get(&link)?.player
+        if kind == CALL {
+            return self.called(known?, data[1..data.len()], .ReliableOrdered)
+        }
+        if kind != HELLO || known.is_some() {
+            return Option.None
+        }
+        let token = [read_u64_le(data, 1)?, read_u64_le(data, 9)?]
+        let name = String.from_utf8(data[17..data.len()].to_list()).ok()?
+        if name.len() > MAX_NAME_BYTES {
+            return Option.None
+        }
+        let mut place: Option<usize> = .None
+        for i in 0..self.players.len() {
+            if token[0] != 0 && self.players[i].token == token {
+                place = Option.Some(i)
+            }
+        }
+        let returned = place.is_some()
+        let i = match place {
+            Option.Some(i) => {
+                // The old connection may not have noticed yet that it is dead.
+                if let Option.Some(old) = self.players[i].link {
+                    let _ = self.peers.remove(&old)
+                }
+                i
+            }
+            Option.None => {
+                if self.players.len() >= self.rules.max_players {
+                    let full: [u8; 1] = [REFUSED]
+                    let _ = self.peers.get_mut(&link)?.wire.sure.send(full[0..1].to_list())
+                    return Option.Some(())
+                }
+                let number = self.next_player
+                self.next_player += 1
+                let token = [next_random(&mut self.token_state) | 1, next_random(&mut self.token_state)]
+                self.players.push(
+                    Player {
+                        number,
+                        name: name.clone(),
+                        token,
+                        link: .None,
+                        lost_ms: now_ms,
+                        entity: .None,
+                        waiting: .new(),
+                        last_input: 0,
+                        credit: 0,
+                        views: .new(),
+                        seen: 0,
+                        cut_inputs: 0,
+                    },
+                )
+                self.players.len() - 1
+            }
+        }
+        let p = &mut self.players[i]
+        p.link = Option.Some(link)
+        p.waiting.clear()
+        // The new connection has none of the old views.
+        p.views.clear()
+        p.seen = 0
+        let number = p.number
+        let mut welcome: List<u8> = .new()
+        welcome.push(WELCOME)
+        push_u32_le(&mut welcome, number)
+        push_u64_le(&mut welcome, p.token[0])
+        push_u64_le(&mut welcome, p.token[1])
+        push_u32_le(&mut welcome, p.last_input)
+        let entity = p.entity
+        let peer = self.peers.get_mut(&link)?
+        peer.player = Option.Some(number)
+        let _ = peer.wire.sure.send(welcome)
+        if let Option.Some(e) = entity {
+            let _ = peer.wire.sure.send(control_message(e))
+        }
+        self.events.push(
+            if returned {
+                ServerEvent.Returned { player: number }
+            } else {
+                ServerEvent.Joined { player: number, name }
+            },
+        )
+        Option.Some(())
+    }
+    priv fn drop_link(&mut self, now_ms: u64, link: u64, on_purpose: bool) {
+        let peer = self.peers.remove(&link) orelse return
+        let number = peer.player orelse return
+        let i = self.at(number) orelse return
+        if self.players[i].link != Option.Some(link) {
+            return
+        }
+        if on_purpose {
+            let _ = self.players.remove(i)
+            self.events.push(ServerEvent.Left { player: number })
+        } else {
+            self.players[i].link = Option.None
+            self.players[i].lost_ms = now_ms
+            self.events.push(ServerEvent.Lost { player: number })
+        }
+    }
+
+    /// Say which entity a player steers. Its snapshots are centred on it.
+    fn control(&mut self, player: u32, entity: u32) {
+        let i = self.at(player) orelse return
+        self.players[i].entity = Option.Some(entity)
+        if let Option.Some(link) = self.players[i].link {
+            if let Option.Some(peer) = self.peers.get_mut(&link) {
+                let _ = peer.wire.sure.send(control_message(entity))
+            }
+        }
+    }
+    /// Call a function on one player's computer.
+    fn call(&mut self, now_ms: u64, player: u32, id: u16, args: [RpcArg]): Result<(), RpcError> {
+        let i = self.at(player) orelse return Result.Ok(())
+        let link = self.players[i].link orelse return Result.Ok(())
+        let peer = self.peers.get_mut(&link) orelse return Result.Ok(())
+        send_call(&mut peer.wire, &self.calls, now_ms, id, .ServerToClient, args)
+    }
+    /// End a player's stay at once.
+    fn kick(&mut self, now_ms: u64, player: u32): Option<(u64, List<u8>)> {
+        let i = self.at(player)?
+        let link = self.players[i].link
+        let _ = self.players.remove(i)
+        self.events.push(ServerEvent.Left { player })
+        let mut peer = self.peers.remove(&(link?))?
+        Option.Some((peer.link, peer.wire.connection.disconnect(now_ms, DisconnectReason.LocalClose)))
+    }
+
+    /// Start a step: the inputs to use in it, in order. A player gets one for each
+    /// step that passed, whatever was sent, so nobody moves faster than time.
+    fn inputs(&mut self): List<(u32, InputCommand)> {
+        let saved = self.rules.tick_rate / 2
+        self.tick += 1
+        let mut out: List<(u32, InputCommand)> = .new()
+        for i in 0..self.players.len() {
+            let p = &mut self.players[i]
+            // Inputs come in bursts. What was not used is saved, up to a limit.
+            p.credit = (p.credit + 1).min(saved)
+            let mut uses: u32 = if p.waiting.len() > 3 { 2 } else { 1 }
+            while uses > 0 && p.credit > 0 && !p.waiting.is_empty() {
+                let cmd = p.waiting.remove(0)
+                p.last_input = cmd.tick
+                p.credit -= 1
+                uses -= 1
+                out.push((p.number, cmd))
+            }
+        }
+        out
+    }
+
+    /// Whether a circle hits an entity where this player saw it at `seen_ms`, a
+    /// time on the server's clock from `NetClient.seen_ms`.
+    fn hits(&self, now_ms: u64, seen_ms: u64, target: u32, x: i32, y: i32, radius: i32): bool {
+        match self.history.rewind_to_time(seen_ms, self.rules.max_rewind_ms, now_ms) {
+            Option.Some(world) => hit_test_circle(&world, target, x, y, radius),
+            Option.None => false,
+        }
+    }
+
+    /// End a step with the world as it is now. Sends each player what is near.
+    fn publish(&mut self, now_ms: u64, entities: List<NetEntityState>) {
+        let world = WorldSnapshot { tick: self.tick, entities }
+        let due = self.tick % self.rules.snapshot_every == 0
+        if due {
+            for i in 0..self.players.len() {
+                self.show(now_ms, i, &world)
+            }
+        }
+        self.history.record(now_ms, world)
+        let mut dead: List<u64> = .new()
+        for (link, peer) in self.peers.iter_mut() {
+            peer.wire.tick(now_ms)
+            match peer.wire.connection.state() {
+                .TimedOut | .Closed => { dead.push(*link) }
+                _ => {}
+            }
+        }
+        for link in dead.into_iter() {
+            self.drop_link(now_ms, link, false)
+        }
+        let mut i: usize = 0
+        while i < self.players.len() {
+            let p = &self.players[i]
+            if p.link.is_none() && now_ms.saturating_sub(p.lost_ms) >= self.rules.keep_place_ms {
+                let player = p.number
+                let _ = self.players.remove(i)
+                self.events.push(ServerEvent.Left { player })
+            } else {
+                i += 1
+            }
+        }
+    }
+    priv fn show(&mut self, now_ms: u64, i: usize, world: &WorldSnapshot) {
+        let rules = self.rules
+        let link = self.players[i].link orelse return
+        let mine = self.players[i].entity orelse return
+        let (seen, used) = (self.players[i].seen, self.players[i].last_input)
+        let base = self.players[i].views.iter().position(|v| v.tick == seen)
+        let players = &mut self.players
+        let peers = &mut self.peers
+        let peer = peers.get_mut(&link) orelse return
+        if !peer.wire.connection.is_connected() {
+            return
+        }
+        let me = world.entities.iter().find(|e| e.entity_id == mine) orelse return
+        let mut near = WorldSnapshot { tick: world.tick, entities: .new() }
+        let reach = rules.interest_radius as i128
+        for e in world.entities.iter() {
+            let (dx, dy) = (e.x as i128 - me.x as i128, e.y as i128 - me.y as i128)
+            if dx * dx + dy * dy <= reach * reach {
+                near.entities.push(e)
+            }
+        }
+        // The nearest that fit in one packet, always with the player's own.
+        let mut most = near.entities.len().min(rules.max_entities).max(1)
+        loop {
+            let view = prioritize_by_interest(&near, me.x, me.y, most)
+            let delta = if let Option.Some(at) = base {
+                encode_delta(Option.Some(&players[i].views[at]), &view)
+            } else {
+                encode_delta(Option.None, &view)
+            }
+            if delta.len() + SNAPSHOT_HEAD > MAX_PAYLOAD_BYTES && most > 1 {
+                most = most / 2
+                continue
+            }
+            let mut out = List<u8>.with_capacity(SNAPSHOT_HEAD + delta.len())
+            out.push(SNAPSHOT)
+            push_u32_le(&mut out, if base.is_some() { seen } else { 0 })
+            push_u32_le(&mut out, used)
+            push_u64_le(&mut out, now_ms)
+            out.extend_from_slice(delta.as_slice())
+            // A full link gets fewer pictures, not a longer queue.
+            if !peer.wire.connection.congestion_mut().can_send(now_ms, out.len() + HEADER_BYTES) {
+                return
+            }
+            peer.wire.sent.record_entities(view.entities.len())
+            peer.wire.send_loose(now_ms, .Snapshot, out.as_slice())
+            let views = &mut players[i].views
+            if views.len() >= VIEWS_KEPT {
+                let _ = views.remove(0)
+            }
+            views.push(view)
+            return
+        }
+    }
+    /// The packets to send now, each with the connection it is for.
+    fn outgoing(&mut self): List<(u64, List<u8>)> {
+        let mut all: List<(u64, List<u8>)> = .new()
+        for (link, peer) in self.peers.iter_mut() {
+            for p in std.mem.replace(&mut peer.wire.out, .new()).into_iter() {
+                all.push((*link, p))
+            }
+        }
+        all
+    }
+}
+priv const SNAPSHOT_HEAD: usize = 17
+
+priv fn control_message(entity: u32): List<u8> {
+    let mut m: List<u8> = .new()
+    m.push(CONTROL_ENTITY)
+    push_u32_le(&mut m, entity)
+    m
+}
+priv fn send_call(
+    wire: &mut Wire,
+    calls: &RpcRegistry,
+    now_ms: u64,
+    id: u16,
+    from: RpcDirection,
+    args: [RpcArg],
+): Result<
+    (),
+    RpcError,
+> {
+    let frame = calls.encode_rpc_call(id, from, args)?
+    let sure = calls.get(id).unwrap().reliability == RpcReliability.ReliableOrdered
+    let mut m = List<u8>.with_capacity(frame.len() + 1)
+    m.push(if sure { CALL } else { LOOSE_CALL })
+    m.extend_from_slice(frame.as_slice())
+    if sure {
+        let _ = wire.sure.send(m).map_err(|_e|: RpcError { RpcError.PayloadTooLarge })?
+    } else {
+        wire.send_loose(now_ms, .Unreliable, m.as_slice())
+    }
+    Result.Ok(())
+}
+
+enum ClientState : Copy, Clone, Eq, Debug {
+    Joining,
+    Playing,
+    /// No answer for too long. `connect` asks for the same place.
+    Lost,
+    /// The server is full.
+    Refused,
+    Left,
+}
+
+/// A player's side. Once each step: `receive` every packet, `input`, `outgoing`,
+/// then draw `own` and `others`.
+struct NetClient {
+    priv rules: NetRules,
+    priv calls: RpcRegistry,
+    priv wire: Wire,
+    priv name: String,
+    priv token: [u64; 2],
+    priv player: u32,
+    priv state: ClientState,
+    priv greeted: bool,
+    priv entity: Option<u32>,
+    priv rule: Shared<Fn(NetEntityState, InputCommand): NetEntityState + Send + Sync>,
+    priv predictor: Option<ClientPredictor>,
+    priv pending: List<InputCommand>,
+    priv tick: u32,
+    priv steps: u32,
+    priv inputs_sent_ms: u64,
+    priv views: List<WorldSnapshot>,
+    priv newest: u32,
+    priv others: SnapshotInterpolator,
+    priv ahead_ms: Option<i64>,
+    priv incoming: List<Call>,
+    priv refused_packets: u64,
+    priv corrections: u64,
+    priv largest_correction: u64,
+}
+NetClient {
+    /// `rule` moves the player's own entity by one input. The server must use the
+    /// same one, or its answers will keep pulling the player back.
+    fn new(
+        rules: NetRules,
+        calls: RpcRegistry,
+        name: str,
+        rule: Fn(NetEntityState, InputCommand): NetEntityState + Send + Sync,
+    ): NetClient {
+        NetClient {
+            rules,
+            calls,
+            wire: Wire.new(.Client, rules.connection),
+            name: name.to_string(),
+            token: [0, 0],
+            player: 0,
+            state: .Joining,
+            greeted: false,
+            entity: .None,
+            rule: Shared.new(rule),
+            predictor: .None,
+            pending: .new(),
+            tick: 0,
+            steps: 0,
+            inputs_sent_ms: 0,
+            views: .new(),
+            newest: 0,
+            others: SnapshotInterpolator.new(VIEWS_KEPT),
+            ahead_ms: .None,
+            incoming: .new(),
+            refused_packets: 0,
+            corrections: 0,
+            largest_correction: 0,
+        }
+    }
+    /// Ask for a place, or after `Lost` for the one held before. `salt` is a
+    /// random number, different each time.
+    fn connect(&mut self, now_ms: u64, salt: u64) {
+        self.wire = Wire.new(.Client, self.rules.connection)
+        self.state = .Joining
+        self.greeted = false
+        self.inputs_sent_ms = 0
+        self.predictor = Option.None
+        self.pending.clear()
+        self.views.clear()
+        self.newest = 0
+        self.others = SnapshotInterpolator.new(VIEWS_KEPT)
+        self.ahead_ms = Option.None
+        if let Result.Ok(p) = self.wire.connection.initiate_connect(now_ms, salt) {
+            self.wire.push(now_ms, .Control, p)
+        }
+    }
+    fn state(&self): ClientState {
+        self.state
+    }
+    fn player(&self): u32 {
+        self.player
+    }
+    fn refused_packets(&self): u64 {
+        self.refused_packets
+    }
+    /// How often, and at most how far, the server moved the player elsewhere than
+    /// this computer had guessed. The distance is |x| + |y|.
+    fn corrections(&self): (u64, u64) {
+        (self.corrections, self.largest_correction)
+    }
+    fn traffic(&self): (TrafficMeter, TrafficMeter) {
+        (self.wire.sent.clone(), self.wire.received.clone())
+    }
+    fn round_trip_ms(&self): u64 {
+        self.wire.connection.rtt().srtt_ms()
+    }
+    fn calls(&mut self): List<Call> {
+        std.mem.replace(&mut self.incoming, .new())
+    }
+
+    fn receive(&mut self, now_ms: u64, bytes: [u8]) {
+        let good = match self.wire.receive(now_ms, 0, bytes) {
+            Result.Err(_) => false,
+            Result.Ok(.Nothing) => true,
+            Result.Ok(.Closed) => {
+                self.state = .Left
+                true
+            }
+            Result.Ok(.Loose(data)) => self.loose(now_ms, data.as_slice()).is_some(),
+            Result.Ok(.Sure(list)) => {
+                let mut all = true
+                for m in list.into_iter() {
+                    all = self.sure(m.as_slice()).is_some() && all
+                }
+                all
+            }
+        }
+        if !good {
+            self.refused_packets += 1
+        }
+    }
+    priv fn sure(&mut self, data: [u8]): Option<()> {
+        let kind = read_u8_checked(data, 0)?
+        if kind == WELCOME {
+            self.player = read_u32_le(data, 1)?
+            self.token = [read_u64_le(data, 5)?, read_u64_le(data, 13)?]
+            // Go on counting where the server stopped.
+            self.tick = read_u32_le(data, 21)?
+            self.state = .Playing
+        } else if kind == CONTROL_ENTITY {
+            // After a return the same entity is named again, maybe later than the
+            // first snapshot. Guesses made since then stay.
+            let entity = Option.Some(read_u32_le(data, 1)?)
+            if entity != self.entity {
+                self.entity = entity
+                self.predictor = Option.None
+            }
+        } else if kind == REFUSED {
+            self.state = .Refused
+        } else if kind == CALL {
+            self.called(data[1..data.len()], .ReliableOrdered)?
+        } else {
+            return Option.None
+        }
+        Option.Some(())
+    }
+    priv fn called(&mut self, frame: [u8], how: RpcReliability): Option<()> {
+        let (id, args) = self.calls.decode_rpc_call(.ServerToClient, frame).ok()?
+        if self.calls.get(id)?.reliability != how {
+            return Option.None
+        }
+        self.incoming.push(Call { player: 0, id, args })
+        Option.Some(())
+    }
+    priv fn loose(&mut self, now_ms: u64, data: [u8]): Option<()> {
+        let kind = read_u8_checked(data, 0)?
+        if kind == LOOSE_CALL {
+            return self.called(data[1..data.len()], .Unreliable)
+        }
+        if kind != SNAPSHOT {
+            return Option.None
+        }
+        let base = read_u32_le(data, 1)?
+        let used = read_u32_le(data, 5)?
+        let server_ms = read_u64_le(data, 9)?
+        let delta = data[SNAPSHOT_HEAD..data.len()]
+        let view = if base == 0 {
+            apply_delta(Option.None, delta).ok()?
+        } else {
+            let at = self.views.iter().position(|v| v.tick == base)?
+            apply_delta(Option.Some(&self.views[at]), delta).ok()?
+        }
+        self.newest = view.tick
+        self.wire.received.record_entities(view.entities.len())
+        // The least delayed packet says best how far the clocks are apart.
+        let gap = server_ms as i64 - now_ms as i64
+        self.ahead_ms = Option.Some(self.ahead_ms.map(|a|: i64 { a.max(gap) }) orelse gap)
+        if let Option.Some(mine) = self.entity {
+            if let Option.Some(me) = view.entities.iter().find(|e| e.entity_id == mine) {
+                self.agree(used, me)
+            }
+        }
+        if self.views.len() >= VIEWS_KEPT {
+            let _ = self.views.remove(0)
+        }
+        self.views.push(view.clone())
+        self.others.push(server_ms, view)
+        Option.Some(())
+    }
+    /// Take the server's place for the player and repeat what it has not used yet.
+    priv fn agree(&mut self, used: u32, me: NetEntityState) {
+        self.pending.retain(|c: &InputCommand|: bool { newer(c.tick, used) })
+        if self.predictor.is_none() {
+            let rule = self.rule.clone()
+            let step = |s: NetEntityState, c: InputCommand|: NetEntityState { (rule.get())(s, c) }
+            let mut fresh = ClientPredictor.with_rule(me, step, INPUTS_KEPT)
+            // Inputs from before a change of entity are still on their way.
+            for c in self.pending.iter() {
+                let _ = fresh.apply_input(c)
+            }
+            self.predictor = Option.Some(fresh)
+        }
+        if let Option.Some(mut p) = self.predictor {
+            let before = p.correction_count()
+            let _ = p.reconcile(used, me)
+            if p.correction_count() > before {
+                self.corrections += 1
+                self.largest_correction = self.largest_correction.max(p.last_correction_manhattan())
+            }
+        }
+    }
+
+    /// One step with what the player presses. It shows at once; the server decides.
+    fn input(&mut self, now_ms: u64, move_x: i8, move_y: i8) {
+        if self.state == ClientState.Refused || self.state == ClientState.Left {
+            return
+        }
+        self.wire.tick(now_ms)
+        match self.wire.connection.state() {
+            .TimedOut => {
+                self.state = .Lost
+                return
+            }
+            .Connected => {}
+            _ => return,
+        }
+        if !self.greeted {
+            self.greeted = true
+            let mut hello: List<u8> = .new()
+            hello.push(HELLO)
+            push_u64_le(&mut hello, self.token[0])
+            push_u64_le(&mut hello, self.token[1])
+            hello.extend_from_slice(self.name.as_bytes())
+            let _ = self.wire.sure.send(hello)
+        }
+        if self.state != ClientState.Playing {
+            return
+        }
+        // Without an answer for this long, more guesses would only be thrown away.
+        self.steps += 1
+        let hold = self.steps % 4 == 0 && self.is_behind()
+        if self.pending.len() < INPUTS_KEPT && !hold {
+            if let Option.Some(mut p) = self.predictor {
+                self.tick += 1
+                let cmd = InputCommand { tick: self.tick, move_x, move_y }
+                let _ = p.apply_input(cmd)
+                self.pending.push(cmd)
+            }
+        }
+        // Every second step: all that the server has not used, so a lost packet
+        // costs nothing but the few bytes of the repeat. By the clock, for a game
+        // that makes up for lost time takes many steps at once.
+        let wait = 1500 / self.rules.tick_rate.max(1) as u64
+        if self.predictor.is_some() && now_ms >= self.inputs_sent_ms + wait {
+            self.inputs_sent_ms = now_ms
+            let mut m: List<u8> = .new()
+            m.push(INPUTS)
+            push_u32_le(&mut m, self.newest)
+            push_u32_le(&mut m, self.tick)
+            m.push(self.pending.len() as u8)
+            for c in self.pending.iter() {
+                m.push(c.move_x as u8)
+                m.push(c.move_y as u8)
+            }
+            self.wire.send_loose(now_ms, .Input, m.as_slice())
+        }
+    }
+    /// After a pause of this computer the server has more inputs in line than it
+    /// needs, and every one still to come would be late by as many steps. Leaving
+    /// out one in four for a moment brings the player up to date again.
+    priv fn is_behind(&self): bool {
+        let rtt = self.wire.connection.rtt()
+        if rtt.sample_count() == 0 {
+            return false
+        }
+        let on_the_way = (rtt.srtt_ms() + rtt.rttvar_ms()) * self.rules.tick_rate as u64 / 1000
+        self.pending.len() as u64 > on_the_way + SPARE_INPUTS
+    }
+    fn call(&mut self, now_ms: u64, id: u16, args: [RpcArg]): Result<(), RpcError> {
+        send_call(&mut self.wire, &self.calls, now_ms, id, .ClientToServer, args)
+    }
+    /// Leave for good. The packet has to be sent; nothing repeats it.
+    fn leave(&mut self, now_ms: u64) {
+        let p = self.wire.connection.disconnect(now_ms, DisconnectReason.LocalClose)
+        self.wire.push(now_ms, .Control, p)
+        self.state = .Left
+    }
+    fn outgoing(&mut self): List<List<u8>> {
+        std.mem.replace(&mut self.wire.out, .new())
+    }
+
+    /// The player's own entity, with every input already in it.
+    fn own(&self): Option<NetEntityState> {
+        match self.predictor {
+            Option.Some(p) => Option.Some(p.state()),
+            Option.None => Option.None,
+        }
+    }
+    /// The moment on the server's clock that `others` shows now. Send it with a
+    /// shot, for `NetServer.hits`.
+    fn seen_ms(&self, now_ms: u64): u64 {
+        let ahead = self.ahead_ms orelse return 0
+        let wanted = (now_ms as i64 + ahead - self.rules.interpolation_ms as i64).max(0) as u64
+        // With several snapshots lost in a row the picture stands still.
+        wanted.min(self.others.newest_ms() orelse 0)
+    }
+    /// All other entities, moving smoothly a moment in the past.
+    fn others(&self, now_ms: u64): List<NetEntityState> {
+        let mut out: List<NetEntityState> = .new()
+        if self.entity.is_none() {
+            // A snapshot can overtake the message that says which one is ours.
+            return out
+        }
+        if let Option.Some(world) = self.others.sample(self.seen_ms(now_ms)) {
+            for e in world.entities.iter() {
+                if Option.Some(e.entity_id) != self.entity {
+                    out.push(e)
+                }
+            }
+        }
+        out
+    }
+}

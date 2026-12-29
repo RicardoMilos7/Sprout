@@ -247,7 +247,9 @@ for its exact public API before using it):
   `sprout_ragdoll`, `sprout_vehicles`, `sprout_nav`, `sprout_ai`.
 - **Audio, UI, accessibility & localization**: `sprout_audio`,
   `sprout_acoustics`, `sprout_ui`, `sprout_accessibility`, `sprout_l10n`.
-- **Networking, tooling & delivery**: `sprout_remote`, `sprout_net`,
+- **Networking, tooling & delivery**: `sprout_remote`, `sprout_net`
+  (server, prediction, snapshots, RPCs; no I/O), `sprout_net_link` (UDP and
+  WebSocket connections for it; see `games/net-demo`),
   `sprout_script_abi`, `sprout_diagnostics`, `sprout_playtest`,
   `sprout_build_cache`, `sprout_patching`, `sprout_templates`.
 

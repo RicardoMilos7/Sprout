@@ -1,0 +1,230 @@
+//! Real sockets on this computer, with a certificate made for the test. Nothing
+//! here turns off a check: the clients trust that one certificate.
+priv use std.time.{Duration, Instant}
+
+priv use sprout_net.{
+    ClientState,
+    InputCommand,
+    MAX_PACKET_BYTES,
+    NetClient,
+    NetEntityState,
+    NetRules,
+    NetServer,
+    RpcRegistry,
+    ServerEvent,
+    step_entity_state,
+}
+priv use tls.{ServerConfig, TrustStore}
+priv use x509
+
+priv use client.GameLink
+priv use sealed.{SEAL_BYTES, SealedPath}
+priv use server.{LinkError, LinkRules, LinkServer}
+
+priv fn identity(): (ServerConfig, TrustStore) {
+    let (cert, key) = x509.generate_self_signed(["localhost", "127.0.0.1"], 2).unwrap()
+    let pem = cert.to_pem()
+    let config = ServerConfig.from_pem(pem.as_str(), key.to_pem().as_str()).unwrap()
+    let mut trust = TrustStore.empty()
+    trust.add_pem(pem.as_str()).unwrap()
+    (config, trust)
+}
+priv fn open(rules: LinkRules): (LinkServer, TrustStore) {
+    let (config, trust) = identity()
+    let server = LinkServer.open("127.0.0.1:0", config, rules, |pass: str|: bool { pass == "let me in" }).unwrap()
+    (server, trust)
+}
+priv fn pause() {
+    std.time.sleep(Duration.from_millis(2))
+}
+/// Packets that arrive within two seconds, at least `n`.
+priv fn wait_for(server: &mut LinkServer, n: usize): List<(u64, List<u8>)> {
+    let start = Instant.now()
+    let mut all: List<(u64, List<u8>)> = .new()
+    while all.len() < n && start.elapsed() < Duration.from_secs(2) {
+        for p in server.receive().into_iter() {
+            all.push(p)
+        }
+        pause()
+    }
+    all
+}
+priv fn wait_at(link: &mut GameLink, n: usize): List<List<u8>> {
+    let start = Instant.now()
+    let mut all: List<List<u8>> = .new()
+    while all.len() < n && start.elapsed() < Duration.from_secs(2) {
+        for p in link.receive().into_iter() {
+            all.push(p)
+        }
+        pause()
+    }
+    all
+}
+
+test "a sealed packet opens once, at the right end, and not after any change" {
+    let (mut server, ticket) = SealedPath.create()
+    let mut client = SealedPath.from_ticket(ticket.as_slice()).unwrap()
+    let packet = client.seal("up".as_bytes())
+    assert_eq(packet.len(), 2 + SEAL_BYTES)?
+    for i in 0..packet.len() {
+        let mut bad = packet.clone()
+        bad[i] = bad[i] ^ 1
+        assert(server.open(bad.as_slice()).is_none())?
+    }
+    for len in 0..packet.len() {
+        assert(server.open(packet[0..len]).is_none())?
+    }
+    // Sent back to its sender it does not open either.
+    assert(client.open(packet.as_slice()).is_none())?
+    assert_eq(server.open(packet.as_slice()).unwrap(), "up".as_bytes().to_list())?
+    assert(server.open(packet.as_slice()).is_none())?
+    assert_eq(client.open(server.seal("down".as_bytes()).as_slice()).unwrap(), "down".as_bytes().to_list())?
+    assert(SealedPath.from_ticket(ticket[1..ticket.len()]).is_none())?
+}
+
+test "UDP and WebSocket players join one port and packets go both ways" {
+    let (mut server, trust) = open(LinkRules.standard())
+    let port = server.port()
+    let mut native = GameLink.connect("127.0.0.1", port, &trust, "let me in").unwrap()
+    let mut web = GameLink.connect_web(format("wss://127.0.0.1:{port}/").as_str(), &trust, "let me in").unwrap()
+    let biggest = (0..MAX_PACKET_BYTES).iter().map(|i| i as u8).collect<List<u8>>()
+    native.send(biggest.clone())
+    let first = wait_for(&mut server, 1)
+    assert_eq(first.len(), 1)?
+    assert(first[0].1 == biggest)?
+    web.send(biggest.clone())
+    let second = wait_for(&mut server, 1)
+    assert_eq(second.len(), 1)?
+    assert(second[0].1 == biggest && second[0].0 != first[0].0)?
+    server.send(first[0].0, "to native".as_bytes().to_list())
+    server.send(second[0].0, "to web".as_bytes().to_list())
+    assert_eq(wait_at(&mut native, 1)[0], "to native".as_bytes().to_list())?
+    assert_eq(wait_at(&mut web, 1)[0], "to web".as_bytes().to_list())?
+    assert_eq(server.links(), 2)?
+    // Noise at the UDP port changes nothing.
+    let stranger = UdpSocket.bind("127.0.0.1:0").unwrap()
+    let to = format("127.0.0.1:{port}")
+    for i in 0..200 as usize {
+        let _ = stranger.send_to(biggest[0..i], to.as_str())
+    }
+    native.send("after".as_bytes().to_list())
+    let after = wait_for(&mut server, 1)
+    assert_eq(after.len(), 1)?
+    assert(server.refused() > 0)?
+    // A browser that goes away is noticed.
+    drop(web)
+    let start = Instant.now()
+    while server.links() == 2 && start.elapsed() < Duration.from_secs(3) {
+        let _ = server.receive()
+        pause()
+    }
+    assert_eq(server.links(), 1)?
+}
+
+test "a wrong pass, a certificate nobody trusts, another name and a full server are refused" {
+    let (mut server, trust) = open(LinkRules { max_links: 1 })
+    let port = server.port()
+    match GameLink.connect("127.0.0.1", port, &trust, "guess") {
+        Result.Err(LinkError.Refused) => {}
+        _ => assert(false)?,
+    }
+    let (_other, stranger) = identity()
+    match GameLink.connect("127.0.0.1", port, &stranger, "let me in") {
+        Result.Err(LinkError.Secure(_)) => {}
+        _ => assert(false)?,
+    }
+    match GameLink.connect_web(format("wss://127.0.0.1:{port}/").as_str(), &stranger, "let me in") {
+        Result.Err(LinkError.Secure(_)) => {}
+        _ => assert(false)?,
+    }
+    let _first = GameLink.connect("localhost", port, &trust, "let me in").unwrap()
+    match GameLink.connect("127.0.0.1", port, &trust, "let me in") {
+        Result.Err(LinkError.Refused) => {}
+        _ => assert(false)?,
+    }
+    let _ = server.receive()
+    assert_eq(server.links(), 1)?
+}
+
+priv fn walk(s: NetEntityState, c: InputCommand): NetEntityState {
+    step_entity_state(s, c, 60)
+}
+
+test "one match with a host who plays, a native player and a browser's connection" {
+    let (mut links, trust) = open(LinkRules.standard())
+    let port = links.port()
+    let rules = NetRules.standard(3)
+    let mut server = NetServer.new(rules, RpcRegistry.new(), 5)
+    // The host's own packets never leave the computer: connection 0 is a queue.
+    let mut host = NetClient.new(rules, RpcRegistry.new(), "host", walk)
+    let mut ways = List.from([
+        GameLink.connect("127.0.0.1", port, &trust, "let me in").unwrap(),
+        GameLink.connect_web(format("wss://127.0.0.1:{port}/").as_str(), &trust, "let me in").unwrap(),
+    ])
+    let mut far = List.from([
+        NetClient.new(rules, RpcRegistry.new(), "native", walk),
+        NetClient.new(rules, RpcRegistry.new(), "web", walk),
+    ])
+    let mut world: List<NetEntityState> = .new()
+    let start = Instant.now()
+    host.connect(0, 1)
+    far[0].connect(0, 2)
+    far[1].connect(0, 3)
+    let mut steps: i32 = 0
+    while steps < 150 {
+        let now = start.elapsed().as_millis() as u64
+        for (link, p) in links.receive().into_iter() {
+            server.receive(now, link, p.as_slice())
+        }
+        for p in host.outgoing().into_iter() {
+            server.receive(now, 0, p.as_slice())
+        }
+        for e in server.events().into_iter() {
+            if let ServerEvent.Joined { player, name: _n } = e {
+                world.push(NetEntityState { entity_id: player, x: 0, y: 0, vx: 0, vy: 0, flags: 0 })
+                server.control(player, player)
+            }
+        }
+        for (player, cmd) in server.inputs().into_iter() {
+            for i in 0..world.len() {
+                if world[i].entity_id == player {
+                    world[i] = walk(world[i], cmd)
+                }
+            }
+        }
+        server.publish(now, world.clone())
+        for (link, p) in server.outgoing().into_iter() {
+            if link == 0 {
+                host.receive(now, p.as_slice())
+            } else {
+                links.send(link, p)
+            }
+        }
+        let push: i8 = if steps < 100 { 1 } else { 0 }
+        host.input(now, push, 0)
+        for i in 0..2 as usize {
+            for p in ways[i].receive().into_iter() {
+                far[i].receive(now, p.as_slice())
+            }
+            far[i].input(now, 0, push)
+            for p in far[i].outgoing().into_iter() {
+                ways[i].send(p)
+            }
+        }
+        steps += 1
+        std.time.sleep(Duration.from_millis(10))
+    }
+    let now = start.elapsed().as_millis() as u64
+    assert_eq(server.players().len(), 3)?
+    assert_eq(host.state(), ClientState.Playing)?
+    assert_eq(host.others(now).len(), 2)?
+    for c in far.iter() {
+        assert_eq(c.state(), ClientState.Playing)?
+        assert_eq(c.others(now).len(), 2)?
+        assert_eq(c.corrections().0, 0)?
+        let own = c.own().unwrap()
+        let there = world.iter().find(|e| e.entity_id == own.entity_id).unwrap()
+        assert(own.y > 1_000 && own.y == there.y)?
+    }
+    assert(host.own().unwrap().x > 1_000)?
+}

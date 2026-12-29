@@ -1,0 +1,349 @@
+//! Lets players in over TLS and carries their packets. TCP and UDP use the same
+//! port number.
+priv use std.atomic.{AtomicBool, AtomicUsize}
+priv use std.channel.{Channel, TryRecv}
+priv use std.thread
+priv use std.time.{Duration, Instant}
+
+priv use sprout_net.MAX_PACKET_BYTES
+priv use tls.{ServerConfig, TlsStream}
+priv use websocket
+
+priv use sealed.{SEAL_BYTES, SealedPath, link_of}
+priv use web.{WebPath, web_config}
+
+/// The protocol a native client asks for in TLS. Browsers ask for `http/1.1`.
+const GAME_PROTOCOL: str = "sprout-game/1"
+priv const HANDSHAKE_SECONDS: u64 = 5
+priv const JOINING: usize = 64
+priv const JOINING_FROM_ONE: usize = 4
+priv const IDLE_SECONDS: u64 = 30
+/// Packets read in one step, so that a flood cannot stop the game.
+priv const READ_AT_ONCE: usize = 4096
+priv const MAX_PASS_BYTES: usize = 1024
+
+error enum LinkError : Clone, Eq, Debug {
+    Network(String) "the network said: {0}",
+    Secure(String) "no secure connection: {0}",
+    Refused "the server did not let us in",
+}
+
+struct LinkRules : Copy, Clone, Debug {
+    /// Connections at the same time. Leave room for players who come back before
+    /// their old connection is given up: twice the players is plenty.
+    max_links: usize,
+}
+LinkRules {
+    fn standard(): LinkRules {
+        LinkRules { max_links: 64 }
+    }
+}
+
+priv enum Way {
+    Udp(SealedPath),
+    Web(WebPath),
+}
+priv struct Link {
+    way: Way,
+    /// Where the last good UDP packet came from.
+    address: Option<String>,
+    heard: Instant,
+}
+priv struct Arrived {
+    id: u64,
+    way: Way,
+}
+/// What the threads that let players in share with the game.
+priv struct Door {
+    tls: ServerConfig,
+    admit: Fn(str): bool + Send + Sync,
+    links: AtomicUsize,
+    max_links: usize,
+    closing: AtomicBool,
+    joining: Mutex<Map<u32, usize>>,
+    arrived: Channel<Arrived>,
+}
+
+/// Every step: `receive`, then the game's `NetServer`, then `send`.
+struct LinkServer {
+    priv door: Shared<Door>,
+    priv udp: UdpSocket,
+    priv port: u16,
+    priv wake: String,
+    priv acceptor: Option<thread.Thread<()>>,
+    priv links: Map<u64, Link>,
+    priv leaving: List<WebPath>,
+    priv buffer: List<u8>,
+    priv refused: u64,
+}
+
+priv fn net_error(e: IoError): LinkError {
+    LinkError.Network(format("{e}"))
+}
+
+/// Read what a joining player shows to be let in: two bytes of length, then text.
+priv fn read_pass(stream: &mut TlsStream): Option<String> {
+    let mut data: List<u8> = .new()
+    loop {
+        if data.len() >= 2 {
+            let len = data[0] as usize | (data[1] as usize) << 8
+            if len > MAX_PASS_BYTES {
+                return Option.None
+            }
+            if data.len() == 2 + len {
+                return String.from_utf8(data[2..data.len()].to_list()).ok()
+            }
+            if data.len() > 2 + len {
+                return Option.None
+            }
+        }
+        let room = MAX_PASS_BYTES + 2 - data.len()
+        if stream.recv(&mut data, room).ok()? == 0 {
+            return Option.None
+        }
+    }
+}
+
+priv fn take_place(door: &Door): bool {
+    if door.links.fetch_add(1) >= door.max_links {
+        door.links.fetch_sub(1)
+        return false
+    }
+    true
+}
+
+/// One new connection, on a thread of its own.
+priv fn let_in(tcp: TcpStream, door: &Door): Option<()> {
+    let mut tcp = tcp
+    tcp.set_read_timeout(Option.Some(Duration.from_secs(HANDSHAKE_SECONDS)))
+    tcp.set_write_timeout(Option.Some(Duration.from_secs(HANDSHAKE_SECONDS)))
+    let _ = tcp.set_nodelay(true)
+    let mut stream = TlsStream.accept(tcp, &door.tls).ok()?
+    let native = match stream.alpn_protocol() {
+        Option.Some(p) => p == GAME_PROTOCOL,
+        Option.None => false,
+    }
+    if native {
+        let pass = read_pass(&mut stream)?
+        if !(door.admit)(pass.as_str()) || !take_place(door) {
+            let no: [u8; 1] = [0]
+            let _ = stream.send_all(no[0..1])
+            let _ = stream.close()
+            return Option.None
+        }
+        let (path, ticket) = SealedPath.create()
+        // Known before the client is, so its first packet finds it.
+        let _ = door.arrived.send(Arrived { id: path.id(), way: .Udp(path) })
+        stream.send_all(ticket.as_slice()).ok()?
+        let _ = stream.close()
+        return Option.Some(())
+    }
+    let mut socket = websocket.accept_tls(stream, web_config()).ok()?
+    let pass = match socket.recv().ok()? {
+        websocket.Message.Text(t) => t,
+        _ => return Option.None,
+    }
+    if pass.len() > MAX_PASS_BYTES || !(door.admit)(pass.as_str()) || !take_place(door) {
+        let _ = socket.close(.PolicyViolation, "refused")
+        return Option.None
+    }
+    let id = SealedPath.create().0.id()
+    let _ = door.arrived.send(Arrived { id, way: .Web(WebPath.new(socket)) })
+    Option.Some(())
+}
+
+priv fn accept_all(listener: TcpListener, door: Shared<Door>) {
+    loop {
+        let next = listener.accept()
+        if door.get().closing.load() {
+            return
+        }
+        // One caller that hangs up at once must not end the server.
+        let (tcp, from) = match next {
+            Result.Ok(pair) => pair,
+            Result.Err(_) => {
+                std.time.sleep(Duration.from_millis(10))
+                continue
+            }
+        }
+        // From IPv6 the last four bytes; it is only a fair share, not a name.
+        let who = from.ip()
+        let allowed = door.get().joining.lock(|j: &mut Map<u32, usize>|: bool {
+                let mut all: usize = 0
+                for (_ip, n) in j.iter() {
+                    all += n
+                }
+                let mine = j.get(&who).map(|n|: usize { *n }) orelse 0
+                if all >= JOINING || mine >= JOINING_FROM_ONE {
+                    return false
+                }
+                j.insert(who, mine + 1)
+                true
+            })
+        if !allowed {
+            continue
+        }
+        let own = door.clone()
+        let _ = thread.spawn(|| {
+            let _ = let_in(tcp, own.get())
+            own.get().joining.lock(|j: &mut Map<u32, usize>| {
+                    let left = (j.get(&who).map(|n|: usize { *n }) orelse 1) - 1
+                    if left == 0 {
+                        let _ = j.remove(&who)
+                    } else {
+                        j.insert(who, left)
+                    }
+                })
+        })
+    }
+}
+
+LinkServer {
+    /// Listen at `address`, such as `0.0.0.0:7777`. `admit` gets the text a player
+    /// joins with, such as a ticket from an account service; it runs on another
+    /// thread and may take its time.
+    fn open(
+        address: str,
+        config: ServerConfig,
+        rules: LinkRules,
+        admit: Fn(str): bool + Send + Sync,
+    ): Result<LinkServer, LinkError> {
+        let protocols = List.from([GAME_PROTOCOL.to_string(), "http/1.1".to_string()])
+        let mut config = config
+        config.alpn(&protocols).map_err(|e: tls.TlsError|: LinkError { LinkError.Secure(format("{e}")) })?
+        let listener = TcpListener.bind(address).map_err(|e: IoError|: LinkError { net_error(e) })?
+        let bound = listener.local_addr().map_err(|e: IoError|: LinkError { net_error(e) })?
+        let host = match address.rfind(':') {
+            Option.Some(at) => address[0..at],
+            Option.None => "",
+        }
+        let mut udp = UdpSocket
+            .bind(format("{host}:{bound.port()}").as_str())
+            .map_err(|e: IoError|: LinkError { net_error(e) })?
+        // Only what is there already: the game's loop does not wait.
+        udp.set_read_timeout(Option.Some(Duration.from_nanos(1)))
+        let door = Shared.new(
+            Door {
+                tls: config,
+                admit,
+                links: AtomicUsize.new(0),
+                max_links: rules.max_links,
+                closing: AtomicBool.new(false),
+                joining: Mutex.new(Map<u32, usize>.new()),
+                arrived: Channel<Arrived>.unbounded(),
+            },
+        )
+        let shared = door.clone()
+        let wake = if bound.ip_addr().is_v6() { "[::1]" } else { "127.0.0.1" }
+        Result.Ok(
+            LinkServer {
+                door,
+                udp,
+                port: bound.port(),
+                wake: format("{wake}:{bound.port()}"),
+                acceptor: Option.Some(thread.spawn(|| { accept_all(listener, shared) })),
+                links: .new(),
+                leaving: .new(),
+                buffer: .new(),
+                refused: 0,
+            },
+        )
+    }
+    fn port(&self): u16 {
+        self.port
+    }
+    fn links(&self): usize {
+        self.links.len()
+    }
+    /// UDP packets that no connection of ours has sealed.
+    fn refused(&self): u64 {
+        self.refused
+    }
+
+    /// Every packet that came since the last call, with its connection.
+    fn receive(&mut self): List<(u64, List<u8>)> {
+        while let TryRecv.Value(a) = self.door.get().arrived.try_recv() {
+            self.links.insert(a.id, Link { way: a.way, address: .None, heard: Instant.now() })
+        }
+        let mut out: List<(u64, List<u8>)> = .new()
+        for _ in 0..READ_AT_ONCE {
+            self.buffer.clear()
+            // Windows reports here that an earlier packet found nobody. Go on.
+            let (_n, from) = match self.udp.recv_from(&mut self.buffer, MAX_PACKET_BYTES + SEAL_BYTES + 1) {
+                Result.Ok(got) => got,
+                Result.Err(e) => if e.kind() == IoErrorKind.TimedOut { break } else { continue }
+            }
+            if let Option.Some(packet) = self.opened(from) {
+                out.push(packet)
+            } else {
+                self.refused += 1
+            }
+        }
+        let mut gone: List<u64> = .new()
+        for (id, link) in self.links.iter_mut() {
+            if let Way.Web(mut w) = link.way {
+                while let Option.Some(p) = w.receive() {
+                    link.heard = Instant.now()
+                    out.push((*id, p))
+                }
+                if !w.is_open() {
+                    gone.push(*id)
+                }
+            }
+            if link.heard.elapsed() > Duration.from_secs(IDLE_SECONDS) {
+                gone.push(*id)
+            }
+        }
+        for id in gone.into_iter() {
+            self.close(id)
+        }
+        self.leaving.retain(|w: &WebPath|: bool { !w.is_finished() })
+        out
+    }
+    priv fn opened(&mut self, from: SocketAddr): Option<(u64, List<u8>)> {
+        let id = link_of(self.buffer.as_slice())?
+        let link = self.links.get_mut(&id)?
+        match link.way {
+            Way.Udp(mut path) => {
+                let packet = path.open(self.buffer.as_slice())?
+                // A phone that changes networks keeps its connection.
+                link.address = Option.Some(from.to_text())
+                link.heard = Instant.now()
+                Option.Some((id, packet))
+            }
+            Way.Web(_) => Option.None,
+        }
+    }
+    /// Send one packet. It may get lost, as every packet may.
+    fn send(&mut self, id: u64, packet: List<u8>) {
+        let link = self.links.get_mut(&id) orelse return
+        match link.way {
+            Way.Udp(mut path) => {
+                if let Option.Some(to) = link.address {
+                    let _ = self.udp.send_to(path.seal(packet.as_slice()).as_slice(), to.as_str())
+                }
+            }
+            Way.Web(mut w) => { w.send(packet) }
+        }
+    }
+    /// Forget a connection. One without packets for 30 s is forgotten anyway.
+    fn close(&mut self, id: u64) {
+        let link = self.links.remove(&id) orelse return
+        self.door.get().links.fetch_sub(1)
+        if let Way.Web(w) = link.way {
+            let mut w = w
+            w.finish()
+            self.leaving.push(w)
+        }
+    }
+}
+LinkServer : Drop {
+    fn drop(&mut self) {
+        self.door.get().closing.store(true)
+        // The thread that lets players in waits for one; this one wakes it.
+        let _ = TcpStream.connect_timeout(self.wake.as_str(), Duration.from_secs(2))
+        if let Option.Some(t) = self.acceptor.take() {
+            t.join()
+        }
+    }
+}

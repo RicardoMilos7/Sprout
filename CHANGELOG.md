@@ -10,6 +10,11 @@ qualification.
 
 ### Added
 
+- Games for several players over the network: `sprout_net` has a server that decides
+  everything and a client that shows a player's own steps at once (`NetServer`,
+  `NetClient`), and `sprout_net_link` connects them over encrypted UDP or secure
+  WebSockets. A lost player can return to the same place. `games/net-demo` is a game of
+  tag to start from.
 - Large worlds can read meshes, pictures, animation and sound from disk while the game
   runs (`DiskSource`, `StreamSink`). Files are read and checked on other threads, and
   memory stays under the budget of each platform. What nobody sees goes first.
