@@ -90,6 +90,8 @@ qualification.
 
 ### Fixed
 
+- Studio's update check reads a release list of real size. It refused more than 1 MB, which some 20
+  releases with installers reach, and a list of more than eight pages (#136).
 - The first Play of a project no longer builds its code twice: the lock file that the
   build writes was taken for an edit.
 - A 3D game no longer loses its device on a Windows computer without a graphics card:
