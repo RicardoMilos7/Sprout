@@ -36,6 +36,14 @@ class Gate(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.verify(r, base)
 
+    def test_a_phase_that_runs_once_may_need_one_more_page_of_memory(self):
+        base = mock_receipt()
+        r = copy.deepcopy(base)
+        r["results"]["1000"]["remove-compare"]["time_ns"]["median"] = 20_100
+        self.assertEqual(bench.verify(r, base), [])
+        r["results"]["1000"]["remove-compare"]["time_ns"]["median"] = 20_101
+        self.assertTrue(bench.verify(r, base))
+
     def test_a_slower_time_must_repeat_but_a_budget_need_not(self):
         base = mock_receipt()
         def slow(*ops):

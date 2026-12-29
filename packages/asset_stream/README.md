@@ -53,7 +53,11 @@ the render loop so late, missing, or corrupt content never stalls a frame:
 - `StreamConfig` — `max_concurrent_io`, `max_decode_per_frame`,
   `max_upload_bytes_per_frame`.
 - `StreamChunkSource` / `IoPollResult` — non-blocking I/O polling interface.
-- `AssetStreamQueue` — `new`, `enqueue`, `promote_priority`, `tick`,
+  A source that hashed the bytes on its own thread returns `Hashed`; the queue
+  then only compares the digest.
+- `DiskSource` — files by asset ID, read and hashed by background threads.
+- `StreamSink` — receives each asset's verified bytes when it becomes resident.
+- `AssetStreamQueue` — `new`, `enqueue`, `promote_priority`, `tick`, `tick_into`,
   `resolve_asset`, `state_of`, `effective_priority`, `last_error`, `cancel`,
   `release`, `stats`, and residency/error counters.
 - `StreamTickReport`, `StreamStats`, `StreamError`.
@@ -80,3 +84,25 @@ invalidates the next snapshot. An idle queue does not need its depth cache.
 Warmed idle and singleton-pending frames allocate nothing; staging new data,
 rebuilding an altered graph or growing the work buffers can allocate.
 See [matched native scheduler measurements and limitations](bench/README.md).
+
+## Read files and use them
+
+```carrot
+let mut disk = DiskSource.new(workers: 4)
+disk.insert(7, "content/rock.mesh")
+queue.enqueue(request).unwrap()      // asset_id 7, with the file's SHA-256
+// Once a frame. `sink.deliver(7, kind, bytes)` makes the GPU or mixer resource.
+let report = queue.tick_into(&mut disk, &mut sink, frame)
+```
+
+An asset larger than `max_upload_bytes_per_frame` waits for as many frames as
+its size needs and then arrives whole. That frame is charged for all of it, so
+no other large asset arrives beside it: the most that arrives in a frame is
+about the budget or the largest asset, whichever is more. Give up a read with
+`queue.cancel(id)` and then `disk.forget(id)`. When something far away comes
+near, call `promote_priority`, or it keeps its old place in line.
+`DiskSource.new(latency: …)` waits before every read, to try a game on a slow
+disk.
+
+The [crossing with content](../../spikes/world-services/README.md#crossing-with-content-from-disk)
+uses all of this with real meshes, pictures, animation and sound.

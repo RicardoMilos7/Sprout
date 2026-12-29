@@ -85,12 +85,27 @@ StreamConfig {
 enum IoPollResult : Clone, Debug {
     Pending,
     Ready(List<u8>),
+    /// Bytes whose SHA-256 the source already worked out on its own thread, as
+    /// 64 lowercase hexadecimal digits. The queue still compares it with the
+    /// digest the request expects, but does not hash on the frame's thread.
+    Hashed { bytes: List<u8>, sha256_hex: String },
     IoError(String),
 }
 
 /// Abstract background I/O source polled once per frame without blocking.
 interface StreamChunkSource {
     fn poll_io(&mut self, asset_id: u64, tick: u64): IoPollResult
+}
+
+/// Receives each asset once, in the tick in which its last byte fits the
+/// per-frame budget and all it depends on is resident. The bytes are verified,
+/// and the queue keeps no copy: create the GPU or mixer resource from them here.
+interface StreamSink {
+    fn deliver(&mut self, asset_id: u64, kind: StreamAssetKind, bytes: List<u8>)
+}
+priv struct NoSink {}
+NoSink : StreamSink {
+    fn deliver(&mut self, asset_id: u64, kind: StreamAssetKind, bytes: List<u8>) {}
 }
 
 /// Per-tick telemetry emitted by `AssetStreamQueue.tick`.
@@ -144,6 +159,7 @@ priv struct QueueEntry {
     phase: EntryPhase,
     active_index: usize,
     pending_bytes: Option<List<u8>>,
+    known_digest: Option<String>,
     verified_bytes: Option<List<u8>>,
     total_bytes: usize,
     uploaded_bytes: usize,
@@ -174,12 +190,14 @@ priv fn is_valid_sha256_hex(hex: str): bool {
     true
 }
 
-priv fn verify_sha256_constant_time(data: [u8], expected_lower: str): bool {
+priv fn verify_sha256_constant_time(data: [u8], known: Option<String>, expected_lower: str): bool {
     if !is_valid_sha256_hex(expected_lower) {
         return false
     }
-    let digest = crypto.sha256(data)
-    let actual_hex = digest.to_hex()
+    let actual_hex = match known {
+        Option.Some(hex) => hex,
+        Option.None => crypto.sha256(data).to_hex(),
+    }
     crypto.constant_time_eq(actual_hex.as_bytes(), expected_lower.as_bytes())
 }
 
@@ -453,6 +471,7 @@ AssetStreamQueue {
             phase: EntryPhase.Queued,
             active_index: self.active.len(),
             pending_bytes: Option.None,
+            known_digest: Option.None,
             verified_bytes: Option.None,
             total_bytes: 0,
             uploaded_bytes: 0,
@@ -576,6 +595,20 @@ AssetStreamQueue {
     /// 4. Dispatch queued requests up to `max_concurrent_io`, prioritizing higher
     ///    effective priority and dependencies before dependents.
     fn tick<S: StreamChunkSource>(&mut self, source: &mut S, tick: u64): StreamTickReport {
+        let mut none = NoSink {}
+        self.tick_into(source, &mut none, tick)
+    }
+
+    /// `tick`, handing each asset's verified bytes to `sink` as it becomes
+    /// resident. An asset larger than the per-frame upload budget waits as many
+    /// frames as its size needs, then arrives whole. That frame is charged for
+    /// all of it, so no other large asset arrives beside it.
+    fn tick_into<S: StreamChunkSource, K: StreamSink>(
+        &mut self,
+        source: &mut S,
+        sink: &mut K,
+        tick: u64,
+    ): StreamTickReport {
         if self.active.is_empty() {
             return StreamTickReport {
                 tick,
@@ -628,15 +661,13 @@ AssetStreamQueue {
             match poll {
                 IoPollResult.Pending => {}
                 IoPollResult.Ready(bytes) => {
-                    if let Option.Some(entry) = self.entries.get_mut(&cand.asset_id) {
-                        if entry.phase == EntryPhase.IoInFlight {
-                            entry.pending_bytes = Option.Some(bytes)
-                            entry.phase = EntryPhase.AwaitingDecode
-                            if self.in_flight_count > 0 {
-                                self.in_flight_count -= 1
-                            }
-                            io_completed += 1
-                        }
+                    if self.arrived(cand.asset_id, bytes, Option.None) {
+                        io_completed += 1
+                    }
+                }
+                IoPollResult.Hashed { bytes, sha256_hex } => {
+                    if self.arrived(cand.asset_id, bytes, Option.Some(sha256_hex)) {
+                        io_completed += 1
                     }
                 }
                 IoPollResult.IoError(msg) => {
@@ -678,14 +709,14 @@ AssetStreamQueue {
             if decoded >= self.config.max_decode_per_frame {
                 break
             }
-            let payload = match self.entries.get_mut(&cand.asset_id) {
+            let (payload, known) = match self.entries.get_mut(&cand.asset_id) {
                 Option.Some(entry) => {
                     if entry.phase != EntryPhase.AwaitingDecode {
                         continue
                     }
                     let taken = entry.pending_bytes.take()
                     match taken {
-                        Option.Some(b) => b,
+                        Option.Some(b) => (b, entry.known_digest.take()),
                         Option.None => continue,
                     }
                 }
@@ -695,7 +726,7 @@ AssetStreamQueue {
                 Option.Some(entry) => entry.expected_sha256_lower.clone(),
                 Option.None => continue,
             }
-            let ok = verify_sha256_constant_time(payload.as_slice(), expected.as_str())
+            let ok = verify_sha256_constant_time(payload.as_slice(), known, expected.as_str())
             decoded += 1
             if let Option.Some(entry) = self.entries.get_mut(&cand.asset_id) {
                 if ok {
@@ -750,7 +781,9 @@ AssetStreamQueue {
                 let remaining = if total >= done { total - done } else { 0 }
                 if remaining == 0 {
                     if let Option.Some(entry) = self.entries.get_mut(&cand.asset_id) {
-                        entry.verified_bytes = Option.None
+                        if let Option.Some(bytes) = entry.verified_bytes.take() {
+                            sink.deliver(entry.asset_id, entry.kind, bytes)
+                        }
                         entry.phase = EntryPhase.Resident
                         self.resident_count += 1
                         self.resident_bytes += entry.total_bytes
@@ -773,7 +806,9 @@ AssetStreamQueue {
                     Option.Some(entry) => {
                         entry.uploaded_bytes += chunk
                         if entry.uploaded_bytes >= entry.total_bytes {
-                            entry.verified_bytes = Option.None
+                            if let Option.Some(bytes) = entry.verified_bytes.take() {
+                                sink.deliver(entry.asset_id, entry.kind, bytes)
+                            }
                             entry.phase = EntryPhase.Resident
                             self.resident_count += 1
                             self.resident_bytes += entry.total_bytes
@@ -786,6 +821,9 @@ AssetStreamQueue {
                     Option.None => false,
                 }
                 if finished {
+                    // The sink gets the bytes of earlier frames now too, so this
+                    // frame pays for them and takes on that much less besides.
+                    budget_left = budget_left.saturating_sub(done)
                     self.finish_active(cand.asset_id)
                     // Restart outer loop so dependents unblocked by this asset can upload.
                     break
@@ -845,6 +883,20 @@ AssetStreamQueue {
             resident_count: self.resident_count,
             resident_bytes: self.resident_bytes,
         }
+    }
+
+    priv fn arrived(&mut self, asset_id: u64, bytes: List<u8>, digest: Option<String>): bool {
+        let entry = self.entries.get_mut(&asset_id) orelse return false
+        if entry.phase != EntryPhase.IoInFlight {
+            return false
+        }
+        entry.pending_bytes = Option.Some(bytes)
+        entry.known_digest = digest
+        entry.phase = EntryPhase.AwaitingDecode
+        if self.in_flight_count > 0 {
+            self.in_flight_count -= 1
+        }
+        true
     }
 
     priv fn has_zero_byte_ready_upload(&self): bool {

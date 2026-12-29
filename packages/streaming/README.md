@@ -106,3 +106,17 @@ update a spatial voice's parameters. Never skip the authoritative physics
 step, player input, required gameplay transitions, or audio callback. The
 [native distance-work gate](../../spikes/world-services/README.md#distance-work-gate)
 runs all four real engine packages and compares full-rate/desktop/web/mobile.
+
+### Keep memory under a budget while reading
+
+`ResidencyManager` counts what the game tells it. To be under the budget at
+every moment, count a file before reading it:
+
+1. `begin_frame(frame)`, then `touch_at` what is in use. What was not used since
+   goes first, all of it, before anything in use gets worse.
+2. Ask `has_room(category, bytes, used)`. It looks only at what was used before
+   `used`, so something far away never takes memory from something near.
+3. Reserve with `register_tiers` or `update_quality`, with `in_flight` set, and
+   free what the returned events name. `register_tiers` takes the real size of
+   each quality; without it a downgrade counts as half.
+4. When the file is there, clear `in_flight`.

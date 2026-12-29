@@ -22,6 +22,7 @@ Still open in Carrot:
 | --- | --- | --- |
 | [carrot#2180](https://github.com/RicardoMilos7/carrot/issues/2180) | `find` and `filter` do not compile for an iterator that owns its elements. | Write `find_reader` in `packages/export/src/native.ct` with `find`. |
 | [carrot#2176](https://github.com/RicardoMilos7/carrot/issues/2176) | A toolchain does not contain the license of Carrot, which programs made with it have to include. | Take the notice from the toolchain in `licences` of `packages/export/src/native.ct`, and remove the copy in `packages/export/src/licenses`. Mobile exports embed it, so give them the file too. |
+| [carrot#2182](https://github.com/RicardoMilos7/carrot/issues/2182) | Growing video memory stops a frame for about 9.5 ms on DirectX 12, and the block size cannot be chosen. | Choose a smaller block or make the memory ready while loading, then measure `spikes/world-services/check_content.py --only desktop-high` again. |
 
 Done at this pin (December 29, 2026): the workarounds for
 [#2154](https://github.com/RicardoMilos7/carrot/issues/2154),

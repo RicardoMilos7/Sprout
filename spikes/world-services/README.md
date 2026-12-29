@@ -1,6 +1,7 @@
 # Crossing gate: from cell leases to real services
 
-A repeatable native integration test, not a model or a rendering/IO benchmark.
+A repeatable native integration test, not a model. The last section is the same
+crossing with [content from disk](#crossing-with-content-from-disk).
 64 persistent garden actors occupy sectors near (+1,000,000, −1,000,000).
 A fixed-seed path crosses 50-metre cells with 150 m/s prediction, teleports
 20,000 cells away and returns. Checks run during every step, then every actor
@@ -119,3 +120,63 @@ or mobile-hardware result. Meshes are shared and resident; neither lane reads
 from disk. Hosted Vulkan correctness checks also retain their raw timings;
 enforce a chosen worst-frame threshold with `--max-worst-ms` only on a
 controlled reference device.
+
+## Crossing with content from disk
+
+A camera flies at 100 m/s over a world of 320 × 16 cells and jumps twice, 4 km
+ahead, to places that were never loaded. Each cell has its own ground mesh
+(32,768 triangles), 1024×1024 picture, animation and sound, about 13 MB in
+twelve files: three qualities of each kind, read coarse first. The bodies,
+routes, AI and voices of the first section run in the same frames.
+
+```sh
+python3 spikes/world-services/check_content.py /tmp/world-services \
+  --content /tmp/world-content --out /tmp/content.json
+```
+
+It makes the files once (64 different cells, 0.8 GB; each cell of the world loads
+and pays for its own copy), then flies once with each platform's own
+`ResidencyBudget`. `--small` divides all sizes and budgets by 16, for a computer
+without a graphics card; hosted Vulkan runs that.
+
+The run stops if:
+
+- textures, meshes, animation or sound ever count more than their budget. Files
+  on their way are counted before they are read;
+- a file is missing, damaged or never accounted for;
+- there is a hole in the ground near the camera. A cell without files draws a
+  shared plain tile;
+- an actor in the AI schedule has no body or route;
+- anything is left when the world is closed.
+
+Windows 11, Ryzen 7 5800X3D, Radeon RX 7800 XT, DirectX 12, 640×360, 1800 frames
+in each row. A frame is everything on the game's thread, including the wait for
+the graphics card. Frames start 8.3 ms apart, so the disk gets half the time it
+would have at 60 pictures a second.
+
+| Budget | Budget for textures / meshes / animation / sound (MiB) | Frame p50 / p99 / worst (ms) | Streaming p50 / p99 / worst (ms) | Over 16.7 ms | Best quality near the camera |
+|---|---:|---:|---:|---:|---:|
+| Desktop high | 2048 / 1024 / 256 / 512 | 3.7 / 9.7 / 19.9 | 0.48 / 3.2 / 13.2 | 2 | 88–91% |
+| Desktop low | 512 / 256 / 128 / 128 | 3.6 / 8.2 / 14.2 | 0.44 / 2.1 / 10.3 | 0 | 89–91% |
+| Mobile | 256 / 128 / 64 / 64 | 3.7 / 7.7 / 13.3 | 0.46 / 2.4 / 9.9 | 0 | 88–91% |
+| Web | 128 / 64 / 32 / 32 | 3.4 / 6.2 / 13.7 | 0.47 / 2.1 / 8.5 | 0 | 84–92% |
+| Web, 25 ms more for each read | 128 / 64 / 32 / 32 | 2.6 / 4.9 / 10.9 | 0.27 / 1.2 / 8.5 | 0 | 13–14% |
+
+Every budget was filled to within 0.1 MiB and never passed. Each of the first
+four flights read about 5 GB. After a jump, all nine cells around the camera had
+their best quality after 55–72 frames. The last row is a disk that is too slow for
+this flight: a quarter of the near cells show the plain tile, but no frame waits.
+
+[All frame times, budgets and counts](windows-content.json).
+
+What this does not show:
+
+- "Mobile" and "Web" are those budgets on this computer, not a phone or browser.
+- The files are probably in the system's file cache, since they were just written.
+  The last row is the one that shows a slow disk.
+- The slowest streaming frames are the graphics API making a new block of video
+  memory, about 9.5 ms each time the total grows
+  ([carrot#2182](https://github.com/RicardoMilos7/carrot/issues/2182)). They cause
+  the peaks of the desktop budget, which grows for longest.
+- The first picture takes 0.55 s, because the GPU programs are made then. It is
+  drawn before the flight and not counted.

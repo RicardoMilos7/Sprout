@@ -23,8 +23,15 @@ FRAMED = {"idle-frame", "iterate", "move-compare"}
 BURST = {"events", "events-compare"}
 OPS = ONCE | FRAMED | BURST
 # A 99th percentile is one or two samples: a few microseconds of a shared
-# machine are not a slower game. The median has no such allowance.
+# machine are not a slower game. The median has no such allowance, except in the
+# phases that run once in a process: there one more request to the system for
+# memory, which depends on what was freed before, is as long as the whole phase
+# at 1,000 entities. Code that is slower for each entity shows at the larger sizes.
 JITTER_NS = {"median": 0, "p99": 20_000}
+
+
+def allowance(op, metric):
+    return JITTER_NS["p99"] if op in ONCE else JITTER_NS[metric]
 INPUTS = ("packages", "spikes/game-scale", "toolchain/carrot.json")
 
 
@@ -81,7 +88,7 @@ def verify(receipt, base=None):
                 for metric in ("median", "p99"):
                     a = base["results"][str(n)][op]["time_ns"][metric]
                     b = receipt["results"][str(n)][op]["time_ns"][metric]
-                    if b > a * 1.10 and b - a > JITTER_NS[metric]:
+                    if b > a * 1.10 and b - a > allowance(op, metric):
                         problems.append(f"{n} {op} {metric}: {a/1e6:.4f} -> {b/1e6:.4f}{SLOWER}")
     return problems
 

@@ -1,0 +1,903 @@
+//! The crossing with content: every cell has its own ground mesh, picture,
+//! animation and sound in files, read in the background while a camera flies
+//! over them at 100 m/s and jumps to places it has never been to.
+//!
+//! Each asset has three qualities in three files, loaded coarse first. All of
+//! them that are present, and all that are on their way, count against the
+//! category's budget; what must go gives up its finest file first. A cell with
+//! nothing of its own yet draws a shared plain tile, so there is never a hole.
+use std.time
+use std.time.{Duration, Instant}
+
+use audio.RtBuffer
+use sprout_asset_stream.{AssetStreamQueue, DiskSource, StreamAssetKind, StreamConfig, StreamRequest, StreamSink}
+use sprout_math.{Mat4f, Transform3, Vec3f}
+use sprout_render3d.{
+    AlphaMode,
+    Bounds3,
+    Camera3d,
+    DirectionalLight,
+    DrawInstance,
+    ForwardRenderer,
+    GpuMesh,
+    LightRig,
+    MapOptions,
+    PbrMaterial,
+    Render3dConfig,
+    RenderQueue,
+    simplify_heightfield,
+}
+use sprout_streaming.{
+    CellState,
+    PlatformPreset,
+    PressureEvent,
+    ResidencyBudget,
+    ResidencyEntry,
+    ResidencyManager,
+    ResourceCategory,
+    SectorCoord,
+    WorldPos,
+    WorldServiceLeases,
+    WorldStreamer,
+    WorldStreamerConfig,
+}
+
+use services.{Attached, BASE, Garden, RATE, apply}
+
+priv use crypto
+priv use gpu.{Device, Texture}
+
+/// Different sets of files. The world repeats them, but every cell loads, holds
+/// and pays for its own copy.
+priv const SETS: usize = 64
+priv const KINDS: usize = 4
+priv const DEEP: i32 = 16
+priv const SPEED: f32 = 100.0
+priv const FRAMES: usize = 1800
+priv const JUMPS: [usize; 2] = [600, 1200]
+
+/// The big content is what the budgets are meant for. The small one has a
+/// sixteenth of the bytes and of every budget, for a computer without a GPU.
+priv struct Scale : Copy, Clone {
+    side: u32,
+    grid: usize,
+    sound: usize,
+    shrink: u64,
+}
+Scale {
+    priv fn named(small: bool): Scale {
+        if small {
+            Scale { side: 256, grid: 33, sound: 64 * 1024, shrink: 16 }
+        } else {
+            Scale { side: 1024, grid: 129, sound: 1024 * 1024, shrink: 1 }
+        }
+    }
+}
+priv fn category(kind: usize): ResourceCategory {
+    match kind {
+        0 => .Textures,
+        1 => .Meshes,
+        2 => .Animation,
+        _ => .Audio,
+    }
+}
+priv fn stream_kind(kind: usize): StreamAssetKind {
+    match kind {
+        0 => .Texture,
+        1 => .Mesh,
+        2 => .Animation,
+        _ => .Audio,
+    }
+}
+priv fn noise(x: usize, y: usize, seed: usize): u32 {
+    let mut h = (x as u32).wrapping_mul(374761393)
+    h = h ^ (y as u32).wrapping_mul(668265263)
+    h = h ^ (seed as u32).wrapping_mul(2246822519)
+    h = (h ^ h >> 13).wrapping_mul(1274126177)
+    h ^ h >> 16
+}
+priv fn ground(set: usize, grid: usize): List<f32> {
+    let mut heights = List<f32>.with_capacity(grid * grid)
+    for z in 0..grid {
+        for x in 0..grid {
+            let rim = x == 0 || z == 0 || x + 1 == grid || z + 1 == grid
+            // The rims agree, so any two cells and any two qualities meet.
+            heights.push(if rim { 0.0 } else { (noise(x * 32 / grid, z * 32 / grid, set) % 100) as f32 * 0.02 })
+        }
+    }
+    heights
+}
+priv fn make(set: usize, kind: usize, tier: usize, scale: Scale): Result<List<u8>> {
+    let mut out = List<u8>.new()
+    match kind {
+        0 => {
+            let mut side = scale.side as usize >> (tier * 2)
+            // A whole chain of smaller levels, largest first.
+            while side > 0 {
+                let cells = side.min(16)
+                for y in 0..side {
+                    for x in 0..side {
+                        let n = noise(x * cells / side, y * cells / side, set)
+                        out.push(90 + (n % 120) as u8)
+                        out.push(110 + (n / 7 % 120) as u8)
+                        out.push(40 + (n / 49 % 60) as u8)
+                        out.push(255)
+                    }
+                }
+                side = side / 2
+            }
+        }
+        1 => {
+            let step = 50.0 as f32 / (scale.grid - 1) as f32
+            let heights = ground(set, scale.grid)
+            let tile = simplify_heightfield(
+                scale.grid,
+                scale.grid,
+                step,
+                step,
+                heights.as_slice(),
+                1 as usize << (tile_shift(scale) * tier),
+            )?
+            return Result.Ok(tile.mesh.vertices_le())
+        }
+        _ => {
+            let count = (scale.sound >> (tier * 2)) / 4
+            for i in 0..count {
+                let v = ((i * (set + kind + 3)) as f32 * 0.01).sin() * 0.5
+                for b in v.to_bits().to_le_bytes() {
+                    out.push(b)
+                }
+            }
+        }
+    }
+    Result.Ok(out)
+}
+priv fn tile_shift(scale: Scale): usize {
+    if scale.grid > 100 {
+        2
+    } else {
+        1
+    }
+}
+priv fn file(dir: str, set: usize, kind: usize, tier: usize): String {
+    format("{dir}/{set}-{kind}-{tier}.bin")
+}
+
+/// Write all files once, with a list of their sizes and digests.
+fn cook(dir: str, small: bool): Result<()> {
+    let scale = Scale.named(small)
+    fs.create_dir_all(dir)?
+    let sets = (0..SETS).iter().collect<List<usize>>()
+    let folder = dir.to_string()
+    let pool = std.thread.pool(std.thread.available_parallelism().min(8))
+    let lines = pool.map(&sets, |set: &usize|: String {
+        let mut text = String.new()
+        for kind in 0..KINDS {
+            for tier in 0..3 as usize {
+                let bytes = make(*set, kind, tier, scale).unwrap()
+                let digest = crypto.sha256(bytes.as_slice()).to_hex()
+                fs.write(file(folder.as_str(), *set, kind, tier).as_str(), bytes.as_slice()).unwrap()
+                text.push_str(format("{*set} {kind} {tier} {bytes.len()} {digest}\n").as_str())
+            }
+        }
+        text
+    })
+    let mut all = String.new()
+    for l in lines.iter() {
+        all.push_str(l.as_str())
+    }
+    fs.write(format("{dir}/files.txt").as_str(), all.as_bytes())?
+    println("WORLD_CONTENT_COOKED files={}", SETS * KINDS * 3)
+    Result.Ok(())
+}
+
+priv struct Shelf {
+    sizes: List<u64>,
+    digests: List<String>,
+}
+Shelf {
+    priv fn open(dir: str): Result<Shelf> {
+        let raw = fs.read(format("{dir}/files.txt").as_str())?
+        let text = String.from_utf8(raw)?
+        let mut shelf = Shelf { sizes: .new(), digests: .new() }
+        for line in text.lines() {
+            let mut words = line.split_whitespace().skip(3)
+            shelf.sizes.push(u64.parse(words.next().unwrap())?)
+            shelf.digests.push(words.next().unwrap().to_string())
+        }
+        assert_eq(shelf.sizes.len(), SETS * KINDS * 3)
+        Result.Ok(shelf)
+    }
+    priv fn at(set: usize, kind: usize, tier: usize): usize {
+        (set * KINDS + kind) * 3 + tier
+    }
+    /// Bytes held when `tier` is the finest file present.
+    priv fn held(&self, set: usize, kind: usize): [u64; 3] {
+        let a = Shelf.at(set, kind, 0)
+        let coarse = self.sizes[a + 2]
+        let middle = coarse + self.sizes[a + 1]
+        [middle + self.sizes[a], middle, coarse]
+    }
+}
+
+/// One cell's asset of one kind: `finest` is the best file present, 3 for none.
+priv struct Asset {
+    set: usize,
+    finest: usize,
+    coming: Option<usize>,
+    pictures: List<Option<Texture>>,
+    meshes: List<Option<u32>>,
+    samples: List<List<u8>>,
+    material: Option<u32>,
+}
+priv struct Arrived {
+    list: List<(u64, List<u8>)>,
+}
+Arrived : StreamSink {
+    fn deliver(&mut self, asset_id: u64, kind: StreamAssetKind, bytes: List<u8>) {
+        self.list.push((asset_id, bytes))
+    }
+}
+
+priv struct Totals {
+    requested: usize,
+    delivered: usize,
+    cancelled: usize,
+    downgraded: usize,
+    evicted: usize,
+    no_room: usize,
+    read_bytes: u64,
+    peak: [u64; 4],
+    near_full: [usize; 4],
+    near_all: usize,
+    plain_near: usize,
+    drawn: usize,
+    most_upload: usize,
+}
+
+Totals {
+    priv fn zero(): Totals {
+        Totals {
+            requested: 0,
+            delivered: 0,
+            cancelled: 0,
+            downgraded: 0,
+            evicted: 0,
+            no_room: 0,
+            read_bytes: 0,
+            peak: [0; 4],
+            near_full: [0; 4],
+            near_all: 0,
+            plain_near: 0,
+            drawn: 0,
+            most_upload: 0,
+        }
+    }
+}
+
+priv struct Content {
+    dir: String,
+    scale: Scale,
+    shelf: Shelf,
+    budget: ResidencyBudget,
+    keeper: ResidencyManager,
+    queue: AssetStreamQueue,
+    disk: DiskSource,
+    arrived: Arrived,
+    assets: Map<u64, Asset>,
+    gpu: Device,
+    renderer: ForwardRenderer,
+    hull: Bounds3,
+    plain: u32,
+    plain_material: u32,
+    free_meshes: List<u32>,
+    free_materials: List<u32>,
+    draws: List<DrawInstance>,
+    around: List<(i32, i32, i32)>,
+    totals: Totals,
+}
+priv fn cell_key(c: SectorCoord): u64 {
+    (c.x - BASE) as u64 * DEEP as u64 + (c.z + BASE) as u64
+}
+priv fn asset_key(cell: u64, kind: usize): u64 {
+    cell * KINDS as u64 + kind as u64
+}
+priv fn file_key(asset: u64, tier: usize): u64 {
+    asset * 4 + tier as u64
+}
+/// The cells around one, nearest ring first.
+priv fn rings(most: i32): List<(i32, i32, i32)> {
+    let mut out: List<(i32, i32, i32)> = .new()
+    for ring in 0..most + 1 {
+        for dz in -ring..ring + 1 {
+            for dx in -ring..ring + 1 {
+                if dx.abs().max(dz.abs()) == ring {
+                    out.push((dx, dz, ring))
+                }
+            }
+        }
+    }
+    out
+}
+/// What is near, or will be in half a second, before all else; coarse before fine.
+priv fn urgency(wanted: usize, ring: i64, tier: usize): u8 {
+    let first: i64 = if wanted == 0 { 110 } else { 0 }
+    (first + 120 - ring * 20 + tier as i64 * 10) as u8
+}
+priv fn plain_tile(gpu: &Device, hull: Bounds3): Result<GpuMesh> {
+    let flat: [f32; 4] = [0.0; 4]
+    let tile = simplify_heightfield(2, 2, 50.0, 50.0, flat[0..4], 1)?
+    let stored = tile.mesh.vertices_le()
+    Result.Ok(GpuMesh.from_vertices(gpu, stored.as_slice(), hull)?)
+}
+
+Content {
+    priv fn new(dir: str, preset: PlatformPreset, small: bool, latency: Duration): Result<Content> {
+        let scale = Scale.named(small)
+        let gpu = Device.open()?
+        let info = gpu.info()
+        println("WORLD_CONTENT_ADAPTER backend={:?} name={} software={}", info.backend, info.name, info.software)
+        let mut renderer = ForwardRenderer.new(&gpu, Render3dConfig.portable(640, 360), 128, 4096)?
+        let mut rig = LightRig.new()
+        let _ = rig.add_directional(DirectionalLight.new(Vec3f.new(0.3, -1.0, 0.2), [1.0, 1.0, 0.95], 3.0)?)?
+        renderer.set_lights(&rig)?
+        let hull = Bounds3.new(Vec3f.new(0.0, -0.1, 0.0), Vec3f.new(50.0, 2.1, 50.0)).unwrap()
+        let plain = renderer.add_mesh(plain_tile(&gpu, hull)?)?
+        let plain_material = renderer.add_material(
+            PbrMaterial.new([0.4, 0.45, 0.25, 1.0], 0.0, 0.9, [0.0; 3], 0.5, AlphaMode.Opaque, true)?,
+        )?
+        let mut budget = ResidencyBudget.for_platform(preset)
+        for c in ResourceCategory.all() {
+            let cap = budget.cap_for(c) / scale.shrink
+            budget.set_cap(c, cap)
+        }
+        Result.Ok(
+            Content {
+                dir: dir.to_string(),
+                scale,
+                shelf: Shelf.open(dir)?,
+                budget,
+                keeper: ResidencyManager.new(budget),
+                queue: AssetStreamQueue
+                    .new(
+                        StreamConfig {
+                            max_concurrent_io: 32,
+                            max_decode_per_frame: 32,
+                            max_upload_bytes_per_frame: 6 * 1024 * 1024,
+                        },
+                    )
+                    .unwrap(),
+                disk: DiskSource.new(workers: 8, latency: latency),
+                arrived: Arrived { list: .new() },
+                assets: .new(),
+                gpu,
+                renderer,
+                hull,
+                plain,
+                plain_material,
+                free_meshes: .new(),
+                free_materials: .new(),
+                draws: .new(),
+                around: rings(5),
+                totals: Totals.zero(),
+            },
+        )
+    }
+
+    /// Give up the finest files until `finest` is the best one left.
+    priv fn drop_to(&mut self, id: u64, finest: usize): Result<()> {
+        let kind = (id % KINDS as u64) as usize
+        let asset = self.assets.get_mut(&id).unwrap()
+        while asset.finest < finest {
+            let t = asset.finest
+            assert(self.queue.release(file_key(id, t)))
+            asset.finest += 1
+            match kind {
+                0 => {
+                    asset.pictures[t] = Option.None
+                    let m = asset.material.unwrap()
+                    if asset.finest < 3 {
+                        if let Option.Some(tex) = asset.pictures[asset.finest] {
+                            self.renderer.set_base_color_map(&self.gpu, m, &tex, MapOptions.linear())?
+                        }
+                    } else {
+                        self.renderer.clear_base_color_map(m)?
+                        self.free_materials.push(m)
+                        asset.material = Option.None
+                    }
+                }
+                1 => {
+                    let m = asset.meshes[t].take().unwrap()
+                    self.renderer.set_mesh(m, plain_tile(&self.gpu, self.hull)?)?
+                    self.free_meshes.push(m)
+                }
+                _ => { asset.samples[t] = .new() }
+            }
+        }
+        Result.Ok(())
+    }
+    priv fn relieve(&mut self, events: &List<PressureEvent>): Result<()> {
+        for e in events.iter() {
+            match e {
+                PressureEvent.Downgraded { id, category: _c, from_tier: _t, to_tier, freed_bytes: _b } => {
+                    self.totals.downgraded += 1
+                    self.drop_to(id, to_tier as usize)?
+                }
+                PressureEvent.Evicted { id, category: _c, freed_bytes: _b } => {
+                    self.totals.evicted += 1
+                    self.drop_to(id, 3)?
+                    let _ = self.assets.remove(&id)
+                }
+            }
+        }
+        Result.Ok(())
+    }
+    /// Take back what a file on its way had reserved.
+    priv fn cancel(&mut self, id: u64): Result<()> {
+        let (tier, finest, set) = match self.assets.get_mut(&id) {
+            Option.Some(a) => match a.coming.take() {
+                Option.Some(t) => (t, a.finest, a.set),
+                Option.None => return Result.Ok(()),
+            }
+            Option.None => return Result.Ok(()),
+        }
+        let file = file_key(id, tier)
+        assert(self.queue.cancel(file))
+        self.disk.forget(file)
+        self.totals.cancelled += 1
+        let _ = self.keeper.set_in_flight(id, false)
+        if finest == 3 {
+            let _ = self.keeper.remove(id)
+            let _ = self.assets.remove(&id)
+        } else {
+            let held = self.shelf.held(set, (id % KINDS as u64) as usize)
+            let events = self.keeper.update_quality(id, finest as u8, held[finest])
+            self.relieve(&events)?
+        }
+        Result.Ok(())
+    }
+    /// Ask for the next better file of an asset that should reach `wanted`.
+    priv fn improve(&mut self, id: u64, set: usize, wanted: usize, ring: i64, used: u64): Result<()> {
+        let kind = (id % KINDS as u64) as usize
+        let finest = match self.assets.get(&id) {
+            Option.Some(a) => {
+                if let Option.Some(t) = a.coming {
+                    // It may have been far away when it was asked for.
+                    self.queue.promote_priority(file_key(id, t), urgency(wanted, ring, t))
+                    return Result.Ok(())
+                }
+                if a.finest <= wanted {
+                    return Result.Ok(())
+                }
+                a.finest
+            }
+            Option.None => 3,
+        }
+        let tier = finest - 1
+        let held = self.shelf.held(set, kind)
+        let more = self.shelf.sizes[Shelf.at(set, kind, tier)]
+        // Reserve before reading, so memory is never over the budget, not even
+        // while the bytes wait for their turn.
+        if !self.keeper.has_room(category(kind), more, used) {
+            self.totals.no_room += 1
+            return Result.Ok(())
+        }
+        let events = if finest == 3 {
+            self.assets.insert(
+                id,
+                Asset {
+                    set,
+                    finest: 3,
+                    coming: .None,
+                    pictures: List.from([Option<Texture>.None, Option.None, Option.None]),
+                    meshes: List.from([Option<u32>.None, Option.None, Option.None]),
+                    samples: List.from([List<u8>.new(), .new(), .new()]),
+                    material: .None,
+                },
+            )
+            self.keeper.register_tiers(
+                ResidencyEntry {
+                    id,
+                    category: category(kind),
+                    bytes: held[2],
+                    priority: 1,
+                    quality_tier: 2,
+                    pinned: false,
+                    in_flight: true,
+                    last_used_frame: used,
+                },
+                held,
+            )
+        } else {
+            let _ = self.keeper.set_in_flight(id, true)
+            self.keeper.update_quality(id, tier as u8, held[tier])
+        }
+        self.relieve(&events)?
+        self.assets.get_mut(&id).unwrap().coming = Option.Some(tier)
+        let file_id = file_key(id, tier)
+        let at = Shelf.at(set, kind, tier)
+        self.disk.insert(file_id, file(self.dir.as_str(), set, kind, tier).as_str())
+        let digest = self.shelf.digests[at].clone()
+        self.queue
+            .enqueue(
+                StreamRequest {
+                    asset_id: file_id,
+                    kind: stream_kind(kind),
+                    priority: urgency(wanted, ring, tier),
+                    expected_sha256_hex: digest,
+                    dependencies: if tier == 2 { List<u64>.new() } else { List.from([file_id + 1]) },
+                    fallback_proxy_id: .None,
+                },
+            )
+            .unwrap()
+        self.totals.requested += 1
+        self.totals.read_bytes += self.shelf.sizes[at]
+        Result.Ok(())
+    }
+    priv fn keep(&mut self, file_id: u64, bytes: List<u8>): Result<()> {
+        let id = file_id / 4
+        let tier = (file_id % 4) as usize
+        let kind = (id % KINDS as u64) as usize
+        let asset = self.assets.get_mut(&id).unwrap()
+        assert_eq(asset.coming, Option.Some(tier))
+        assert_eq(asset.finest, tier + 1)
+        match kind {
+            0 => {
+                let side = self.scale.side >> (tier as u32 * 2)
+                let mut levels: u32 = 1
+                while side >> levels > 0 {
+                    levels += 1
+                }
+                let tex = self.gpu.rgba_mip_chain(side, side, levels)?
+                let mut from: usize = 0
+                for level in 0..levels {
+                    let size = ((side >> level) * (side >> level) * 4) as usize
+                    self.gpu.update_rgba_mip(&tex, level, bytes.as_slice()[from..from + size])?
+                    from += size
+                }
+                assert_eq(from, bytes.len())
+                let m = match asset.material {
+                    Option.Some(m) => m,
+                    Option.None => match self.free_materials.pop() {
+                        Option.Some(m) => m,
+                        Option.None => self.renderer.add_material(
+                            PbrMaterial.new([1.0; 4], 0.0, 0.9, [0.0; 3], 0.5, AlphaMode.Opaque, true)?,
+                        )?,
+                    }
+                }
+                asset.material = Option.Some(m)
+                self.renderer.set_base_color_map(&self.gpu, m, &tex, MapOptions.linear())?
+                asset.pictures[tier] = Option.Some(tex)
+            }
+            1 => {
+                let mesh = GpuMesh.from_vertices(&self.gpu, bytes.as_slice(), self.hull)?
+                let slot = match self.free_meshes.pop() {
+                    Option.Some(m) => {
+                        self.renderer.set_mesh(m, mesh)?
+                        m
+                    }
+                    Option.None => self.renderer.add_mesh(mesh)?,
+                }
+                asset.meshes[tier] = Option.Some(slot)
+            }
+            _ => { asset.samples[tier] = bytes }
+        }
+        asset.finest = tier
+        asset.coming = Option.None
+        let _ = self.keeper.set_in_flight(id, false)
+        self.totals.delivered += 1
+        Result.Ok(())
+    }
+
+    /// Everything that streaming costs the frame.
+    priv fn stream(&mut self, frame: usize, center: SectorCoord, world: &WorldStreamer): Result<()> {
+        // Files for cells that were left are not worth waiting for.
+        let mut stale: List<u64> = .new()
+        for (id, a) in self.assets.iter() {
+            if a.coming.is_some() {
+                let cell = *id / KINDS as u64
+                let at = SectorCoord.new(
+                    BASE + (cell / DEEP as u64) as i32,
+                    0,
+                    -BASE + (cell % DEEP as u64) as i32,
+                )
+                if world.cell_state(at) == CellState.Unloaded {
+                    stale.push(*id)
+                }
+            }
+        }
+        for id in stale.iter() {
+            self.cancel(id)?
+        }
+        // First say what is in use, then ask for more, nearest first.
+        self.keeper.begin_frame(frame as u64 * 8)
+        for asking in [false, true] {
+            for (dx, dz, ring) in self.around.clone().into_iter() {
+                let c = center.offset(dx, 0, dz)
+                if c.x < BASE || c.z < -BASE || c.z >= -BASE + DEEP {
+                    continue
+                }
+                let wanted: usize = match world.cell_state(c) {
+                    CellState.Unloaded => continue,
+                    CellState.ProxyOnly => 2,
+                    // The camera flies along x: the next column will be near soon.
+                    _ => if dz.abs() <= 1 && dx >= -1 && dx <= 2 { 0 } else { 1 }
+                }
+                let cell = cell_key(c)
+                // The farthest of the cells in use gets worse first.
+                let used = frame as u64 * 8 + (7 - ring) as u64
+                for kind in 0..KINDS {
+                    let id = asset_key(cell, kind)
+                    if asking {
+                        self.improve(id, cell as usize * 7 % SETS, wanted, ring as i64, used)?
+                    } else {
+                        let _ = self.keeper.touch_at(id, used)
+                    }
+                }
+            }
+        }
+        let report = self.queue.tick_into(&mut self.disk, &mut self.arrived, frame as u64)
+        assert(report.uploaded_bytes <= 6 * 1024 * 1024)
+        assert_eq((report.io_errors, report.corrupt_rejected), (0 as usize, 0 as usize))
+        self.totals.most_upload = self.totals.most_upload.max(report.uploaded_bytes)
+        let list = std.mem.replace(&mut self.arrived.list, .new())
+        for (id, bytes) in list.into_iter() {
+            self.keep(id, bytes)?
+        }
+        for kind in 0..KINDS {
+            let a = self.keeper.accounting(category(kind))
+            assert(a.used_bytes <= a.budget_bytes)
+            self.totals.peak[kind] = self.totals.peak[kind].max(a.used_bytes)
+        }
+        Result.Ok(())
+    }
+
+    /// Read what a sound card and a rig would read this frame from the best
+    /// files of the cell below the camera.
+    priv fn listen(&self, frame: usize, center: SectorCoord): f32 {
+        let mut total: f32 = 0.0
+        for kind in 2..KINDS {
+            let asset = self.assets.get(&asset_key(cell_key(center), kind)) orelse continue
+            if asset.finest == 3 {
+                continue
+            }
+            let bytes = &asset.samples[asset.finest]
+            let count = bytes.len() / 4
+            for i in 0..800 as usize {
+                let at = (frame * 800 + i) % count * 4
+                let bits = u32.from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+                let v = f32.from_bits(bits)
+                assert(v.abs() <= 0.5)
+                total += v.abs()
+            }
+        }
+        total
+    }
+
+    /// Returns whether all that is near is there in its best quality.
+    priv fn draw(&mut self, pos: &WorldPos): Result<bool> {
+        let center = pos.sector
+        self.draws.clear()
+        let mut full = true
+        for dz in -5..6 as i32 {
+            for dx in -5..6 as i32 {
+                let c = center.offset(dx, 0, dz)
+                if c.x < BASE || c.z < -BASE || c.z >= -BASE + DEEP {
+                    continue
+                }
+                let ring = dx.abs().max(dz.abs())
+                let id = asset_key(cell_key(c), 0)
+                let mut mesh = self.plain
+                let mut material = self.plain_material
+                if let Option.Some(a) = self.assets.get(&id) {
+                    material = a.material orelse self.plain_material
+                }
+                if let Option.Some(a) = self.assets.get(&(id + 1)) {
+                    if a.finest < 3 {
+                        let best: usize = if ring <= 1 { 0 } else if ring <= 3 { 1 } else { 2 }
+                        mesh = a.meshes[a.finest.max(best)].unwrap()
+                    }
+                }
+                if ring <= 1 {
+                    self.totals.near_all += 1
+                    if mesh == self.plain || material == self.plain_material {
+                        self.totals.plain_near += 1
+                    }
+                    for kind in 0..KINDS as u64 {
+                        if self.assets.get(&(id + kind)).is_some_and(|a| a.finest == 0) {
+                            self.totals.near_full[kind as usize] += 1
+                        } else {
+                            full = false
+                        }
+                    }
+                }
+                let at = Vec3f.new(dx as f32 * 50.0, 0.0, dz as f32 * 50.0)
+                // lint: allow(large_copy_in_loop)
+                let pose = Transform3.from_matrix(Mat4f.translation(at)).unwrap()
+                // lint: allow(large_copy_in_loop)
+                self.draws.push(DrawInstance.new(mesh, material, pose, self.hull))
+            }
+        }
+        let eye = Vec3f.new(pos.local.x, 22.0, pos.local.z)
+        let cam = Camera3d.perspective(
+            eye,
+            Vec3f.new(eye.x + 40.0, 0.0, eye.z),
+            Vec3f.new(0.0, 1.0, 0.0),
+            1.1,
+            640.0 / 360.0,
+            0.25,
+            400.0,
+        )?
+        let q = RenderQueue.build(&cam, self.draws.as_slice())
+        let stats = self.renderer.draw(&self.gpu, &cam, &q, 0x000000ff)?
+        self.totals.drawn += stats.instances
+        // Reading the picture back waits for the GPU, so its work is in the time.
+        let colors = self.gpu.read_rgba(self.renderer.output())?
+        // The lower half looks at ground less than 60 m away: never a hole there.
+        for y in 0..18 as usize {
+            for x in 0..64 as usize {
+                let p = ((180 + y * 10) * 640 + x * 10) * 4
+                assert(colors[p + 1] > 8)
+            }
+        }
+        Result.Ok(full)
+    }
+
+    /// Let everything go, and show that nothing is left behind.
+    priv fn close(&mut self): Result<()> {
+        let mut ids: List<u64> = .new()
+        for (id, _) in self.assets.iter() {
+            ids.push(*id)
+        }
+        for id in ids.iter() {
+            self.cancel(id)?
+        }
+        for id in ids.iter() {
+            if self.assets.contains_key(&id) {
+                self.drop_to(id, 3)?
+                let _ = self.keeper.remove(id)
+                let _ = self.assets.remove(&id)
+            }
+        }
+        assert(self.assets.is_empty() && self.keeper.verify_accounting())
+        assert_eq(self.keeper.total_used_bytes(), 0)
+        assert_eq((self.queue.resident_bytes(), self.queue.resident_count()), (0 as usize, 0 as usize))
+        assert_eq((self.queue.staged_bytes(), self.queue.in_flight_count()), (0 as usize, 0 as usize))
+        assert_eq(self.disk.outstanding(), 0)
+        Result.Ok(())
+    }
+}
+
+priv fn number(name: str): Option<u64> {
+    std.env.get(name).map(|v|: u64 { u64.parse(v.as_str()).unwrap() })
+}
+
+fn run(dir: str): Result<()> {
+    let small = std.env.get("SPROUT_WORLD_SMALL").is_some()
+    if std.env.get("SPROUT_WORLD_COOK").is_some() {
+        return cook(dir, small)
+    }
+    let name = std.env.get("SPROUT_WORLD_PLATFORM") orelse "web".to_string()
+    let preset = match name.as_str() {
+        "desktop-high" => PlatformPreset.DesktopHigh,
+        "desktop-low" => PlatformPreset.DesktopLow,
+        "mobile" => PlatformPreset.Mobile,
+        "web" => PlatformPreset.Web,
+        _ => panic("SPROUT_WORLD_PLATFORM is desktop-high, desktop-low, mobile or web"),
+    }
+    let latency = Duration.from_millis(number("SPROUT_WORLD_LATENCY_MS") orelse 0)
+    let period = Duration.from_micros(number("SPROUT_WORLD_PERIOD_US") orelse 8333)
+    let mut content = Content.new(dir, preset, small, latency)?
+    let mut g = Garden.new()?
+    let mut pcm = RtBuffer.new(RATE, 2, 800)
+    let mut reg = WorldServiceLeases<Attached>.new(64)
+    let mut streamer = WorldStreamer.new(WorldStreamerConfig.new(50.0, 2, 3, 5, 0.75, 8, 16)?)?
+    let wide: u64 = 320
+    for id in 0..wide * DEEP as u64 {
+        let cell = SectorCoord.new(BASE + (id / DEEP as u64) as i32, 0, -BASE + (id % DEEP as u64) as i32)
+        let e = streamer.register_entity(id + 1, &WorldPos.new(cell, Vec3f.new(5.0, 0.0, 5.0)))
+        apply(&mut reg, &mut g, e.as_slice())
+    }
+    let mut rows: List<String> = .with_capacity(FRAMES)
+    let mut x: f32 = 325.0
+    let mut heard: f32 = 0.0
+    let mut since: usize = 0
+    let mut waits: List<usize> = .new()
+    let mut waiting = true
+    // The first picture makes the GPU programs. A game does that while it loads.
+    let first = Instant.now()
+    let _ = content.draw(&WorldPos.new(SectorCoord.new(BASE + 6, 0, -BASE + 8), Vec3f.new(0.0, 0.0, 0.0)))?
+    let first_ns = first.elapsed().as_nanos()
+    content.totals = Totals.zero()
+    let start = Instant.now()
+    for frame in 0..FRAMES {
+        let clock = Instant.now()
+        x += SPEED / 60.0
+        if JUMPS.contains(&frame) {
+            x += 4000.0
+            if waiting {
+                // It never got there before it had to leave.
+                waits.push(frame - since)
+            }
+            waiting = true
+            since = frame
+        }
+        let z = 400.0 + (frame as f32 * 0.01).sin() * 200.0
+        let cell = SectorCoord.new(BASE + (x / 50.0) as i32, 0, -BASE + (z / 50.0) as i32)
+        let pos = WorldPos.new(cell, Vec3f.new(x % 50.0, 0.0, z % 50.0))
+        let events = streamer.update(&pos, Vec3f.new(SPEED, 0.0, 0.0))
+        apply(&mut reg, &mut g, events.as_slice())
+        for id in g.brains.next_batch().as_slice() {
+            let lease = reg.get(id).unwrap()
+            assert(lease.navigation.current_goal().is_some() && g.world.body_state(lease.body).is_ok())
+        }
+        let _ = g.world.step(1).unwrap()
+        g.mixer.mix(&mut pcm)
+        let before = Instant.now()
+        content.stream(frame, cell, &streamer)?
+        let streaming = before.elapsed().as_nanos()
+        heard += content.listen(frame, cell)
+        let full = content.draw(&pos)?
+        let ns = clock.elapsed().as_nanos()
+        if waiting && full {
+            waiting = false
+            waits.push(frame - since)
+        }
+        assert_eq(reg.len(), streamer.attached_entity_count())
+        rows.push(format("frame_ns={ns} stream_ns={streaming}"))
+        // A game waits for the display; the disk goes on reading meanwhile.
+        let due = Duration.from_nanos(period.as_nanos() * (frame as u64 + 1))
+        let now = start.elapsed()
+        if now < due {
+            time.sleep(due - now)
+        }
+    }
+    if waiting {
+        waits.push(FRAMES - since)
+    }
+    assert(heard > 0.0 && streamer.verify_invariants())
+    assert(g.acquired > g.retired && g.acquired - g.retired == reg.len())
+    content.close()?
+    let mut out = String.new()
+    for r in rows.iter() {
+        out.push_str(r.as_str())
+        out.push('\n')
+    }
+    print(out.as_str())
+    let t = &content.totals
+    assert(t.requested == t.delivered + t.cancelled)
+    println(
+        "WORLD_CONTENT platform={} frames={} requested={} delivered={} cancelled={} read_bytes={} downgraded={} evicted={} no_room={} near_textures={} near_meshes={} near_animation={} near_audio={} near_all={} plain_near={} drawn={} most_upload={} first_ns={} wait_start={} wait_jump1={} wait_jump2={} attached={}",
+        name,
+        FRAMES,
+        t.requested,
+        t.delivered,
+        t.cancelled,
+        t.read_bytes,
+        t.downgraded,
+        t.evicted,
+        t.no_room,
+        t.near_full[0],
+        t.near_full[1],
+        t.near_full[2],
+        t.near_full[3],
+        t.near_all,
+        t.plain_near,
+        t.drawn,
+        t.most_upload,
+        first_ns,
+        waits[0],
+        waits[1],
+        waits[2],
+        g.acquired,
+    )
+    for kind in 0..KINDS {
+        println(
+            "WORLD_BUDGET category={} peak={} cap={}",
+            category(kind).label(),
+            t.peak[kind],
+            content.budget.cap_for(category(kind)),
+        )
+    }
+    Result.Ok(())
+}

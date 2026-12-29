@@ -10,6 +10,9 @@ qualification.
 
 ### Added
 
+- Large worlds can read meshes, pictures, animation and sound from disk while the game
+  runs (`DiskSource`, `StreamSink`). Files are read and checked on other threads, and
+  memory stays under the budget of each platform. What nobody sees goes first.
 - Bulbs and torches (`OmniLight3D`, `SpotLight3D`) can cast shadows: turn on their
   Shadows setting. Up to eight lights of a scene do, the sun included. The shadows of
   a light are drawn again only when it or something near it changes.

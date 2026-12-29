@@ -1,0 +1,120 @@
+priv use std.time
+priv use std.time.{Duration, Instant}
+
+priv use crypto
+
+priv use disk.DiskSource
+priv use queue.{AssetStreamQueue, StreamAssetKind, StreamConfig, StreamRequest, StreamSink, StreamState}
+
+priv struct Kept {
+    order: List<u64>,
+    bytes: Map<u64, List<u8>>,
+}
+Kept : StreamSink {
+    fn deliver(&mut self, asset_id: u64, kind: StreamAssetKind, bytes: List<u8>) {
+        self.order.push(asset_id)
+        self.bytes.insert(asset_id, bytes)
+    }
+}
+priv fn bytes_of(count: usize, value: u8): List<u8> {
+    let mut out = List<u8>.with_capacity(count)
+    for _ in 0..count {
+        out.push(value)
+    }
+    out
+}
+priv fn ask(id: u64, data: [u8], deps: List<u64>): StreamRequest {
+    StreamRequest {
+        asset_id: id,
+        kind: .Texture,
+        priority: 9,
+        expected_sha256_hex: crypto.sha256(data).to_hex(),
+        dependencies: deps,
+        fallback_proxy_id: .None,
+    }
+}
+priv fn queue(upload: usize): AssetStreamQueue {
+    AssetStreamQueue
+        .new(StreamConfig { max_concurrent_io: 4, max_decode_per_frame: 4, max_upload_bytes_per_frame: upload })
+        .unwrap()
+}
+priv fn finish(q: &mut AssetStreamQueue, src: &mut DiskSource, out: &mut Kept): usize {
+    let clock = Instant.now()
+    let mut ticks: usize = 0
+    while q.in_flight_count() > 0 || q.pending_count() > 0 || q.staged_bytes() > 0 {
+        assert(clock.elapsed() < Duration.from_secs(20))
+        let _ = q.tick_into(src, out, ticks as u64)
+        ticks += 1
+        time.sleep(Duration.from_millis(1))
+    }
+    ticks
+}
+
+test "files read in the background arrive whole, verified and after what they depend on" {
+    let small = bytes_of(100, 7)
+    let large = bytes_of(5000, 9)
+    fs.write("small.bin", small.as_slice())?
+    fs.write("large.bin", large.as_slice())?
+    let mut src = DiskSource.new()
+    src.insert(1, "small.bin")
+    src.insert(2, "large.bin")
+    let mut q = queue(1000)
+    let mut out = Kept { order: .new(), bytes: .new() }
+    q.enqueue(ask(1, small.as_slice(), .new())).unwrap()
+    q.enqueue(ask(2, large.as_slice(), List.from([1 as u64]))).unwrap()
+    let ticks = finish(&mut q, &mut src, &mut out)
+    assert_eq(out.order, List.from([1 as u64, 2]))?
+    assert_eq(*out.bytes.get(&(1 as u64)).unwrap(), small)?
+    assert_eq(*out.bytes.get(&(2 as u64)).unwrap(), large)?
+    assert(ticks >= 6)? // 5100 bytes at 1000 a frame
+    assert_eq((q.resident_bytes(), src.outstanding()), (5100 as usize, 0 as usize))?
+}
+
+test "a changed, missing or oversized file fails alone and delivers nothing" {
+    let good = bytes_of(64, 1)
+    fs.write("changed.bin", bytes_of(64, 2).as_slice())?
+    fs.write("big.bin", bytes_of(65, 1).as_slice())?
+    fs.write("good.bin", good.as_slice())?
+    let mut src = DiskSource.new(workers: 1, max_file_bytes: 64)
+    src.insert(1, "changed.bin")
+    src.insert(2, "absent.bin")
+    src.insert(3, "big.bin")
+    src.insert(4, "good.bin")
+    let mut q = queue(1000)
+    let mut out = Kept { order: .new(), bytes: .new() }
+    for id in 1..6 as u64 {
+        q.enqueue(ask(id, good.as_slice(), .new())).unwrap()
+    }
+    let _ = finish(&mut q, &mut src, &mut out)
+    assert_eq(out.order, List.from([4 as u64]))?
+    assert_eq(q.state_of(1), Option.Some(StreamState.Corrupt))?
+    assert_eq((q.corrupt_count(), q.io_error_count()), (1 as usize, 3 as usize))?
+    assert(q.last_error(3).unwrap().contains("over the limit"))?
+    assert(q.last_error(5).unwrap().contains("no file"))?
+}
+
+test "a slow disk never holds up a tick, and a forgotten read is not delivered" {
+    let data = bytes_of(64, 3)
+    fs.write("a.bin", data.as_slice())?
+    let mut src = DiskSource.new(workers: 1, latency: Duration.from_millis(150))
+    for id in 1..4 as u64 {
+        src.insert(id, "a.bin")
+    }
+    let mut q = queue(1000)
+    let mut out = Kept { order: .new(), bytes: .new() }
+    for id in 1..4 as u64 {
+        q.enqueue(ask(id, data.as_slice(), .new())).unwrap()
+    }
+    let clock = Instant.now()
+    for t in 0..20 as u64 {
+        let _ = q.tick_into(&mut src, &mut out, t)
+    }
+    // Three reads take at least 450 ms. Twenty ticks do not wait for the first.
+    assert(clock.elapsed() < Duration.from_millis(150))?
+    assert(out.order.is_empty())?
+    assert(q.cancel(2))?
+    src.forget(2)
+    let _ = finish(&mut q, &mut src, &mut out)
+    assert_eq(out.order, List.from([1 as u64, 3]))?
+    assert_eq(src.outstanding(), 0)?
+}

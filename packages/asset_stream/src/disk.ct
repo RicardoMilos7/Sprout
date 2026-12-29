@@ -1,0 +1,149 @@
+//! Reads whole files for an `AssetStreamQueue` on threads of its own, so that a
+//! slow disk delays an asset and never a frame.
+priv use std.atomic.AtomicBool
+priv use std.channel.{Channel, TryRecv}
+priv use std.thread
+priv use std.time
+priv use std.time.{Duration}
+
+priv use crypto
+
+priv use queue.{IoPollResult, StreamChunkSource}
+
+priv struct Job {
+    asset_id: u64,
+    ticket: u64,
+    path: String,
+    unwanted: Shared<AtomicBool>,
+}
+priv struct Done {
+    asset_id: u64,
+    ticket: u64,
+    result: Result<(List<u8>, String), String>,
+}
+priv fn load(path: str, limit: u64): Result<(List<u8>, String), String> {
+    let size = fs.metadata(path).map_err(|e|: String { format("{e}") })?.size
+    if size > limit {
+        return Result.Err(format("{size} bytes are over the limit of {limit}"))
+    }
+    let bytes = fs.read(path).map_err(|e|: String { format("{e}") })?
+    let digest = crypto.sha256(bytes.as_slice()).to_hex()
+    Result.Ok((bytes, digest))
+}
+priv struct Asked {
+    ticket: u64,
+    unwanted: Shared<AtomicBool>,
+}
+priv fn work(jobs: Channel<Job>, done: Channel<Done>, limit: u64, latency: Duration) {
+    while let Option.Some(job) = jobs.recv() {
+        // A place in line that was given up costs nothing.
+        if job.unwanted.get().load() {
+            continue
+        }
+        if latency > Duration.from_millis(0) {
+            time.sleep(latency)
+        }
+        let result = load(job.path.as_str(), limit)
+        if done.send(Done { asset_id: job.asset_id, ticket: job.ticket, result }).is_err() {
+            return
+        }
+    }
+}
+
+/// Files by asset ID, read and hashed by background threads. Dropping it waits
+/// for the reads that have started, not for those still in line.
+struct DiskSource {
+    priv files: Map<u64, String>,
+    priv jobs: Channel<Job>,
+    priv done: Channel<Done>,
+    priv asked: Map<u64, Asked>,
+    priv ready: Map<u64, Result<(List<u8>, String), String>>,
+    priv workers: List<thread.Thread<()>>,
+    priv next_ticket: u64,
+}
+DiskSource {
+    /// `latency` is added before every read, to try a game on a slow disk.
+    fn new(
+        workers: usize = 2,
+        max_file_bytes: u64 = 256 * 1024 * 1024,
+        latency: Duration = Duration.from_millis(0),
+    ): DiskSource {
+        let jobs = Channel<Job>.unbounded()
+        let done = Channel<Done>.unbounded()
+        let mut threads: List<thread.Thread<()>> = .new()
+        for _ in 0..workers.max(1) {
+            let (from, to) = (jobs.clone(), done.clone())
+            threads.push(thread.spawn(|| { work(from, to, max_file_bytes, latency) }))
+        }
+        DiskSource {
+            files: .new(),
+            jobs,
+            done,
+            asked: .new(),
+            ready: .new(),
+            workers: threads,
+            next_ticket: 0,
+        }
+    }
+    fn insert(&mut self, asset_id: u64, path: str) {
+        self.files.insert(asset_id, path.to_string())
+    }
+    /// Call after `AssetStreamQueue.cancel`: a read in progress is thrown away
+    /// when it ends, and its memory does not wait for a caller.
+    fn forget(&mut self, asset_id: u64) {
+        if let Option.Some(a) = self.asked.remove(&asset_id) {
+            a.unwanted.get().store(true)
+        }
+        let _ = self.ready.remove(&asset_id)
+    }
+    /// Reads that were asked for and not yet taken by the queue.
+    fn outstanding(&self): usize {
+        self.asked.len()
+    }
+    priv fn collect(&mut self) {
+        while let TryRecv.Value(d) = self.done.try_recv() {
+            let ticket = d.ticket
+            let wanted = self.asked.get(&d.asset_id).is_some_and(|a| a.ticket == ticket)
+            if wanted {
+                self.ready.insert(d.asset_id, d.result)
+            }
+        }
+    }
+}
+DiskSource : StreamChunkSource {
+    fn poll_io(&mut self, asset_id: u64, tick: u64): IoPollResult {
+        self.collect()
+        if let Option.Some(result) = self.ready.remove(&asset_id) {
+            let _ = self.asked.remove(&asset_id)
+            return match result {
+                Result.Ok((bytes, sha256_hex)) => IoPollResult.Hashed { bytes, sha256_hex },
+                Result.Err(e) => IoPollResult.IoError(e),
+            }
+        }
+        if self.asked.contains_key(&asset_id) {
+            return IoPollResult.Pending
+        }
+        let path = match self.files.get(&asset_id) {
+            Option.Some(p) => (*p).clone(),
+            Option.None => return IoPollResult.IoError(format("asset {asset_id} has no file")),
+        }
+        self.next_ticket += 1
+        let ticket = self.next_ticket
+        let unwanted = Shared.new(AtomicBool.new(false))
+        if self.jobs.send(Job { asset_id, ticket, path, unwanted: unwanted.clone() }).is_err() {
+            return IoPollResult.IoError("the reading threads have stopped".to_string())
+        }
+        self.asked.insert(asset_id, Asked { ticket, unwanted })
+        IoPollResult.Pending
+    }
+}
+DiskSource : Drop {
+    fn drop(&mut self) {
+        while let TryRecv.Value(_) = self.jobs.try_recv() {}
+        self.jobs.close()
+        self.done.close()
+        while let Option.Some(t) = self.workers.pop() {
+            t.join()
+        }
+    }
+}

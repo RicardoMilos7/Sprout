@@ -159,6 +159,7 @@ enum PressureEvent : Copy, Clone, Eq, Debug {
 struct ResidencyManager {
     priv budget: ResidencyBudget,
     priv entries: Map<u64, ResidencyEntry>,
+    priv tier_sizes: Map<u64, [u64; 3]>,
     priv used_bytes: [u64; 5],
     priv resident_counts: [usize; 5],
     priv pinned_counts: [usize; 5],
@@ -173,6 +174,7 @@ ResidencyManager {
         ResidencyManager {
             budget,
             entries: Map<u64, ResidencyEntry>.new(),
+            tier_sizes: .new(),
             used_bytes: [0; 5],
             resident_counts: [0; 5],
             pinned_counts: [0; 5],
@@ -198,6 +200,42 @@ ResidencyManager {
     fn advance_frame(&mut self): u64 {
         self.current_frame = self.current_frame.saturating_add(1)
         self.current_frame
+    }
+
+    /// Start a frame of a clock the caller keeps. Entries last used before it are
+    /// idle: they go before anything in use gets worse.
+    fn begin_frame(&mut self, frame: u64) {
+        self.current_frame = frame
+    }
+
+    /// Whether `bytes` more fit in a category without touching what was used at
+    /// frame `used` or later, what is pinned and what is in flight. Ask before a
+    /// read: an entry in flight cannot be taken back by the budget.
+    fn has_room(&self, category: ResourceCategory, bytes: u64, used: u64): bool {
+        let idx = category.index()
+        let cap = self.budget.cap_for(category)
+        let mut need = self.used_bytes[idx].saturating_add(bytes)
+        if need <= cap {
+            return true
+        }
+        for (id, e) in self.entries.iter() {
+            if e.category != category || e.pinned || e.in_flight || e.last_used_frame >= used {
+                continue
+            }
+            let least: u64 = if e.last_used_frame < self.current_frame {
+                0
+            } else {
+                match self.tier_sizes.get(id) {
+                    Option.Some(sizes) => sizes[2].min(e.bytes),
+                    Option.None => e.bytes >> (2 - e.quality_tier as u64),
+                }
+            }
+            need -= e.bytes - least
+            if need <= cap {
+                return true
+            }
+        }
+        false
     }
 
     fn set_budget(&mut self, budget: ResidencyBudget): List<PressureEvent> {
@@ -263,9 +301,18 @@ ResidencyManager {
         self.enforce_category(normalized.category)
     }
 
+    /// `register`, with what the resource really takes at each quality tier, so
+    /// that a downgrade counts those bytes instead of half of the present ones.
+    /// The entry's own `bytes` still say what it takes now.
+    fn register_tiers(&mut self, entry: ResidencyEntry, sizes: [u64; 3]): List<PressureEvent> {
+        self.tier_sizes.insert(entry.id, sizes)
+        self.register(entry)
+    }
+
     /// Removes a resource entry and updates accounting counters.
     fn remove(&mut self, id: u64): Option<ResidencyEntry> {
         let removed = self.entries.remove(&id) orelse return Option.None
+        let _ = self.tier_sizes.remove(&id)
         self.sub_counters(&removed)
         Option.Some(removed)
     }
@@ -352,6 +399,7 @@ ResidencyManager {
     /// Enforces budget for a single category:
     /// 1. Downgrade quality tier of lowest-priority LRU unpinned non-in-flight entries.
     /// 2. If still over budget, evict lowest-priority LRU unpinned non-in-flight entries.
+    ///    Both steps finish with the idle entries before they start on those in use.
     /// 3. Never evict pinned or in-flight entries; report `over_budget = true` if they
     ///    alone exceed the cap.
     fn enforce_category(&mut self, category: ResourceCategory): List<PressureEvent> {
@@ -361,14 +409,24 @@ ResidencyManager {
 
         while self.used_bytes[idx] > cap {
             // Phase 1: downgrade quality tier before evicting.
-            if let Option.Some(victim_id) = self.find_downgrade_candidate(category) {
+            let idle = self.find_downgrade_candidate(category, true)
+            let spare = if idle.is_none() { self.find_eviction_candidate(category, true) } else { Option.None }
+            let worse = if idle.is_none() && spare.is_none() {
+                self.find_downgrade_candidate(category, false)
+            } else {
+                idle
+            }
+            if let Option.Some(victim_id) = worse {
                 let mut from_tier: u8 = 0
                 let mut to_tier: u8 = 0
                 let mut freed: u64 = 0
                 if let Option.Some(entry) = self.entries.get_mut(&victim_id) {
                     from_tier = entry.quality_tier
                     to_tier = from_tier + 1
-                    let new_bytes = entry.bytes / 2
+                    let new_bytes = match self.tier_sizes.get(&victim_id) {
+                        Option.Some(sizes) => sizes[to_tier as usize].min(entry.bytes),
+                        Option.None => entry.bytes / 2,
+                    }
                     freed = entry.bytes - new_bytes
                     entry.quality_tier = to_tier
                     entry.bytes = new_bytes
@@ -386,8 +444,10 @@ ResidencyManager {
             }
 
             // Phase 2: evict lowest-priority LRU unpinned non-in-flight entry.
-            if let Option.Some(victim_id) = self.find_eviction_candidate(category) {
+            let gone = if spare.is_some() { spare } else { self.find_eviction_candidate(category, false) }
+            if let Option.Some(victim_id) = gone {
                 if let Option.Some(removed) = self.entries.remove(&victim_id) {
+                    let _ = self.tier_sizes.remove(&victim_id)
                     self.sub_counters(&removed)
                     self.evicted_counts[idx] = self.evicted_counts[idx].saturating_add(1)
                     events.push(PressureEvent.Evicted {
@@ -406,13 +466,16 @@ ResidencyManager {
         events
     }
 
-    priv fn find_downgrade_candidate(&self, category: ResourceCategory): Option<u64> {
+    priv fn find_downgrade_candidate(&self, category: ResourceCategory, idle: bool): Option<u64> {
         let mut best: Option<ResidencyEntry> = Option.None
         for (_, entry) in self.entries.iter() {
             if entry.category != category || entry.pinned || entry.in_flight || entry.quality_tier >= 2 {
                 continue
             }
             if entry.bytes == 0 {
+                continue
+            }
+            if idle && entry.last_used_frame >= self.current_frame {
                 continue
             }
             let better = match best {
@@ -433,10 +496,13 @@ ResidencyManager {
         best.map(|e: ResidencyEntry|: u64 { e.id })
     }
 
-    priv fn find_eviction_candidate(&self, category: ResourceCategory): Option<u64> {
+    priv fn find_eviction_candidate(&self, category: ResourceCategory, idle: bool): Option<u64> {
         let mut best: Option<ResidencyEntry> = Option.None
         for (_, entry) in self.entries.iter() {
             if entry.category != category || entry.pinned || entry.in_flight {
+                continue
+            }
+            if idle && entry.last_used_frame >= self.current_frame {
                 continue
             }
             let better = match best {
