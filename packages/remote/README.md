@@ -72,10 +72,11 @@ Each fresh CLI session starts with a fresh document. Run the native check:
   steps and records input. It does not by itself run a game loop.
   `screenshot.capture` is a legacy **scene-hash receipt**, not rendered
   pixels; `profiler.snapshot` reports deterministic counters, not timings.
-- No arbitrary command execution, filesystem read/write or script eval
-  tool is exposed, unless the owner starts the server with `--allow-game`, which
-  lets a client run the project's own game code. Zero unsafe code in the remote
-  package.
+- No command execution or script eval tool is exposed, and no file outside the
+  project is read or written. The owner decides at the start about two more
+  things: `--allow-write` lets a client change files of the project, and
+  `--allow-game` lets it run the project's game code. With both, a client can run
+  any code as you. Zero unsafe code in the remote package.
 
 After building/installing the CLI, run the real subprocess regression:
 
@@ -131,6 +132,27 @@ All command application is transactional against a validated candidate;
 rejected data leaves both canonical state and its journal untouched.
 This surface authors data and executes built-in replay, not an arbitrary
 live graphics editor or remote system command.
+
+### Project files
+
+| Method | What it does |
+| --- | --- |
+| `asset.list` | Files of the project, or below `folder`, with their sizes; up to 2,000. |
+| `asset.read` | One file of up to 512 KiB, as `text` or `base64`, with its `sha256`. |
+| `asset.write` | Makes a file from `text` or `base64`. To replace one, pass the `sha256` you know it by as `replaces`. |
+| `scene.save` | Writes the edit document to `path`, usually `scene.sprout.json`. |
+| `level.save` | Writes the tile level to `path`, usually `level.sprout.json`. |
+
+- The three that write need a server started with `--allow-write`.
+- A file somebody else changed is not overwritten (`file_changed`), and readers
+  see the old file or the new one, never a part.
+- Paths are checked by name and by the folder they really are in: `..`, absolute
+  paths, links and junctions are refused, and so are hidden files and `target`.
+
+This check builds a level and its scene and compares the files with those that
+Studio's panes, pointer and keys make from the same steps:
+
+    python3 packages/remote/tests/check_level_paths.py /path/to/sprout
 
 ### The project's real game
 

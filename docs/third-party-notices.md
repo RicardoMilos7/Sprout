@@ -51,6 +51,7 @@ notice that exports do not copy.
 | `editor/desktop/src/preview_fixtures/*`, `packages/asset_import/src/fixtures/*`, `games/mesh-demo/src/fixtures/*` | Test files made for Sprout; see the README beside them | CC0-1.0 |
 | `games/room-demo/art/*`, `packages/player/src/fixtures/crate.glb` | Written by [`make_sample_models.py`](../scripts/make_sample_models.py) | MIT |
 | `games/hop-demo/tiles.png` | Drawn for Sprout | MIT |
+| `editor/desktop/src/level_fixture/sheet.png` | Drawn for Sprout | MIT |
 | `games/hud-demo/art/sprout.png` | Drawn for Sprout; see [its notice](../games/hud-demo/art/LICENSE.txt) | CC0-1.0 |
 | `games/nodes-demo/art/walker.png` | Drawn for Sprout; see [its notice](../games/nodes-demo/art/LICENSE.txt) | CC0-1.0 |
 | `games/script-demo/sound/*.wav` | Made for Sprout; see [its notice](../games/script-demo/sound/LICENSE.txt) | CC0-1.0 |

@@ -1,0 +1,242 @@
+//! The files of the project, for a client. Names are contained lexically, and
+//! then again by the folder they really are in, so a link leads nowhere else.
+//! Hidden files and `target` are neither shown nor written.
+priv use std.path.Path
+
+priv use sprout_assets.Digest
+priv use tempfile.TempFile
+
+priv use security.{RemoteError, contain_path, make_remote_error}
+
+/// The largest file read whole: with its escapes it fits in a response.
+priv const MAX_READ: u64 = 512 * 1024
+/// The largest file that is replaced: a scene.
+priv const MAX_REPLACED: u64 = 8 * 1024 * 1024
+priv const MAX_FILES: usize = 2000
+priv const MAX_DEPTH: usize = 16
+
+struct FileRow : Serialize {
+    path: String,
+    bytes: u64,
+}
+
+struct FileList : Serialize {
+    files: List<FileRow>,
+    /// There are more than the list may hold.
+    cut: bool,
+}
+
+struct FileContent : Serialize {
+    path: String,
+    bytes: usize,
+    sha256: String,
+    text: Option<String>,
+    /// Instead of `text` for a file that is not UTF-8.
+    base64: Option<String>,
+}
+
+struct FileReceipt : Serialize {
+    path: String,
+    bytes: usize,
+    sha256: String,
+}
+
+priv fn wrong(code: str, why: str, suggestion: str): RemoteError {
+    make_remote_error(code, "/params/path", why, suggestion)
+}
+priv fn linked(): RemoteError {
+    wrong("linked_path", "the path is a link or leads through one", "use the exact name of a real file in the project")
+}
+priv fn failed(why: str): RemoteError {
+    wrong("write_failed", why, "check the disk and its permissions; the old file is unchanged")
+}
+
+priv fn below(folder: str, name: str): String {
+    Path.new(folder).join(name).as_str().to_string()
+}
+priv fn home(root: str): Result<String, RemoteError> {
+    fs
+        .canonicalize(root)
+        .map_err(
+            |_| wrong(
+                "project_missing",
+                "the project folder cannot be read",
+                "start the server with an existing --project-root",
+            ),
+        )
+}
+/// The parts of a path in the project that a client may use.
+priv fn parts(name: str): Result<List<String>, RemoteError> {
+    let joined = contain_path(".", name)?
+    let out = joined.split("/").skip(1).map(|p| p.to_string()).collect<List<String>>()
+    if out.iter().any(|p| p.starts_with(".")) || out[0].to_lowercase().as_str() == "target" {
+        return Result.Err(wrong("hidden_path", "hidden files and build output are off limits", "use another path"))
+    }
+    Result.Ok(out)
+}
+/// What is at `path`, unless it is a link or the name is spelled differently.
+priv fn plain(path: str): Result<Option<fs.Metadata>, RemoteError> {
+    let about = match fs.metadata(path) {
+        Result.Ok(found) => found,
+        Result.Err(e) if e.kind() == io.IoErrorKind.NotFound => return Result.Ok(Option.None),
+        Result.Err(_) => return Result.Err(linked()),
+    }
+    let real = fs.canonicalize(path).map_err(|_| linked())?
+    if about.is_symlink() || real.replace("\\", "/") != path.replace("\\", "/") {
+        return Result.Err(linked())
+    }
+    Result.Ok(Option.Some(about))
+}
+/// The file or folder `name`, with every folder above it checked. With `make`,
+/// folders that are missing are made.
+priv fn reach(root: str, name: str, make: bool): Result<(String, String), RemoteError> {
+    let names = parts(name)?
+    let mut at = home(root)?
+    for (i, part) in names.iter().enumerate() {
+        at = below(at.as_str(), part.as_str())
+        if i + 1 == names.len() {
+            break
+        }
+        match plain(at.as_str())? {
+            Option.Some(about) if about.is_dir() => {}
+            Option.Some(_) => return Result.Err(
+                wrong("not_a_folder", "a part of the path is a file", "use another path"),
+            ),
+            Option.None if make => fs.create_dir(at.as_str()).map_err(|_| failed("a folder could not be made"))?,
+            Option.None => return Result.Err(wrong("file_missing", "there is no such file", "call asset.list")),
+        }
+    }
+    Result.Ok((at, names.join("/")))
+}
+
+/// The files below `folder`, or of the whole project if it is empty.
+fn list_files(root: str, folder: str): Result<FileList, RemoteError> {
+    let start = if folder.is_empty() { (home(root)?, String.new()) } else { reach(root, folder, false)? }
+    match plain(start.0.as_str())? {
+        Option.Some(about) if about.is_dir() => {}
+        _ => return Result.Err(wrong("not_a_folder", "there is no such folder", "call asset.list without a folder")),
+    }
+    let mut out = FileList { files: .new(), cut: false }
+    let mut todo = [(start.0, start.1, 0 as usize)].to_list()
+    while let Option.Some((at, shown, depth)) = todo.pop() {
+        let names = fs.read_dir(at.as_str()) orelse continue
+        for name in names.iter() {
+            if name.starts_with(".") || (shown.is_empty() && name.to_lowercase().as_str() == "target") {
+                continue
+            }
+            let file = below(at.as_str(), name.as_str())
+            let path = if shown.is_empty() { name.clone() } else { format("{}/{}", shown, name) }
+            let Result.Ok(Option.Some(about)) = plain(file.as_str()) else {
+                continue
+            }
+            if about.is_dir() {
+                if depth < MAX_DEPTH {
+                    todo.push((file, path, depth + 1))
+                } else {
+                    out.cut = true
+                }
+            } else if about.is_file() {
+                if out.files.len() == MAX_FILES {
+                    out.cut = true
+                    break
+                }
+                out.files.push(FileRow { path, bytes: about.size as u64 })
+            }
+        }
+    }
+    out.files.sort_by(|a: &FileRow, b: &FileRow|: Ordering { a.path.cmp(&b.path) })
+    Result.Ok(out)
+}
+
+/// The bytes of an ordinary file of at most `most` bytes.
+priv fn load(at: str, most: u64): Result<Option<List<u8>>, RemoteError> {
+    let about = plain(at)? orelse return Result.Ok(Option.None)
+    if !about.is_file() || about.size as u64 > most {
+        return Result.Err(wrong("file_size", "this is no file, or a too large one", "use a file of up to 512 KiB"))
+    }
+    let bytes = fs.read(at).map_err(|_| wrong("read_failed", "the file cannot be read", "check its permissions"))?
+    Result.Ok(Option.Some(bytes))
+}
+
+fn read_file(root: str, name: str): Result<FileContent, RemoteError> {
+    let (at, path) = reach(root, name, false)?
+    let bytes =
+        load(at.as_str(), MAX_READ)?
+        orelse return Result.Err(wrong("file_missing", "there is no such file", "call asset.list"))
+    let text = encoding.from_utf8(bytes.as_slice()).ok()
+    let base64: Option<String> = if text.is_some() {
+        Option.None
+    } else {
+        Option.Some(encoding.base64_encode(bytes.as_slice()))
+    }
+    Result.Ok(FileContent { path, bytes: bytes.len(), sha256: Digest.of(bytes.as_slice()).hex(), text, base64 })
+}
+
+/// Put `bytes` in place of a file whose digest is `replaces`, or into a new one
+/// if that is empty. Readers see the old file or the new one, never half of it.
+fn write_file(root: str, name: str, bytes: [u8], replaces: str): Result<FileReceipt, RemoteError> {
+    let (at, path) = reach(root, name, true)?
+    match load(at.as_str(), MAX_REPLACED)? {
+        Option.None if !replaces.is_empty() => return Result.Err(
+            wrong("file_missing", "the file to replace is gone", "leave out `replaces` for a new file"),
+        ),
+        Option.Some(old) if Digest.of(old.as_slice()).hex().as_str() != replaces => return Result.Err(
+            wrong("file_changed", "the file is not the one to replace", "read it and pass its sha256 as `replaces`"),
+        ),
+        _ => {}
+    }
+    let folder = Path.new(at.as_str()).parent() orelse return Result.Err(failed("the file has no folder"))
+    let mut pending = TempFile.new_in(folder.as_str()).map_err(|_| failed("the file could not be made"))?
+    pending.write_all(bytes).map_err(|_| failed("the file could not be written"))?
+    let put = if replaces.is_empty() {
+        pending.persist_noclobber_closed(at.as_str())
+    } else {
+        pending.persist_closed(at.as_str())
+    }
+    put.map_err(|_| failed("the file could not be put in place"))?
+    Result.Ok(FileReceipt { path, bytes: bytes.len(), sha256: Digest.of(bytes).hex() })
+}
+
+test "files are listed, read, made and replaced only by those who know them" {
+    fs.create_dir_all("game/src").unwrap()
+    fs.create_dir_all("game/target/debug").unwrap()
+    fs.create_dir_all("game/.git").unwrap()
+    fs.write("game/target/debug/out.o", "x".as_bytes()).unwrap()
+    fs.write("game/.git/config", "x".as_bytes()).unwrap()
+    fs.write("game/src/hero.ct", "one".as_bytes()).unwrap()
+    fs.write("game/pic.png", [137 as u8, 80, 255][0..3]).unwrap()
+    let paths = |folder: str| list_files("game", folder)
+        .unwrap()
+        .files
+        .iter()
+        .map(|f| f.path.clone())
+        .collect<List<String>>()
+        .join(" ")
+    assert_eq(paths("").as_str(), "pic.png src/hero.ct")?
+    assert_eq(paths("src").as_str(), "src/hero.ct")?
+    let seen = read_file("game", "src/hero.ct").unwrap()
+    assert_eq(seen.text.clone(), Option.Some("one".to_string()))?
+    assert(read_file("game", "pic.png").unwrap().base64.is_some())?
+
+    let refused = |name: str, replaces: str| write_file("game", name, "two".as_bytes(), replaces).unwrap_err().code
+    assert_eq(refused("src/hero.ct", "").as_str(), "file_changed")?
+    assert_eq(refused("src/none.ct", seen.sha256.as_str()).as_str(), "file_missing")?
+    let next = write_file("game", "src/hero.ct", "two".as_bytes(), seen.sha256.as_str()).unwrap()
+    assert_eq(refused("src/hero.ct", seen.sha256.as_str()).as_str(), "file_changed")?
+    assert_eq(read_file("game", "src/hero.ct").unwrap().sha256, next.sha256)?
+    let _ = write_file("game", "art/new/seed.txt", "three".as_bytes(), "").unwrap()
+    assert_eq(paths("art").as_str(), "art/new/seed.txt")?
+    for bad in [
+        ".git/config",
+        "src/.env",
+        "target/debug/out.o",
+        "../out.txt",
+        "/out.txt",
+        "C:/out.txt",
+        "src/hero.ct/x",
+    ] {
+        assert(write_file("game", bad, "x".as_bytes(), "").is_err())?
+        assert(read_file("game", bad).is_err())?
+    }
+    assert(!fs.exists("out.txt"))?
+}

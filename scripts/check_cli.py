@@ -143,6 +143,9 @@ def main():
                        check=True, cwd=ROOT, env=env)
         subprocess.run([sys.executable, ROOT / "packages/remote/tests/check_loopback.py", binary],
                        check=True, cwd=ROOT, env=env)
+        # The same level from the service as from Studio, and no write elsewhere.
+        subprocess.run([sys.executable, ROOT / "packages/remote/tests/check_level_paths.py", binary],
+                       check=True, cwd=ROOT, env=env)
         subprocess.run([sys.executable, ROOT / "cli/tests/check_import.py", binary],
                        check=True, cwd=ROOT, env=env)
         # Edit a game while it runs, and swap them 1,000 times.

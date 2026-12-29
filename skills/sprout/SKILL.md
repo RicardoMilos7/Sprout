@@ -205,6 +205,22 @@ Supported RPCs include `schema.describe`, `scene.dispatch`, `scene.snapshot`,
 bounds, security behavior, and whether a tool performs a real operation or
 returns a deterministic receipt.
 
+To build a level without a screen, the owner starts the server with
+`--allow-write`, and `--world` with the scene's world ID. Then:
+
+1. Send the tile picture with `asset.write` (`base64`), or use one that
+   `asset.list` shows.
+2. Build the scene with `scene.dispatch`: `create_entity`, `set_position`,
+   `set_visual`, and `set_node` with a `TileMap` whose `texture` is the picture.
+   For an existing scene, `asset.read` it and pass its text to `scene.load`.
+3. Make the level with `level.new`, name its tiles with `define_tile`, and paint
+   with `brush`, `flood` and `stamp`; `undo` takes a step back.
+4. Write both with `scene.save` and `level.save`. Pass `replaces` for a file that
+   exists.
+
+`packages/remote/tests/check_level_paths.py` is a complete example, and gives
+the same files as the same steps in Studio.
+
 To try the project's real game without a screen, the owner starts the server
 with `--allow-game`. Then call `game.start` with `{"scene":"scene.sprout.json",
 "wait_ms":60000}`, `game.step` with frames and input, `game.inspect` for the

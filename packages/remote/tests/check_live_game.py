@@ -38,10 +38,10 @@ def png_pixels(encoded):
 class Remote:
     running = []
 
-    def __init__(self, exe, root, allow=True, mcp=False):
+    def __init__(self, exe, root, allow=True, mcp=False, more=()):
         env = dict(os.environ, SPROUT_REMOTE_TOKEN=TOKEN, SPROUT_REMOTE_CLIENT_TOKEN=TOKEN)
         cmd = [exe, "remote", "--enable", "--project-root", str(root)]
-        cmd += ["--allow-game"] * allow + ["--mcp-stdio"] * mcp
+        cmd += ["--allow-game"] * allow + ["--mcp-stdio"] * mcp + list(more)
         self.mcp, self.seq, self.lines = mcp, 0, queue.Queue()
         self.p = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE)

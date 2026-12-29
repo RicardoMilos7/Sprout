@@ -24,6 +24,8 @@ qualification.
 
 - `sprout remote --allow-game` plays the project's real game for a tool: exact
   steps with input, the world and its systems, logs, times and pictures.
+- `sprout remote --allow-write` saves scenes, levels and other files of the
+  project for a tool; a level built this way is the same file Studio saves.
 
 ### Changed
 
