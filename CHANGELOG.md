@@ -14,6 +14,7 @@ qualification.
   Shadows setting. Up to eight lights of a scene do, the sun included. The shadows of
   a light are drawn again only when it or something near it changes.
 - 3D scenes with many lamps are drawn faster: each pixel looks only at those near it.
+  Scenes with thousands of objects need less of the processor.
 - Without a graphics card, 3D is drawn at half the size and scaled up, so games run
   more than twice as fast there. Text and menus keep their full size.
 - Systems go through many entities more than twice as fast, and scenes with very many

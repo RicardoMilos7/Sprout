@@ -11,7 +11,7 @@ The budgets of [ENGINE.md §14](../ENGINE.md) for games are measured on this PC:
 | OS | Windows 11 Pro 26300 |
 
 It is somebody's desktop, not a laboratory: other programs run on it, and each result says
-what else was busy. Results: [100,000 sprites](../games/sprites-demo/README.md),
+what else was busy. Results: [all budgets, and Godot and Bevy](performance.md), [100,000 sprites](../games/sprites-demo/README.md),
 [physics](../games/physics-bench/README.md), [a small 3D game](../games/fern-terrace/README.md#frame-times), [the viewport](../spikes/viewport/README.md),
 [100,000 entities](../packages/ecs/bench/README.md).
 
