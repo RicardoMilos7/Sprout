@@ -6,6 +6,21 @@ sample assets. The older original procedural templates were also made available
 under the terms stated in [`packages/templates/README.md`](../packages/templates/README.md).
 Individual sample art/audio files retain their adjacent notices or sidecar metadata.
 
+## What your game has to include
+
+You may sell your game, keep its source closed and choose any license for it.
+Sprout asks for no fee, no credit on screen and no logo.
+
+1. **Ship the `licenses` folder of the export.** Sprout and the libraries inside every
+   game (Jolt, wgpu, the fonts, the Unicode tables) ask that their notices go along
+   with copies. `sprout export` collects them, so leave the folder in the package: beside the
+   game on Windows and Linux, and in `Contents/Resources/licenses` of a macOS app.
+   If you build a game without `sprout export`, copy the files of the table below.
+2. **Add the notices of what you added**: pictures, sounds, music, fonts, models and
+   plugins. Sprout cannot know their terms.
+3. **Sample art and sound** may be used in your game. What is CC0 needs no notice.
+   The rest is MIT, which `Sprout-MIT.txt` in the `licenses` folder covers.
+
 ## Current inventory
 
 | Work | Pinned source / notice | Distribution |
@@ -19,6 +34,26 @@ Individual sample art/audio files retain their adjacent notices or sidecar metad
 | AccessKit C 0.24.0 | Carrot pin: `packages/radish/native/LICENSE.accesskit` | Optional native Studio accessibility provider |
 | Original Studio icons | `editor/desktop/src/icons.ct`, brand files | Sprout-origin work; MIT |
 | Original sample sounds and art | [Sound notice](../games/script-demo/sound/LICENSE.txt), [sprite notice](../games/nodes-demo/art/LICENSE.txt), [HUD notice](../games/hud-demo/art/LICENSE.txt); adjacent `.sproutmeta` sidecars | Include corresponding credits when redistributing the media |
+
+## Media in this repository
+
+Every picture, sound, model and font has a row here. The tests in
+`scripts/tests/test_third_party.py` fail for a file without one, for a notice or a
+downloaded source that this page does not name, and when a new Carrot brings a
+notice that exports do not copy.
+
+| Files | Origin | License |
+| --- | --- | --- |
+| `editor/studio*.png`, `games/*/docs/*.png` | Screenshots of Sprout | MIT |
+| `editor/icon/sprout.*`, `packages/export/src/default_icon.png` | Drawn for Sprout | MIT |
+| `editor/demo/assets/botany/garden-plan.png` | Drawn for Sprout; see its sidecar | CC0-1.0 |
+| `editor/desktop/src/preview_fixtures/*`, `packages/asset_import/src/fixtures/*`, `games/mesh-demo/src/fixtures/*` | Test files made for Sprout; see the README beside them | CC0-1.0 |
+| `games/room-demo/art/*`, `packages/player/src/fixtures/crate.glb` | Written by [`make_sample_models.py`](../scripts/make_sample_models.py) | MIT |
+| `games/hop-demo/tiles.png` | Drawn for Sprout | MIT |
+| `games/hud-demo/art/sprout.png` | Drawn for Sprout; see [its notice](../games/hud-demo/art/LICENSE.txt) | CC0-1.0 |
+| `games/nodes-demo/art/walker.png` | Drawn for Sprout; see [its notice](../games/nodes-demo/art/LICENSE.txt) | CC0-1.0 |
+| `games/script-demo/sound/*.wav` | Made for Sprout; see [its notice](../games/script-demo/sound/LICENSE.txt) | CC0-1.0 |
+| `spikes/gltf-materials/src/fixtures/*.glb` | Test files written by `make.py` beside them | CC0-1.0 |
 
 The exact Carrot source is recorded in [`toolchain/carrot.json`](../toolchain/carrot.json).
 Native system libraries such as OpenSSL, FreeType, HarfBuzz, fontconfig and the
