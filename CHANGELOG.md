@@ -16,7 +16,9 @@ qualification.
   window, and draw smaller only while the graphics card is too slow for 60 frames a second.
 - 3D games can have soft shadows, bounced light and reflections that are followed by rays:
   **File → Project settings… → Picture → Traced light** with low, medium or high. No ray
-  tracing hardware is needed, and a card that cannot do it draws as before.
+  tracing hardware is needed.
+- Bounced light also comes without rays from every pixel, for slower cards: `Probes` and
+  `Screen` in the same place. A card that cannot do one way gets the next cheaper one.
 - **View → Reference picture** shows the 3D view with all light followed, to compare with.
 - `CrispSprites` draws turned and scaled pixel art with smooth outlines and sharp texels.
 - Games for several players over the network: `sprout_net` has a server that decides

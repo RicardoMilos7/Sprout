@@ -20,7 +20,7 @@ Advanced rendering algorithms and CPU/compute fallback foundations for Sprout
   clustering, bounding spheres, conservative normal cone backface culling, and
   crack-free DAG LOD cut selection.
 - **`gi` (#77)** — Scalable global illumination tier selection (`GiTier`) with
-  documented frame-budget cost estimates and fallback ladder, nine-coefficient, three-band L2 RGB
+  measured costs and a fallback ladder, nine-coefficient, three-band L2 RGB
   spherical harmonics (`ShCoeffs`), and trilinear `ProbeGrid` interpolation with
   temporally smoothed **caller-supplied** coefficient updates.
 
@@ -48,17 +48,15 @@ both position and normal space.
 
 ## Design Note: Scalable Global Illumination
 
-Global illumination must scale from mobile/web budgets to desktop hardware
-ray tracing without forcing games onto a single high-end path.
+The tiers, what each costs and how one hands over to the next are described in
+[`sprout_render_trace`](../render_trace/README.md#design-note-indirect-light-in-tiers), which
+implements all four as `GlobalLight`. `select_gi_tier` picks the highest that fits a budget; its
+costs were measured on one fast card at 1920 × 1080.
 
-| Tier | Selector budget (design estimate) | Intended technique | Lower tier |
-| --- | --- | --- | --- |
-| `Baked` | `0.2 ms` | Static lightmaps | — |
-| `IrradianceProbes` | `0.8 ms` | Regular, trilinear L2 SH volume | `Baked` |
-| `ScreenSpace` | `2.0 ms` | Screen-space indirect-light trace with temporal filtering | `IrradianceProbes` |
-| `RayTraced` | `4.0 ms` | Ray-traced indirect light with denoising (`sprout_render_trace`) | `ScreenSpace` |
-
-These are **policy inputs, not measured 1080p timings or declarations that every tier ships**. Selecting a tier does not synthesize the corresponding GPU feature. The authored diffuse probe path is wired into [the actual forward renderer](../render3d/README.md#diffuse-lighting-from-an-authored-probe-volume). The CPU helper can smooth new coefficients provided by an application or baker, but it does not calculate new bounces from moving objects. The regular grid has no per-cell visibility or specular representation. Screen-space *ambient occlusion* is available separately and is not screen-space *indirect light*.
+Separate from them is the authored diffuse probe volume of
+[the forward renderer](../render3d/README.md#diffuse-lighting-from-an-authored-probe-volume),
+for light that an application supplies itself. The CPU helper can smooth new coefficients, but does
+not calculate bounces, and its grid knows neither walls nor reflections.
 
 The L2 basis has three bands and **nine RGB coefficients**. Irradiance is linear in those coefficients: the CPU interpolates the coefficients before convolution; the GPU interpolates signed per-probe polynomial evaluations before clamping. The real [matched-image timing record](../../games/mesh-demo/benchmarks/lavapipe-diffuse-probes.json) distinguishes the default hemisphere, one probe, and a 27-cell volume on software Vulkan at 256×192. Those results do not set a physical-device budget.
 

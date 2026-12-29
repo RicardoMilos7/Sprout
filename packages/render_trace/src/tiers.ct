@@ -1,0 +1,219 @@
+//! Indirect light from the best tier that works. A tier that fails, when it is
+//! made or in any frame, hands over to the next lower one, and says why.
+priv use gpu.{Device, GpuError}
+priv use sprout_render3d.{Camera3d, ForwardRenderer}
+priv use sprout_render_advanced.GiTier
+
+priv use field.{FieldPlan, ProbeField}
+priv use live.{LightSource, LiveTracer, TraceQuality}
+priv use passes.TraceTime
+priv use scene.{TraceScene, trace_problem}
+
+struct GlobalPlan {
+    /// The best tier to try.
+    most: GiTier,
+    /// What `GiTier.RayTraced` does.
+    rays: TraceQuality,
+    /// Where the probes are: for all other tiers, and for `TraceQuality.with_probes`.
+    probes: FieldPlan,
+    /// What `ProbeField.save` gave, for `GiTier.Baked`. Without it the light is
+    /// baked in the first frame, from what is in the scene then.
+    baked: Option<List<u8>>,
+}
+
+struct GlobalLight {
+    priv plan: GlobalPlan,
+    priv tier: GiTier,
+    priv live: Option<LiveTracer>,
+    priv field: Option<ProbeField>,
+    priv baked: bool,
+    priv timed: bool,
+    priv refused: List<(GiTier, String)>,
+}
+GlobalLight {
+    /// An error when not even the lowest tier works.
+    fn new(device: &Device, plan: GlobalPlan): Result<GlobalLight, GpuError> {
+        let tier = plan.most
+        let mut out = GlobalLight {
+            plan,
+            tier,
+            live: Option.None,
+            field: Option.None,
+            baked: false,
+            timed: false,
+            refused: .new(),
+        }
+        out.climb_down(device)?
+        Result.Ok(out)
+    }
+    /// The tier that lights the picture now.
+    fn tier(&self): GiTier {
+        self.tier
+    }
+    /// The tiers above it that failed, and why.
+    fn refused(&self): [(GiTier, String)] {
+        self.refused.as_slice()
+    }
+    /// Whether the sun throws its shadow by rays, so that its shadow map is not needed.
+    fn traces_sun(&self): bool {
+        match self.live {
+            Option.Some(l) => l.quality.shadows,
+            Option.None => false,
+        }
+    }
+    /// Sun shadows by rays, where the tier can do that.
+    fn set_shadows(&mut self, on: bool) {
+        let rays = self.tier == GiTier.RayTraced && self.plan.rays.shadows
+        if let Option.Some(mut l) = self.live {
+            l.quality.shadows = on && rays
+        }
+    }
+    /// The camera jumped: forget the pictures so far. The probes stay right.
+    fn cut(&mut self) {
+        if let Option.Some(mut l) = self.live {
+            l.reset()
+        }
+    }
+    /// Another scene: forget all light. Baked light that was not loaded is baked
+    /// again.
+    fn reset(&mut self) {
+        self.cut()
+        if self.tier != GiTier.Baked {
+            if let Option.Some(mut f) = self.field {
+                f.reset()
+            }
+        } else if self.plan.baked.is_none() {
+            self.baked = false
+        }
+    }
+    /// Bytes of texels, besides those of the scene and the renderer.
+    fn memory(&self): u64 {
+        let live = match self.live {
+            Option.Some(l) => l.memory(),
+            Option.None => 0,
+        }
+        let field = match self.field {
+            Option.Some(f) => f.memory(),
+            Option.None => 0,
+        }
+        live + field
+    }
+    fn set_timing(&mut self, device: &Device, on: bool): Result<(), GpuError> {
+        self.timed = on
+        if let Option.Some(mut l) = self.live {
+            l.set_timing(device, on)?
+        }
+        if let Option.Some(mut f) = self.field {
+            f.set_timing(device, on)?
+        }
+        Result.Ok(())
+    }
+    /// Times of the last frame. Waits for the card.
+    fn read_times(&mut self, device: &Device): Result<List<TraceTime>, GpuError> {
+        let mut out: List<TraceTime> = .new()
+        if let Option.Some(mut f) = self.field {
+            out.append(f.read_times(device)?)
+        }
+        if let Option.Some(mut l) = self.live {
+            out.append(l.read_times(device)?)
+        }
+        Result.Ok(out)
+    }
+    /// Give the current tier up, as if it had failed.
+    fn step_down(&mut self, device: &Device, why: str): Result<(), GpuError> {
+        self.refuse(why.to_string())?
+        self.climb_down(device)
+    }
+    /// Work out the light for what `draw_surface` drew with this camera, into the
+    /// images that `draw` of the renderer reads. An error when no tier works: turn
+    /// the traced light of the renderer off then.
+    fn run(
+        &mut self,
+        device: &Device,
+        renderer: &ForwardRenderer,
+        scene: &TraceScene,
+        camera: &Camera3d,
+    ): Result<(), GpuError> {
+        while true {
+            match self.once(device, renderer, scene, camera) {
+                Result.Ok(_) => return Result.Ok(()),
+                Result.Err(why) => {
+                    self.refuse(format("{why}"))?
+                    self.climb_down(device)?
+                }
+            }
+        }
+        Result.Ok(())
+    }
+    priv fn once(
+        &mut self,
+        device: &Device,
+        renderer: &ForwardRenderer,
+        scene: &TraceScene,
+        camera: &Camera3d,
+    ): Result<(), GpuError> {
+        if let Option.Some(mut f) = self.field {
+            if self.tier == GiTier.Baked && !self.baked {
+                f.bake(device, scene, camera.eye())?
+                self.baked = true
+            }
+            f.update(device, scene, camera.eye())?
+        }
+        let field: Option<&ProbeField> = match self.field {
+            Option.Some(f) => Option.Some(&f),
+            Option.None => Option.None,
+        }
+        match self.live {
+            Option.Some(mut l) => l.run(device, renderer, scene, camera, field),
+            Option.None => Result.Err(trace_problem("no tier of indirect light is left")),
+        }
+    }
+    // Remember why this tier is out, and go to the next. An error after the last.
+    priv fn refuse(&mut self, why: String): Result<(), GpuError> {
+        let tier = self.tier
+        self.live = Option.None
+        self.field = Option.None
+        self.refused.push((tier, why.clone()))
+        if tier.fallback() == tier {
+            return Result.Err(trace_problem(why.as_str()))
+        }
+        self.tier = tier.fallback()
+        Result.Ok(())
+    }
+    // Make the current tier, or the first below it that can be made.
+    priv fn climb_down(&mut self, device: &Device): Result<(), GpuError> {
+        while true {
+            match self.make(device) {
+                Result.Ok(_) => return Result.Ok(()),
+                Result.Err(why) => self.refuse(format("{why}"))?,
+            }
+        }
+        Result.Ok(())
+    }
+    priv fn make(&mut self, device: &Device): Result<(), GpuError> {
+        let quality = match self.tier {
+            GiTier.RayTraced => self.plan.rays,
+            GiTier.ScreenSpace => TraceQuality.screen(),
+            GiTier.IrradianceProbes => TraceQuality.probes(),
+            GiTier.Baked => TraceQuality.probes(),
+        }
+        let mut live = LiveTracer.new(device, quality)?
+        live.set_timing(device, self.timed)?
+        self.baked = false
+        if quality.from != LightSource.Rays {
+            let mut field = ProbeField.new(device, self.plan.probes)?
+            if self.tier == GiTier.Baked {
+                if let Option.Some(bytes) = self.plan.baked {
+                    field.load(device, bytes.as_slice())?
+                    self.baked = true
+                } else if self.plan.probes.follows {
+                    return Result.Err(trace_problem("probes that follow the camera cannot be baked"))
+                }
+            }
+            field.set_timing(device, self.timed)?
+            self.field = Option.Some(field)
+        }
+        self.live = Option.Some(live)
+        Result.Ok(())
+    }
+}

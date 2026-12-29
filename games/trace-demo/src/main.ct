@@ -6,11 +6,13 @@ use std.process
 
 use gpu.{Backend, Device, Features, Instance, Power, Texture}
 use images.{ColorType, Image, encode_png}
+use sprout_math.Vec3f
 use sprout_render3d.{CascadeConfig, ForwardRenderer, Render3dConfig, RenderQueue, SsaoConfig, ToneMapMode}
-use sprout_render_trace.{LiveTracer, PathTracer, TraceQuality, TraceScene}
+use sprout_render_advanced.GiTier
+use sprout_render_trace.{FieldPlan, GlobalLight, GlobalPlan, PathTracer, TraceQuality, TraceScene}
 
 use checks.check
-use world.{CASES, Case, World}
+use world.{CASES, Case, DARK_AT, World}
 
 /// Ways to light the room, from the cheapest.
 enum Tier : Copy, Clone, Eq, Debug {
@@ -18,6 +20,11 @@ enum Tier : Copy, Clone, Eq, Debug {
     Raster,
     /// The same with darkened corners.
     Corners,
+    /// Probes with the light of the first frame.
+    Baked,
+    Probes,
+    /// The last picture, and the probes where it shows nothing.
+    Screen,
     Low,
     Medium,
     High,
@@ -26,27 +33,46 @@ enum Tier : Copy, Clone, Eq, Debug {
 struct Row {
     pixels: List<u8>,
     before: List<u8>,
+    /// So many frames after the sun went out.
+    after: List<(usize, List<u8>)>,
+    memory: u64,
     ms: f64,
     text: String,
 }
-const TIERS: [Tier; 5] = [.Raster, .Corners, .Low, .Medium, .High]
+const TIERS: [Tier; 8] = [.Raster, .Corners, .Baked, .Probes, .Screen, .Low, .Medium, .High]
 Tier {
     fn name(self): str {
         match self {
             Tier.Raster => "raster",
             Tier.Corners => "corners",
+            Tier.Baked => "baked",
+            Tier.Probes => "probes",
+            Tier.Screen => "screen",
             Tier.Low => "low",
             Tier.Medium => "medium",
             Tier.High => "high",
         }
     }
-    fn quality(self): Option<TraceQuality> {
+    /// `game`: probes around the camera as a game has them, or else all over the
+    /// inside of the room, about a metre apart.
+    fn plan(self, game: bool): Option<GlobalPlan> {
+        let mut probes = FieldPlan.over(Vec3f.new(-3.8, 0.2, -5.8), Vec3f.new(3.8, 2.8, -0.2), 0.95)
+        probes.rays = 96
+        if game {
+            probes = FieldPlan.around_camera()
+        }
+        let plan = |most: GiTier, rays: TraceQuality|: Option<GlobalPlan> {
+            Option.Some(GlobalPlan { most, rays, probes, baked: Option.None })
+        }
         match self {
             Tier.Raster => Option.None,
             Tier.Corners => Option.None,
-            Tier.Low => Option.Some(TraceQuality.low()),
-            Tier.Medium => Option.Some(TraceQuality.medium()),
-            Tier.High => Option.Some(TraceQuality.high()),
+            Tier.Baked => plan(.Baked, TraceQuality.low()),
+            Tier.Probes => plan(.IrradianceProbes, TraceQuality.low()),
+            Tier.Screen => plan(.ScreenSpace, TraceQuality.low()),
+            Tier.Low => plan(.RayTraced, TraceQuality.low().with_probes()),
+            Tier.Medium => plan(.RayTraced, TraceQuality.medium().with_probes()),
+            Tier.High => plan(.RayTraced, TraceQuality.high().with_probes()),
         }
     }
 }
@@ -80,6 +106,7 @@ struct Stage {
     w: u32,
     h: u32,
     timed: bool,
+    game: bool,
 }
 Stage {
     /// `software`: the processor draws, as on a computer without a graphics card.
@@ -98,7 +125,7 @@ Stage {
         let mut t = TraceScene.new(&d)?
         let world = World.new(&d, &mut r, &mut t)?
         let shown = d.render_target(w, h)?
-        Result.Ok(Stage { d, r, t, world, shown, w, h, timed })
+        Result.Ok(Stage { d, r, t, world, shown, w, h, timed, game: false })
     }
     fn pixels(&self): Result<List<u8>> {
         Result.Ok(self.d.read_rgba(self.r.output())?)
@@ -117,7 +144,7 @@ Stage {
         self.r.present_to(&self.d, p.output(), &self.shown, 0x000000ff)?
         Result.Ok(self.d.read_rgba(&self.shown)?)
     }
-    fn frame(&mut self, case: Case, frame: usize, tracer: &mut Option<LiveTracer>): Result<()> {
+    fn frame(&mut self, case: Case, frame: usize, tracer: &mut Option<GlobalLight>): Result<()> {
         let rig = self.world.rig(case, frame)?
         if self.timed {
             self.r.start_pass_times()?
@@ -125,7 +152,11 @@ Stage {
         self.r.set_lights(&rig)?
         let (drawn, traced) = self.world.things(case, frame)
         let camera = self.world.camera(case, frame, self.w as f32 / self.h as f32)
-        if rig.directional_lights().len() > 0 && tracer.is_none() {
+        let mapped = match *tracer {
+            Option.Some(l) => !l.traces_sun(),
+            Option.None => true,
+        }
+        if mapped && rig.directional_lights().len() > 0 {
             let shape = CascadeConfig {
                 cascade_count: 2,
                 near: 0.1,
@@ -149,29 +180,35 @@ Stage {
 }
 
 Stage {
-    /// Draw `frames` of a case with a tier.
-    fn play(&mut self, case: Case, tier: Tier, frames: usize): Result<Row> {
+    /// Draw a case with a tier up to the frame `frames`, from the frame `from`.
+    fn play(&mut self, case: Case, tier: Tier, frames: usize, from: usize = 0): Result<Row> {
         if tier == Tier.Corners {
             self.r.set_ssao(&self.d, SsaoConfig { radius: 0.5, bias: 0.02, strength: 0.7, samples: 16 })?
         } else {
             self.r.clear_ssao()?
         }
-        let quality = tier.quality()
-        self.r.set_traced_light(&self.d, quality.is_some())?
+        let plan = tier.plan(self.game)
+        self.r.set_traced_light(&self.d, plan.is_some())?
         self.r.clear_sun_shadows()
-        let mut live: Option<LiveTracer> = Option.None
-        if let Option.Some(q) = quality {
-            let mut made = LiveTracer.new(&self.d, q)?
+        let mut live: Option<GlobalLight> = Option.None
+        if let Option.Some(p) = plan {
+            let mut made = GlobalLight.new(&self.d, p)?
             made.set_timing(&self.d, self.timed)?
             live = Option.Some(made)
         }
         let mut before: List<u8> = .new()
+        let mut after: List<(usize, List<u8>)> = .new()
         let mut ms: f64 = 0.0
         let mut steps: List<(String, f64)> = .new()
         // One frame alone can be disturbed by whatever else the card does.
         let measured: usize = if self.timed { 16 } else { 0 }
-        for f in 0..frames {
+        for f in from..frames {
             self.frame(case, f, &mut live)?
+            for n in [1 as usize, 4, 12] {
+                if case == Case.Dark && f + 1 == DARK_AT + n {
+                    after.push((n, self.pixels()?))
+                }
+            }
             if f + 2 == frames {
                 before = self.pixels()?
             }
@@ -199,6 +236,13 @@ Stage {
                 }
             }
         }
+        let mut memory: u64 = 0
+        if let Option.Some(l) = live {
+            memory = l.memory()
+            for r in l.refused() {
+                println("{r.0:?} failed: {r.1}")
+            }
+        }
         let mut text = String.new()
         let mut i: usize = 0
         while i < steps.len() {
@@ -212,7 +256,7 @@ Stage {
             text.push_str(format("  {steps[i].0} {sum:.2}").as_str())
             i = j
         }
-        Result.Ok(Row { pixels: self.pixels()?, before, ms, text })
+        Result.Ok(Row { pixels: self.pixels()?, before, after, memory, ms, text })
     }
 }
 
@@ -225,8 +269,10 @@ priv struct Options {
     check: bool,
     software: bool,
     case: Option<Case>,
+    tier: Option<Tier>,
+    game: bool,
 }
-priv const USAGE: str = "trace-demo [--check] [--software] [--size 960x540] [--paths 2048] [--frames 90] [--case still|lamp|box|walk|dark] [--out FOLDER]"
+priv const USAGE: str = "trace-demo [--check] [--software] [--size 960x540] [--paths 2048] [--frames 90] [--case still|lamp|box|walk|dark|cell] [--tier low] [--game] [--out FOLDER]"
 priv fn options(): Result<Options, String> {
     let mut o = Options {
         width: 960,
@@ -237,6 +283,8 @@ priv fn options(): Result<Options, String> {
         check: false,
         software: false,
         case: Option.None,
+        tier: Option.None,
+        game: false,
     }
     let all = env.args()
     let mut i: usize = 1
@@ -244,6 +292,11 @@ priv fn options(): Result<Options, String> {
         let name = all[i].as_str()
         if name == "--check" {
             o.check = true
+            i += 1
+            continue
+        }
+        if name == "--game" {
+            o.game = true
             i += 1
             continue
         }
@@ -278,6 +331,15 @@ priv fn options(): Result<Options, String> {
             if o.case.is_none() {
                 return Result.Err(USAGE.to_string())
             }
+        } else if name == "--tier" {
+            for t in TIERS {
+                if t.name() == value {
+                    o.tier = Option.Some(t)
+                }
+            }
+            if o.tier.is_none() {
+                return Result.Err(USAGE.to_string())
+            }
         } else {
             return Result.Err(USAGE.to_string())
         }
@@ -306,12 +368,24 @@ priv fn measure(s: &mut Stage, o: &Options): Result<()> {
             save(format("{folder}/{case.name()}-reference.png").as_str(), o.width, o.height, truth.clone())?
         }
         for tier in TIERS {
+            // Such probes cannot be baked.
+            if (o.tier.is_some() && o.tier != Option.Some(tier)) || (o.game && tier == Tier.Baked) {
+                continue
+            }
             let row = s.play(case, tier, o.frames)?
             let (quality, bright) = compare(row.pixels.as_slice(), truth.as_slice())
             let (calm, _) = compare(row.pixels.as_slice(), row.before.as_slice())
             println(
-                "{case.name():6} {tier.name():8} {quality:.1} dB, brightness {bright * 100.0:+.1} %, next frame {calm:.1} dB, {row.ms:.2} ms:{row.text}",
+                "{case.name():6} {tier.name():8} {quality:.1} dB, brightness {bright * 100.0:+.1} %, next frame {calm:.1} dB, {row.ms:.2} ms, {row.memory as f64 / 1048576.0:.1} MB:{row.text}",
             )
+            let mut late = String.new()
+            for (n, pixels) in row.after.iter() {
+                let (q, b) = compare(pixels.as_slice(), truth.as_slice())
+                late.push_str(format("  after {n}: {q:.1} dB {b * 100.0:+.1} %").as_str())
+            }
+            if !late.is_empty() {
+                println("      {late}")
+            }
             if let Option.Some(folder) = o.out {
                 save(format("{folder}/{case.name()}-{tier.name()}.png").as_str(), o.width, o.height, row.pixels)?
             }
@@ -331,6 +405,7 @@ fn main(): Result<()> {
     }
     let mut s = Stage.new(o.width, o.height, !o.check, o.software)?
     println("{s.d.info().name}, {o.width}x{o.height}")
+    s.game = o.game
     if o.check {
         return check(&mut s)
     }

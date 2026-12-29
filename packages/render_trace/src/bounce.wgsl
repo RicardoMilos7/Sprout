@@ -23,7 +23,10 @@ fn path(start: vec3f, toward: vec3f, sun: bool) -> vec3f {
     sum += left * s.glow;
     let v = -d;
     sum += left * direct_light(s, v);
-    if (bounce == view.counts.w) { break; }
+    if (bounce == view.counts.w) {
+      sum += left * rest_of(s, v);
+      break;
+    }
     // Follow the shiny or the matt part, and divide by the chance of the way
     // taken under both.
     let nv = max(dot(s.normal, v), 1e-4);

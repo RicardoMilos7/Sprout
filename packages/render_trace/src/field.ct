@@ -1,0 +1,458 @@
+//! A grid of probes in the air: what light passes there, from every side, and how
+//! far one can see. A few rays a frame keep it up to date. Left alone, it is
+//! baked light: right for the lamps that were on, and nearly free.
+priv use gpu.{
+    BindGroup,
+    Buffer,
+    BufferUsage,
+    Device,
+    GpuError,
+    MapMode,
+    RenderConfig,
+    RenderPipeline,
+    Sampler,
+    SamplerConfig,
+    SamplerFilter,
+    Texture,
+    TextureFormat,
+    TextureUsage,
+}
+priv use sprout_math.Vec3f
+
+priv use passes.{Steps, TraceStep, TraceTime, images_group}
+priv use scene.{TraceScene, trace_problem}
+priv use view.{TraceView, scene_group}
+
+priv const VIEW: str = embed("view.wgsl")
+priv const RAYS: str = embed("rays.wgsl")
+priv const DICE: str = embed("dice.wgsl")
+priv const LIGHT: str = embed("light.wgsl")
+priv const PROBES: str = embed("probes.wgsl")
+priv const FIELD: str = embed("field.wgsl")
+priv const BAKED: str = embed("baked.wgsl")
+
+/// Probes of one grid.
+const MOST_PROBES: u32 = 16384
+priv const SETTINGS: usize = 40
+// Texels a side of the pictures of a probe: light, shine, reach.
+priv const SIDES: [u32; 3] = [8, 16, 16]
+priv const MAGIC: u32 = 0x50524f42
+
+/// Where probes are, and how they are kept up to date.
+struct FieldPlan : Copy, Clone {
+    /// The probe with the lowest corner, unless the grid follows a camera.
+    origin: Vec3f,
+    spacing: Vec3f,
+    /// Probes along x, y and z, at least 2 each.
+    counts: [u32; 3],
+    /// Keep the camera in the middle, in whole steps of the spacing.
+    follows: bool,
+    /// Rays of a probe for one update, 16 to 256.
+    rays: u32,
+    /// Only every so many updates is it a probe's turn, 1 to 16.
+    turns: u32,
+    /// How much of the past stays after a frame, up to 0.99. More is calmer and
+    /// slower to follow.
+    keep: f32,
+    /// Brightest light that one ray may bring.
+    brightest: f32,
+}
+FieldPlan {
+    /// Probes all over a box, about `apart` from each other.
+    fn over(low: Vec3f, high: Vec3f, apart: f32): FieldPlan {
+        let fit = |wide: f32|: (u32, f32) {
+            let wide = if wide.is_finite() { wide.max(apart) } else { apart }
+            let steps = (wide / apart).ceil().max(1.0).min(255.0)
+            (steps as u32 + 1, wide / steps)
+        }
+        let (x, y, z) = (fit(high.x - low.x), fit(high.y - low.y), fit(high.z - low.z))
+        FieldPlan {
+            origin: low,
+            spacing: Vec3f.new(x.1, y.1, z.1),
+            counts: [x.0, y.0, z.0],
+            follows: false,
+            rays: 64,
+            turns: 1,
+            keep: 0.95,
+            brightest: 50.0,
+        }
+    }
+    /// Probes around the camera, for a world of any size.
+    fn around(apart: f32, counts: [u32; 3]): FieldPlan {
+        let mut out = FieldPlan.over(Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(apart, apart, apart), apart)
+        out.counts = counts
+        out.follows = true
+        out
+    }
+    /// Probes for a game about which nothing is known: 36 by 15 by 36 metres
+    /// around the camera, one and a half metres apart.
+    fn around_camera(): FieldPlan {
+        let mut out = FieldPlan.around(1.5, [24, 10, 24])
+        out.turns = 4
+        out
+    }
+    fn probes(&self): u32 {
+        self.counts[0].saturating_mul(self.counts[1]).saturating_mul(self.counts[2])
+    }
+    fn valid(&self): bool {
+        let good = |v: f32|: bool { v.is_finite() && v > 0.0 && v < 10000.0 }
+        self.origin.x.is_finite()
+            && self.origin.y.is_finite()
+            && self.origin.z.is_finite()
+            && good(self.spacing.x)
+            && good(self.spacing.y)
+            && good(self.spacing.z)
+            && self.counts[0] >= 2
+            && self.counts[1] >= 2
+            && self.counts[2] >= 2
+            && self.probes() <= MOST_PROBES
+            && self.rays >= 16
+            && self.rays <= 256
+            && self.turns >= 1
+            && self.turns <= 16
+            && self.keep >= 0.0
+            && self.keep <= 0.99
+            && self.brightest > 0.0
+            && self.brightest.is_finite()
+    }
+    // Probes side by side in the pictures.
+    priv fn across(&self): u32 {
+        (self.probes() as f32).sqrt().ceil() as u32
+    }
+    priv fn first(&self, eye: Vec3f): [i32; 3] {
+        if !self.follows {
+            return [0; 3]
+        }
+        let one = |at: f32, from: f32, step: f32, n: u32|: i32 { ((at - from) / step).round() as i32 - (n / 2) as i32 }
+        [
+            one(eye.x, self.origin.x, self.spacing.x, self.counts[0]),
+            one(eye.y, self.origin.y, self.spacing.y, self.counts[1]),
+            one(eye.z, self.origin.z, self.spacing.z, self.counts[2]),
+        ]
+    }
+}
+
+struct ProbeField {
+    plan: FieldPlan,
+    /// Do not update: the light stays as it is now.
+    frozen: bool,
+    priv rays: RenderPipeline,
+    // Light, shine and reach.
+    priv takes: [RenderPipeline; 3],
+    priv found: Texture,
+    priv kept: [[Texture; 3]; 2],
+    priv last: usize,
+    priv view: Buffer,
+    priv settings: Buffer,
+    priv sampler: Sampler,
+    priv first: [i32; 3],
+    priv fresh: bool,
+    priv frame: u32,
+    priv steps: Steps,
+}
+ProbeField {
+    fn new(device: &Device, plan: FieldPlan): Result<ProbeField, GpuError> {
+        if !plan.valid() {
+            return Result.Err(trace_problem("invalid plan of probes"))
+        }
+        let shader = device.shader(format("{VIEW}{RAYS}{DICE}{LIGHT}{PROBES}{FIELD}").as_str())?
+        let pipe = |entry: str|: Result<RenderPipeline, GpuError> {
+            let mut c = RenderConfig.new()
+            c.color = TextureFormat.Rgba16Float
+            c.fragment_entry = entry.to_string()
+            device.render_pipeline(&shader, &c)
+        }
+        let usage = TextureUsage.render_attachment().combine(TextureUsage.texture_binding())
+        let across = plan.across()
+        let down = (plan.probes() + across - 1) / across
+        let picture = |k: usize| device.texture_with_usage(
+            across * SIDES[k],
+            down * SIDES[k],
+            TextureFormat.Rgba16Float,
+            usage,
+        )
+        let rows = (plan.probes() + plan.turns - 1) / plan.turns
+        if rows > 8192 {
+            return Result.Err(trace_problem("so many probes must take turns"))
+        }
+        let mut soft = SamplerConfig.new()
+        soft.min_filter = SamplerFilter.Linear
+        soft.mag_filter = SamplerFilter.Linear
+        Result.Ok(
+            ProbeField {
+                plan,
+                frozen: false,
+                rays: pipe("fs_field_rays")?,
+                takes: [pipe("fs_field_light")?, pipe("fs_field_shine")?, pipe("fs_field_reach")?],
+                found: device.texture_with_usage(plan.rays, rows, TextureFormat.Rgba16Float, usage)?,
+                kept: [[picture(0)?, picture(1)?, picture(2)?], [picture(0)?, picture(1)?, picture(2)?]],
+                last: 0,
+                view: device.buffer(TraceView.bytes(), BufferUsage.uniform())?,
+                settings: device.buffer(SETTINGS as u64 * 4, BufferUsage.uniform())?,
+                sampler: device.sampler_with(&soft)?,
+                first: [0; 3],
+                fresh: true,
+                frame: 0,
+                steps: .new(),
+            },
+        )
+    }
+    /// Forget all light, as after a change of scene.
+    fn reset(&mut self) {
+        self.fresh = true
+    }
+    /// Bytes of its texels.
+    fn memory(&self): u64 {
+        let mut sum = self.found.width() as u64 * self.found.height() as u64 * 8
+        for t in self.kept[0] {
+            sum += t.width() as u64 * t.height() as u64 * 16
+        }
+        sum
+    }
+    fn set_timing(&mut self, device: &Device, on: bool): Result<(), GpuError> {
+        self.steps.measure(device, on)
+    }
+    /// Times of the last update. Waits for the card.
+    fn read_times(&mut self, device: &Device): Result<List<TraceTime>, GpuError> {
+        self.steps.read(device)
+    }
+    /// Send rays from the probes whose turn it is, and take in what they found.
+    /// Call it before the light is asked for in a frame. `eye` is where the camera
+    /// is, for a grid that follows it.
+    fn update(&mut self, device: &Device, scene: &TraceScene, eye: Vec3f): Result<(), GpuError> {
+        self.steps.begin()
+        if self.frozen && !self.fresh {
+            return Result.Ok(())
+        }
+        let plan = self.plan
+        let first = plan.first(eye)
+        let before = if self.fresh { first } else { self.first }
+        let queue = device.queue()?
+        let mut view = TraceView.blind(scene)
+        view.frame(self.frame, 0)
+        queue.write_u32(&self.view, 0, view.words())?
+        self.tell(device, first, before)?
+        let old = self.last
+        let new = 1 - old
+        let mut e = device.command_encoder()?
+        let scene_first = scene_group(&self.rays, scene, &self.view)?
+        // Nothing to bind here: this pass only looks at the scene and the probes.
+        let none = self.rays.bind_group_layout(1)?.bindings()?
+        let second = none.finish()?
+        let third = self.group(&self.rays)?
+        let turn: TraceStep = .Probes
+        e = self.steps.draw(e, turn, &self.found, &self.rays, [&scene_first, &second, &third])?
+        let (kept, takes, found, settings) = (&self.kept, &self.takes, &self.found, &self.settings)
+        let steps = &mut self.steps
+        for k in 0..3 as usize {
+            let pipe = &takes[k]
+            let a = pipe.bind_group_layout(0)?.bindings()?.finish()?
+            let own = [(0 as u32, found), (1, &kept[old][k]), (2, &kept[old][1]), (3, &kept[old][2])]
+            // The last one does not ask whether the light changed.
+            let b = if k == 2 {
+                images_group(pipe, 1, [own[0], own[1]], Option.None)?
+            } else {
+                images_group(pipe, 1, own, Option.None)?
+            }
+            let mut c = pipe.bind_group_layout(2)?.bindings()?
+            c.buffer(0, settings)?
+            let c = c.finish()?
+            let to = &kept[new][k]
+            e = steps.draw(e, turn, to, pipe, [&a, &b, &c])?
+        }
+        queue.submit(e.finish()?)?
+        self.last = new
+        self.first = first
+        self.fresh = false
+        self.frame = self.frame.wrapping_add(1)
+        Result.Ok(())
+    }
+    /// Update until the light no longer changes, then freeze it. 64 is enough for
+    /// light that bounces a few times.
+    fn bake(&mut self, device: &Device, scene: &TraceScene, eye: Vec3f, updates: u32 = 64): Result<(), GpuError> {
+        self.frozen = false
+        self.fresh = true
+        let kept = self.plan.keep
+        self.plan.keep = (0.98 as f32).powf(1.0 / self.plan.turns as f32)
+        let mut left = updates.max(1) * self.plan.turns
+        while left > 0 {
+            self.update(device, scene, eye)?
+            left -= 1
+            if left % 16 == 0 {
+                device.queue()?.on_submitted_work_done()?
+            }
+        }
+        self.plan.keep = kept
+        self.frozen = true
+        Result.Ok(())
+    }
+    priv fn tell(&self, device: &Device, first: [i32; 3], before: [i32; 3]): Result<(), GpuError> {
+        let p = &self.plan
+        let mut w: [u32; 40] = [0; 40]
+        for i in 0..3 as usize {
+            w[i] = first[i] as u32
+            w[4 + i] = before[i] as u32
+            w[8 + i] = p.counts[i]
+        }
+        w[11] = p.across()
+        let far = (p.spacing.x * p.spacing.x + p.spacing.y * p.spacing.y + p.spacing.z * p.spacing.z).sqrt() * 1.5
+        let numbers: [f32; 12] = [
+            p.origin.x,
+            p.origin.y,
+            p.origin.z,
+            0.35,
+            p.spacing.x,
+            p.spacing.y,
+            p.spacing.z,
+            far,
+            p.rays as f32,
+            // Waiting for its turn, a probe has more to catch up on.
+            p.keep.powf(p.turns as f32),
+            if self.fresh { 1.0 } else { 0.0 },
+            p.brightest,
+        ]
+        for i in 0..12 as usize {
+            w[12 + i] = numbers[i].to_bits()
+        }
+        w[24] = p.turns
+        w[25] = self.frame % p.turns
+        // Another turn of the same directions each time.
+        let turn = spin(self.frame)
+        for i in 0..12 as usize {
+            w[28 + i] = turn[i].to_bits()
+        }
+        device.queue()?.write_u32(&self.settings, 0, w[0..40])
+    }
+    /// For a shader that asks the probes.
+    fn group(&self, pipe: &RenderPipeline): Result<BindGroup, GpuError> {
+        let now = &self.kept[self.last]
+        let mut b = pipe.bind_group_layout(2)?.bindings()?
+        b.buffer(0, &self.settings)?
+        b.texture(1, &now[0].view()?)?
+        b.texture(2, &now[1].view()?)?
+        b.texture(3, &now[2].view()?)?
+        b.sampler(4, &self.sampler)?
+        b.finish()
+    }
+    /// Its light, to bake once and `load` where nothing can be traced.
+    fn save(&self, device: &Device): Result<List<u8>, GpuError> {
+        let mut out: List<u8> = .new()
+        for w in [MAGIC, self.plan.counts[0], self.plan.counts[1], self.plan.counts[2]] {
+            for b in w.to_le_bytes() {
+                out.push(b)
+            }
+        }
+        // The card cannot copy such a texture, so a shader reads it.
+        let pipe = device.compute_pipeline(&device.shader(BAKED)?, "take")?
+        for t in self.kept[self.last] {
+            let size = t.width() as u64 * t.height() as u64 * 8
+            let texels = device.buffer(size, BufferUsage.storage())?
+            let mut stage = device.buffer(size, BufferUsage.readback())?
+            let mut b = pipe.bind_group_layout(0)?.bindings()?
+            b.texture(0, &t.view()?)?
+            b.buffer(1, &texels)?
+            let mut p = device.command_encoder()?.begin_compute()?
+            p.set_pipeline(&pipe)?
+            p.set_bind_group(0, &b.finish()?)?
+            p.dispatch((t.width() + 7) / 8, (t.height() + 7) / 8)?
+            let mut e = p.end()?
+            e.copy_buffer(&texels, 0, &stage, 0, size)?
+            device.queue()?.submit(e.finish()?)?
+            stage.map_async(MapMode.Read)?
+            out.extend_from_slice(stage.mapped_range())
+            stage.unmap()?
+        }
+        Result.Ok(out)
+    }
+    /// Take over the light of `save` for the same counts, and freeze.
+    fn load(&mut self, device: &Device, bytes: [u8]): Result<(), GpuError> {
+        let mut size: usize = 16
+        for t in self.kept[0] {
+            size += t.width() as usize * t.height() as usize * 8
+        }
+        let word = |i: usize|: u32 {
+            u32.from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]])
+        }
+        if bytes.len() != size
+            || word(0) != MAGIC
+            || word(1) != self.plan.counts[0]
+            || word(2) != self.plan.counts[1]
+            || word(3) != self.plan.counts[2] {
+            return Result.Err(trace_problem("this light was baked for other probes"))
+        }
+        let queue = device.queue()?
+        let mut c = RenderConfig.new()
+        c.color = TextureFormat.Rgba16Float
+        c.fragment_entry = "give".to_string()
+        let pipe = device.render_pipeline(&device.shader(BAKED)?, &c)?
+        let mut from: usize = 16
+        for t in self.kept[self.last] {
+            let size = t.width() as usize * t.height() as usize * 8
+            let saved = device.buffer(size as u64 + 8, BufferUsage.storage())?
+            let width: [u32; 2] = [t.width(), 0]
+            queue.write_u32(&saved, 0, width[0..2])?
+            queue.write_buffer(&saved, 8, bytes[from..from + size])?
+            from += size
+            let mut b = pipe.bind_group_layout(0)?.bindings()?
+            b.buffer(2, &saved)?
+            let mut p = device.command_encoder()?.begin_render(&t, 0)?
+            p.set_pipeline(&pipe)?
+            p.set_bind_group(0, &b.finish()?)?
+            p.draw(3, 1)?
+            queue.submit(p.end()?.finish()?)?
+        }
+        self.first = [0; 3]
+        self.tell(device, self.first, self.first)?
+        self.fresh = false
+        self.frozen = true
+        Result.Ok(())
+    }
+}
+/// Three axes at right angles, another three for each number.
+priv fn spin(number: u32): [f32; 12] {
+    let mut state = number.wrapping_mul(747796405).wrapping_add(2891336453)
+    let mut roll = ||: f32 {
+        state = state.wrapping_mul(747796405).wrapping_add(2891336453)
+        let w = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277803737)
+        ((w >> 22) ^ w) as f32 / 4294967296.0
+    }
+    // A quaternion, evenly from all.
+    let (u, a, b) = (roll(), roll() * 6.2831853, roll() * 6.2831853)
+    let (s, t) = ((1.0 - u).sqrt(), u.sqrt())
+    let (x, y, z, w) = (s * a.sin(), s * a.cos(), t * b.sin(), t * b.cos())
+    [
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y + z * w),
+        2.0 * (x * z - y * w),
+        0.0,
+        2.0 * (x * y - z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z + x * w),
+        0.0,
+        2.0 * (x * z + y * w),
+        2.0 * (y * z - x * w),
+        1.0 - 2.0 * (x * x + y * y),
+        0.0,
+    ]
+}
+test "every turn of the rays keeps right angles and lengths" {
+    for n in 0..20 as u32 {
+        let m = spin(n)
+        for i in 0..3 as usize {
+            for k in 0..3 as usize {
+                let dot = m[i * 4] * m[k * 4] + m[i * 4 + 1] * m[k * 4 + 1] + m[i * 4 + 2] * m[k * 4 + 2]
+                assert((dot - if i == k { 1.0 } else { 0.0 }).abs() < 0.0001)?
+            }
+        }
+    }
+}
+test "a plan covers its box, and a grid follows the camera in whole steps" {
+    let p = FieldPlan.over(Vec3f.new(-4.0, 0.0, -6.0), Vec3f.new(4.0, 3.0, 0.0), 1.1)
+    assert(p.counts == [9 as u32, 4, 7])?
+    assert((p.spacing.x * 8.0 - 8.0).abs() < 0.0001 && p.spacing.x <= 1.1 && p.valid())?
+    let mut f = FieldPlan.around(2.0, [8, 4, 8])
+    assert(f.first(Vec3f.new(0.9, 0.0, -10.0)) == [-4, -2, -9])?
+    assert_eq(f.first(Vec3f.new(1.1, 0.0, -10.0))[0], -3)?
+    f.counts = [200, 200, 200]
+    assert(!f.valid())?
+}
