@@ -32,6 +32,9 @@ qualification.
 
 ### Changed
 
+- `sprout remote` refuses a parameter that a method does not have, and names those
+  it has; it used to leave a misspelt one out.
+
 - An edit of a game's code reaches a game played from Studio about three times as
   fast: builds carry debug information only for a breakpoint, an attached debugger
   or the game after a crash.

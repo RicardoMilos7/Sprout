@@ -166,13 +166,14 @@ def check(exe, home, pictures):
     # Whoever starts the server decides whether game code may run.
     shut = Remote(exe, game, allow=False)
     for name in ("game.start", "game.status", "game.step"):
-        shut.refused("game_not_allowed", name, frames=1)
+        shut.refused("game_not_allowed", name, **(dict(frames=1) if name == "game.step" else {}))
     shut.close()
     assert not (game / "target").exists(), "a refused start built the game"
 
     call = Remote(exe, game)
     call.refused("game_missing", "game.status")
     call.refused("path_traversal", "game.start", scene="../outside.json")
+    call.refused("unknown_param", "game.step", frames=1, hold=["jump"])
     call.refused("scene_file", "game.start", scene="missing.json")
     began = time.monotonic()
     opened = call("game.start", scene="scene.sprout.json", wait_ms=200000)
