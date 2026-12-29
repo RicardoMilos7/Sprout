@@ -62,35 +62,6 @@ float fmodf(float x, float y) {
 }
 }
 
-// Carrot gives a page 64 KiB of stack, and Jolt's contacts alone need more
-// (carrot#2166). So the bridge runs on a stack of its own; a page has one thread
-// and the bridge never calls back, so two calls never share it.
-__asm__(R"(
-    .globaltype __stack_pointer, i32
-    .section .text.sprout_with_stack,"",@
-    .hidden sprout_with_stack
-    .globl sprout_with_stack
-    .type sprout_with_stack,@function
-sprout_with_stack:
-    .functype sprout_with_stack (i32, i32, i32) -> ()
-    .local i32
-    global.get __stack_pointer
-    local.set 3
-    local.get 0
-    global.set __stack_pointer
-    local.get 2
-    local.get 1
-    call_indirect (i32) -> ()
-    local.get 3
-    global.set __stack_pointer
-    end_function
-)");
-extern "C" void sprout_with_stack(void *top, void (*run)(void *), void *argument);
-extern "C" void sprout_web_run(void (*run)(void *), void *argument) {
-    alignas(16) static unsigned char stack[1 << 20];
-    sprout_with_stack(stack + sizeof(stack), run, argument);
-}
-
 // The original block sits just before the aligned one, so one free serves both kinds.
 JPH_NAMESPACE_BEGIN
 static void *AllocateAligned(size_t size, size_t alignment) {

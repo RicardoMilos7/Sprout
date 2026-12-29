@@ -246,13 +246,13 @@ def bare():
     return env
 
 
-def play(entry, title, frames, picture, keys):
+def play(entry, title, frames, picture, keys, software=False):
     env = bare()
     if os.name == "nt":
         # Settings and saves of this check go to a place of their own.
         for name in ["APPDATA", "LOCALAPPDATA"]:
             env[name] = str(entry.parent.parent)
-    command = [str(entry), "--frames", str(frames)] + (["--picture", str(picture)] if picture else [])
+    command = [str(entry), "--frames", str(frames)] + (["--picture", str(picture)] if picture else []) + ["--software"] * software
     # Another folder, because players do not start a game from its own.
     process = subprocess.Popen(command, cwd=tempfile.gettempdir(), env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
@@ -268,7 +268,7 @@ def play(entry, title, frames, picture, keys):
     return process.returncode, out, err
 
 
-def run(package, picture, frames, need_keys, need_sound):
+def run(package, picture, frames, need_keys, need_sound, software=False):
     manifest = inspect(package)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
         home = Path(temp).resolve() / "a new folder"
@@ -280,7 +280,7 @@ def run(package, picture, frames, need_keys, need_sound):
         entry = home / manifest["entry"]
         shot = Path(picture).resolve() if picture else home / "shot.png"
         shot.unlink(missing_ok=True)
-        code, out, err = play(entry, manifest["title"], frames, shot, True)
+        code, out, err = play(entry, manifest["title"], frames, shot, True, software)
         print(out + err)
         assert code == 0, f"the game ended with {code}"
         assert shot.stat().st_size > 1000
@@ -310,10 +310,11 @@ if __name__ == "__main__":
     two.add_argument("--frames", type=int, default=300)
     two.add_argument("--need-keys", action="store_true")
     two.add_argument("--need-sound", action="store_true")
+    two.add_argument("--software", action="store_true", help="draw on the processor, as without a graphics card")
     a = parser.parse_args()
     if a.job == "make":
         make(a.sprout, a.project, a.package)
     elif a.job == "faults":
         faults(a.sprout)
     else:
-        run(a.package, a.picture, a.frames, a.need_keys, a.need_sound)
+        run(a.package, a.picture, a.frames, a.need_keys, a.need_sound, a.software)

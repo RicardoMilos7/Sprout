@@ -334,7 +334,7 @@ def told(*command, lines=60):
     print(f"\n--- {' '.join(command)}", *(line[:240] for line in text[:lines]), sep="\n", flush=True)
 
 
-def explain_growth(command, cycles, images, pair, env):
+def explain_growth(command, cycles, images, pair):
     """Name what grew on macOS: regions, kinds of blocks, and who made the lost ones."""
     def look(pid, tenth):
         if tenth in (1, 10):
@@ -345,7 +345,7 @@ def explain_growth(command, cycles, images, pair, env):
             told("malloc_history", str(pid), "-allBySize", lines=120)
 
     # Each stack is recorded, which takes long, so there are fewer swaps.
-    env = dict(env, MallocStackLogging="1")
+    env = dict(os.environ, MallocStackLogging="1")
     tenths([*command, str(cycles)], cycles, images, pair, env, look)
 
 
@@ -389,13 +389,10 @@ def check_soak(cwd, cycles, release=False):
     soak, first, second = cwd / "soak.exe", images / f"a{EXT}", images / f"b{EXT}"
     builds = [["packages/script_host", "--example", "reload_soak", "-o", str(soak)],
               [str(DEMO), "-o", str(first)], [str(DEMO), "-o", str(second)]]
-    # The walkthrough builds the same game meanwhile, and the compiler links all
-    # builds of a library at one place in the target folder.
-    env = dict(os.environ, CARROT_TARGET_DIR=str(cwd / "target"))
     for args in builds:
-        subprocess.run(["carrot", "build", *args, "--locked", *(["--release"] if release else [])], cwd=ROOT, env=env, check=True, capture_output=True, timeout=300)
-    def grown(program, what, env=None):
-        sizes = tenths([str(program), str(first), str(second), str(cycles)], cycles, images, (first, second), env)
+        subprocess.run(["carrot", "build", *args, "--locked", *(["--release"] if release else [])], cwd=ROOT, check=True, capture_output=True, timeout=300)
+    def grown(program, what):
+        sizes = tenths([str(program), str(first), str(second), str(cycles)], cycles, images, (first, second))
         key = "private_kib" if "private_kib" in sizes[0] else "rss_kib"
         series = [s[key] for s in sizes]
         print(f"{what}, {key} per tenth: {series}", flush=True)
@@ -403,19 +400,13 @@ def check_soak(cwd, cycles, release=False):
 
     growth = grown(soak, f"{cycles} swaps")
     if sys.platform == "darwin":
-        # The loader keeps a little of every load, and so does the C library of the
-        # exit hook in each library that Carrot builds. Only the rest is Sprout's.
-        hooks = cwd / "hooks.dylib"
-        subprocess.run(["cc", "-O1", "-Wall", "-Werror", "-dynamiclib", "-o", str(hooks),
-                        str(ROOT / "cli/tests/reload_hooks.c")], check=True, timeout=120)
-        env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(hooks))
-        growth = grown(soak, "without the exit hooks of the games", env)
+        # The loader keeps a little of every load. Only the rest is Sprout's.
         control = cwd / "control"
         subprocess.run(["cc", "-O1", "-Wall", "-Werror", "-o", str(control),
                         str(ROOT / "cli/tests/reload_control.c")], check=True, timeout=120)
-        growth -= max(0, grown(control, "the system loader alone, without them too", env))
+        growth -= max(0, grown(control, "the system loader alone"))
         if growth > GROWTH_KIB:
-            explain_growth([str(soak), str(first), str(second)], min(cycles, 2000), images, (first, second), env)
+            explain_growth([str(soak), str(first), str(second)], min(cycles, 2000), images, (first, second))
     # First tenth warms the allocator. The allowed drift is fixed rather than
     # growing with cycle count, so a linear leak cannot pass a longer soak.
     assert growth <= GROWTH_KIB, f"memory grew by {growth} KiB after the warmup"
@@ -424,10 +415,8 @@ def check_soak(cwd, cycles, release=False):
 def check_debug_switch(cwd):
     """The code of a running game is built again when a debugger is to follow it."""
     host = cwd / "debug_switch.exe"
-    # Not the target folder of the soak, which builds at the same time.
-    env = dict(os.environ, CARROT_TARGET_DIR=str(cwd / "target"))
     subprocess.run(["carrot", "build", "packages/script_host", "--example", "debug_switch", "--locked", "-o", str(host)],
-                   cwd=ROOT, env=env, check=True, capture_output=True, timeout=300)
+                   cwd=ROOT, check=True, capture_output=True, timeout=300)
     # Four builds of a game, which share the machine with the other checks.
     done = subprocess.run([str(host), str(ROOT / "packages/game")], cwd=cwd, capture_output=True, text=True,
                           encoding="utf-8", timeout=400)

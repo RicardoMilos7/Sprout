@@ -10,4 +10,6 @@ were used. Recreate them with `python3 make.py` in this directory.
 - `animated-translation.glb`: original leaf triangle; one linear node moves from x=0 to x=2 in one second.
 - `animated-skin-morph.glb`: the same geometry with one joint and one morph. At t=0.5 the top vertex is at (1, 1.25, 0) in world space; at t=1 it is at (2, 1.5, 0). The default inverse bind is the identity.
 
-The animated models are original CC0-1.0; rebuild both with `python3 animated.py`.
+- `sapling.glb`: an original character. A stem of three joints, leaves with a morph target, a hat on a node with a matrix, and the clips Sway, Hop and Wave.
+
+The animated models are original CC0-1.0; rebuild the first two with `python3 animated.py` and the sapling with `python3 sapling.py`.

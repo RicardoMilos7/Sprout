@@ -29,7 +29,7 @@ On Linux **Mesa Vulkan llvmpipe (LLVM 19.1.7)**, the 64×64 attachment had
 **267** colored pixels at rest and **374** at the endpoint (**0** common).
 This is a software WebGPU/Vulkan rendering receipt, not physical-adapter
 timing, browser/mobile coverage, or evidence of animated GLB decoding.
-Upstream animated-file support is tracked by [Carrot #2169](https://github.com/RicardoMilos7/carrot/issues/2169).
+Files are read by `import_character` of [sprout_asset_import](../../packages/asset_import/README.md).
 
 ### Repeated-pose cost
 

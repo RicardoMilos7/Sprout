@@ -88,15 +88,16 @@ class Remote:
 
     def until(self, text, after=0, seconds=120):
         """Wait for a line of the game, and return the number of the next one."""
-        end = time.monotonic() + seconds
+        end, seen = time.monotonic() + seconds, []
         while time.monotonic() < end:
             got = self("game.logs", after=after, wait_ms=2000)
             for i, line in enumerate(got["lines"]):
                 if text in line["text"]:
                     return got["first"] + i + 1
                 assert "Kept the running code" not in line["text"], line["text"]
+            seen += [line["text"] for line in got["lines"]]
             after = got["next"]
-        raise AssertionError(f"the game never said {text!r}")
+        raise AssertionError(f"the game never said {text!r}, only {seen[-20:]}; {self('game.status')}")
 
     def close(self):
         self.p.stdin.close()

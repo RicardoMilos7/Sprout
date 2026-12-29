@@ -14,7 +14,8 @@ shell converter or URL downloaded by an importer.
 - `kind mesh`: static GLB 2.0 with embedded buffers, through the official
   `gltf` package. A file with only positions and material factors cooks to
   SMH1, byte for byte as before. A file with normals, UVs or textures cooks to
-  SMH2 (see below). Skins, animations and external URIs are refused.
+  SMH2 (see below). Skins, animations and external URIs are refused; load
+  an animated file with `import_character` (see below).
 
 An SMH2 model keeps indices, normals, tangents, one UV set per material,
 metallic-roughness factors, alpha modes, sampler settings and decoded RGBA8
@@ -29,6 +30,21 @@ images:
 - **Limits:** 4,096 parts, 1,024 materials, 128 images and 8 MiB for the whole
   artifact, *including decoded pixels*. A 1024×1024 image is 4 MiB, so larger
   textures need to be separate `rgba8` assets for now.
+
+## Characters
+
+`import_character(data, room)` reads a GLB with skins, morph targets and
+animations through the official `gltf` package. The `Character` has the model,
+its skeleton, the joints and weights of every corner, and its clips as
+`RigClip` of [sprout_animation](../animation/README.md):
+
+- `find("Hop")` gives a clip, `pose(clip, time)` the joints and morph weights
+  at a time, and `rest()` the pose without a clip.
+- `CharacterPose.blend(&other, part)` fades from one pose to another.
+- `palette(&pose)` gives the joint matrices for the GPU.
+
+The tests compare every corner of three files, at several times of each clip,
+with the official loader's own sampler. Damaged files give an error.
 
 Use `cook_source(raw)` for eager command-line conversion. To let the cache
 avoid the expensive decode, call `defer_source(raw)` or use `read_source`

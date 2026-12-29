@@ -97,7 +97,7 @@ four components, **not rotations**. Sampling applies the actual key interval
 and normalizes the interpolated result, as specified by
 [glTF 2.0 Appendix C.5](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#interpolation-cubic).
 This does not require the official glTF file parser to support animations;
-file import is tracked separately in [Carrot #2169](https://github.com/RicardoMilos7/carrot/issues/2169).
+`import_character` of [sprout_asset_import](../asset_import/README.md) reads files.
 
 Use `track.try_sample(t)?` to validate external data: a curve that interpolates
 through the all-zero quaternion returns an error. For live playback, `sample`

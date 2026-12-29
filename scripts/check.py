@@ -161,10 +161,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sprout-preview-") as tmp:
         binary = Path(tmp) / ("preview.exe" if os.name == "nt" else "preview")
         run(exe, "build", "packages/editor_play", "--bin", "sprout-preview-probe",
-            "--locked", *release)
-        # Carrot 0.13.0 ignores -o with --bin for a workspace member.
-        shutil.copyfile(ROOT / "target/carrot" / args.profile / "bin" / ("sprout-preview-probe" + binary.suffix), binary)
-        binary.chmod(0o755)
+            "--locked", *release, "-o", binary)
         run(binary)
         # Children that end while they are written to depend on timing, so crowd the machine.
         for _ in range(3):

@@ -10,6 +10,10 @@ qualification.
 
 ### Added
 
+- `import_character` reads animated GLB files: skeletons, skins, morph targets and
+  clips, with crossfades between poses.
+- An exported game started with `--software` draws without the graphics card, to check
+  what such a computer shows.
 - Sprout is now licensed under MIT; bundled third-party notices remain separate.
 - Exported games carry Carrot's MIT notice, and the notices page says what a game
   has to include.
@@ -51,6 +55,8 @@ qualification.
 
 ### Fixed
 
+- A 3D game no longer loses its device on a Windows computer without a graphics card:
+  it draws a lighter picture there, about 3.5 times faster.
 - Text that game code prints with `println` shows up at once, also before a crash.
 
 ### Known limits

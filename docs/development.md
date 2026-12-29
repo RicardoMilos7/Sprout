@@ -83,10 +83,9 @@ uses a dedicated compiler cache, pruning regenerable library variants at
 package boundaries when its explicitly configured disk budget is exceeded.
 
 The hosted sanitizer run on Linux uses `--tests-only --sanitize address,undefined` with
-`CARROT_CC=$PWD/scripts/clang-lsan`. That driver links two things into every test: an exception
-for the signal stack that each Carrot thread leaks, and fontconfig and ALSA, which Carrot unloads
-after use. LeakSanitizer then takes what they keep in their globals for lost. Every other leak
-fails the test.
+`CARROT_CC=$PWD/scripts/clang-lsan`. That driver links fontconfig and ALSA into every test, because Carrot unloads
+them after use and LeakSanitizer would take what they keep in their globals for lost. Every
+other leak fails the test.
 
 CI runs both profiles on native Linux x64, Windows x64 MSVC and Apple Silicon
 macOS; it runs undefined-behavior checks on all three and ASan on Linux (Carrot

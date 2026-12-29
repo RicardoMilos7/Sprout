@@ -93,9 +93,8 @@ A Carrot page has no C++ library, no exceptions, and nothing that runs before
   headers are read.
 - Jolt's static data moves into a function that the bridge calls first. Only
   the 103 files that the bridge reaches are linked.
-- The bridge runs on a stack of 1 MiB of its own. Carrot gives a page 64 KiB
-  ([carrot#2166](https://github.com/RicardoMilos7/carrot/issues/2166)), and the
-  first contact between two boxes needs more.
+- The first contact between two boxes needs more than 64 KiB of stack. Carrot
+  gives a page with linked C code 1 MiB.
 
 On December 28, 2026 the eight boxes in headless Chrome on Windows were at 4 m,
 3.4312334 m and 0.47999972 m at ticks 0, 20 and 120, all asleep at tick 120:

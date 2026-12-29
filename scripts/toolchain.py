@@ -22,7 +22,9 @@ def compiler(command=None):
     header, *lines = result.splitlines()
     info = dict(line.split(": ", 1) for line in lines if ": " in line)
     rev = info.get("commit", "")
-    if (header != "carrot " + PIN["version"]
+    # Carrot's own development builds name the same commit in their version.
+    names = ("carrot " + PIN["version"], f"carrot {PIN['version']}-dev.{rev}")
+    if (header not in names
             or not re.fullmatch(r"[a-f0-9]{12,40}", rev)
             or not PIN["commit"].startswith(rev)
             or not info.get("llvm", "").startswith(PIN["llvm_series"] + ".")):

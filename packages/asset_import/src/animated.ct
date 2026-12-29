@@ -1,0 +1,671 @@
+//! A GLB with animations, skins or morph targets, as a character that Sprout's
+//! animation runtime moves and its renderer skins. The official loader parses
+//! and checks the file.
+//!
+//! Every surface is skinned: one without a skin hangs on its own node with the
+//! full weight, so that all of them move the same way.
+priv use gltf.{Animation, AnimationSampler, Asset, Interpolation, Primitive, SceneNode, TargetPath, load_animated}
+priv use sprout_animation.{
+    AnimationError,
+    BoneDesc,
+    CubicQuatKeyframe,
+    MAX_BONES,
+    MAX_KEYFRAMES,
+    MAX_MORPH_TARGETS,
+    QuatKeyframe,
+    QuatTrack,
+    RigClip,
+    ScalarKeyframe,
+    ScalarTrack,
+    Skeleton,
+    SkeletonPose,
+    Vec3Keyframe,
+    Vec3Track,
+}
+priv use sprout_assets.{MAX_SOURCE, ModelData, ModelPart, ModelVertex}
+priv use sprout_math.{Mat4f, Transform3, Vec3f}
+
+priv use rich.{Paints, face}
+
+/// Bytes that the surfaces of one character may take on a graphics card. The
+/// renderer has the same limit for each of them.
+priv const MAX_CARD: usize = 67108864
+/// Moments of every clip at which its size is measured.
+priv const LOOKS: usize = 64
+
+/// Which places of the palette move a corner, and how much.
+struct CornerSkin : Copy, Clone {
+    slots: [u32; 4],
+    weights: [f32; 4],
+}
+/// What a morph target adds to a corner at full weight.
+struct CornerMorph : Copy, Clone {
+    position: [f32; 3],
+    normal: [f32; 3],
+}
+/// One place of the palette: a joint, and the way from a surface at rest into
+/// the space of that joint.
+struct PaletteSlot : Copy, Clone {
+    bone: usize,
+    inverse_bind: Transform3,
+}
+/// How a part of the model bends. The corners are those of its indices, in order.
+struct PartSkin {
+    corners: List<CornerSkin>,
+    /// Every corner of the first target, then of the second, and so on.
+    morphs: List<CornerMorph>,
+    /// Its weights among those of the whole model.
+    first_weight: usize,
+    weights: usize,
+}
+struct CharacterClip {
+    name: String,
+    clip: RigClip,
+}
+
+/// An animated model at rest and everything that moves it.
+struct Character {
+    /// Surfaces before any skinning; `skins` has one entry for each part.
+    model: ModelData,
+    skins: List<PartSkin>,
+    skeleton: Skeleton,
+    slots: List<PaletteSlot>,
+    /// Morph weights where no clip says otherwise.
+    weights: List<f32>,
+    clips: List<CharacterClip>,
+    /// A box around every clip, with some room for blends between them.
+    lo: [f32; 3],
+    hi: [f32; 3],
+}
+
+/// A character at one moment: what a renderer needs.
+struct CharacterPose : Clone {
+    joints: SkeletonPose,
+    weights: List<f32>,
+}
+
+Character {
+    fn find(&self, name: str): Option<usize> {
+        self.clips.iter().position(|c| c.name.as_str() == name)
+    }
+    fn rest(&self): CharacterPose {
+        CharacterPose { joints: self.skeleton.bind_pose(), weights: self.weights.clone() }
+    }
+    /// The pose of a clip at `time` seconds, between its start and its end.
+    fn pose(&self, clip: usize, time: f32): Result<CharacterPose, AnimationError> {
+        let mut out = self.rest()
+        let found = self.clips.get(clip) orelse return Result.Err(AnimationError.InvalidState)
+        found.clip.sample_into(time, &mut out.joints, &mut out.weights)?
+        Result.Ok(out)
+    }
+    /// The matrix of every slot, for the graphics card.
+    fn palette(&self, pose: &CharacterPose): Result<List<Transform3>, AnimationError> {
+        let world = pose.joints.compute_world_transforms(&self.skeleton)?
+        let mut out = List<Transform3>.with_capacity(self.slots.len())
+        for slot in self.slots.iter() {
+            // lint: expect(large_copy_in_loop, reason = "one matrix per slot, stored directly in the returned list")
+            out.push(world[slot.bone].times(&slot.inverse_bind).ok_or(AnimationError.InvalidTransform)?)
+        }
+        Result.Ok(out)
+    }
+}
+
+CharacterPose {
+    /// Part of the way from this pose to `other`: 0 is this one, 1 the other.
+    fn blend(&self, other: &CharacterPose, part: f32): Result<CharacterPose, AnimationError> {
+        if self.weights.len() != other.weights.len() {
+            return Result.Err(AnimationError.MorphLengthMismatch)
+        }
+        let joints = sprout_animation.blend_poses(&self.joints, &other.joints, part, Option.None)?
+        let mut weights = List<f32>.with_capacity(self.weights.len())
+        for i in 0..self.weights.len() {
+            weights.push(self.weights[i] + (other.weights[i] - self.weights[i]) * part)
+        }
+        Result.Ok(CharacterPose { joints, weights })
+    }
+}
+
+priv fn said(e: AnimationError): String {
+    format("{}", e)
+}
+
+/// Read an animated GLB, with at most `room` bytes of decoded pictures. A static
+/// file is a character without clips. The error says in words what is wrong.
+fn import_character(data: [u8], room: usize): Result<Character, String> {
+    let source = load_animated(data, &List<Asset>.new()).map_err(|e| format("{}", e))?
+    let (bones, place) = bones_of(source.nodes.as_slice(), source.roots.as_slice(), &source)?
+    let skeleton = Skeleton.new(bones).map_err(|e| said(e))?
+    let bind = skeleton.bind_pose()
+    let world = bind.compute_world_transforms(&skeleton).map_err(|e| said(e))?
+
+    let mut out = Character {
+        model: ModelData.new(),
+        skins: .new(),
+        skeleton,
+        slots: .new(),
+        weights: .new(),
+        clips: .new(),
+        lo: [0.0; 3],
+        hi: [0.0; 3],
+    }
+    let mut paints = Paints.new(source.images.len())
+    for m in source.materials.iter() {
+        paints
+            .add(
+                source.textures.as_slice(),
+                source.samplers.as_slice(),
+                source.images.as_slice(),
+                &m,
+                &mut out.model,
+                room,
+            )
+            .map_err(|f| f.why)?
+    }
+    // Where the morph weights of each node start.
+    let mut own_weights: List<Option<usize>> = .new()
+    own_weights.resize(source.nodes.len(), Option.None)
+    let mut bytes: usize = 0
+    for (at, node) in source.nodes.iter().enumerate() {
+        let (Option.Some(bone), Option.Some(mesh_id)) = (place[at], node.mesh) else {
+            continue
+        }
+        let mesh = &source.meshes[mesh_id]
+        let count = match mesh.primitives.first() {
+            Option.Some(p) => p.targets.len(),
+            Option.None => continue,
+        }
+        let first_weight = out.weights.len()
+        if first_weight + count > MAX_MORPH_TARGETS {
+            return Result.Err(format("it has more than {MAX_MORPH_TARGETS} morph targets"))
+        }
+        own_weights[at] = Option.Some(first_weight)
+        for i in 0..count {
+            let given = if i < node.weights.len() {
+                node.weights[i]
+            } else if i < mesh.weights.len() {
+                mesh.weights[i]
+            } else {
+                0.0
+            }
+            out.weights.push(given)
+        }
+        // The palette slots of this node's joints, or of the node itself.
+        let mut mine = List<u32>.new()
+        let mut flip = false
+        if let Option.Some(id) = node.skin {
+            let skin = &source.skins[id]
+            for (k, joint) in skin.joints.iter().enumerate() {
+                let to = place[joint] orelse return Result.Err("a joint of its skin is not in the scene".to_string())
+                let back =
+                    Transform3.from_matrix(Mat4f.from_column_major(skin.inverse_bind[k]))
+                    orelse return Result.Err("a bind matrix of its skin is damaged".to_string())
+                mine.push(slot_of(&mut out.slots, to, &back)?)
+            }
+        } else {
+            mine.push(slot_of(&mut out.slots, bone, &Transform3.identity())?)
+            flip = mirrored(&world[bone])
+        }
+        for p in mesh.primitives.iter() {
+            let paint = match p.material {
+                Option.Some(id) => id,
+                Option.None => paints.fallback(&mut out.model).map_err(|f| f.why)?,
+            }
+            let set = if paint < source.materials.len() {
+                rich.uv_set(&source.materials[paint]).map_err(|f| f.why)?
+            } else {
+                0
+            }
+            bytes += p.indices.len() * (128 + p.targets.len() * 32)
+            if bytes > MAX_CARD || out.model.indices.len() + p.indices.len() > MAX_SOURCE / 4 {
+                return Result.Err("it has too many triangles".to_string())
+            }
+            let first = out.model.indices.len() as u32
+            let skin = surface(&p, mine.as_slice(), set, flip, first_weight, &mut out.model)?
+            if !skin.corners.is_empty() {
+                out.model.parts.push(
+                    ModelPart { first_index: first, index_count: skin.corners.len() as u32, material: paint as u32 },
+                )
+                out.skins.push(skin)
+            }
+        }
+    }
+    if out.skins.is_empty() {
+        return Result.Err("it holds no surfaces".to_string())
+    }
+    for (i, a) in source.animations.iter().enumerate() {
+        let name: String = match a.name {
+            Option.Some(name) => name.clone(),
+            Option.None => format("Animation {}", i + 1),
+        }
+        let title = name.clone()
+        let clip = clip_of(&*a, &out, place.as_slice(), own_weights.as_slice()).map_err(
+            |why| format("its animation {title}: {why}"),
+        )?
+        out.clips.push(CharacterClip { name, clip })
+    }
+    measure(&mut out).map_err(|e| said(e))?
+    Result.Ok(out)
+}
+
+/// The nodes that carry or move a surface, as bones, and the bone of each node.
+priv fn bones_of(nodes: [SceneNode], roots: [usize], source: &gltf.AnimatedModel): Result<
+    (List<BoneDesc>, List<Option<usize>>),
+    String,
+> {
+    let mut parents: List<Option<usize>> = .new()
+    parents.resize(nodes.len(), Option.None)
+    let mut inside: List<bool> = .new()
+    inside.resize(nodes.len(), false)
+    let mut open = roots.to_list()
+    // Parents first, so a bone's parent is known before it.
+    let mut order = List<usize>.with_capacity(nodes.len())
+    while let Option.Some(at) = open.pop() {
+        inside[at] = true
+        order.push(at)
+        for child in nodes[at].children.iter() {
+            parents[child] = Option.Some(at)
+            open.push(child)
+        }
+    }
+    let mut needed: List<bool> = .new()
+    needed.resize(nodes.len(), false)
+    for at in order.iter() {
+        if nodes[at].mesh.is_none() {
+            continue
+        }
+        let mut ends = List<usize>.from([at])
+        if let Option.Some(skin) = nodes[at].skin {
+            ends.extend_from_slice(source.skins[skin].joints.as_slice())
+        }
+        for end in ends.iter() {
+            let mut up = Option.Some(end)
+            while let Option.Some(n) = up {
+                if needed[n] || !inside[n] {
+                    break
+                }
+                needed[n] = true
+                up = parents[n]
+            }
+        }
+    }
+    let mut place: List<Option<usize>> = .new()
+    place.resize(nodes.len(), Option.None)
+    let mut bones = List<BoneDesc>.new()
+    for at in order.iter() {
+        if !needed[at] {
+            continue
+        }
+        if bones.len() >= MAX_BONES {
+            return Result.Err(format("it has more than {MAX_BONES} joints"))
+        }
+        let node = &nodes[at]
+        let (t, r, s) = match node.matrix {
+            Option.Some(m) => apart(m) orelse return Result.Err("a node of it is sheared".to_string()),
+            Option.None => (node.translation, node.rotation, node.scale),
+        }
+        let parent = match parents[at] {
+            Option.Some(p) => place[p],
+            Option.None => Option.None,
+        }
+        place[at] = Option.Some(bones.len())
+        bones.push(
+            BoneDesc.new(
+                match node.name {
+                    Option.Some(name) => name.clone(),
+                    Option.None => format("node {at}"),
+                },
+                parent,
+                vec(t),
+                r,
+                vec(s),
+            ),
+        )
+    }
+    Result.Ok((bones, place))
+}
+
+priv fn vec(v: [f32; 3]): Vec3f {
+    Vec3f.new(v[0], v[1], v[2])
+}
+
+/// Translation, rotation and scale of a matrix. None when it does more.
+priv fn apart(m: [f32; 16]): Option<([f32; 3], [f32; 4], [f32; 3])> {
+    let mut c: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let mut size: [f64; 3] = [0.0; 3]
+    for i in 0..3 as usize {
+        for j in 0..3 as usize {
+            c[i][j] = m[i * 4 + j] as f64
+        }
+        size[i] = (c[i][0] * c[i][0] + c[i][1] * c[i][1] + c[i][2] * c[i][2]).sqrt()
+        if !(size[i] > 0.0000001) || !size[i].is_finite() {
+            return Option.None
+        }
+    }
+    let cross = [
+        c[1][1] * c[2][2] - c[1][2] * c[2][1],
+        c[1][2] * c[2][0] - c[1][0] * c[2][2],
+        c[1][0] * c[2][1] - c[1][1] * c[2][0],
+    ]
+    if c[0][0] * cross[0] + c[0][1] * cross[1] + c[0][2] * cross[2] < 0.0 {
+        size[0] = -size[0]
+    }
+    for i in 0..3 as usize {
+        for j in 0..3 as usize {
+            c[i][j] = c[i][j] / size[i]
+        }
+    }
+    for (a, b) in [(0 as usize, 1 as usize), (0, 2), (1, 2)] {
+        if (c[a][0] * c[b][0] + c[a][1] * c[b][1] + c[a][2] * c[b][2]).abs() > 0.001 {
+            return Option.None
+        }
+    }
+    // The largest of the four parts of the quaternion keeps the others exact.
+    let trace = c[0][0] + c[1][1] + c[2][2]
+    let mut q: [f64; 4] = [0.0; 4]
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0
+        q = [(c[1][2] - c[2][1]) / s, (c[2][0] - c[0][2]) / s, (c[0][1] - c[1][0]) / s, s / 4.0]
+    } else {
+        let i: usize = if c[0][0] > c[1][1] && c[0][0] > c[2][2] { 0 } else if c[1][1] > c[2][2] { 1 } else { 2 }
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        let s = (1.0 + c[i][i] - c[j][j] - c[k][k]).max(0.0).sqrt() * 2.0
+        q[i] = s / 4.0
+        q[j] = (c[i][j] + c[j][i]) / s
+        q[k] = (c[i][k] + c[k][i]) / s
+        q[3] = (c[j][k] - c[k][j]) / s
+    }
+    Option.Some(
+        (
+            [m[12], m[13], m[14]],
+            [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
+            [size[0] as f32, size[1] as f32, size[2] as f32],
+        ),
+    )
+}
+
+priv fn alike(a: &Transform3, b: &Transform3): bool {
+    let (a, b) = (a.matrix(), b.matrix())
+    let (x, y) = (a.column_major(), b.column_major())
+    (0..16 as usize).all(|i| x[i] == y[i])
+}
+/// Meshes that share a skeleton share its slots.
+priv fn slot_of(slots: &mut List<PaletteSlot>, bone: usize, back: &Transform3): Result<u32, String> {
+    for (i, slot) in slots.iter().enumerate() {
+        if slot.bone == bone && alike(&slot.inverse_bind, back) {
+            return Result.Ok(i as u32)
+        }
+    }
+    if slots.len() >= MAX_BONES {
+        return Result.Err(format("it has more than {MAX_BONES} joints"))
+    }
+    slots.push(PaletteSlot { bone, inverse_bind: *back })
+    Result.Ok(slots.len() as u32 - 1)
+}
+
+/// Such a placement turns front faces clockwise.
+priv fn mirrored(t: &Transform3): bool {
+    let whole = t.matrix()
+    let m = whole.column_major()
+    let c = |i: usize| m[i] as f64
+    c(0) * (c(5) * c(10) - c(6) * c(9)) - c(4) * (c(1) * c(10) - c(2) * c(9)) + c(8) * (c(1) * c(6) - c(2) * c(5)) < 0.0
+}
+
+/// Add the triangles of one primitive, a vertex for each corner.
+priv fn surface(
+    p: &Primitive,
+    slots: [u32],
+    set: usize,
+    flip: bool,
+    first_weight: usize,
+    out: &mut ModelData,
+): Result<PartSkin, String> {
+    let order: [usize; 3] = if flip { [0, 2, 1] } else { [0, 1, 2] }
+    let mut skin = PartSkin { corners: .new(), morphs: .new(), first_weight, weights: p.targets.len() }
+    let mut from = List<usize>.with_capacity(p.indices.len())
+    for t in 0..p.indices.len() / 3 {
+        let mut ids: [usize; 3] = [0; 3]
+        for k in 0..3 as usize {
+            ids[k] = p.indices[t * 3 + order[k]] as usize
+        }
+        // Without an area it cannot be drawn, and the renderer leaves it out too.
+        let flat = face(p.positions[ids[0]], p.positions[ids[1]], p.positions[ids[2]]) orelse continue
+        for id in ids {
+            let normal = match p.normals {
+                Option.Some(all) => all[id],
+                Option.None => flat,
+            }
+            let uv: [f32; 2] = if set < p.texcoords.len() { p.texcoords[set][id] } else { [0.0; 2] }
+            out.indices.push(out.vertices.len() as u32)
+            out.vertices.push(ModelVertex { position: p.positions[id], normal, tangent: [0.0; 4], uv })
+            skin.corners.push(corner(p, id, slots)?)
+            from.push(id)
+        }
+    }
+    for target in p.targets.iter() {
+        for id in from.iter() {
+            skin.morphs.push(
+                CornerMorph {
+                    position: match target.positions {
+                        Option.Some(all) => all[id],
+                        Option.None => [0.0; 3],
+                    },
+                    // Flat normals are made for the surface at rest.
+                    normal: match target.normals {
+                        Option.Some(all) => if p.normals.is_some() { all[id] } else { [0.0; 3] }
+                        Option.None => [0.0; 3],
+                    },
+                },
+            )
+        }
+    }
+    Result.Ok(skin)
+}
+
+priv fn corner(p: &Primitive, id: usize, slots: [u32]): Result<CornerSkin, String> {
+    let whole = CornerSkin { slots: [slots[0], 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] }
+    let joints: [u32; 4] = match p.joints {
+        Option.Some(all) => all[id],
+        Option.None => return Result.Ok(whole),
+    }
+    let weights: [f32; 4] = match p.joint_weights {
+        Option.Some(all) => all[id],
+        Option.None => return Result.Ok(whole),
+    }
+    let mut out = CornerSkin { slots: [0; 4], weights }
+    for k in 0..4 as usize {
+        if weights[k] > 0.0 {
+            out.slots[k] = *slots.get(joints[k] as usize).ok_or("a joint of its skin is missing".to_string())?
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn clip_of(a: &Animation, whole: &Character, place: [Option<usize>], own: [Option<usize>]): Result<
+    RigClip,
+    String,
+> {
+    let mut end: f32 = 0.0
+    for c in a.channels.iter() {
+        if place[c.node].is_some() {
+            end = end.max(a.samplers[c.sampler].times.last().map(|t| *t).unwrap_or(0.0))
+        }
+    }
+    let mut out = RigClip.new(&whole.skeleton, end, false, whole.weights.as_slice()).map_err(|e| said(e))?
+    for c in a.channels.iter() {
+        // A node that carries nothing, such as a camera's, moves nothing here.
+        let bone = place[c.node] orelse continue
+        let s = &a.samplers[c.sampler]
+        if s.times.len() > MAX_KEYFRAMES {
+            return Result.Err(format("a track has more than {MAX_KEYFRAMES} keys"))
+        }
+        let done = match c.path {
+            TargetPath.Translation => match vectors(s) {
+                Result.Ok(track) => out.bind_translation(bone, track),
+                Result.Err(e) => Result.Err(e),
+            }
+            TargetPath.Scale => match vectors(s) {
+                Result.Ok(track) => out.bind_scale(bone, track),
+                Result.Err(e) => Result.Err(e),
+            }
+            TargetPath.Rotation => match turns(s) {
+                Result.Ok(track) => out.bind_rotation(bone, track),
+                Result.Err(e) => Result.Err(e),
+            }
+            TargetPath.Weights => {
+                let first = own[c.node] orelse continue
+                let mut all: Result<(), AnimationError> = Result.Ok(())
+                for k in 0..s.width {
+                    all = match numbers(s, k) {
+                        Result.Ok(track) => out.bind_morph(first + k, track),
+                        Result.Err(e) => Result.Err(e),
+                    }
+                    if all.is_err() {
+                        break
+                    }
+                }
+                all
+            }
+        }
+        done.map_err(|e| said(e))?
+    }
+    Result.Ok(out)
+}
+
+/// One key, whatever its interpolation, only holds its value.
+priv fn how(s: &AnimationSampler): sprout_animation.Interpolation {
+    match s.interpolation {
+        Interpolation.Step => .Step,
+        Interpolation.Linear => .Linear,
+        Interpolation.CubicSpline => if s.times.len() < 2 { .Step } else { .CubicHermite }
+    }
+}
+/// The number at `lane` of key `i`: `part` is 0 for its in-tangent, 1 for its
+/// value and 2 for its out-tangent.
+priv fn cell(s: &AnimationSampler, i: usize, part: usize, lane: usize): f32 {
+    if s.interpolation == Interpolation.CubicSpline {
+        return s.values[(i * 3 + part) * s.width + lane]
+    }
+    if part == 1 {
+        s.values[i * s.width + lane]
+    } else {
+        0.0
+    }
+}
+
+priv fn numbers(s: &AnimationSampler, lane: usize): Result<ScalarTrack, AnimationError> {
+    let mut keys = List<ScalarKeyframe>.with_capacity(s.times.len())
+    for (i, time) in s.times.iter().enumerate() {
+        keys.push(ScalarKeyframe.hermite(time, cell(s, i, 1, lane), cell(s, i, 0, lane), cell(s, i, 2, lane)))
+    }
+    ScalarTrack.from_keyframes(keys, how(s))
+}
+
+priv fn vectors(s: &AnimationSampler): Result<Vec3Track, AnimationError> {
+    let at = |i: usize, part: usize| Vec3f.new(cell(s, i, part, 0), cell(s, i, part, 1), cell(s, i, part, 2))
+    let mut keys = List<Vec3Keyframe>.with_capacity(s.times.len())
+    for (i, time) in s.times.iter().enumerate() {
+        keys.push(Vec3Keyframe.hermite(time, at(i, 1), at(i, 0), at(i, 2)))
+    }
+    Vec3Track.from_keyframes(keys, how(s))
+}
+
+priv fn turns(s: &AnimationSampler): Result<QuatTrack, AnimationError> {
+    let at = |i: usize, part: usize|: [f32; 4] {
+        [cell(s, i, part, 0), cell(s, i, part, 1), cell(s, i, part, 2), cell(s, i, part, 3)]
+    }
+    if how(s) == sprout_animation.Interpolation.CubicHermite {
+        let mut keys = List<CubicQuatKeyframe>.with_capacity(s.times.len())
+        for (i, time) in s.times.iter().enumerate() {
+            keys.push(CubicQuatKeyframe { time, in_tangent: at(i, 0), value: at(i, 1), out_tangent: at(i, 2) })
+        }
+        return QuatTrack.from_cubic(keys.as_slice())
+    }
+    let mut keys = List<QuatKeyframe>.with_capacity(s.times.len())
+    for (i, time) in s.times.iter().enumerate() {
+        keys.push(QuatKeyframe.new(time, at(i, 1)))
+    }
+    QuatTrack.from_keyframes(keys, how(s))
+}
+
+/// Find a box that the model stays in: the corners at rest that each slot moves
+/// have a box, and that box is followed through every clip.
+priv fn measure(whole: &mut Character): Result<(), AnimationError> {
+    let mut boxes: List<Option<([f32; 3], [f32; 3])>> = .new()
+    boxes.resize(whole.slots.len(), Option.None)
+    for (n, skin) in whole.skins.iter().enumerate() {
+        let first = whole.model.parts[n].first_index as usize
+        let count = skin.corners.len()
+        for i in 0..count {
+            let rest = whole.model.vertices[whole.model.indices[first + i] as usize].position
+            // A weight may pass 1 between keys; that much is in the room added below.
+            let mut lo = rest
+            let mut hi = rest
+            for t in 0..skin.weights {
+                let d = skin.morphs[t * count + i].position
+                for k in 0..3 as usize {
+                    lo[k] += d[k].min(0.0)
+                    hi[k] += d[k].max(0.0)
+                }
+            }
+            for j in 0..4 as usize {
+                if skin.corners[i].weights[j] > 0.0 {
+                    let slot = skin.corners[i].slots[j] as usize
+                    boxes[slot] = Option.Some(
+                        match boxes[slot] {
+                            Option.Some(b) => (least(b.0, lo), most(b.1, hi)),
+                            Option.None => (lo, hi),
+                        },
+                    )
+                }
+            }
+        }
+    }
+    let mut lo: [f32; 3] = [f32.MAX; 3]
+    let mut hi: [f32; 3] = [-f32.MAX; 3]
+    let mut poses = List<CharacterPose>.from([whole.rest()])
+    for i in 0..whole.clips.len() {
+        let end = whole.clips[i].clip.duration()
+        for k in 0..LOOKS + 1 {
+            poses.push(whole.pose(i, end * k as f32 / LOOKS as f32)?)
+        }
+    }
+    for pose in poses.iter() {
+        let palette = whole.palette(&pose)?
+        for (slot, b) in boxes.iter().enumerate() {
+            let Option.Some((low, high)) = b else {
+                continue
+            }
+            for n in 0..8 as usize {
+                let at = Vec3f.new(
+                    if n & 1 == 0 { low[0] } else { high[0] },
+                    if n & 2 == 0 { low[1] } else { high[1] },
+                    if n & 4 == 0 { low[2] } else { high[2] },
+                )
+                let p = palette[slot].transform_point(at).ok_or(AnimationError.InvalidTransform)?
+                lo = least(lo, [p.x, p.y, p.z])
+                hi = most(hi, [p.x, p.y, p.z])
+            }
+        }
+    }
+    // The renderer wants the surface before skinning inside as well.
+    for v in whole.model.vertices.iter() {
+        lo = least(lo, v.position)
+        hi = most(hi, v.position)
+    }
+    let room = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]) * 0.1
+    for k in 0..3 as usize {
+        whole.lo[k] = lo[k] - room
+        whole.hi[k] = hi[k] + room
+        if !whole.lo[k].is_finite() || !whole.hi[k].is_finite() {
+            return Result.Err(AnimationError.NonFinite)
+        }
+    }
+    Result.Ok(())
+}
+priv fn least(a: [f32; 3], b: [f32; 3]): [f32; 3] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])]
+}
+priv fn most(a: [f32; 3], b: [f32; 3]): [f32; 3] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
+}
