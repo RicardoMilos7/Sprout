@@ -27,6 +27,19 @@ class WorkspaceGates(unittest.TestCase):
             with self.assertRaises(ValueError):
                 workspace_packages({**graph, "packages": packages + [packages[0]]}, root)
 
+    def test_shares_cover_every_package_once_and_spread_the_slow_ones(self):
+        from check import HEAVY, share_of
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            packages = [root / path for path in ["packages/a", "packages/b", "packages/c", *HEAVY]]
+            shares = [share_of(packages, root, f"{n}/3") for n in (1, 2, 3)]
+            self.assertEqual(sorted(sum(shares, [])), sorted(packages))
+            self.assertEqual([share[0] for share in shares], [root / path for path in HEAVY[:3]])
+            self.assertEqual(share_of(packages, root, "1/1")[:5], [root / path for path in HEAVY])
+            for bad in ("0/2", "3/2"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    share_of(packages, root, bad)
+
     def test_symlinked_workspace_preserves_identity_and_refuses_escapes(self):
         # macOS temp roots commonly spell /private/var as /var. Exercise the
         # same alias on other POSIX hosts; do not make a Windows symlink a CI prerequisite.

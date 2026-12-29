@@ -33,6 +33,20 @@ def workspace_packages(graph, root):
     return [by_name[name] for name in sorted(members)]
 
 
+# The slowest tests to compile, slowest first, so that each share gets some of them.
+HEAVY = ["editor/desktop", "games/agent-e2e", "cli", "packages/player", "packages/playtest"]
+
+
+def share_of(packages, root, share):
+    """The packages of share "K/N". All shares together are every package, once."""
+    number, count = (int(n) for n in share.split("/"))
+    if not 1 <= number <= count:
+        raise ValueError(f"no share {share}")
+    heavy = {root.resolve() / path: rank for rank, path in enumerate(HEAVY)}
+    ordered = sorted(packages, key=lambda path: (heavy.get(path, len(heavy)), str(path)))
+    return ordered[number - 1::count]
+
+
 def prune_ci_cache(env):
     """Bound only dedicated, regenerable CI compiled-library caches.
 
@@ -74,6 +88,9 @@ def main():
                         help="run every member's tests (the sanitizer CI phase)")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("CARROT_JOBS", "1")),
                         help="compiler/test workers per package, default 1")
+    parser.add_argument("--share", default="1/1", metavar="K/N",
+                        help="check only this share of the packages; the checks of whole programs belong to the last one")
+    parser.add_argument("--no-lint", action="store_true", help="another job lints, which no profile changes")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -104,7 +121,9 @@ def main():
     release = ["--release"] if args.profile == "release" else []
     graph = json.loads(subprocess.check_output([exe, "metadata", ".", "--no-deps"], env=env, cwd=ROOT))
     packages = workspace_packages(graph, ROOT)
-    print(f"Native gates cover all {len(packages)} workspace packages.", flush=True)
+    total = len(packages)
+    packages = share_of(packages, ROOT, args.share)
+    print(f"Native gates cover {len(packages)} of {total} workspace packages (share {args.share}).", flush=True)
     # A single driver invocation retains analysis state across members. Give
     # every member its own bounded process so the expanded engine/editor
     # workspace doesn't accumulate compiler memory. The actual dependency
@@ -114,14 +133,16 @@ def main():
         run(exe, "fmt", "--workspace", "--check")
         for package in packages:
             attempt(exe, "check", package, "--all-targets", "--locked", *release)
-            attempt(exe, "lint", package, "--deny-warnings")
+            if not args.no_lint:
+                attempt(exe, "lint", package, "--deny-warnings")
             prune_ci_cache(env)
     sanitizer = ["--sanitize", args.sanitize] if args.sanitize else []
     for package in packages:
         attempt(exe, "test", package, "--locked", *release, *sanitizer)
         prune_ci_cache(env)
     settle()
-    if args.tests_only:
+    number, count = args.share.split("/")
+    if args.tests_only or number != count:
         return
     if args.profile == "release" and not args.sanitize:
         # A named integration suite cannot silently turn green due to a typo in
