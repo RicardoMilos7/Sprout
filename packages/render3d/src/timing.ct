@@ -1,0 +1,158 @@
+//! What each pass of a frame costs the graphics card, and what the renderer
+//! keeps in its memory. For measuring only: reading the times waits for the card.
+priv use gpu.{Buffer, BufferUsage, CommandBuffer, Device, GpuError, MapMode, Queue, Texture, TimestampQueries}
+
+/// The passes of a frame, in the order in which they run.
+enum RenderStage : Copy, Clone, Eq, Debug {
+    /// Assigning the lights to the cells of clustered lighting.
+    LightBins,
+    SunShadows,
+    LocalShadows,
+    /// The depth that ambient occlusion reads.
+    DepthPrepass,
+    Color,
+    Motion,
+    /// Exposure, bloom and tone mapping of an HDR frame.
+    Post,
+}
+priv const STAGES: [RenderStage; 7] = [
+    .LightBins,
+    .SunShadows,
+    .LocalShadows,
+    .DepthPrepass,
+    .Color,
+    .Motion,
+    .Post,
+]
+/// Submissions of one frame that can be measured; later ones run unmeasured.
+priv const MAX_RUNS: usize = 64
+
+RenderStage {
+    fn name(self): str {
+        match self {
+            RenderStage.LightBins => "light bins",
+            RenderStage.SunShadows => "sun shadows",
+            RenderStage.LocalShadows => "local shadows",
+            RenderStage.DepthPrepass => "depth prepass",
+            RenderStage.Color => "color",
+            RenderStage.Motion => "motion",
+            RenderStage.Post => "post",
+        }
+    }
+}
+struct StageTime : Copy, Clone, Debug {
+    stage: RenderStage,
+    microseconds: f64,
+}
+
+/// Bytes of texels and buffer contents, as far as WebGPU tells them: a driver
+/// may add padding, and depth counts as four bytes a texel.
+struct RenderMemory : Copy, Clone, Eq, Debug {
+    /// The picture, its depth and the motion image.
+    targets: u64,
+    /// The float radiance and the bloom chain.
+    hdr: u64,
+    sun_shadows: u64,
+    local_shadows: u64,
+    light_bins: u64,
+    ambient_occlusion: u64,
+    /// Instances, materials and lights.
+    tables: u64,
+    /// Vertices of the registered meshes.
+    meshes: u64,
+}
+RenderMemory {
+    fn total(&self): u64 {
+        let light = self.sun_shadows + self.local_shadows + self.light_bins + self.ambient_occlusion
+        self.targets + self.hdr + light + self.tables + self.meshes
+    }
+}
+fn texels(image: &Texture, bytes: u64): u64 {
+    image.width() as u64 * image.height() as u64 * bytes
+}
+
+/// Times submissions by a tiny pass right before and right after each: a pass
+/// ends once the card has finished all that came earlier, so the time that the
+/// processor takes to record commands does not count.
+struct PassTimer {
+    priv queries: TimestampQueries,
+    priv dot: Texture,
+    priv ticks: Buffer,
+    priv raw: Buffer,
+    priv runs: Mutex<List<RenderStage>>,
+}
+PassTimer {
+    fn new(device: &Device): Result<PassTimer, GpuError> {
+        let slots = MAX_RUNS as u32 * 4
+        Result.Ok(
+            PassTimer {
+                queries: device.timestamp_queries(slots)?,
+                dot: device.render_target(1, 1)?,
+                ticks: device.buffer(slots as u64 * 8, BufferUsage.query_resolve())?,
+                raw: device.buffer(slots as u64 * 8, BufferUsage.readback())?,
+                runs: Mutex.new(.new()),
+            },
+        )
+    }
+    fn start(&self) {
+        self.runs.lock(|r| r.clear())
+    }
+    priv fn stamp(&self, device: &Device, queue: &Queue, slot: usize): Result<(), GpuError> {
+        let first = slot as u32 * 2
+        let pass = device.command_encoder()?.begin_render_timed(&self.dot, &self.queries, first, first + 1)?
+        queue.submit(pass.end()?.finish()?)
+    }
+    /// Time of each stage since `start`, in the order of the stages.
+    fn read(&mut self, device: &Device, queue: &Queue): Result<List<StageTime>, GpuError> {
+        let runs = self.runs.lock(|r|: List<RenderStage> { (*r).clone() })
+        let mut out = List<StageTime>.with_capacity(STAGES.len())
+        if runs.is_empty() {
+            return Result.Ok(out)
+        }
+        let slots = runs.len() as u32 * 4
+        let mut commands = device.command_encoder()?
+        commands.resolve_timestamps(&self.queries, 0, slots, &self.ticks)?
+        commands.copy_buffer(&self.ticks, 0, &self.raw, 0, slots as u64 * 8)?
+        queue.submit(commands.finish()?)?
+        self.raw.map_async(MapMode.Read)?
+        for s in STAGES {
+            let mut spent: f64 = 0.0
+            let mut ran = false
+            for i in 0..runs.len() {
+                if runs[i] == s {
+                    let before = self.raw.timestamp_ticks(i as u64 * 32 + 8)?
+                    let after = self.raw.timestamp_ticks(i as u64 * 32 + 24)?
+                    spent += queue.timestamp_delta_ns(before, after.max(before))? / 1000.0
+                    ran = true
+                }
+            }
+            if ran {
+                out.push(StageTime { stage: s, microseconds: spent })
+            }
+        }
+        self.raw.unmap()?
+        Result.Ok(out)
+    }
+}
+/// Submit the commands of a stage, measured if there is a timer.
+fn submit_stage(
+    device: &Device,
+    queue: &Queue,
+    timer: &Option<PassTimer>,
+    stage: RenderStage,
+    commands: CommandBuffer,
+): Result<(), GpuError> {
+    let clock = match *timer {
+        Option.Some(t) => &t,
+        Option.None => return queue.submit(commands),
+    }
+    let run = clock.runs.lock(|r|: usize { r.len() })
+    if run >= MAX_RUNS {
+        return queue.submit(commands)
+    }
+    clock.stamp(device, queue, run * 2)?
+    queue.submit(commands)?
+    clock.stamp(device, queue, run * 2 + 1)?
+    clock.runs.lock(|r| r.push(stage))
+    Result.Ok(())
+}

@@ -1,0 +1,605 @@
+//! Shadows of spot and point lights. Up to eight lights share one depth atlas:
+//! a tile for a spot light, six for the faces around a point light. A light's
+//! tiles are drawn again only when it or a caster within its range changed.
+priv use gpu.{
+    BindGroup,
+    BindGroupLayout,
+    Buffer,
+    BufferUsage,
+    Device,
+    GpuError,
+    PipelineLayout,
+    Queue,
+    RenderPipeline,
+    ShaderModule,
+    Texture,
+}
+priv use sprout_math.Vec3f
+
+priv use camera.Camera3d
+priv use lighting.{LightRig, MAX_SHADOW_CASTERS}
+priv use maps.MaterialMaps
+priv use material.AlphaMode
+priv use mesh.GpuMesh
+priv use scene.{DrawInstance, INSTANCE_STRIDE_F32, OpaqueBatch, RenderQueue}
+priv use shadows.{ShadowTile, atlas_depth, blank_group, caster_pipeline, position_pipeline, shadow_tile}
+priv use timing.{PassTimer, submit_stage, texels}
+
+priv const FACES: usize = 6
+const MAX_LOCAL_TILES: usize = 48
+priv const MAX_TEXELS: u64 = 16777216
+/// Tiles beside each other.
+priv const COLUMNS: u32 = 8
+/// Texels around the light's own view, for the filter and the offset receiver.
+priv const GUARD: f32 = 4.0
+priv const LIGHTS_AT: usize = 4
+priv const CLIPS_AT: usize = 36
+priv const UNIFORM_F32: usize = 804
+
+priv fn problem(m: str): GpuError {
+    GpuError { operation: "LocalShadows".to_string(), message: m.to_string() }
+}
+
+struct LocalShadowConfig : Copy, Clone, Eq, Debug {
+    /// Width of one tile in texels, a power of two from 64 to 2048. A spot light
+    /// has one tile, a point light six.
+    tile_size: u32,
+    /// How far a surface is moved along its normal before the comparison, in
+    /// texels. Too little gives stripes, too much loosens contact shadows.
+    bias_texels: f32,
+}
+LocalShadowConfig {
+    fn default(): LocalShadowConfig {
+        LocalShadowConfig { tile_size: 512, bias_texels: 2.5 }
+    }
+    fn valid(&self): bool {
+        self.tile_size >= 64
+            && self.tile_size <= 2048
+            && self.tile_size & (self.tile_size - 1) == 0
+            && self.bias_texels.is_finite()
+            && self.bias_texels >= 0.0
+            && self.bias_texels <= 8.0
+    }
+}
+struct LocalShadowStats : Copy, Clone, Eq, Debug {
+    /// Spot and point lights that cast shadows now.
+    lights: usize,
+    /// Those whose tiles were drawn again; the others kept theirs.
+    redrawn: usize,
+    tiles: usize,
+    caster_instances: usize,
+    draws: usize,
+    atlas_width: u32,
+    atlas_height: u32,
+}
+
+/// What decides where a light's shadows fall.
+struct LocalCaster : Copy, Clone, Eq {
+    priv spot: bool,
+    priv index: u32,
+    priv at: [f32; 3],
+    priv toward: [f32; 3],
+    priv range: f32,
+    priv outer: f32,
+}
+LocalCaster {
+    priv fn tiles(&self): usize {
+        if self.spot {
+            1
+        } else {
+            FACES
+        }
+    }
+}
+/// The spot and point lights of `rig` that cast shadows.
+fn local_casters(rig: &LightRig): List<LocalCaster> {
+    let mut out = List<LocalCaster>.with_capacity(MAX_SHADOW_CASTERS)
+    for (i, l) in rig.spot_lights().iter().enumerate() {
+        if l.casts_shadow {
+            out.push(
+                LocalCaster {
+                    spot: true,
+                    index: i as u32,
+                    at: [l.position.x, l.position.y, l.position.z],
+                    toward: [l.direction.x, l.direction.y, l.direction.z],
+                    range: l.range,
+                    outer: l.outer_cone_rad,
+                },
+            )
+        }
+    }
+    for (i, l) in rig.point_lights().iter().enumerate() {
+        if l.casts_shadow {
+            out.push(
+                LocalCaster {
+                    spot: false,
+                    index: i as u32,
+                    at: [l.position.x, l.position.y, l.position.z],
+                    toward: [0.0; 3],
+                    range: l.range,
+                    outer: 0.0,
+                },
+            )
+        }
+    }
+    out
+}
+
+/// The view of one tile, and the width of a texel at distance one.
+priv fn tile_view(light: &LocalCaster, face: usize, size: u32): Result<(Camera3d, f32), GpuError> {
+    let eye = Vec3f.new(light.at[0], light.at[1], light.at[2])
+    let d = if light.spot {
+        light.toward
+    } else {
+        let sign: f32 = if face % 2 == 0 { 1.0 } else { -1.0 }
+        let mut axis: [f32; 3] = [0.0; 3]
+        axis[face / 2] = sign
+        axis
+    }
+    let up = if d[1].abs() > 0.9 { Vec3f.new(0.0, 0.0, 1.0) } else { Vec3f.new(0.0, 1.0, 0.0) }
+    let edge = if light.spot { light.outer.max(0.01).tan() } else { 1.0 }
+    let width = edge * size as f32 / (size as f32 - 2.0 * GUARD)
+    let view = Camera3d
+        .perspective(
+            eye,
+            Vec3f.new(eye.x + d[0], eye.y + d[1], eye.z + d[2]),
+            up,
+            2.0 * width.atan(),
+            1.0,
+            (light.range * 0.002).max(0.01).min(light.range * 0.5),
+            light.range,
+        )
+        .map_err(|e| problem(format("a light cannot be looked from: {}", e).as_str()))?
+    Result.Ok((view, 2.0 * width / size as f32))
+}
+
+/// The box around each instance, six numbers each.
+priv fn world_boxes(instances: [DrawInstance], out: &mut List<f32>) {
+    out.clear()
+    for item in instances {
+        let mat = item.world.matrix()
+        let m = mat.column_major()
+        let (lo, hi) = (item.bounds.min(), item.bounds.max())
+        let center = [(lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5]
+        let half = [(hi.x - lo.x) * 0.5, (hi.y - lo.y) * 0.5, (hi.z - lo.z) * 0.5]
+        for i in 0..3 as usize {
+            let c = m[i] * center[0] + m[4 + i] * center[1] + m[8 + i] * center[2] + m[12 + i]
+            let h = m[i].abs() * half[0] + m[4 + i].abs() * half[1] + m[8 + i].abs() * half[2]
+            out.push(c - h)
+            out.push(c + h)
+        }
+    }
+}
+priv fn reaches(light: &LocalCaster, box: [f32]): bool {
+    let mut far: f32 = 0.0
+    for i in 0..3 as usize {
+        let gap = (box[2 * i] - light.at[i]).max(light.at[i] - box[2 * i + 1]).max(0.0)
+        far += gap * gap
+    }
+    far <= light.range * light.range
+}
+priv fn mix(h: u64, bits: u32): u64 {
+    let x = (h ^ bits as u64).wrapping_mul(0x9E3779B97F4A7C15)
+    x ^ (x >> 29)
+}
+
+priv struct Slot {
+    light: LocalCaster,
+    first: usize,
+    /// Of the light and everything within its range, when its tiles were drawn.
+    key: u64,
+    /// The light has not changed since.
+    valid: bool,
+}
+priv struct LocalAtlas {
+    depth: Texture,
+    size: u32,
+    cols: u32,
+    rows: u32,
+}
+priv struct LocalPipes {
+    wipe: RenderPipeline,
+    one_sided: RenderPipeline,
+    two_sided: RenderPipeline,
+}
+priv struct Order : Copy, Clone {
+    tile: usize,
+    first: usize,
+    count: usize,
+}
+/// What the renderer lends for a drawing of the atlas.
+struct LocalScene {
+    shader: &ShaderModule,
+    queue: &Queue,
+    world: &BindGroup,
+    rows: &Buffer,
+    capacity: usize,
+    maps: &MaterialMaps,
+    meshes: [GpuMesh],
+    mesh_edits: [u32],
+    material_edits: [u32],
+    modes: [AlphaMode],
+    two_sided: [bool],
+    timer: &Option<PassTimer>,
+}
+
+struct LocalShadows {
+    priv layout: PipelineLayout,
+    priv tile_layout: BindGroupLayout,
+    params: Buffer,
+    /// Stands in for the atlas while there is none.
+    priv nothing: Texture,
+    /// Group 1 without an atlas, for drawing into it.
+    priv blank: BindGroup,
+    priv atlas: Option<LocalAtlas>,
+    /// Only for casters with holes, whose pipeline needs a color target.
+    priv color: Option<Texture>,
+    priv pipes: Option<LocalPipes>,
+    priv cutout: Option<RenderPipeline>,
+    priv tiles: List<ShadowTile>,
+    priv casters: List<LocalCaster>,
+    priv slots: List<Slot>,
+    priv config: LocalShadowConfig,
+    /// The uniform as it was last written.
+    priv words: List<f32>,
+    // Kept between updates, so that a still scene allocates nothing.
+    priv boxes: List<f32>,
+}
+
+LocalShadows {
+    fn new(
+        device: &Device,
+        sampling: &BindGroupLayout,
+        caster_layout: PipelineLayout,
+        tile_layout: BindGroupLayout,
+    ): Result<LocalShadows, GpuError> {
+        // Zeroed by WebGPU: no light has a shadow.
+        let params = device.buffer(UNIFORM_F32 as u64 * 4, BufferUsage.uniform())?
+        let nothing = atlas_depth(device, 1, 1)?
+        let blank = blank_group(device, sampling)?
+        Result.Ok(
+            LocalShadows {
+                layout: caster_layout,
+                tile_layout,
+                params,
+                nothing,
+                blank,
+                atlas: Option.None,
+                color: Option.None,
+                pipes: Option.None,
+                cutout: Option.None,
+                tiles: .new(),
+                casters: .new(),
+                slots: .new(),
+                config: LocalShadowConfig.default(),
+                words: [0.0 as f32; 804].to_list(),
+                boxes: .new(),
+            },
+        )
+    }
+    fn image(&self): &Texture {
+        if let Option.Some(a) = self.atlas {
+            return &a.depth
+        }
+        &self.nothing
+    }
+    fn bytes(&self): u64 {
+        let mut n: u64 = 0
+        if let Option.Some(a) = self.atlas {
+            n += texels(&a.depth, 4)
+        }
+        if let Option.Some(c) = self.color {
+            n += texels(&c, 4)
+        }
+        n
+    }
+    /// Take the lights of a new rig. One that moved has no shadow until the next
+    /// update, rather than one in the wrong place.
+    fn set_casters(&mut self, queue: &Queue, casters: List<LocalCaster>): Result<(), GpuError> {
+        self.casters = casters
+        let mut changed = false
+        for i in 0..self.slots.len() {
+            if self.slots[i].valid && (i >= self.casters.len() || self.slots[i].light != self.casters[i]) {
+                self.slots[i].valid = false
+                self.words[LIGHTS_AT + 4 * i] = -1.0
+                changed = true
+            }
+        }
+        if changed {
+            queue.write_f32(&self.params, 0, self.words.as_slice())?
+        }
+        Result.Ok(())
+    }
+    fn clear(&mut self, queue: &Queue): Result<(), GpuError> {
+        if self.slots.is_empty() && self.words[0] == 0.0 {
+            return Result.Ok(())
+        }
+        self.slots.clear()
+        self.words[0] = 0.0
+        queue.write_f32(&self.params, 0, self.words[0..4])
+    }
+    priv fn key(&self, near: [usize], instances: [DrawInstance], scene: &LocalScene): u64 {
+        let mut h: u64 = 0xCBF29CE484222325
+        for i in near {
+            let item = &instances[i]
+            h = mix(h, item.mesh_id)
+            h = mix(h, item.material_id)
+            h = mix(h, scene.mesh_edits[item.mesh_id as usize])
+            h = mix(h, scene.material_edits[item.material_id as usize])
+            let mat = item.world.matrix()
+            let m = mat.column_major()
+            for c in 0..4 as usize {
+                for r in 0..3 as usize {
+                    h = mix(h, m[4 * c + r].to_bits())
+                }
+            }
+        }
+        h
+    }
+    /// Make room for `tiles` tiles. True if there is a new atlas.
+    priv fn reserve(&mut self, device: &Device, size: u32, tiles: usize): Result<bool, GpuError> {
+        let limit = device.limits().max_texture_dimension_2d
+        let cols = COLUMNS.min(limit / size)
+        if cols == 0 {
+            return Result.Err(problem("a tile is larger than this device's textures"))
+        }
+        let rows = (tiles as u32 + cols - 1) / cols
+        if let Option.Some(a) = self.atlas {
+            if a.size == size && a.cols == cols && a.rows >= rows {
+                return Result.Ok(false)
+            }
+        }
+        let (w, h) = (cols * size, rows * size)
+        if h > limit || w as u64 * h as u64 > MAX_TEXELS {
+            return Result.Err(problem("the shadow atlas exceeds the device limit or 16M texels; use smaller tiles"))
+        }
+        self.atlas = Option.Some(
+            LocalAtlas { depth: atlas_depth(device, w, h)?, size, cols, rows },
+        )
+        self.color = Option.None
+        self.slots.clear()
+        Result.Ok(true)
+    }
+    /// Draw the tiles of every light that changed or whose surroundings did.
+    /// The second result is true if `image` is another texture now.
+    fn update(
+        &mut self,
+        device: &Device,
+        scene: &LocalScene,
+        instances: [DrawInstance],
+        config: LocalShadowConfig,
+    ): Result<
+        (LocalShadowStats, bool),
+        GpuError,
+    > {
+        if !config.valid() {
+            return Result.Err(problem("tiles are a power of two from 64 to 2048 texels, and the bias 0 to 8 of them"))
+        }
+        let mut stats = LocalShadowStats {
+            lights: self.casters.len(),
+            redrawn: 0,
+            tiles: 0,
+            caster_instances: 0,
+            draws: 0,
+            atlas_width: 0,
+            atlas_height: 0,
+        }
+        if self.casters.is_empty() {
+            self.clear(scene.queue)?
+            return Result.Ok((stats, false))
+        }
+        let mut needed: usize = 0
+        for light in self.casters.iter() {
+            needed += light.tiles()
+        }
+        let fresh = self.reserve(device, config.tile_size, needed)?
+        while self.tiles.len() < needed {
+            self.tiles.push(shadow_tile(device, &self.tile_layout)?)
+        }
+        let mut boxes = mem.replace(&mut self.boxes, .new())
+        world_boxes(instances, &mut boxes)
+        self.boxes = boxes
+
+        let mut write =
+            fresh
+            || self.words[0] != self.casters.len() as f32
+            || self.words[3] != config.bias_texels
+            || self.slots.len() != self.casters.len()
+        self.slots.truncate(self.casters.len())
+        let mut data = List<f32>.new()
+        let mut batches = List<OpaqueBatch>.new()
+        let mut orders = List<Order>.new()
+        let mut first: usize = 0
+        // What the light at hand reaches, and what one of its tiles sees.
+        let mut near = List<usize>.new()
+        let mut seen = List<DrawInstance>.new()
+        for i in 0..self.casters.len() {
+            let light = self.casters[i]
+            near.clear()
+            for n in 0..instances.len() {
+                if reaches(&light, self.boxes[6 * n..6 * n + 6]) {
+                    near.push(n)
+                }
+            }
+            let key = self.key(near.as_slice(), instances, scene)
+            let kept =
+                i < self.slots.len()
+                && self.slots[i].valid
+                && self.slots[i].light == light
+                && self.slots[i].first == first
+                && self.slots[i].key == key
+            if !kept {
+                write = true
+                stats.redrawn += 1
+                for face in 0..light.tiles() {
+                    let tile = first + face
+                    let (view, texel) = tile_view(&light, face, config.tile_size)?
+                    let clip = view.stable_clip()
+                    let raw = clip.column_major()
+                    for n in 0..16 as usize {
+                        self.words[CLIPS_AT + 16 * tile + n] = raw[n]
+                    }
+                    scene.queue.write_f32(&self.tiles[tile].params, 0, raw)?
+                    self.words[LIGHTS_AT + 4 * i + 3] = texel
+                    let frustum = view.frustum()
+                    seen.clear()
+                    for n in near.iter() {
+                        if frustum.visible(instances[n].bounds, &instances[n].world) {
+                            // lint: allow(large_copy_in_loop)
+                            seen.push(instances[n])
+                        }
+                    }
+                    let q = RenderQueue.casters(&view, seen.as_slice())
+                    let before = data.len() / INSTANCE_STRIDE_F32
+                    if before + q.instance_count() > scene.capacity {
+                        stats.draws += self.flush(
+                            device,
+                            scene,
+                            orders.as_slice(),
+                            batches.as_slice(),
+                            data.as_slice(),
+                        )?
+                        data.clear()
+                        batches.clear()
+                        orders.clear()
+                    }
+                    let base = (data.len() / INSTANCE_STRIDE_F32) as u32
+                    let order = Order { tile, first: batches.len(), count: q.batches().len() }
+                    for b in q.batches() {
+                        batches.push(
+                            OpaqueBatch {
+                                mesh_id: b.mesh_id,
+                                material_id: b.material_id,
+                                first_instance: b.first_instance + base,
+                                instance_count: b.instance_count,
+                            },
+                        )
+                    }
+                    orders.push(order)
+                    data.extend_from_slice(q.instance_f32())
+                    stats.tiles += 1
+                    stats.caster_instances += q.instance_count()
+                }
+                let slot = Slot { light, first, key, valid: true }
+                if i < self.slots.len() {
+                    self.slots[i] = slot
+                } else {
+                    self.slots.push(slot)
+                }
+                self.words[LIGHTS_AT + 4 * i] = if light.spot { 1.0 } else { 0.0 }
+                self.words[LIGHTS_AT + 4 * i + 1] = light.index as f32
+                self.words[LIGHTS_AT + 4 * i + 2] = first as f32
+            }
+            first += light.tiles()
+        }
+        if !orders.is_empty() {
+            stats.draws += self.flush(device, scene, orders.as_slice(), batches.as_slice(), data.as_slice())?
+        }
+        if let Option.Some(a) = self.atlas {
+            stats.atlas_width = a.cols * a.size
+            stats.atlas_height = a.rows * a.size
+            self.words[2] = a.cols as f32
+        }
+        if write {
+            self.words[0] = self.casters.len() as f32
+            self.words[1] = config.tile_size as f32
+            self.words[3] = config.bias_texels
+            scene.queue.write_f32(&self.params, 0, self.words.as_slice())?
+        }
+        Result.Ok((stats, fresh))
+    }
+    priv fn flush(
+        &mut self,
+        device: &Device,
+        scene: &LocalScene,
+        orders: [Order],
+        batches: [OpaqueBatch],
+        data: [f32],
+    ): Result<usize, GpuError> {
+        let mut holes = false
+        for b in batches {
+            if b.mesh_id as usize >= scene.meshes.len() || b.material_id as usize >= scene.modes.len() {
+                return Result.Err(problem("a caster names an unknown mesh or material"))
+            }
+            holes = holes || scene.modes[b.material_id as usize] == AlphaMode.Mask
+        }
+        if self.pipes.is_none() {
+            self.pipes = Option.Some(
+                LocalPipes {
+                    wipe: position_pipeline(device, scene.shader, &self.layout, "vs_wipe", true)?,
+                    one_sided: position_pipeline(device, scene.shader, &self.layout, "vs_caster_position", false)?,
+                    two_sided: position_pipeline(device, scene.shader, &self.layout, "vs_caster_position", true)?,
+                },
+            )
+        }
+        if holes && self.cutout.is_none() {
+            self.cutout = Option.Some(caster_pipeline(device, scene.shader, &self.layout)?)
+        }
+        if !data.is_empty() {
+            scene.queue.write_f32(scene.rows, 0, data)?
+        }
+        let atlas = match self.atlas {
+            Option.Some(a) => &a,
+            Option.None => return Result.Err(problem("missing atlas")),
+        }
+        if holes && self.color.is_none() {
+            self.color = Option.Some(device.render_target(atlas.cols * atlas.size, atlas.rows * atlas.size)?)
+        }
+        let pipes = match self.pipes {
+            Option.Some(p) => &p,
+            Option.None => return Result.Err(problem("missing pipelines")),
+        }
+        let mut draws: usize = 0
+        for solid in [true, false] {
+            if !solid && !holes {
+                break
+            }
+            let commands = device.command_encoder()?
+            let mut pass = if solid {
+                commands.begin_depth_only(&atlas.depth, .Load)?
+            } else {
+                match self.color {
+                    Option.Some(c) => commands.load_render_depth(&c, &atlas.depth)?,
+                    Option.None => return Result.Err(problem("missing color target")),
+                }
+            }
+            pass.set_bind_group(0, scene.world)?
+            pass.set_bind_group(1, &self.blank)?
+            pass.set_bind_group(2, scene.maps.fallback())?
+            for order in orders {
+                let (x, y) = (order.tile as u32 % atlas.cols * atlas.size, order.tile as u32 / atlas.cols * atlas.size)
+                pass.set_viewport(x as f32, y as f32, atlas.size as f32, atlas.size as f32)?
+                pass.set_scissor(x, y, atlas.size, atlas.size)?
+                pass.set_bind_group(3, &self.tiles[order.tile].group)?
+                if solid {
+                    // What the tile showed before goes to the far end.
+                    pass.set_pipeline(&pipes.wipe)?
+                    pass.draw(3)?
+                }
+                let mut sided: Option<bool> = Option.None
+                for b in batches[order.first..order.first + order.count] {
+                    let mat = b.material_id as usize
+                    if (scene.modes[mat] == AlphaMode.Mask) == solid {
+                        continue
+                    }
+                    if solid && sided != Option.Some(scene.two_sided[mat]) {
+                        sided = Option.Some(scene.two_sided[mat])
+                        pass.set_pipeline(if scene.two_sided[mat] { &pipes.two_sided } else { &pipes.one_sided })?
+                    }
+                    if !solid {
+                        if let Option.Some(p) = self.cutout {
+                            pass.set_pipeline(&p)?
+                        }
+                        pass.set_bind_group(2, scene.maps.get(b.material_id))?
+                    }
+                    let mesh = &scene.meshes[b.mesh_id as usize]
+                    pass.set_vertex_buffer(mesh.buffer())?
+                    pass.draw(mesh.vertices(), b.instance_count, 0, b.first_instance)?
+                    draws += 1
+                }
+            }
+            submit_stage(device, scene.queue, scene.timer, .LocalShadows, pass.end()?.finish()?)?
+        }
+        Result.Ok(draws)
+    }
+}

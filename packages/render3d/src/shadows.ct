@@ -23,24 +23,52 @@ priv use gpu.{
 priv use camera.Camera3d
 priv use cascades.DirectionalCascades
 priv use lighting.CascadeConfig
+priv use local_shadows.LocalShadows
 priv use maps.MaterialMaps
+priv use material.AlphaMode
 priv use mesh.GpuMesh
 priv use scene.{OpaqueBatch, ViewStamp}
+priv use timing.{PassTimer, submit_stage, texels}
 
 priv fn problem(m: str): GpuError {
     GpuError { operation: "DirectionalShadows".to_string(), message: m.to_string() }
 }
 fn sample_layout(device: &Device): Result<BindGroupLayout, GpuError> {
-    let slots = [Binding.new(0, .Uniform, .Fragment), Binding.new(1, .DepthTexture, .Fragment)]
-    device.bind_group_layout(slots[0..2])
+    // The sun's cascades, then the atlas of the spot and point lights.
+    let slots = [
+        Binding.new(0, .Uniform, .Fragment),
+        Binding.new(1, .DepthTexture, .Fragment),
+        Binding.new(2, .Uniform, .Fragment),
+        Binding.new(3, .DepthTexture, .Fragment),
+    ]
+    device.bind_group_layout(slots[0..4])
 }
-priv fn read_group(layout: &BindGroupLayout, params: &Buffer, image: &Texture): Result<BindGroup, GpuError> {
+/// No shadows at all, and no atlas that a pass could be drawing into.
+fn blank_group(device: &Device, layout: &BindGroupLayout): Result<BindGroup, GpuError> {
+    let nothing = atlas_depth(device, 1, 1)?
+    read_group(
+        layout,
+        &device.buffer(304, BufferUsage.uniform())?,
+        &nothing,
+        &device.buffer(3216, BufferUsage.uniform())?,
+        &nothing,
+    )
+}
+priv fn read_group(
+    layout: &BindGroupLayout,
+    params: &Buffer,
+    image: &Texture,
+    local: &Buffer,
+    local_image: &Texture,
+): Result<BindGroup, GpuError> {
     let mut b = layout.bindings()?
     b.buffer(0, params)?
     b.texture(1, &image.view()?)?
+    b.buffer(2, local)?
+    b.texture(3, &local_image.view()?)?
     b.finish()
 }
-priv fn atlas_depth(device: &Device, w: u32, h: u32): Result<Texture, GpuError> {
+fn atlas_depth(device: &Device, w: u32, h: u32): Result<Texture, GpuError> {
     device.texture_with_usage(
         w,
         h,
@@ -48,12 +76,13 @@ priv fn atlas_depth(device: &Device, w: u32, h: u32): Result<Texture, GpuError> 
         TextureUsage.render_attachment().combine(TextureUsage.texture_binding()),
     )
 }
-priv struct Tile {
+struct ShadowTile {
     params: Buffer,
     group: BindGroup,
 }
 priv struct Atlas {
-    color: Texture,
+    /// Only for casters with holes, whose pipeline needs a color target.
+    color: Option<Texture>,
     z: Texture,
     size: u32,
     rows: u32,
@@ -68,15 +97,44 @@ struct ShadowStats : Copy, Clone, Debug {
     atlas_height: u32,
 }
 priv struct CasterPass {
-    pipe: RenderPipeline,
-    tiles: List<Tile>,
+    one_sided: RenderPipeline,
+    two_sided: RenderPipeline,
+    cutout: Option<RenderPipeline>,
+    tiles: List<ShadowTile>,
 }
 /// One cascade's matrix, in the place of the lit passes' cluster group.
 fn tile_layout(device: &Device): Result<BindGroupLayout, GpuError> {
     let tile = [Binding.new(0, .Uniform, .Vertex)]
     device.bind_group_layout(tile[0..1])
 }
-priv fn create_caster(device: &Device, shader: &ShaderModule, layout: &PipelineLayout): Result<CasterPass, GpuError> {
+fn shadow_tile(device: &Device, layout: &BindGroupLayout): Result<ShadowTile, GpuError> {
+    let params = device.buffer(64, BufferUsage.uniform())?
+    let mut bind = layout.bindings()?
+    bind.buffer(0, &params)?
+    Result.Ok(ShadowTile { params, group: bind.finish()? })
+}
+/// Draws nothing but depth, from positions alone.
+fn position_pipeline(
+    device: &Device,
+    shader: &ShaderModule,
+    layout: &PipelineLayout,
+    entry: str,
+    sided: bool,
+): Result<RenderPipeline, GpuError> {
+    let mut c = RenderConfig.new()
+    c.vertex_entry = entry.to_string()
+    if entry != "vs_wipe" {
+        c.stride = 48
+        c.attributes.push(VertexAttribute.new(0, .Float32x4, 0))
+    }
+    c.depth = Option.Some(.Depth24Plus)
+    c.compare = if entry == "vs_wipe" { Compare.Always } else { Compare.Less }
+    c.depth_write = true
+    c.cull = if sided { .Off } else { .Back }
+    device.render_depth_pipeline_with_layout(shader, &c, layout)
+}
+/// Draws casters with their cutouts; needs a color target beside the depth.
+fn caster_pipeline(device: &Device, shader: &ShaderModule, layout: &PipelineLayout): Result<RenderPipeline, GpuError> {
     let mut cfg = RenderConfig.new()
     cfg.stride = 48
     cfg.vertex_entry = "vs_caster".to_string()
@@ -87,47 +145,73 @@ priv fn create_caster(device: &Device, shader: &ShaderModule, layout: &PipelineL
     cfg.depth = Option.Some(.Depth24Plus)
     cfg.compare = Compare.Less
     cfg.depth_write = true
-    let pipe = device.render_pipeline_with_layout(shader, &cfg, layout)?
-    let l = pipe.bind_group_layout(3)?
-    let mut tiles = List<Tile>.with_capacity(4)
+    device.render_pipeline_with_layout(shader, &cfg, layout)
+}
+priv fn create_caster(device: &Device, shader: &ShaderModule, layout: &PipelineLayout): Result<CasterPass, GpuError> {
+    let one_sided = position_pipeline(device, shader, layout, "vs_caster_position", false)?
+    let two_sided = position_pipeline(device, shader, layout, "vs_caster_position", true)?
+    let l = one_sided.bind_group_layout(3)?
+    let mut tiles = List<ShadowTile>.with_capacity(4)
     for _ in 0..4 {
-        let item = device.buffer(64, BufferUsage.uniform())?
-        let mut bind = l.bindings()?
-        bind.buffer(0, &item)?
-        tiles.push(Tile { params: item, group: bind.finish()? })
+        tiles.push(shadow_tile(device, &l)?)
     }
-    Result.Ok(CasterPass { pipe, tiles })
+    Result.Ok(CasterPass { one_sided, two_sided, cutout: Option.None, tiles })
 }
 struct SunShadows {
     priv layout: PipelineLayout,
     priv caster: Option<CasterPass>,
     priv params: Buffer,
+    // What the fallback shows in place of a sun shadow.
+    priv empty: Buffer,
+    priv nothing: Texture,
     priv fallback: BindGroup,
     priv image: Option<Atlas>,
     priv stamp: Option<ViewStamp>,
     priv index: usize,
 }
 SunShadows {
-    fn new(device: &Device, layout: &BindGroupLayout, caster_layout: PipelineLayout): Result<
+    fn new(device: &Device, layout: &BindGroupLayout, caster_layout: PipelineLayout, local: &LocalShadows): Result<
         SunShadows,
         GpuError,
     > {
         // WebGPU zero-initializes the fallback params/texture; count zero
         // selects full directional visibility without looking up any depth.
         let empty = device.buffer(304, BufferUsage.uniform())?
-        let fallback = read_group(layout, &empty, &atlas_depth(device, 1, 1)?)?
+        let nothing = atlas_depth(device, 1, 1)?
+        let fallback = read_group(layout, &empty, &nothing, &local.params, local.image())?
         let params = device.buffer(304, BufferUsage.uniform())?
         Result.Ok(
             SunShadows {
                 layout: caster_layout,
                 caster: Option.None,
                 params,
+                empty,
+                nothing,
                 fallback,
                 image: Option.None,
                 stamp: Option.None,
                 index: 0,
             },
         )
+    }
+    /// Sample another atlas of the spot and point lights from now on.
+    fn rebind(&mut self, layout: &BindGroupLayout, local: &LocalShadows): Result<(), GpuError> {
+        self.fallback = read_group(layout, &self.empty, &self.nothing, &local.params, local.image())?
+        let sample = match self.image {
+            Option.Some(a) => read_group(layout, &self.params, &a.z, &local.params, local.image())?,
+            Option.None => return Result.Ok(()),
+        }
+        if let Option.Some(mut a) = self.image.take() {
+            a.sample = sample
+            self.image = Option.Some(a)
+        }
+        Result.Ok(())
+    }
+    fn bytes(&self): u64 {
+        match self.image {
+            Option.Some(a) => texels(&a.z, 4) * (if a.color.is_some() { 2 } else { 1 }),
+            Option.None => 0,
+        }
     }
     fn invalidate(&mut self) {
         self.stamp = Option.None
@@ -163,7 +247,11 @@ SunShadows {
         maps: &MaterialMaps,
         batches: [OpaqueBatch],
         meshes: &List<GpuMesh>,
+        modes: [AlphaMode],
+        two_sided: [bool],
         count: usize,
+        local: &LocalShadows,
+        timer: &Option<PassTimer>,
     ): Result<ShadowStats, GpuError> {
         if !bias.is_finite() || bias < 0.0 || bias > 0.05 {
             return Result.Err(problem("receiver bias must be normalized in 0..=0.05"))
@@ -183,18 +271,34 @@ SunShadows {
             Option.Some(a) => a.size != sz || a.cols != cols || a.rows != rows,
         }
         self.invalidate()
-        if self.caster.is_none() {
-            self.caster = Option.Some(create_caster(device, shader, &self.layout)?)
+        let mut holes = false
+        for b in batches {
+            holes = holes || modes[b.material_id as usize] == AlphaMode.Mask
         }
+        let mut ready = match self.caster.take() {
+            Option.Some(v) => v,
+            Option.None => create_caster(device, shader, &self.layout)?,
+        }
+        if holes && ready.cutout.is_none() {
+            ready.cutout = Option.Some(caster_pipeline(device, shader, &self.layout)?)
+        }
+        self.caster = Option.Some(ready)
         let caster = match self.caster {
             Option.Some(v) => &v,
             Option.None => return Result.Err(problem("missing caster pipeline")),
         }
         if replace {
-            let color = device.render_target(w, h)?
             let z = atlas_depth(device, w, h)?
-            let sample = read_group(layout, &self.params, &z)?
-            self.image = Option.Some(Atlas { color, z, size: sz, rows, cols, sample })
+            let sample = read_group(layout, &self.params, &z, &local.params, local.image())?
+            self.image = Option.Some(Atlas { color: Option.None, z, size: sz, rows, cols, sample })
+        }
+        if holes {
+            if let Option.Some(mut a) = self.image.take() {
+                if a.color.is_none() {
+                    a.color = Option.Some(device.render_target(w, h)?)
+                }
+                self.image = Option.Some(a)
+            }
         }
         let a = match self.image {
             Option.Some(value) => &value,
@@ -221,24 +325,52 @@ SunShadows {
         v[74] = bias
         v[75] = sz as f32
         queue.write_f32(&self.params, 0, v[0..76])?
-        let mut pass = device.command_encoder()?.begin_render_depth(&a.color, &a.z, 0)?
-        pass.set_pipeline(&caster.pipe)?
-        pass.set_bind_group(0, world)?
-        pass.set_bind_group(1, &self.fallback)?
-        for c in 0..n {
-            let x = (c as u32 % cols) * sz
-            let y = (c as u32 / cols) * sz
-            pass.set_viewport(x as f32, y as f32, sz as f32, sz as f32)?
-            pass.set_scissor(x, y, sz, sz)?
-            pass.set_bind_group(3, &caster.tiles[c].group)?
-            for b in batches {
-                pass.set_bind_group(2, maps.get(b.material_id))?
-                let mesh = &meshes[b.mesh_id as usize]
-                pass.set_vertex_buffer(mesh.buffer())?
-                pass.draw(mesh.vertices(), b.instance_count, 0, b.first_instance)?
+        // Solid casters need no fragment shader; those with holes come after.
+        for solid in [true, false] {
+            if !solid && !holes {
+                break
             }
+            let commands = device.command_encoder()?
+            let mut pass = if solid {
+                commands.begin_depth_only(&a.z)?
+            } else {
+                match a.color {
+                    Option.Some(color) => commands.load_render_depth(&color, &a.z)?,
+                    Option.None => return Result.Err(problem("missing color target")),
+                }
+            }
+            pass.set_bind_group(0, world)?
+            pass.set_bind_group(1, &self.fallback)?
+            pass.set_bind_group(2, maps.fallback())?
+            for c in 0..n {
+                let x = (c as u32 % cols) * sz
+                let y = (c as u32 / cols) * sz
+                pass.set_viewport(x as f32, y as f32, sz as f32, sz as f32)?
+                pass.set_scissor(x, y, sz, sz)?
+                pass.set_bind_group(3, &caster.tiles[c].group)?
+                let mut sided: Option<bool> = Option.None
+                for b in batches {
+                    let mat = b.material_id as usize
+                    if (modes[mat] == AlphaMode.Mask) == solid {
+                        continue
+                    }
+                    if solid && sided != Option.Some(two_sided[mat]) {
+                        sided = Option.Some(two_sided[mat])
+                        pass.set_pipeline(if two_sided[mat] { &caster.two_sided } else { &caster.one_sided })?
+                    }
+                    if !solid {
+                        if let Option.Some(p) = caster.cutout {
+                            pass.set_pipeline(&p)?
+                        }
+                        pass.set_bind_group(2, maps.get(b.material_id))?
+                    }
+                    let mesh = &meshes[b.mesh_id as usize]
+                    pass.set_vertex_buffer(mesh.buffer())?
+                    pass.draw(mesh.vertices(), b.instance_count, 0, b.first_instance)?
+                }
+            }
+            submit_stage(device, &queue, timer, .SunShadows, pass.end()?.finish()?)?
         }
-        queue.submit(pass.end()?.finish()?)?
         self.stamp = Option.Some(ViewStamp.stable(camera))
         self.index = index
         Result.Ok(

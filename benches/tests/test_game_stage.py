@@ -36,6 +36,19 @@ class Gate(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.verify(r, base)
 
+    def test_a_slower_time_must_repeat_but_a_budget_need_not(self):
+        base = mock_receipt()
+        def slow(*ops):
+            r = copy.deepcopy(base)
+            for op in ops:
+                r["results"]["1000"][op]["time_ns"]["median"] = 200
+            return bench.verify(r, base)
+        self.assertEqual(bench.repeated(slow("events"), slow("iterate")), [])
+        self.assertEqual(len(bench.repeated(slow("events", "iterate"), slow("iterate"))), 1)
+        greedy = copy.deepcopy(base)
+        greedy["results"]["1000"]["iterate"]["max_heap_requests"] = 1
+        self.assertEqual(len(bench.repeated(bench.verify(greedy, base), [])), 1)
+
     def test_zero_counter_cannot_stand_in_for_instrumentation(self):
         r = mock_receipt()
         r["results"]["10000"]["spawn"]["max_heap_requests"] = 0

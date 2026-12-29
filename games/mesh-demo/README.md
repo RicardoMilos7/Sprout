@@ -39,6 +39,36 @@ The HDR case checks 32,608 pixels at four exposures against a CPU tone map of th
 
 The same gate also renders two directional shadow cascades into a 512×256 atlas. A caster entirely outside the main frustum darkens a visible receiver first in the near split, then the far split. Lit controls guard against self-shadow; alpha-masking the caster by constant or texture restores the original pixel. Clearing the caster texture makes it cast again. This catches replacing world casters with camera-visible objects, reversed depth/UV, stale histories, and sampling the wrong cascade tile.
 
+### The whole renderer at 1080p
+
+```sh
+SPROUT_NIGHT_BENCH=600 SPROUT_NIGHT_QUALITY=full SPROUT_NIGHT_POLICY=moving carrot run games/mesh-demo --release --locked
+```
+
+10,000 boxes of 12 triangles on a floor, lit by the moon and 999 lamps. The moon, four spot and three point lights cast
+shadows. `moving` moves the camera and all eight, so bins, two or three sun tiles and 22 lamp tiles are made anew in every
+frame; `still` keeps the shadows. `light` is the cheaper `RenderQuality`. `SPROUT_NIGHT_PICTURE=file` saves the last picture as
+raw RGBA. After the timing the picture is compared with one that visits all 1,000 lights in every pixel: the largest
+difference was 0 in every run. Another without lamp shadows must differ only by being brighter.
+
+**On the [reference PC](../../docs/reference-hardware.md)** (Radeon RX 7800 XT, Dx12, December 29, 2026), 600 frames each, twice.
+A frame lasts until the graphics card is done with it; none took 16.7 ms.
+
+| 1920×1080, ms | Median | p99 | Worst | Memory |
+| --- | ---: | ---: | ---: | ---: |
+| `full`, `moving` | 9.13–9.17 | 10.50–10.51 | 14.5 | 169 MB |
+| `full`, `still` | 5.60–5.63 | 6.43–6.57 | 11.4 | 169 MB |
+| `light`, `moving` | 7.12–7.63 | 8.24–9.89 | 10.4 | 45 MB |
+| `light`, `still` | 5.15–5.71 | 6.09–6.50 | 11.0 | 45 MB |
+
+| Median time of the graphics card, µs | Light bins | Sun shadows | Lamp shadows | Depth prepass | Color | Motion | Bloom, tone map |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `full`, `moving` | 490 | 151 | 69 | 80 | 3,723 | 183 | 205 |
+| `light`, `moving` | 498 | 85 | 76 | – | 2,533 | – | – |
+
+Memory of `full`: targets 33, HDR and bloom 22, sun shadows 67, lamp shadows 25, light bins 12, ambient occlusion 8, tables
+1.5 MB. The processor needs about 4.9 ms of the moving frame, mostly to sort the boxes for the picture and the shadows.
+
 ### Actual 1080p shadow gate
 
 ```sh

@@ -28,7 +28,7 @@ Stage-A forward 3D rendering building blocks for Sprout. Uses right-handed world
 | `5` | `storage, read` | `array<PointLight>` (48 bytes/light) |
 | `6` | `storage, read` | `array<SpotLight>` (64 bytes/light) |
 
-The portable pipeline uses one RGBA8 color pass and, when requested, a separate velocity pass with its own depth. Group 1 supplies sun-shadow state, group 2 the five material maps and their settings; group 3 only supplies the current shadow-cascade matrix in the caster pass. Colour pipelines are compiled for what a renderer uses: `set_ssao`, `set_irradiance_probes` and `update_light_clusters` build theirs, and the first draw without any of them builds the plain one. On Direct3D 12 each takes about a second, so turn on what a scene needs before its first frame.
+The portable pipeline uses one RGBA8 color pass and, when requested, a separate velocity pass with its own depth. Group 1 supplies the shadows of the sun and of spot and point lights, group 2 the five material maps and their settings; group 3 only supplies the matrix of the current shadow tile in the caster passes. Colour pipelines are compiled for what a renderer uses: `set_ssao`, `set_irradiance_probes` and `update_light_clusters` build theirs, and the first draw without any of them builds the plain one. On Direct3D 12 each takes about a second, so turn on what a scene needs before its first frame.
 
 ## Verification
 
@@ -160,9 +160,47 @@ let shadow = renderer.update_sun_shadows(&device, &camera, sun_index, world_inst
 let _ = renderer.draw(&device, &camera, &visible, 0x182338ff)?
 ```
 
-The optional last two numbers are upstream caster reach in world units and receiver bias in normalized light depth. One selected directional light supports 1–4 PSSM splits: the fitter intersects the actual perspective/off-center/orthographic camera frustum, snaps a stable radius to shadow texels, and extends toward the light for offscreen occluders. Opaque and alpha-masked geometry writes a tiled GPU depth atlas; blended objects do not cast. The forward BRDF uses tile-clamped 3×3 PCF and receiver-plane depth correction. The temporary color attachment allows fragment discard for masked casters even on providers whose depth-only pipeline has no fragment shader.
+The optional last two numbers are upstream caster reach in world units and receiver bias in normalized light depth. One selected directional light supports 1–4 PSSM splits: the fitter intersects the actual perspective/off-center/orthographic camera frustum, snaps a stable radius to shadow texels, and extends toward the light for offscreen occluders. Opaque and alpha-masked geometry writes a tiled GPU depth atlas; blended objects do not cast. The forward BRDF uses tile-clamped 3×3 PCF and receiver-plane depth correction. Opaque casters are drawn from positions alone, without a fragment shader; the first caster with cutouts adds a second pass and its color attachment.
 
-The atlas is retained across frames. Refresh it after moving a caster or receiver camera; a changed camera or light direction deliberately falls back to **unshadowed** rather than applying a stale map. Same-view raster jitter does not require refitting. Use `clear_sun_shadows()` to turn it off. Tile size is subject to the device texture limit and a 16-million-texel atlas budget. Cascades do not currently overlap/fade at splits, and spot/point-light shadows are not implemented.
+The atlas is retained across frames. Refresh it after moving a caster or receiver camera; a changed camera or light direction deliberately falls back to **unshadowed** rather than applying a stale map. Same-view raster jitter does not require refitting. Use `clear_sun_shadows()` to turn it off. Tile size is subject to the device texture limit and a 16-million-texel atlas budget. Cascades do not currently overlap/fade at splits.
+
+### Shadows of spot and point lights
+
+Set `casts_shadow: true` on the lights of the rig, then hand over **all** instances that may cast, as for the sun:
+
+```carrot
+renderer.set_lights(&rig)?
+let stats = renderer.update_local_shadows(&device, world_instances, LocalShadowConfig.default())?
+```
+
+- At most eight lights of a rig cast shadows, the sun included. A spot light has one tile, a point light six, in one
+  depth atlas of at most 48 tiles and 16 million texels. `tile_size` is a power of two from 64 to 2048.
+- Call it in every frame. A light's tiles are drawn again only if the light changed, or an instance, mesh or cutout
+  within its range did; `stats.redrawn` says how many lights that was. The camera does not matter.
+- A light that moved has no shadow until the next update. `clear_local_shadows()?` turns them all off.
+- The filter is 3×3 with a smooth edge. `bias_texels` moves the receiver off its surface in texels of its distance, so
+  one value suits near and far surfaces. Blended objects do not cast.
+
+`games/mesh-demo` compares both kinds with the exact geometric shadow on each of the six sides of the light, with and
+without light bins.
+
+### Quality, times and memory
+
+`RenderQuality.full()` and `RenderQuality.light()` bundle the choices above. The light one is meant for phones, browsers
+and computers without a graphics card: one 8-bit color pass, two 1024² sun tiles, 256² lamp tiles, no ambient occlusion,
+motion or bloom. Games and Studio use it when the processor draws. It has not been measured on a phone or in a browser.
+
+```carrot
+let quality = RenderQuality.light()
+let mut renderer = ForwardRenderer.new(&device, quality.settings(width, height), 10000, 256)?
+renderer.update_sun_shadows(&device, &camera, 0, world, quality.sun(0.1, 60.0))?
+renderer.update_local_shadows(&device, world, quality.lamps)?
+```
+
+`memory()` lists the bytes behind targets, atlases, tables and meshes. With `set_pass_timing(&device, true)?` on a device
+that has the `timestamp_query` feature, `start_pass_times()?` before a frame and `read_pass_times(&device)?` after it give
+the graphics card's time for each stage. [The night scene](../../games/mesh-demo/README.md#the-whole-renderer-at-1080p)
+reports both for 1,000 lights and 10,000 boxes.
 
 ### Sky background
 

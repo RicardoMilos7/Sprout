@@ -37,6 +37,7 @@ priv use clusters.{ClusterCensus, ClusterConfig, ClusterLayout, LightClusters, c
 priv use gpu_cull.{GpuBatch, GpuCullMemory, GpuCullPipeline, GpuForwardStats, GpuScene, append_instance, order}
 priv use lighting.{LightRig, MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SPOT_LIGHTS}
 priv use lighting.CascadeConfig
+priv use local_shadows.{LocalScene, LocalShadowConfig, LocalShadowStats, LocalShadows, local_casters}
 priv use maps.{MapOptions, MaterialMap, MaterialMaps, map_layout}
 priv use material.{AlphaMode, PbrMaterial}
 priv use mesh.GpuMesh
@@ -48,6 +49,7 @@ priv use scene.DrawInstance
 priv use shadows.{ShadowStats, SunShadows, sample_layout, tile_layout}
 priv use skin.SkinPipeline
 priv use skybox.SkyBackground
+priv use timing.{PassTimer, RenderMemory, RenderStage, StageTime, submit_stage, texels}
 priv fn reject(message: str): GpuError {
     GpuError { operation: "ForwardRenderer".to_string(), message: message.to_string() }
 }
@@ -211,6 +213,10 @@ struct ForwardRenderer {
     priv resident: Option<ResidentScene>,
     priv gpu_scene: Option<GpuScene>,
     priv sun: SunShadows,
+    priv local: LocalShadows,
+    // How often each mesh and the outline of each material changed.
+    priv mesh_edits: List<u32>,
+    priv material_edits: List<u32>,
     priv maps: MaterialMaps,
     priv sky: SkyBackground,
     priv clusters: LightClusters,
@@ -219,6 +225,7 @@ struct ForwardRenderer {
     priv directions: [Vec3f; 4],
     priv casts: [bool; 4],
     priv dir_count: usize,
+    priv timer: Option<PassTimer>,
 }
 ForwardRenderer {
     fn new(device: &Device, settings: Render3dConfig, max_instances: usize, max_materials: usize): Result<
@@ -284,8 +291,10 @@ ForwardRenderer {
         let images = map_layout(device)?
         let caster = [bindings, sl, images, tile_layout(device)?]
         let caster_layout = device.pipeline_layout(caster[0..4])?
-        let [bindings, sl, images, _] = caster
-        let sun = SunShadows.new(device, &sl, caster_layout)?
+        let local_layout = device.pipeline_layout(caster[0..4])?
+        let [bindings, sl, images, tile] = caster
+        let local = LocalShadows.new(device, &sl, local_layout, tile)?
+        let sun = SunShadows.new(device, &sl, caster_layout, &local)?
         let maps = MaterialMaps.new(device, &images, max_materials)?
         let cl = cluster_layout(device)?
         let clusters = LightClusters.new(device, &cl)?
@@ -334,6 +343,9 @@ ForwardRenderer {
             resident: Option.None,
             gpu_scene: Option.None,
             sun,
+            local,
+            mesh_edits: .new(),
+            material_edits: .new(),
             maps,
             sky: SkyBackground.new(),
             clusters,
@@ -342,6 +354,7 @@ ForwardRenderer {
             directions: [Vec3f.new(0.0, 0.0, 0.0); 4],
             casts: [false; 4],
             dir_count: 0,
+            timer: Option.None,
         }
         out.set_lights(&LightRig.new())?
         Result.Ok(out)
@@ -449,8 +462,63 @@ ForwardRenderer {
         timer: Option<&TimestampQueries>,
     ): Result<(), GpuError> {
         match self.hdr {
-            Option.Some(h) => h.post.run(device, &self.settings, source, &self.color, clear, timer),
+            Option.Some(h) => h.post.run(device, &self.settings, source, &self.color, clear, timer, &self.timer),
             Option.None => Result.Err(reject("only an HDR renderer has a separate present pass")),
+        }
+    }
+    /// Measure the passes of the coming frames, or stop. The device needs the
+    /// `timestamp_query` feature. The marks around the passes cost a little, so
+    /// leave this off in a game.
+    fn set_pass_timing(&mut self, device: &Device, on: bool): Result<(), GpuError> {
+        self.timer = if on { Option.Some(PassTimer.new(device)?) } else { Option.None }
+        Result.Ok(())
+    }
+    /// A measured frame begins here, before its lights and shadows are updated.
+    fn start_pass_times(&self): Result<(), GpuError> {
+        match self.timer {
+            Option.Some(t) => Result.Ok(t.start()),
+            Option.None => Result.Err(reject("pass timing is off")),
+        }
+    }
+    /// How long the graphics card took for each pass since `start_pass_times`.
+    /// Waits until it is done.
+    fn read_pass_times(&mut self, device: &Device): Result<List<StageTime>, GpuError> {
+        if let Option.Some(mut t) = self.timer.take() {
+            let times = t.read(device, &self.queue)
+            self.timer = Option.Some(t)
+            return times
+        }
+        Result.Err(reject("pass timing is off"))
+    }
+    /// What this renderer keeps on the graphics card. Textures of materials and
+    /// skies belong to whoever made them and are not counted.
+    fn memory(&self): RenderMemory {
+        let mut targets = texels(&self.color, 4) + texels(&self.z, 4)
+        if let Option.Some(m) = self.motion {
+            targets += texels(&m.encoded, 4) + texels(&m.depth, 4)
+        }
+        let hdr = self.hdr_memory()
+        let mut meshes: u64 = 0
+        for m in self.meshes.iter() {
+            meshes += m.buffer().size()
+        }
+        let mut tables = self.instances.size() + self.materials.size() + self.environment.size()
+        tables += self.sunlight.size() + self.points.size() + self.spots.size()
+        if let Option.Some(r) = self.resident {
+            tables += r.data.size()
+        }
+        RenderMemory {
+            targets,
+            hdr: hdr.radiance + hdr.bloom,
+            sun_shadows: self.sun.bytes(),
+            local_shadows: self.local.bytes(),
+            light_bins: self.clusters.bytes(),
+            ambient_occlusion: match self.clusters.ambient_depth() {
+                Option.Some(o) => texels(&o.image, 4),
+                Option.None => 0,
+            },
+            tables,
+            meshes,
         }
     }
     /// Texel storage added by HDR; zero in portable mode.
@@ -525,6 +593,7 @@ ForwardRenderer {
         }
         let id = self.meshes.len() as u32
         self.meshes.push(mesh)
+        self.mesh_edits.push(0)
         Result.Ok(id)
     }
     /// Update the registered mesh in place. Color, depth and shadow draws all
@@ -542,6 +611,7 @@ ForwardRenderer {
         }
         if self.meshes[id as usize].deform_if_changed(d, pipeline, palette, morphs)? {
             self.sun.invalidate()
+            self.mesh_edits[id as usize] += 1
         }
         Result.Ok(())
     }
@@ -554,6 +624,7 @@ ForwardRenderer {
         self.meshes[id as usize] = mesh
         self.resident = Option.None
         self.sun.invalidate()
+        self.mesh_edits[id as usize] += 1
         Result.Ok(())
     }
     fn add_material(&mut self, m: PbrMaterial): Result<u32, GpuError> {
@@ -566,6 +637,7 @@ ForwardRenderer {
         self.queue.write_f32(&self.materials, id as u64 * 48, packed[0..12])?
         self.modes.push(m.alpha_mode)
         self.two_sided.push(m.double_sided)
+        self.material_edits.push(0)
         self.maps.add()
         Result.Ok(id)
     }
@@ -607,6 +679,7 @@ ForwardRenderer {
     priv fn map_changed(&mut self, id: u32, kind: MaterialMap) {
         if kind == MaterialMap.BaseColor && self.modes[id as usize] == AlphaMode.Mask {
             self.sun.invalidate()
+            self.material_edits[id as usize] += 1
         }
     }
     fn set_material(&mut self, id: u32, m: PbrMaterial): Result<(), GpuError> {
@@ -628,6 +701,7 @@ ForwardRenderer {
             || m.alpha_mode == AlphaMode.Mask
             || self.two_sided[id as usize] != m.double_sided {
             self.sun.invalidate()
+            self.material_edits[id as usize] += 1
         }
         self.modes[id as usize] = m.alpha_mode
         self.two_sided[id as usize] = m.double_sided
@@ -667,6 +741,7 @@ ForwardRenderer {
                 }
             }
         }
+        self.local.set_casters(&self.queue, local_casters(rig))?
         self.dir_count = dirs.len()
         self.point_count = rig.point_lights().len()
         self.spot_count = rig.spot_lights().len()
@@ -742,6 +817,8 @@ ForwardRenderer {
     /// Release the depth target and remove the extra prepass and all samples.
     fn clear_ssao(&mut self): Result<(), GpuError> {
         let kinds = self.layouts.clone()
+        // The shading for bins alone may not be built yet.
+        self.clusters.invalidate()
         self.clusters.disable_ao(&kinds.get()[3])
     }
     /// Install precomputed/artist-authored RGB SH radiance. Its diffuse
@@ -778,11 +855,12 @@ ForwardRenderer {
         GpuError,
     > {
         let kinds = self.layouts.clone()
-        self.ensure_features(device, 1)?
-        if self.clusters.has_probes() {
-            self.ensure_features(device, 3)?
+        // The shading with ambient occlusion reads the bins as well.
+        if self.clusters.ambient_depth().is_none() {
+            let probes = self.clusters.has_probes()
+            self.ensure_features(device, if probes { 3 } else { 1 })?
         }
-        self.clusters.build(
+        let layout = self.clusters.build(
             device,
             &kinds.get()[3],
             camera,
@@ -794,7 +872,9 @@ ForwardRenderer {
             self.spot_count,
             cfg,
             jitter_guard_pixels,
-        )
+            &self.timer,
+        )?
+        Result.Ok(layout)
     }
     fn clear_light_clusters(&mut self) {
         self.clusters.invalidate()
@@ -835,7 +915,7 @@ ForwardRenderer {
             self.queue.write_f32(&self.instances, 0, q.instance_f32())?
         }
         let l = &kinds.get()[1]
-        self.sun.render(
+        let stats = self.sun.render(
             device,
             l,
             camera,
@@ -848,11 +928,65 @@ ForwardRenderer {
             &self.maps,
             q.batches(),
             &self.meshes,
+            self.modes.as_slice(),
+            self.two_sided.as_slice(),
             q.instance_count(),
-        )
+            &self.local,
+            &self.timer,
+        )?
+        Result.Ok(stats)
     }
     fn clear_sun_shadows(&mut self) {
         self.sun.invalidate()
+    }
+    /// Shadows of the spot and point lights that are marked as casting them,
+    /// from all potential world casters. Call it after `set_lights` and whenever
+    /// a caster moved: only the tiles of lights that this touches are drawn again,
+    /// so a still scene costs the comparison alone. The camera does not matter.
+    fn update_local_shadows(
+        &mut self,
+        device: &Device,
+        instances: [DrawInstance],
+        config: LocalShadowConfig = LocalShadowConfig.default(),
+    ): Result<LocalShadowStats, GpuError> {
+        if instances.len() > self.max_instances {
+            return Result.Err(reject("caster input exceeds capacity"))
+        }
+        for item in instances {
+            if item.mesh_id as usize >= self.meshes.len() || item.material_id as usize >= self.modes.len() {
+                return Result.Err(reject("invalid mesh/material in shadow casters"))
+            }
+        }
+        let scene = LocalScene {
+            shader: &self.shader,
+            queue: &self.queue,
+            world: &self.group,
+            rows: &self.instances,
+            capacity: self.max_instances,
+            maps: &self.maps,
+            meshes: self.meshes.as_slice(),
+            mesh_edits: self.mesh_edits.as_slice(),
+            material_edits: self.material_edits.as_slice(),
+            modes: self.modes.as_slice(),
+            two_sided: self.two_sided.as_slice(),
+            timer: &self.timer,
+        }
+        let (stats, fresh) = match self.local.update(device, &scene, instances, config) {
+            Result.Ok(done) => done,
+            Result.Err(e) => {
+                // Some tiles may be half done: better no shadow than a wrong one.
+                self.local.clear(&self.queue)?
+                return Result.Err(e)
+            }
+        }
+        if fresh {
+            let kinds = self.layouts.clone()
+            self.sun.rebind(&kinds.get()[1], &self.local)?
+        }
+        Result.Ok(stats)
+    }
+    fn clear_local_shadows(&mut self): Result<(), GpuError> {
+        self.local.clear(&self.queue)
     }
 
     priv fn valid_ids(&self, mesh: u32, mat: u32, blend: bool): bool {
@@ -920,7 +1054,7 @@ ForwardRenderer {
                 p.draw(m.vertices(), b.instance_count, 0, b.first_instance)?
             }
         }
-        self.queue.submit(p.end()?.finish()?)?
+        submit_stage(d, &self.queue, &self.timer, .DepthPrepass, p.end()?.finish()?)?
         Result.Ok((batches.len(), cutout))
     }
     priv fn choose(&self, pass: &mut RenderPass, color: Option<&ColorPipelines>, blend: bool): Result<(), GpuError> {
@@ -934,6 +1068,7 @@ ForwardRenderer {
     }
     priv fn submit(
         &self,
+        device: &Device,
         pass: RenderPass,
         batches: [OpaqueBatch],
         transparent: [TransparentDraw],
@@ -979,7 +1114,8 @@ ForwardRenderer {
                 p.draw(mesh.vertices(), 1, 0, item.instance_index)?
             }
         }
-        self.queue.submit(p.end()?.finish()?)
+        let stage: RenderStage = if color.is_some() { .Color } else { .Motion }
+        submit_stage(device, &self.queue, &self.timer, stage, p.end()?.finish()?)
     }
     priv fn validate_queue(&self, q: &RenderQueue): Result<(), GpuError> {
         if q.instance_count() > self.max_instances {
@@ -1289,6 +1425,7 @@ ForwardRenderer {
             }
         }
         self.submit(
+            device,
             device
                 .command_encoder()?
                 .begin_render_depth(self.scene_target(), &self.z, if self.hdr.is_some() { 0 } else { clear })?,
@@ -1304,6 +1441,7 @@ ForwardRenderer {
         let mut motion_draws: usize = 0
         if let Option.Some(img) = self.motion {
             self.submit(
+                device,
                 device.command_encoder()?.begin_render_depth(&img.encoded, &img.depth, 0)?,
                 batches,
                 transparent,

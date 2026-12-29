@@ -1,0 +1,286 @@
+//! The whole renderer at once at 1920x1080: 10,000 boxes in moonlight and under
+//! 999 lamps. The moon and seven lamps cast shadows. `moving` moves the camera
+//! and every light with a shadow, so all shadow tiles are drawn in every frame;
+//! `still` keeps them. The last picture is compared with one that finds its
+//! lights without bins, and with one without shadows.
+priv use std.env
+priv use std.fs
+priv use std.time.Instant
+
+priv use gpu.{Features, Instance}
+priv use sprout_math.{Quatf, Transform3, Vec3f}
+priv use sprout_render3d.{
+    BloomConfig,
+    Camera3d,
+    ClusterConfig,
+    DirectionalLight,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    MeshData,
+    MeshVertex,
+    PbrMaterial,
+    PointLight,
+    RenderQuality,
+    RenderQueue,
+    RenderStage,
+    SkyEnvironment,
+    SpotLight,
+}
+
+priv const W: u32 = 1920
+priv const H: u32 = 1080
+priv const SIDE: usize = 100
+priv const LAMPS: usize = 999
+priv const BACK: u32 = 0x05070cff
+
+priv fn need(ok: bool, what: str) {
+    if !ok {
+        panic("night scene: {what}")
+    }
+}
+/// A box from -0.5 to 0.5: 12 triangles.
+priv fn block(): Result<MeshData> {
+    let blank = MeshVertex { position: [0.0; 3], normal: [0.0; 3], color: [1.0; 4], uv: [0.0; 2] }
+    let mut out = List<MeshVertex>.with_capacity(36)
+    for face in 0..6 as usize {
+        let axis = face / 2
+        let sign: f32 = if face % 2 == 0 { 1.0 } else { -1.0 }
+        for corner in [0 as usize, 1, 2, 3, 2, 1] {
+            let a: f32 = if corner % 2 == 0 { -0.5 } else { 0.5 }
+            let b: f32 = if corner / 2 == 0 { -0.5 } else { 0.5 }
+            let mut v = blank
+            v.position[axis] = sign * 0.5
+            v.position[(axis + 1) % 3] = a * sign
+            v.position[(axis + 2) % 3] = b
+            v.normal[axis] = sign
+            out.push(v)
+        }
+    }
+    Result.Ok(MeshData.from_vertices(out.as_slice())?)
+}
+/// A repeatable number from 0 to 1.
+priv fn chance(seed: usize): f32 {
+    let mut x = (seed as u32 + 1).wrapping_mul(0x9E3779B1)
+    x = (x ^ (x >> 15)).wrapping_mul(0x85EBCA77)
+    x = x ^ (x >> 13)
+    (x >> 8) as f32 / 16777216.0
+}
+priv fn place(x: f32, y: f32, z: f32, turn: f32, w: f32, h: f32): Transform3 {
+    Transform3
+        .trs(
+            Vec3f.new(x, y, z),
+            Quatf.from_axis_angle(Vec3f.new(0.0, 1.0, 0.0), turn).unwrap(),
+            Vec3f.new(w, h, w),
+        )
+        .unwrap()
+}
+/// `at` is the time in seconds.
+priv fn lights(at: f32): Result<LightRig> {
+    let mut rig = LightRig.new()
+    let mut sky = SkyEnvironment.default()
+    sky.ambient_intensity = 0.15
+    sky.sun_intensity = 0.0
+    rig.set_sky(sky)?
+    let down = Vec3f.new(0.45 + 0.02 * (at * 0.7).sin(), -0.8, 0.35)
+    let _ = rig.add_directional(DirectionalLight.new(down, [0.6, 0.7, 1.0], 0.5, true)?)?
+    for i in 0..7 as usize {
+        let turn = i as f32 * 0.9 + at * 0.4
+        let away = 6.0 + i as f32 * 2.5
+        let p = Vec3f.new(turn.cos() * away, 4.0, 20.0 + turn.sin() * away)
+        if i < 4 {
+            let toward = Vec3f.new(-turn.cos() * 0.4, -1.0, -turn.sin() * 0.4)
+            let _ = rig.add_spot(SpotLight.new(p, toward, [1.0, 0.85, 0.6], 60.0, 14.0, 0.5, 0.75, true)?)?
+        } else {
+            let _ = rig.add_point(PointLight.new(p, [1.0, 0.6, 0.3], 25.0, 10.0, true)?)?
+        }
+    }
+    for i in 7..LAMPS {
+        let p = Vec3f.new(chance(i * 5) * 100.0 - 50.0, 1.4, chance(i * 5 + 1) * 100.0 - 50.0)
+        let tint = [0.2 + 0.8 * chance(i * 5 + 2), 0.2 + 0.8 * chance(i * 5 + 3), 0.2 + 0.8 * chance(i * 5 + 4)]
+        let _ = rig.add_point(PointLight.new(p, tint, 2.0, 4.0)?)?
+    }
+    Result.Ok(rig)
+}
+priv fn eye(at: f32): Result<Camera3d> {
+    let p = Vec3f.new(6.0 * (at * 0.5).sin(), 9.0, 42.0 + 3.0 * (at * 0.3).cos())
+    Result.Ok(
+        Camera3d.perspective(
+            p,
+            Vec3f.new(0.0, 0.0, 14.0),
+            Vec3f.new(0.0, 1.0, 0.0),
+            1.0,
+            W as f32 / H as f32,
+            0.1,
+            150.0,
+        )?,
+    )
+}
+priv fn percentile(v: &List<u64>, p: usize): u64 {
+    v[(v.len() * p + 99) / 100 - 1]
+}
+priv struct Sum {
+    name: str,
+    all: List<f64>,
+}
+
+fn run(frames: usize, quality: str, policy: str): Result<()> {
+    need(frames >= 10 && frames <= 5000, "use 10..=5000 frames")
+    let light = quality == "light"
+    let moving = policy == "moving"
+    need(light || quality == "full", "SPROUT_NIGHT_QUALITY is full or light")
+    need(moving || policy == "still", "SPROUT_NIGHT_POLICY is moving or still")
+    let adapter = Instance.new()?.request_adapter()?
+    let stamps = adapter.features().timestamp_query
+    let mut want = Features.none()
+    want.timestamp_query = stamps
+    let device = adapter.request_device(want)?
+    let look = if light { RenderQuality.light() } else { RenderQuality.full() }
+    let mut r = ForwardRenderer.new(&device, look.settings(W, H), 10001, 8)?
+    let data = block()?
+    let mesh = r.add_mesh(data.upload(&device)?)?
+    let mut paints = List<u32>.new()
+    for c in [[0.8 as f32, 0.8, 0.8, 1.0], [0.8, 0.5, 0.4, 1.0], [0.4, 0.6, 0.8, 1.0], [0.5, 0.75, 0.45, 1.0]] {
+        paints.push(r.add_material(PbrMaterial.new(c, 0.0, 0.7, [0.0; 3], 0.5, .Opaque, false)?)?)
+    }
+    let mut world = List<DrawInstance>.with_capacity(10001)
+    world.push(DrawInstance.new(mesh, paints[0], place(0.0, -0.5, 0.0, 0.0, 120.0, 1.0), data.bounds()))
+    for i in 0..SIDE * SIDE {
+        let x = (i % SIDE) as f32 - 49.5
+        let z = (i / SIDE) as f32 - 49.5
+        let tall = 0.3 + 1.2 * chance(i * 3)
+        let pose = place(x, tall * 0.5, z, chance(i * 3 + 1) * 3.0, 0.3 + 0.3 * chance(i * 3 + 2), tall)
+        // lint: allow(large_copy_in_loop)
+        world.push(DrawInstance.new(mesh, paints[i % 4], pose, data.bounds()))
+    }
+    if let Option.Some(cfg) = look.ambient {
+        r.set_ssao(&device, cfg)?
+    }
+    if look.hdr {
+        r.set_bloom(&device, Option.Some(BloomConfig.default()))?
+    }
+    r.set_pass_timing(&device, stamps)?
+    let bins = ClusterConfig { tile_pixels: 40, depth_slices: 24, lights_per_cell: 96, near: 1.0, far: 110.0 }
+    let queue = device.queue()?
+    let mut cpu = List<u64>.with_capacity(frames)
+    let mut full = List<u64>.with_capacity(frames)
+    let mut stages = List<Sum>.new()
+    for s in [
+        RenderStage.LightBins,
+        .SunShadows,
+        .LocalShadows,
+        .DepthPrepass,
+        .Color,
+        .Motion,
+        .Post,
+    ] {
+        stages.push(Sum { name: s.name(), all: .new() })
+    }
+    let mut cam = eye(0.0)?
+    let mut drawn: usize = 0
+    r.set_lights(&lights(0.0)?)?
+    for frame in 0..frames + 20 {
+        let at = if moving { frame as f32 / 60.0 } else { 0.0 }
+        let rig = lights(at)?
+        let clock = Instant.now()
+        if stamps {
+            r.start_pass_times()?
+        }
+        cam.advance(eye(at)?)
+        if moving {
+            r.set_lights(&rig)?
+        }
+        let _ = r.update_light_clusters(&device, &cam, bins)?
+        if moving || frame == 0 {
+            let sun = r.update_sun_shadows(&device, &cam, 0, world.as_slice(), look.sun(0.1, 60.0), 40.0, 0.0012)?
+            need(sun.caster_instances == 10001, "every box can cast into the moon's shadow")
+        }
+        let lamps = r.update_local_shadows(&device, world.as_slice(), look.lamps)?
+        need(lamps.lights == 7, "seven lamps cast shadows")
+        need(
+            lamps.redrawn == (if moving || frame == 0 { 7 } else { 0 }),
+            "tiles are drawn when lamps move, and only then",
+        )
+        let q = RenderQueue.build(&cam, world.as_slice())
+        drawn = q.instance_count()
+        let _ = r.draw(&device, &cam, &q, BACK)?
+        let submitted = clock.elapsed().as_micros()
+        queue.on_submitted_work_done()?
+        let done = clock.elapsed().as_micros()
+        let times = if stamps { r.read_pass_times(&device)? } else { List.new() }
+        if frame >= 20 {
+            cpu.push(submitted)
+            full.push(done)
+            for t in times.iter() {
+                for i in 0..stages.len() {
+                    if stages[i].name == t.stage.name() {
+                        stages[i].all.push(t.microseconds)
+                    }
+                }
+            }
+        }
+    }
+    // The picture is right: the bins drop no light, and there are shadows.
+    let census = r.read_light_cluster_census(&device)?
+    need(census.overflow_cells == 0, "no cell has too many lights")
+    let q = RenderQueue.build(&cam, world.as_slice())
+    let shown = device.read_rgba(r.output())?
+    r.clear_light_clusters()
+    let _ = r.draw(&device, &cam, &q, BACK)?
+    let reference = device.read_rgba(r.output())?
+    let mut worst: i32 = 0
+    for i in 0..shown.len() {
+        worst = worst.max((shown[i] as i32 - reference[i] as i32).abs())
+    }
+    need(worst <= 1, "bins and the plain list of lights give the same picture")
+    r.clear_local_shadows()?
+    let _ = r.draw(&device, &cam, &q, BACK)?
+    let bare = device.read_rgba(r.output())?
+    let mut shaded: usize = 0
+    for i in 0..shown.len() / 4 {
+        if bare[i * 4] as i32 - shown[i * 4] as i32 > 8 {
+            shaded += 1
+        }
+        need(bare[i * 4] as i32 + 1 >= shown[i * 4] as i32, "a shadow never makes a pixel brighter")
+    }
+    need(shaded > 10000, "the lamps' shadows are in the picture")
+    if let Option.Some(path) = env.get("SPROUT_NIGHT_PICTURE") {
+        fs.write(path.as_str(), shown.as_slice())?
+    }
+    cpu.sort()
+    full.sort()
+    let late = full.iter().filter(|t: &u64| *t > 16667).count()
+    println(
+        "night quality={quality} policy={policy} frames={frames} lights=1000 shadowing=8 instances=10001 visible={drawn} worst_difference={worst} lamp_shadow_pixels={shaded}",
+    )
+    println(
+        "frame until the GPU is done, us: p50={} p99={} worst={} over_16.7ms={late}; CPU until submitted: p50={} p99={}",
+        percentile(&full, 50),
+        percentile(&full, 99),
+        full[frames - 1],
+        percentile(&cpu, 50),
+        percentile(&cpu, 99),
+    )
+    for s in stages.iter() {
+        let mut all = s.all.clone()
+        if all.is_empty() {
+            continue
+        }
+        all.sort_by(|a: &f64, b: &f64|: Ordering { a.total_cmp(*b) })
+        println("  {s.name}: p50={:.0} us p99={:.0} us", all[all.len() / 2], all[(all.len() * 99 + 99) / 100 - 1])
+    }
+    let m = r.memory()
+    println(
+        "memory, MB: total={:.1} targets={:.1} hdr={:.1} sun_shadows={:.1} local_shadows={:.1} light_bins={:.1} ambient_occlusion={:.1} tables={:.1} meshes={:.3}",
+        m.total() as f64 / 1e6,
+        m.targets as f64 / 1e6,
+        m.hdr as f64 / 1e6,
+        m.sun_shadows as f64 / 1e6,
+        m.local_shadows as f64 / 1e6,
+        m.light_bins as f64 / 1e6,
+        m.ambient_occlusion as f64 / 1e6,
+        m.tables as f64 / 1e6,
+        m.meshes as f64 / 1e6,
+    )
+    Result.Ok(())
+}

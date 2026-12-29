@@ -1,0 +1,281 @@
+//! Shadows of a spot and a point light against the shadow that geometry says:
+//! a pixel is dark if the line to the light meets a caster. The scene is turned
+//! so that a floor lies on each of the six sides of the light, and wide enough
+//! that its rim is seen by the four faces around that side.
+priv use gpu.Device
+priv use sprout_math.{Mat4f, Transform3, Vec3f}
+priv use sprout_render3d.{
+    Camera3d,
+    ClusterConfig,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    LocalShadowConfig,
+    MeshData,
+    MeshVertex,
+    PbrMaterial,
+    PointLight,
+    Render3dConfig,
+    RenderQueue,
+    SkyEnvironment,
+    SpotLight,
+}
+
+priv const SIDE: usize = 128
+priv const HALF: f32 = 4.0
+/// Height of the light and of the casters above the floor.
+priv const LIGHT: f32 = 2.5
+priv const LIFT: f32 = 1.5
+/// Center and half width of the casters. The third is seen by two faces.
+priv const CASTERS: [[f32; 3]; 4] = [[0.2, 0.1, 0.25], [-0.8, 0.5, 0.2], [0.9, -0.9, 0.2], [-0.3, -1.05, 0.2]]
+priv const CLEAR: u32 = 0x030507ff
+
+/// A right-handed frame whose third axis points from the floor to the light.
+priv struct Frame : Copy, Clone {
+    x: [f32; 3],
+    y: [f32; 3],
+    z: [f32; 3],
+}
+Frame {
+    fn new(side: usize): Frame {
+        let sign: f32 = if side % 2 == 0 { 1.0 } else { -1.0 }
+        let mut x: [f32; 3] = [0.0; 3]
+        let mut y: [f32; 3] = [0.0; 3]
+        let mut z: [f32; 3] = [0.0; 3]
+        x[(side / 2 + 1) % 3] = sign
+        y[(side / 2 + 2) % 3] = 1.0
+        z[side / 2] = sign
+        Frame { x, y, z }
+    }
+    fn point(&self, x: f32, y: f32, z: f32): Vec3f {
+        Vec3f.new(
+            self.x[0] * x + self.y[0] * y + self.z[0] * z,
+            self.x[1] * x + self.y[1] * y + self.z[1] * z,
+            self.x[2] * x + self.y[2] * y + self.z[2] * z,
+        )
+    }
+    /// A square of half width one laid at a height above the floor.
+    fn pose(&self, x: f32, y: f32, z: f32, half: f32): Transform3 {
+        let p = self.point(x, y, z)
+        let (a, b, c) = (self.x, self.y, self.z)
+        Transform3
+            .from_matrix(
+                Mat4f.from_column_major(
+                    [
+                        a[0] * half,
+                        a[1] * half,
+                        a[2] * half,
+                        0.0,
+                        b[0] * half,
+                        b[1] * half,
+                        b[2] * half,
+                        0.0,
+                        c[0],
+                        c[1],
+                        c[2],
+                        0.0,
+                        p.x,
+                        p.y,
+                        p.z,
+                        1.0,
+                    ],
+                ),
+            )
+            .unwrap()
+    }
+}
+priv fn square(): Result<MeshData> {
+    let mut v = [MeshVertex { position: [-1.0, -1.0, 0.0], normal: [0.0, 0.0, 1.0], color: [1.0; 4], uv: [0.0; 2] }; 4]
+    v[1].position = [1.0, -1.0, 0.0]
+    v[2].position = [-1.0, 1.0, 0.0]
+    v[3].position = [1.0, 1.0, 0.0]
+    let id: [u32; 6] = [0, 1, 2, 3, 2, 1]
+    Result.Ok(MeshData.from_indexed(v[0..4], id[0..6])?)
+}
+/// How far inside a caster the line from the floor to the light passes, in the
+/// plane of the floor; negative outside all of them.
+priv fn depth_in_shadow(x: f32, y: f32, moved: f32): f32 {
+    let mut best: f32 = -100.0
+    // From the height of the casters to the floor, widths grow by this.
+    let grow = LIGHT / (LIGHT - LIFT)
+    for i in 0..CASTERS.len() {
+        let c = CASTERS[i]
+        let dx = c[2] * grow - (x - (c[0] + moved) * grow).abs()
+        let dy = c[2] * grow - (y - c[1] * grow).abs()
+        best = best.max(dx.min(dy))
+    }
+    best
+}
+priv struct Seen {
+    dark: usize,
+    lit: usize,
+}
+priv fn check(what: str, before: [u8], after: [u8], moved: f32): Seen {
+    let mut seen = Seen { dark: 0, lit: 0 }
+    // An image pixel is 0.0625 wide, and the filter softens the last texels.
+    let margin: f32 = 0.09
+    for py in 0..SIDE {
+        for px in 0..SIDE {
+            let x = ((px as f32 + 0.5) / SIDE as f32 * 2.0 - 1.0) * HALF
+            let y = (1.0 - (py as f32 + 0.5) / SIDE as f32 * 2.0) * HALF
+            let was = before[(py * SIDE + px) * 4]
+            let now = after[(py * SIDE + px) * 4]
+            let inside = depth_in_shadow(x, y, moved)
+            if was > 40 && inside > margin {
+                seen.dark += 1
+                if now > 2 {
+                    panic("{what}: {x},{y} should be in shadow: {was} became {now}")
+                }
+            }
+            if inside < -margin {
+                seen.lit += if was > 40 { 1 } else { 0 }
+                if (was as i32 - now as i32).abs() > 1 {
+                    panic("{what}: {x},{y} should be lit: {was} became {now}")
+                }
+            }
+        }
+    }
+    seen
+}
+priv fn need(ok: bool, what: str) {
+    if !ok {
+        panic("local shadows: {what}")
+    }
+}
+
+fn verify(device: &Device): Result<()> {
+    let mut rc = Render3dConfig.portable(SIDE as u32, SIDE as u32)
+    rc.tonemap = .Reinhard
+    rc.motion_vectors_enabled = false
+    let mut r = ForwardRenderer.new(device, rc, 8, 4)?
+    let src = square()?
+    let mesh = r.add_mesh(src.upload(device)?)?
+    let floor = r.add_material(PbrMaterial.new([1.0; 4], 0.0, 0.9, [0.0; 3], 0.5, .Opaque, false)?)?
+    let caster = r.add_material(PbrMaterial.default())?
+    let mut sky = SkyEnvironment.default()
+    sky.ambient_intensity = 0.0
+    sky.sun_intensity = 0.0
+    let config = LocalShadowConfig.default()
+    let white: [f32; 3] = [1.0, 1.0, 1.0]
+    let (mut dark, mut lit) = (0 as usize, 0 as usize)
+    for side in 0..6 as usize {
+        let f = Frame.new(side)
+        let eye = f.point(0.0, 0.0, 6.0)
+        let camera = Camera3d.look_at(
+            eye,
+            f.point(0.0, 0.0, 0.0),
+            f.point(0.0, 1.0, 0.0),
+            Mat4f.orthographic_rh(-HALF, HALF, -HALF, HALF, 0.1, 9.0)?,
+        )?
+        let ground = DrawInstance.new(mesh, floor, f.pose(0.0, 0.0, 0.0, HALF), src.bounds())
+        let mut all = [ground; 5]
+        for i in 0..4 as usize {
+            let c = CASTERS[i]
+            all[i + 1] = DrawInstance.new(mesh, caster, f.pose(c[0], c[1], LIFT, c[2]), src.bounds())
+        }
+        let only = [ground]
+        let q = RenderQueue.build(&camera, only[0..1])
+        for spot in [true, false] {
+            let what = if spot { "spot light" } else { "point light" }
+            let at = f.point(0.0, 0.0, LIGHT)
+            // The light under test is not the first of its kind, and one of the
+            // other kind has the same index.
+            let mut rig = LightRig.new()
+            rig.set_sky(sky)?
+            let far = f.point(0.0, 0.0, -50.0)
+            let down = f.point(0.0, 0.0, -1.0)
+            let _ = rig.add_point(PointLight.new(far, white, 1.0, 1.0)?)?
+            let _ = rig.add_spot(SpotLight.new(far, down, white, 1.0, 1.0, 0.2, 0.3)?)?
+            if spot {
+                let _ = rig.add_spot(SpotLight.new(at, down, white, 60.0, 9.0, 0.75, 0.95, true)?)?
+            } else {
+                let _ = rig.add_point(PointLight.new(at, white, 60.0, 9.0, true)?)?
+            }
+            r.set_lights(&rig)?
+            let _ = r.draw(device, &camera, &q, CLEAR)?
+            let before = device.read_rgba(r.output())?
+            let first = r.update_local_shadows(device, all[0..5], config)?
+            let tiles: usize = if spot { 1 } else { 6 }
+            need(first.lights == 1 && first.redrawn == 1 && first.tiles == tiles, "one light is drawn")
+            let _ = r.draw(device, &camera, &q, CLEAR)?
+            let after = device.read_rgba(r.output())?
+            let seen = check(what, before.as_slice(), after.as_slice(), 0.0)
+            dark += seen.dark
+            lit += seen.lit
+            need(seen.dark > 250 && seen.lit > 2500, "the light covers the casters and the floor")
+
+            // The bins of clustered lighting find the same shadow.
+            let bins = ClusterConfig { tile_pixels: 16, depth_slices: 8, lights_per_cell: 16, near: 0.1, far: 9.0 }
+            let _ = r.update_light_clusters(device, &camera, bins)?
+            let _ = r.draw(device, &camera, &q, CLEAR)?
+            let binned = device.read_rgba(r.output())?
+            r.clear_light_clusters()
+            for i in 0..after.len() {
+                need((after[i] as i32 - binned[i] as i32).abs() <= 1, "clustered lights have the same shadows")
+            }
+
+            // Nothing changed: nothing is drawn. The camera does not matter.
+            let still = r.update_local_shadows(device, all[0..5], config)?
+            need(still.redrawn == 0 && still.tiles == 0 && still.draws == 0, "a still scene keeps its shadows")
+            // A caster that moves takes its shadow along.
+            let mut slid = all
+            for i in 0..4 as usize {
+                let c = CASTERS[i]
+                slid[i + 1] = DrawInstance.new(mesh, caster, f.pose(c[0] + 0.15, c[1], LIFT, c[2]), src.bounds())
+            }
+            need(r.update_local_shadows(device, slid[0..5], config)?.redrawn == 1, "a moved caster is drawn again")
+            let _ = r.draw(device, &camera, &q, CLEAR)?
+            let _ = check(what, before.as_slice(), device.read_rgba(r.output())?.as_slice(), 0.15)
+
+            // Casters with holes: none of this one is left.
+            r.set_material(caster, PbrMaterial.new([1.0, 1.0, 1.0, 0.0], 0.0, 0.5, [0.0; 3], 0.5, .Mask, false)?)?
+            let mut holes = all
+            for i in 1..5 as usize {
+                holes[i] = DrawInstance.new(mesh, caster, all[i].world, src.bounds(), .Mask)
+            }
+            need(r.update_local_shadows(device, holes[0..5], config)?.redrawn == 1, "a material change is noticed")
+            let _ = r.draw(device, &camera, &q, CLEAR)?
+            let open = device.read_rgba(r.output())?
+            for i in 0..open.len() {
+                need((open[i] as i32 - before[i] as i32).abs() <= 1, "a cut out caster has no shadow")
+            }
+            r.set_material(caster, PbrMaterial.new([1.0; 4], 0.0, 0.5, [0.0; 3], 0.5, .Mask, false)?)?
+            let _ = r.update_local_shadows(device, holes[0..5], config)?
+            let _ = r.draw(device, &camera, &q, CLEAR)?
+            let _ = check(what, before.as_slice(), device.read_rgba(r.output())?.as_slice(), 0.0)
+            r.set_material(caster, PbrMaterial.default())?
+
+            // Another tile size replaces the atlas.
+            let fine = LocalShadowConfig { tile_size: 1024, bias_texels: 2.5 }
+            let big = r.update_local_shadows(device, all[0..5], fine)?
+            need(big.redrawn == 1 && big.atlas_width >= 1024, "a new tile size draws again")
+            let _ = r.draw(device, &camera, &q, CLEAR)?
+            let _ = check(what, before.as_slice(), device.read_rgba(r.output())?.as_slice(), 0.0)
+
+            // A light that moved is unshadowed until the next update.
+            let mut other = LightRig.new()
+            other.set_sky(sky)?
+            let near = f.point(0.3, 0.0, LIGHT)
+            if spot {
+                let _ = other.add_spot(SpotLight.new(near, down, white, 60.0, 9.0, 0.75, 0.95, true)?)?
+            } else {
+                let _ = other.add_point(PointLight.new(near, white, 60.0, 9.0, true)?)?
+            }
+            r.set_lights(&other)?
+            let _ = r.draw(device, &camera, &q, CLEAR)?
+            let moved = device.read_rgba(r.output())?
+            r.clear_local_shadows()?
+            let _ = r.draw(device, &camera, &q, CLEAR)?
+            need(moved == device.read_rgba(r.output())?, "a moved light has no stale shadow")
+        }
+    }
+    let none = List<DrawInstance>.new()
+    need(
+        r
+            .update_local_shadows(device, none.as_slice(), LocalShadowConfig { tile_size: 500, bias_texels: 1.0 })
+            .is_err(),
+        "a tile size that is no power of two is refused",
+    )
+    println("PASS spot and point shadows on 6 sides: {dark} dark and {lit} lit pixels agree with the geometry")
+    Result.Ok(())
+}

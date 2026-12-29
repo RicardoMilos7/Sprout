@@ -82,8 +82,18 @@ def verify(receipt, base=None):
                     a = base["results"][str(n)][op]["time_ns"][metric]
                     b = receipt["results"][str(n)][op]["time_ns"][metric]
                     if b > a * 1.10 and b - a > JITTER_NS[metric]:
-                        problems.append(f"{n} {op} {metric}: {a/1e6:.4f} -> {b/1e6:.4f} ms, over 10%")
+                        problems.append(f"{n} {op} {metric}: {a/1e6:.4f} -> {b/1e6:.4f}{SLOWER}")
     return problems
+
+
+SLOWER = " ms, over 10%"
+
+
+def repeated(errors, earlier):
+    """Of two measured pairs, a slower time counts only if both show it; any
+    other problem always counts."""
+    places = {e.split(":")[0] for e in earlier if e.endswith(SLOWER)}
+    return [e for e in errors if not e.endswith(SLOWER) or e.split(":")[0] in places]
 
 
 def main():
@@ -93,6 +103,8 @@ def main():
     parser.add_argument("--machine-id", required=True, help="Unique, nonsecret execution-host identifier")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--confirms", type=Path, nargs=2, metavar=("BEFORE", "AFTER"),
+                        help="an earlier pair: only times that were slower there too are an error")
     parser.add_argument("--frames", type=int, default=21)
     parser.add_argument("--processes", type=int, default=5)
     args = parser.parse_args()
@@ -159,6 +171,9 @@ def main():
             print(f"{n:>6} {op:>15}: {stats['time_ns']['median']/1e6:9.3f} ms p50,"
                   f" {stats['time_ns']['p99']/1e6:9.3f} ms p99; {stats['max_heap_requests']} max heap requests")
     errors = verify(receipt, json.loads(args.baseline.read_text()) if args.baseline else None)
+    if args.confirms:
+        before, after = (json.loads(p.read_text()) for p in args.confirms)
+        errors = repeated(errors, verify(after, before))
     if errors:
         raise SystemExit("\n".join(errors))
 

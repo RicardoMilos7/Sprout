@@ -9,16 +9,16 @@ priv use sprout_render3d.{
     AlphaMode,
     Bounds3,
     Camera3d,
-    CascadeConfig,
+    ClusterConfig,
     DirectionalLight,
     DrawInstance,
     ForwardRenderer,
     LightRig,
     PbrMaterial,
     Render3dConfig,
+    RenderQuality,
     RenderQueue,
     SkyEnvironment,
-    SsaoConfig,
     ToneMapMode,
 }
 
@@ -184,12 +184,59 @@ priv fn ground_colors(page: &Page, floor: [f32; 3], daylight: bool, shadows: boo
 }
 
 /// What stays in force between frames of a scene with its own light.
+/// Three dimensional pictures of more pixels are drawn smaller without a
+/// graphics card: the processor needs a third of a microsecond for each.
+priv const SOFT_PIXELS: u64 = 300000
+
+/// How large to draw a scene that fills `w` by `h` pixels of the screen: twice
+/// the size to average the edges, or half of it where the processor draws.
+struct Canvas : Copy, Clone, Eq, Debug {
+    w: u32,
+    h: u32,
+    /// Pixels of the canvas for one of the screen, side by side.
+    detail: f64,
+}
+Canvas {
+    fn fit(w: u32, h: u32, spatial: bool, software: bool, smooth: bool): Canvas {
+        if software {
+            if spatial && w as u64 * h as u64 > SOFT_PIXELS {
+                return Canvas { w: (w / 2).max(1), h: (h / 2).max(1), detail: 0.5 }
+            }
+        } else if smooth && w <= 4096 && h <= 4096 {
+            return Canvas { w: w * 2, h: h * 2, detail: 2.0 }
+        }
+        Canvas { w, h, detail: 1.0 }
+    }
+    /// Whole canvas pixels in one of the screen, for lines that must be sharp.
+    fn finer(self): u32 {
+        self.detail.max(1.0) as u32
+    }
+}
+test "a canvas is finer on a graphics card and coarser without one" {
+    assert_eq(Canvas.fit(1280, 720, true, false, true), Canvas { w: 2560, h: 1440, detail: 2.0 })?
+    assert_eq(Canvas.fit(1280, 720, true, false, false), Canvas { w: 1280, h: 720, detail: 1.0 })?
+    assert_eq(Canvas.fit(5000, 720, true, false, true).detail, 1.0)?
+    assert_eq(Canvas.fit(1280, 720, true, true, true), Canvas { w: 640, h: 360, detail: 0.5 })?
+    assert_eq(Canvas.fit(1280, 720, false, true, true), Canvas { w: 1280, h: 720, detail: 1.0 })?
+    assert_eq(Canvas.fit(640, 360, true, true, true).detail, 1.0)?
+    assert_eq(Canvas.fit(1280, 720, true, true, true).finer(), 1)?
+}
+priv fn quality_of(software: bool): RenderQuality {
+    if software {
+        RenderQuality.light()
+    } else {
+        RenderQuality.full()
+    }
+}
 priv struct Air : Copy, Clone {
     shadow: bool,
     sky: bool,
     clear: Option<u32>,
     glow: f32,
+    lamps: usize,
 }
+/// From this many lamps on, each pixel looks only at those near it.
+priv const MANY_LAMPS: usize = 9
 
 struct Spatial {
     renderer: ForwardRenderer,
@@ -270,8 +317,10 @@ Spatial {
             renderer.set_procedural_sky(device)?
         }
         let software = device.info().software
-        if shadows && !software {
-            renderer.set_ssao(device, SsaoConfig { radius: 0.5, bias: 0.02, strength: 0.7, samples: 16 })?
+        if let Option.Some(corners) = quality_of(software).ambient {
+            if shadows {
+                renderer.set_ssao(device, corners)?
+            }
         }
         Result.Ok(
             Spatial {
@@ -347,7 +396,15 @@ Spatial {
             Option.Some(w) => {
                 self.renderer.set_lights(&w.rig)?
                 self.renderer.set_exposure(-w.exposure.max(0.001).log2())?
-                self.weather = Option.Some(Air { shadow: w.shadow, sky, clear: w.clear, glow })
+                self.weather = Option.Some(
+                    Air {
+                        shadow: w.shadow,
+                        sky,
+                        clear: w.clear,
+                        glow,
+                        lamps: w.rig.point_count() + w.rig.spot_count(),
+                    },
+                )
             }
             Option.None => {
                 self.renderer.set_lights(&mood(self.daylight, self.shadows)?.rig)?
@@ -480,10 +537,40 @@ Spatial {
             Option.None => Option.Some((orbit.near, (orbit.distance * 2.6).max(18.0).min(orbit.far))),
         }
         self.shade(device, &cam, range, solid)
+        let lens = match shot.eye {
+            Option.Some(eye) => Option.Some((eye.near, eye.far)),
+            Option.None if orbit.preset.is_ortho() => Option.None,
+            Option.None => Option.Some((orbit.near, orbit.far)),
+        }
+        self.sort_lamps(device, &cam, lens)
         let backdrop = self.weather.and_then(|a| a.clear) orelse shot.page.backdrop
         let q = RenderQueue.build(&cam, self.instances.as_slice())
         let _ = self.renderer.draw(device, &cam, &q, backdrop)?
         Result.Ok(())
+    }
+    /// Lighting is the same without this, only slower, so a view that the bins
+    /// do not suit is drawn from the whole list.
+    priv fn sort_lamps(&mut self, device: &Device, cam: &Camera3d, lens: Option<(f32, f32)>) {
+        let lamps = self.weather.map(|a| a.lamps) orelse 0
+        let (near, far) = lens orelse (0.0, 0.0)
+        if lamps < MANY_LAMPS || far <= near {
+            self.renderer.clear_light_clusters()
+            return
+        }
+        if self.renderer.light_clusters_active(cam) {
+            return
+        }
+        let near = near.max(0.1)
+        let bins = ClusterConfig {
+            tile_pixels: 64,
+            depth_slices: 24,
+            lights_per_cell: 64,
+            near,
+            far: far.min(250.0).max(near * 4.0),
+        }
+        if self.renderer.update_light_clusters(device, cam, bins).is_err() {
+            self.renderer.clear_light_clusters()
+        }
     }
     /// Shadows are an aid, not content: a view that cannot fit its cascades
     /// is drawn without them instead of failing the frame.
@@ -493,18 +580,17 @@ Spatial {
         }
         let wanted = self.weather.map(|a| a.shadow) orelse true
         let (near, far) = range orelse (0.0, 0.0)
-        let config = CascadeConfig {
-            cascade_count: if self.software { 2 } else { 3 },
-            near,
-            far,
-            split_lambda: 0.6,
-            shadow_map_size: if self.software { 1024 } else { 2048 },
-        }
+        let quality = quality_of(self.software)
+        let config = quality.sun(near, far)
         let cast = self.instances.as_slice()
         if !wanted
             || far <= near
             || self.renderer.update_sun_shadows(device, cam, 0, cast[0..solid], config, 40.0, 0.0012).is_err() {
             self.renderer.clear_sun_shadows()
+        }
+        // Tiles are kept until a lamp or something near it changes.
+        if self.renderer.update_local_shadows(device, cast[0..solid], quality.lamps).is_err() {
+            let _ = self.renderer.clear_local_shadows()
         }
     }
 }
