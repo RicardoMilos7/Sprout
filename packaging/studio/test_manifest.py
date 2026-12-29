@@ -39,9 +39,6 @@ class ReceiptTests(unittest.TestCase):
         for bad in ['/usr/local/lib/example','/System/Library-spoof/lib','/opt/homebrew/lib/example','@rpath/example']: self.assertFalse(system(bad))
 
 
-if __name__=='__main__': unittest.main()
-
-
 class MacOriginTests(unittest.TestCase):
     def test_nested_loader_uses_original_keg_not_new_bundle_directory(self):
         from macos import resolve_import
@@ -62,3 +59,20 @@ class MacOriginTests(unittest.TestCase):
             (two/'lib.dylib').write_bytes(b'v2')
             with self.assertRaisesRegex(ValueError,'uniquely'):
                 resolve_import('@rpath/lib.dylib',root/'origin',root/'exe',(one,two))
+
+
+class RehearsalTests(unittest.TestCase):
+    def test_a_release_takes_no_unsigned_package(self):
+        from manifest import content, names
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t)
+            for name in names('1.2.3'): (root/name).write_bytes(b'package')
+            content(root,'1.2.3')
+            for name in names('1.2.3'):
+                f=root/name; unsigned=f.with_name(f.stem+'-unsigned'+f.suffix)
+                f.rename(unsigned)
+                with self.assertRaises((ValueError,OSError)): content(root,'1.2.3')
+                unsigned.rename(f)
+
+
+if __name__=='__main__': unittest.main()

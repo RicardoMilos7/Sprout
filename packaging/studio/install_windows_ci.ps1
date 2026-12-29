@@ -1,7 +1,12 @@
-param([Parameter(Mandatory=$true)][string]$Installer)
+# -Unsigned installs a rehearsal, which must not carry a signature.
+param([Parameter(Mandatory=$true)][string]$Installer,[switch]$Unsigned)
 $ErrorActionPreference='Stop'
 function Check-Publisher([string]$file) {
   $sig=Get-AuthenticodeSignature -FilePath $file
+  if ($Unsigned) {
+    if ($sig.Status -ne 'NotSigned') {throw "Expected an unsigned rehearsal: $file is $($sig.Status)"}
+    return
+  }
   if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $env:SPROUT_WIN_THUMBPRINT -or !$sig.TimeStamperCertificate) {throw "Invalid publisher signature or timestamp: $file"}
 }
 Check-Publisher $Installer

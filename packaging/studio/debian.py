@@ -35,13 +35,13 @@ def dependencies(payload):
     return ', '.join(deps)
 
 
-def make(payload, output_dir):
+def make(payload, output_dir, unsigned=False):
     payload = payload.resolve()
     marker = json.loads((payload/'sprout-install.json').read_text())
     if marker.get('schema') != 1 or marker.get('platform') != 'linux-x64' or marker.get('product') != 'Sprout Studio':
         raise ValueError('not a Linux x64 Sprout Studio SDK')
     v = version(marker['version'])
-    out = output_dir.resolve()/f'sprout-studio-{v}-linux-x64.deb'
+    out = output_dir.resolve()/f'sprout-studio-{v}-linux-x64{"-unsigned" if unsigned else ""}.deb'
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists() or out.is_symlink(): raise FileExistsError(out)
     with tempfile.TemporaryDirectory(prefix='.sprout-deb-',dir=out.parent) as temp:
@@ -76,4 +76,5 @@ def make(payload, output_dir):
 
 if __name__ == '__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('payload',type=Path);p.add_argument('output_dir',type=Path)
-    a=p.parse_args();print(make(a.payload,a.output_dir))
+    p.add_argument('--unsigned',action='store_true',help='name the package as a rehearsal, whose checksum nobody signs')
+    a=p.parse_args();print(make(a.payload,a.output_dir,a.unsigned))

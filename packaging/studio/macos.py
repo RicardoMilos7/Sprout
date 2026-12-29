@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a signed, notarized macOS disk image. Never signs ad hoc."""
+"""Build a signed, notarized macOS disk image. Only --unsigned, for rehearsals, signs ad hoc."""
 import argparse
 import hashlib
 import json
@@ -92,19 +92,21 @@ def prepare(payload):
         raise ValueError('bundle launcher unexpectedly needs non-system libraries')
 
 
-def make(payload,out_dir):
+def make(payload,out_dir,unsigned=False):
     marker=json.loads((payload/'sprout-install.json').read_text())
     if marker.get('platform')!='macos-arm64': raise ValueError('not an Apple Silicon SDK')
     v=version(marker['version']);identity=os.environ.get('SPROUT_MAC_IDENTITY','')
-    # A specific configured Developer ID identity, never "-" (ad-hoc).
-    if not re.fullmatch(r'[A-Fa-f0-9]{40}',identity): raise ValueError('a Developer ID Application certificate fingerprint is required')
-    if not any(identity.upper() in line.upper() and 'Developer ID Application:' in line
+    # A specific configured Developer ID identity, never "-" (ad-hoc), which
+    # Apple Silicon needs to run anything at all and only a rehearsal uses.
+    if unsigned: identity='-'
+    elif not re.fullmatch(r'[A-Fa-f0-9]{40}',identity): raise ValueError('a Developer ID Application certificate fingerprint is required')
+    if not unsigned and not any(identity.upper() in line.upper() and 'Developer ID Application:' in line
                for line in read(['security','find-identity','-v','-p','codesigning']).splitlines()):
         raise ValueError('configured Developer ID Application identity is unavailable')
     profile=os.environ.get('SPROUT_NOTARY_PROFILE','')
-    if not profile: raise ValueError('a configured notarytool keychain profile is required')
+    if not profile and not unsigned: raise ValueError('a configured notarytool keychain profile is required')
     out_dir.mkdir(parents=True,exist_ok=True)
-    artifact=out_dir/f'sprout-studio-{v}-macos-arm64.dmg'
+    artifact=out_dir/f'sprout-studio-{v}-macos-arm64{"-unsigned" if unsigned else ""}.dmg'
     if artifact.exists() or artifact.is_symlink(): raise FileExistsError(artifact)
     with tempfile.TemporaryDirectory(dir=out_dir,prefix='.sprout-mac-') as name:
         work=Path(name);image=work/'image';app=image/'Sprout Studio.app';contents=app/'Contents'
@@ -118,7 +120,9 @@ def make(payload,out_dir):
         ent=work/'game-plugin.plist';ent.write_bytes(plistlib.dumps({'com.apple.security.cs.disable-library-validation':True}))
         natives=[*root.joinpath('bin').iterdir(),*root.joinpath('programs').iterdir(),
                  root/'toolchain/bin/carrot',root/'lib/libwgpu_native.dylib',root/'lib/libaccesskit-0.24.0.dylib',exe]
-        sign=['codesign','--force','--sign',identity,'--timestamp','--options','runtime']
+        # The hardened runtime loads only libraries of the same publisher, and ad hoc has none.
+        sign=['codesign','--force','--sign',identity]
+        if not unsigned: sign+=['--timestamp','--options','runtime']
         closed=link_closure(natives,root/'lib')
         # The newest actual deployment minimum across editor/compiler/providers
         # governs this bundle, not a guessed macOS version.
@@ -137,18 +141,20 @@ def make(payload,out_dir):
         (image/'Applications').symlink_to('/Applications',target_is_directory=True)
         dmg=work/'candidate.dmg'
         run(['hdiutil','create','-quiet','-format','UDZO','-fs','HFS+','-volname','Sprout Studio','-srcfolder',image,dmg])
-        run([*sign,dmg])
-        result=json.loads(read(['xcrun','notarytool','submit',dmg,'--keychain-profile',profile,'--wait','--timeout','45m','--output-format','json']))
-        if result.get('status')!='Accepted': raise ValueError(f'notarization was not accepted: {result.get("status")}')
-        run(['xcrun','stapler','staple',dmg]);run(['xcrun','stapler','validate',dmg])
-        run(['codesign','--verify','--strict',dmg])
+        if not unsigned:
+            run([*sign,dmg])
+            result=json.loads(read(['xcrun','notarytool','submit',dmg,'--keychain-profile',profile,'--wait','--timeout','45m','--output-format','json']))
+            if result.get('status')!='Accepted': raise ValueError(f'notarization was not accepted: {result.get("status")}')
+            run(['xcrun','stapler','staple',dmg]);run(['xcrun','stapler','validate',dmg])
+            run(['codesign','--verify','--strict',dmg])
         os.link(dmg,artifact)
     return artifact
 
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('payload',type=Path);p.add_argument('out',nargs='?',type=Path);p.add_argument('--prepare',action='store_true')
+    p.add_argument('--unsigned',action='store_true',help='a rehearsal image that no release step accepts')
     a=p.parse_args()
     if a.prepare: prepare(a.payload.resolve())
-    elif a.out: print(make(a.payload.resolve(),a.out.resolve()))
+    elif a.out: print(make(a.payload.resolve(),a.out.resolve(),a.unsigned))
     else: p.error('supply an output directory or --prepare')

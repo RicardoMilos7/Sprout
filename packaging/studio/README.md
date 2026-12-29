@@ -70,6 +70,21 @@ Only those five final artifacts should be attached to a release. Intermediate
 has only read access to repository contents: it cannot invent a tag, post a
 release, change a setting or upload a file to a public release on its own.
 
+## Rehearsal without keys
+
+`.github/workflows/studio-rehearsal.yml` does everything of a release that needs
+no key: it builds the SDK on the three systems, packages it, and installs,
+starts and removes it on three other fresh machines, with `check_install.py`.
+It runs when packaging changes, once a week, and by hand
+(`gh workflow run "Studio packages, unsigned"`).
+
+The packagers write these only when asked with `--unsigned` (`-Unsigned` on
+Windows), and the files end in `-unsigned`: the checksum step of a release looks
+for the exact release names and refuses them. A rehearsal proves neither the
+publisher checks nor notarization, and the macOS one runs without the hardened
+runtime, because Apple Silicon starts only signed programs and an ad hoc
+signature has no publisher. Do not give these files to players or users.
+
 **Owner prerequisites (never commit private keys):** review all redistribution
 terms, retain Sprout's chosen MIT `LICENSE`, ensure `docs/third-party-notices.md` is
 current, and add the reviewed notices under `packaging/studio/notices/`,
@@ -91,7 +106,7 @@ credentials. The protected signing configuration must match them. Custody
 requirements come first: owners using nonexportable hardware or hosted signing
 must adapt the protected provisioning step to their provider, not export a key
 or use a self-signed substitute. Never use an ad-hoc signing identity or turn
-off notarization. Only the two processes that intentionally load the user's game
+off notarization for a release. Only the two processes that intentionally load the user's game
 dylib receive the macOS library-validation exception.
 
 The user installation is per-user on Windows (`%LOCALAPPDATA%/Programs/Sprout
