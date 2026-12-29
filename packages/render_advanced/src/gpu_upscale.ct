@@ -1,0 +1,389 @@
+//! Temporal anti-aliasing and upscaling in one pass: the scene is drawn at any
+//! size from a quarter to the whole of the picture, each frame shifted by a
+//! part of a pixel, and the frames add up to the full picture. The drawn size
+//! may change from frame to frame without losing what was gathered.
+priv use gpu.{
+    BindGroup,
+    Buffer,
+    BufferUsage,
+    Device,
+    GpuError,
+    RenderConfig,
+    RenderPipeline,
+    Texture,
+    TextureFormat,
+    TextureUsage,
+}
+priv use sprout_math.Mat4f
+
+priv use temporal.halton_jitter
+
+priv fn bad(message: str): GpuError {
+    GpuError { operation: "GpuUpscaler".to_string(), message: message.to_string() }
+}
+
+/// How much of the past the picture keeps.
+struct UpscaleTuning : Copy, Clone, Eq, Debug {
+    /// Frames that count; more is smoother and slower to follow a change of light.
+    memory: f32,
+    /// The same for what moves on the screen, which each frame blurs a little.
+    moving_memory: f32,
+    /// Width of the range of colors that history may have, in standard deviations
+    /// of the pixels around. Narrower leaves less of a trail and flickers more.
+    box_width: f32,
+    /// Relative difference of distance that means another surface.
+    depth_tolerance: f32,
+    /// How far lines thinner than two pixels escape that range, 0 to 1.
+    thin_lines: f32,
+    /// How quickly a sample counts less with its distance from a pixel's middle.
+    /// Higher is sharper and takes longer to settle.
+    sharpness: f32,
+}
+UpscaleTuning {
+    fn default(): UpscaleTuning {
+        UpscaleTuning {
+            memory: 16.0,
+            moving_memory: 2.0,
+            box_width: 1.25,
+            depth_tolerance: 0.05,
+            thin_lines: 1.0,
+            sharpness: 3.0,
+        }
+    }
+    fn valid(&self): bool {
+        self.memory.is_finite()
+            && self.memory >= 1.0
+            && self.memory <= 64.0
+            && self.moving_memory.is_finite()
+            && self.moving_memory >= 1.0
+            && self.moving_memory <= 64.0
+            && self.box_width.is_finite()
+            && self.box_width >= 0.1
+            && self.box_width <= 8.0
+            && self.depth_tolerance.is_finite()
+            && self.depth_tolerance > 0.0
+            && self.depth_tolerance <= 1.0
+            && self.thin_lines.is_finite()
+            && self.thin_lines >= 0.0
+            && self.thin_lines <= 1.0
+            && self.sharpness.is_finite()
+            && self.sharpness >= 0.5
+            && self.sharpness <= 20.0
+    }
+}
+
+/// Frames until the jitter repeats: eight samples for each pixel shown.
+fn jitter_period(drawn_width: u32, shown_width: u32): u32 {
+    let ratio = shown_width.max(1) as f32 / drawn_width.max(1) as f32
+    ((8.0 * ratio * ratio).ceil() as u32).max(8).min(128)
+}
+/// The shift for a frame, in drawn pixels.
+fn upscale_jitter(frame: u32, drawn_width: u32, shown_width: u32): [f32; 2] {
+    let (x, y) = halton_jitter(frame, jitter_period(drawn_width, shown_width))
+    [x, y]
+}
+
+/// Inverse in double precision, from and to column major order.
+priv fn inverse(m: [f32]): Option<[f64; 16]> {
+    let mut a: [[f64; 8]; 4] = [[0.0; 8]; 4]
+    for r in 0..4 as usize {
+        for c in 0..4 as usize {
+            a[r][c] = m[c * 4 + r] as f64
+        }
+        a[r][4 + r] = 1.0
+    }
+    for c in 0..4 as usize {
+        let mut best = c
+        for r in c + 1..4 {
+            if a[r][c].abs() > a[best][c].abs() {
+                best = r
+            }
+        }
+        if !(a[best][c].abs() > 0.0) {
+            return Option.None
+        }
+        let row = a[best]
+        a[best] = a[c]
+        let scale = 1.0 / row[c]
+        for k in 0..8 as usize {
+            a[c][k] = row[k] * scale
+        }
+        for r in 0..4 as usize {
+            if r != c {
+                let f = a[r][c]
+                for k in 0..8 as usize {
+                    a[r][k] -= f * a[c][k]
+                }
+            }
+        }
+    }
+    let mut out: [f64; 16] = [0.0; 16]
+    for r in 0..4 as usize {
+        for c in 0..4 as usize {
+            out[c * 4 + r] = a[r][4 + c]
+            if !out[c * 4 + r].is_finite() {
+                return Option.None
+            }
+        }
+    }
+    Option.Some(out)
+}
+
+/// What the camera did: both transforms without jitter, and the jitter.
+struct UpscaleView : Copy, Clone {
+    clip: Mat4f,
+    previous_clip: Mat4f,
+    /// In drawn pixels, right and down.
+    jitter: [f32; 2],
+    /// Display multiplier of the radiance, to weigh what the viewer sees.
+    exposure: f32,
+}
+
+priv struct Inputs {
+    width: u32,
+    height: u32,
+    // Reading history a or b.
+    record: [BindGroup; 2],
+    resolve: [BindGroup; 2],
+}
+
+struct GpuUpscaler {
+    priv pictures: [Texture; 2],
+    priv records: [Texture; 2],
+    priv record: RenderPipeline,
+    priv resolve: RenderPipeline,
+    priv params: Buffer,
+    priv inputs: Inputs,
+    // The one that holds the last picture.
+    priv last: usize,
+    priv ready: bool,
+    priv width: u32,
+    priv height: u32,
+}
+GpuUpscaler {
+    /// `color` is RGBA16F radiance of the drawn size, with the motion and depth
+    /// of the same frame. The picture is `width` by `height`, at least as large
+    /// and at most four times as wide and high.
+    fn new(
+        device: &Device,
+        color: &Texture,
+        flow: &Texture,
+        depth: &Texture,
+        width: u32,
+        height: u32,
+    ): Result<GpuUpscaler, GpuError> {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return Result.Err(bad("the picture must be 1 to 8192 pixels a side"))
+        }
+        let usage = TextureUsage.render_attachment().combine(TextureUsage.texture_binding())
+        let image = || device.texture_with_usage(width, height, TextureFormat.Rgba16Float, usage)
+        let pictures = [image()?, image()?]
+        let records = [image()?, image()?]
+        let shader = device.shader(embed("upscale.wgsl"))?
+        let mut cfg = RenderConfig.new()
+        cfg.color = TextureFormat.Rgba16Float
+        cfg.fragment_entry = "fs_record".to_string()
+        let record = device.render_pipeline(&shader, &cfg)?
+        cfg.fragment_entry = "fs_resolve".to_string()
+        let resolve = device.render_pipeline(&shader, &cfg)?
+        let params = device.buffer(144, BufferUsage.uniform())?
+        let inputs = connect(color, flow, depth, &pictures, &records, &record, &resolve, &params)?
+        Result.Ok(
+            GpuUpscaler { pictures, records, record, resolve, params, inputs, last: 0, ready: false, width, height },
+        )
+    }
+    /// Read other images from now on, as after a change of the drawn size. What
+    /// was gathered stays.
+    fn connect(&mut self, color: &Texture, flow: &Texture, depth: &Texture): Result<(), GpuError> {
+        self.inputs = connect(
+            color,
+            flow,
+            depth,
+            &self.pictures,
+            &self.records,
+            &self.record,
+            &self.resolve,
+            &self.params,
+        )?
+        Result.Ok(())
+    }
+    /// Forget everything: after a cut, a teleport or a scene change. The next
+    /// picture is this frame alone, enlarged.
+    fn reset(&mut self) {
+        self.ready = false
+    }
+    fn width(&self): u32 {
+        self.width
+    }
+    fn height(&self): u32 {
+        self.height
+    }
+    fn output(&self): Option<&Texture> {
+        if self.ready {
+            Option.Some(&self.pictures[self.last])
+        } else {
+            Option.None
+        }
+    }
+    /// Bytes of texels it keeps.
+    fn memory(&self): u64 {
+        self.width as u64 * self.height as u64 * 32
+    }
+    fn resolve(
+        &mut self,
+        device: &Device,
+        view: &UpscaleView,
+        tuning: UpscaleTuning = UpscaleTuning.default(),
+    ): Result<
+        &Texture,
+        GpuError,
+    > {
+        if !tuning.valid() {
+            return Result.Err(bad("invalid tuning"))
+        }
+        if !view.exposure.is_finite() || view.exposure <= 0.0 {
+            return Result.Err(bad("exposure must be positive and finite"))
+        }
+        let [jx, jy] = view.jitter
+        if !jx.is_finite() || !jy.is_finite() || jx.abs() > 8.0 || jy.abs() > 8.0 {
+            return Result.Err(bad("jitter must be within eight drawn pixels"))
+        }
+        let inv = inverse(view.clip.column_major()) orelse return Result.Err(bad("the camera cannot be inverted"))
+        let before = view.previous_clip.column_major()
+        let ratio = self.width as f32 / self.inputs.width as f32
+        let mut v: [f32; 36] = [0.0; 36]
+        v[0] = self.inputs.width as f32
+        v[1] = self.inputs.height as f32
+        v[2] = self.width as f32
+        v[3] = self.height as f32
+        v[4] = jx
+        v[5] = jy
+        v[6] = if self.ready { 0.0 } else { 1.0 }
+        v[7] = view.exposure
+        v[8] = tuning.memory
+        v[9] = tuning.box_width
+        v[10] = tuning.depth_tolerance
+        v[11] = tuning.thin_lines
+        // The last row of the inverse gives 1/w, which is the distance ahead.
+        v[12] = inv[15] as f32
+        v[13] = inv[11] as f32
+        v[14] = if inv[11].abs() < 0.000000001 { 1.0 } else { 0.0 }
+        v[15] = 12.0 * ratio * ratio
+        for c in 0..4 as usize {
+            for r in 0..4 as usize {
+                let mut sum: f64 = 0.0
+                for k in 0..4 as usize {
+                    sum += before[k * 4 + r] as f64 * inv[c * 4 + k]
+                }
+                v[16 + c * 4 + r] = sum as f32
+                if !v[16 + c * 4 + r].is_finite() {
+                    return Result.Err(bad("the previous camera is not finite"))
+                }
+            }
+        }
+        v[32] = tuning.sharpness
+        v[33] = tuning.moving_memory
+        let queue = device.queue()?
+        queue.write_f32(&self.params, 0, v[0..36])?
+        let next = 1 - self.last
+        let mut p = device.command_encoder()?.begin_render(&self.records[next], 0)?
+        p.set_pipeline(&self.record)?
+        p.set_bind_group(0, &self.inputs.record[self.last])?
+        p.draw(3, 1)?
+        let mut p = p.end()?.begin_render(&self.pictures[next], 0)?
+        p.set_pipeline(&self.resolve)?
+        p.set_bind_group(0, &self.inputs.resolve[self.last])?
+        p.draw(3, 1)?
+        queue.submit(p.end()?.finish()?)?
+        self.last = next
+        self.ready = true
+        Result.Ok(&self.pictures[next])
+    }
+}
+
+priv fn connect(
+    color: &Texture,
+    flow: &Texture,
+    depth: &Texture,
+    pictures: &[Texture; 2],
+    records: &[Texture; 2],
+    record: &RenderPipeline,
+    resolve: &RenderPipeline,
+    params: &Buffer,
+): Result<Inputs, GpuError> {
+    let (w, h) = (color.width(), color.height())
+    if flow.width() != w || flow.height() != h || depth.width() != w || depth.height() != h {
+        return Result.Err(bad("color, motion and depth must have one size"))
+    }
+    if color.format() != TextureFormat.Rgba16Float
+        || flow.format() != TextureFormat.Rgba8Unorm
+        || depth.format() != TextureFormat.Depth24Plus {
+        return Result.Err(bad("expected RGBA16F radiance, packed RGBA8 motion and Depth24Plus"))
+    }
+    let (out_w, out_h) = (pictures[0].width(), pictures[0].height())
+    if w > out_w || h > out_h || w * 4 < out_w || h * 4 < out_h {
+        return Result.Err(bad("the drawn size must be a quarter to the whole of the picture"))
+    }
+    let first = |old: usize|: Result<BindGroup, GpuError> {
+        let mut b = record.bind_group_layout(0)?.bindings()?
+        b.texture(0, &color.view()?)?
+        b.texture(1, &flow.view()?)?
+        b.texture(2, &depth.view()?)?
+        b.texture(4, &records[old].view()?)?
+        b.buffer(5, params)?
+        b.finish()
+    }
+    let second = |old: usize|: Result<BindGroup, GpuError> {
+        let mut b = resolve.bind_group_layout(0)?.bindings()?
+        b.texture(0, &color.view()?)?
+        b.texture(1, &flow.view()?)?
+        b.texture(2, &depth.view()?)?
+        b.texture(3, &pictures[old].view()?)?
+        // What the first pass has just written for this frame.
+        b.texture(4, &records[1 - old].view()?)?
+        b.buffer(5, params)?
+        b.finish()
+    }
+    Result.Ok(
+        Inputs { width: w, height: h, record: [first(0)?, first(1)?], resolve: [second(0)?, second(1)?] },
+    )
+}
+
+test "the inverse undoes a perspective camera" {
+    let view = Mat4f
+        .look_at_rh(
+            sprout_math.Vec3f.new(3.0, 2.0, 9.0),
+            sprout_math.Vec3f.new(0.0, 1.0, 0.0),
+            sprout_math.Vec3f.new(0.0, 1.0, 0.0),
+        )
+        .unwrap()
+    let clip = Mat4f.perspective_rh(1.0, 1.6, 0.1, 500.0).unwrap().times(&view)
+    let m = clip.column_major()
+    let inv = inverse(m).unwrap()
+    for c in 0..4 as usize {
+        for r in 0..4 as usize {
+            let mut sum: f64 = 0.0
+            for k in 0..4 as usize {
+                sum += m[k * 4 + r] as f64 * inv[c * 4 + k]
+            }
+            assert((sum - if r == c { 1.0 } else { 0.0 }).abs() < 0.000001)?
+        }
+    }
+    // 1/distance is linear in depth, from the near to the far plane.
+    assert((1.0 / inv[15] - 0.1).abs() < 0.0001 && (1.0 / (inv[15] + inv[11]) - 500.0).abs() < 1.0)?
+    let flat: [f32; 16] = [0.0; 16]
+    assert(inverse(flat[0..16]).is_none())?
+}
+test "a smaller drawing takes more frames to fill the picture" {
+    assert_eq(jitter_period(1920, 1920), 8)?
+    assert_eq(jitter_period(960, 1920), 32)?
+    assert_eq(jitter_period(480, 1920), 128)?
+    let mut mean: [f32; 2] = [0.0; 2]
+    for i in 0..32 as u32 {
+        let j = upscale_jitter(i, 960, 1920)
+        assert(j[0].abs() <= 0.5 && j[1].abs() <= 0.5)?
+        mean[0] += j[0] / 32.0
+        mean[1] += j[1] / 32.0
+    }
+    assert(mean[0].abs() < 0.05 && mean[1].abs() < 0.05)?
+}

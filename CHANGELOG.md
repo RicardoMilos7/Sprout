@@ -10,6 +10,11 @@ qualification.
 
 ### Added
 
+- Exported 3D games and Studio's game window have smooth edges that stay steady while
+  things move, for less time than before. Under **File → Project settings… → Picture** a project
+  can choose another way (`supersampled`, `smaa`, `fxaa`, `off`), draw 3D smaller than the
+  window, and draw smaller only while the graphics card is too slow for 60 frames a second.
+- `CrispSprites` draws turned and scaled pixel art with smooth outlines and sharp texels.
 - Games for several players over the network: `sprout_net` has a server that decides
   everything and a client that shows a player's own steps at once (`NetServer`,
   `NetClient`), and `sprout_net_link` connects them over encrypted UDP or secure

@@ -92,6 +92,10 @@ renderer.set_bloom(&device, Option.Some(BloomConfig.default()))?
 
 - `BloomConfig.threshold` is in exposed units: 1.0 is where a clamped target would clip. Bloom needs HDR, and the
   portable renderer refuses it.
+- `set_detail_bias(log2(drawn / shown))` keeps textures as fine as the shown size when a
+  picture is enlarged later. `set_specular_filter(0..1)` softens highlights smaller than a
+  pixel on bent surfaces; it is off, because it widens the highlights of small balls.
+  `FrameClock` tells how long the graphics card took, four frames late and without waiting.
 - For temporal antialiasing, call `set_auto_present(false)?`, resolve `radiance()` with
   [`sprout_render_advanced`](../render_advanced/README.md), then pass the result to `present`.
 - `present_timed` writes GPU timestamps, and `hdr_memory()` reports the bytes HDR adds.

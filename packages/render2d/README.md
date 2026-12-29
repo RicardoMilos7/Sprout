@@ -28,6 +28,22 @@ Create `SpriteRenderer.new(&device)` and `SpriteBatch.new(max_visible)` **once**
 - Prepare labels **before** drawing. Carrot’s official `fonts.Font` shapes text (including positioning and cluster order). Create one `GlyphAtlasBuilder` page, call `include(face_key, &font, &run)` for each already shaped run, then `finish(&device)`. A face key identifies the exact face, pixel size and raster options; do not reuse it with a different font. Whitespace keeps its shaped advance without generating a quad. Duplicate glyphs consume just one region. Color glyphs preserve their color, with tint opacity applied; grayscale glyphs take the tint color.
 - Draw a label with `atlas.queue(batch, face_key, &run, baseline_x, baseline_y, rgba, clip)`. The baseline is **not the top-left**; to position from the top, add the run ascent. Optional clipping adjusts both destination and UV, so partially hidden glyphs do not stretch. Call `sprites.append_atlas(device, target, batch, atlas.texture())` to compose text over the game. A missing glyph, full sprite queue, or full atlas is observable; rebuild/grow a page at an asset boundary instead of hiding the condition. Shape and position multiple lines yourself using the official wrapping API. See [verified label, tiles and particles](../../games/sprites-demo/src/features.ct).
 
+## Turned and scaled pixel art
+
+`CrispSprites.new(&device, atlas, SpriteEdges.Analytic, most)` draws `CrispSprite`s at any
+angle, size and position. No mode filters the finished picture, so pixel art stays sharp,
+and on whole pixels at a whole-number scale every mode gives the same bytes.
+
+| `SpriteEdges` | Choose it for |
+| --- | --- |
+| `Analytic` | nearly everything: outlines and texel borders are exact, texels keep one width at any scale. Not for tiles that touch at a fraction of a pixel: a faint seam shows |
+| `Msaa` | large or touching shapes; the texels inside are not smoothed |
+| `AlphaToCoverage` | many cut-out pictures without an order from back to front; half-transparent ones become coarse |
+| `Off` | the look of a low-resolution screen |
+
+`Msaa` and `AlphaToCoverage` need an RGBA8 target and take four times its memory.
+[Pictures, distances from a reference and cost](../../games/aa-demo/README.md#pixel-art-in-2d).
+
 ## Static geometry, lights and particles
 
 - `SolidLayer` is an alternative GPU path for many solid rectangles. `add` returns a typed slot key; `set_rect` and `set_color` dirty geometry and color independently. Unchanged frames upload no instances. Updates send **the dirty span** (not an allocation or individual GPU call per sprite). `reframe` reprojects from retained world positions after a camera/target change. `clear` invalidates old keys. Subject to GPU limits; regular textured sprites remain available separately.

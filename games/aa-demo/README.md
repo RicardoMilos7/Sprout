@@ -1,0 +1,157 @@
+# Smooth edges, compared
+
+Draws one yard with fences, wires thinner than a pixel, tiles and polished metal in
+every way that Sprout can smooth edges, and measures how far each is from a reference:
+the same frame drawn 64 times, shifted by eighths of a pixel, and averaged as light.
+
+![The camera turns by eight pixels a frame](results/turn.png)
+
+```sh
+carrot run games/aa-demo --release --locked                       # all cases and ways
+carrot run games/aa-demo --release --locked -- --case turn --mode taa,tsr50 --images out
+carrot run games/aa-demo --release --locked -- --cost --size 1920x1080
+carrot run games/aa-demo --release --locked -- --flat             # pixel art in 2D
+carrot run games/aa-demo --release --locked -- --dynamic          # hold a frame time
+carrot run games/aa-demo --release --locked -- --check --size 320x180
+```
+
+`--check` needs no particular computer: it fails when a way gets worse than its bound,
+and runs on software Vulkan for every change of the engine.
+
+## The ways
+
+| Name | What it does | In a game's settings |
+| --- | --- | --- |
+| `off` | nothing | `off` |
+| `fxaa` | one pass over the finished picture | `fxaa` |
+| `smaa` | three passes that follow outlines, upright and level ones only | `smaa` |
+| `ssaa4` | four times the pixels | `supersampled` |
+| `smaa_t2` | `smaa` and the last frame, shifted by half a pixel | |
+| `taa` | frames shifted by parts of a pixel add up | `temporal`, the usual one in 3D |
+| `taa_spec` | `taa`, and highlights smaller than a pixel become softer | |
+| `tsr77`, `tsr67`, `tsr50` | `taa`, drawn at 77, 67 or 50 % of the width and height | drawn size |
+
+## How close
+
+960 × 540 on a Radeon RX 7800 XT, eight frames each, as PSNR in dB: more is closer.
+All numbers are in [results/rx7800xt.json](results/rx7800xt.json).
+
+| | still | glide | turn | pass | cut | shine | hammered |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `off` | 31.2 | 31.2 | 31.3 | 31.2 | 33.1 | 35.0 | 37.3 |
+| `fxaa` | 35.5 | 35.5 | 35.5 | 35.5 | 36.0 | 38.0 | 38.7 |
+| `smaa` | 34.8 | 34.8 | 35.1 | 34.8 | 36.5 | 37.5 | 37.9 |
+| `ssaa4` | 36.4 | 36.4 | 36.5 | 36.4 | 38.1 | 38.1 | 39.5 |
+| `smaa_t2` | 36.2 | 36.1 | 35.4 | 36.1 | 37.2 | 37.3 | 38.6 |
+| `taa` | 42.1 | 39.9 | 37.2 | 41.2 | 39.5 | 38.5 | 42.1 |
+| `taa_spec` | 31.2 | 31.0 | 30.6 | 31.2 | 39.5 | 28.8 | 42.1 |
+| `tsr77` | 40.4 | 38.2 | 35.2 | 39.4 | 36.6 | 35.3 | 40.4 |
+| `tsr67` | 39.2 | 37.0 | 34.4 | 38.1 | 36.1 | 33.6 | 39.3 |
+| `tsr50` | 36.1 | 34.6 | 32.5 | 35.0 | 33.1 | 30.5 | 37.3 |
+
+`still`: nothing moves. `glide`: a third of a pixel a frame. `turn`: about eight pixels a
+frame. `pass`: a crate passes a fence, which is hidden and seen again. `cut`: the frames
+right after the camera jumped. `shine`: polished balls turn. `hammered`: dented plates turn.
+
+How much more or less the picture changes from frame to frame than the reference does,
+in display codes (0 to 255): less is steadier.
+
+| | still | glide | turn | pass | cut | shine | hammered |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `off` | 0.00 | 0.70 | 2.60 | 0.08 | 0.00 | 0.43 | 1.26 |
+| `fxaa` | 0.00 | 0.69 | 2.02 | 0.06 | 0.00 | 0.28 | 1.16 |
+| `smaa` | 0.00 | 0.71 | 2.00 | 0.06 | 0.00 | 0.25 | 1.17 |
+| `ssaa4` | 0.00 | 0.48 | 1.31 | 0.05 | 0.00 | 0.23 | 0.33 |
+| `smaa_t2` | 0.80 | 0.93 | 2.18 | 0.86 | 0.61 | 0.73 | 1.04 |
+| `taa` | 0.09 | 0.62 | 1.85 | 0.16 | 0.33 | 0.32 | 0.72 |
+| `taa_spec` | 0.09 | 0.67 | 2.47 | 0.16 | 0.33 | 0.45 | 0.72 |
+| `tsr77` | 0.11 | 0.71 | 2.42 | 0.21 | 0.42 | 0.42 | 0.81 |
+| `tsr67` | 0.15 | 0.73 | 2.71 | 0.27 | 0.47 | 0.47 | 0.85 |
+| `tsr50` | 0.31 | 0.84 | 3.40 | 0.45 | 0.56 | 0.61 | 0.94 |
+
+Error where the picture has just changed, which is where ghosts would be:
+
+| | still | glide | turn | pass | cut | shine | hammered |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `off` | 0.0 | 8.8 | 5.0 | 4.5 | 0.0 | 12.7 | 7.3 |
+| `fxaa` | 0.0 | 7.5 | 3.4 | 3.4 | 0.0 | 7.3 | 5.4 |
+| `smaa` | 0.0 | 7.3 | 3.5 | 3.1 | 0.0 | 6.5 | 6.1 |
+| `ssaa4` | 0.0 | 4.3 | 2.5 | 2.2 | 0.0 | 6.2 | 3.5 |
+| `smaa_t2` | 0.0 | 7.6 | 4.0 | 3.7 | 0.0 | 10.0 | 7.7 |
+| `taa` | 0.0 | 6.0 | 3.3 | 3.4 | 0.0 | 11.4 | 6.6 |
+| `taa_spec` | 0.0 | 7.7 | 4.2 | 3.4 | 0.0 | 20.8 | 6.6 |
+| `tsr77` | 0.0 | 7.4 | 4.2 | 4.5 | 0.0 | 16.5 | 7.5 |
+| `tsr67` | 0.0 | 8.5 | 4.8 | 4.9 | 0.0 | 19.9 | 8.8 |
+| `tsr50` | 0.0 | 10.5 | 5.9 | 7.1 | 0.0 | 27.3 | 10.9 |
+
+`taa` is closer than four times the pixels in every case, though four times the pixels is
+steadier, and leaves about as little behind as `fxaa` where the camera turns. It is worse than `ssaa4` where highlights glide over
+polished balls: what a highlight leaves is not known to move with it. At half the size a
+turning picture is barely closer than an unsmoothed one of full size (32.5 against 31.3 dB), with a
+few broken spots in wires: use 67 % or more when it is fast enough.
+
+`taa_spec` is further from the reference in every case with polished balls, because a small
+highlight becomes a wide one, and it is no steadier. It is offered
+(`ForwardRenderer.set_specular_filter`) and off.
+
+## What it costs
+
+Milliseconds on the RX 7800 XT for the whole yard, and until the picture is finished,
+measured from the first command. Medians of 60 frames.
+
+| | 1080p GPU | 1080p finished | 1440p GPU | 1440p finished |
+| --- | --- | --- | --- | --- |
+| `off` | 1.07 | 1.27 | 1.49 | 1.68 |
+| `fxaa` | 1.19 | 1.39 | 1.77 | 1.99 |
+| `smaa` | 1.31 | 1.49 | 1.90 | 2.11 |
+| `ssaa4` | 3.20 | 3.39 | 5.18 | 5.41 |
+| `smaa_t2` | 2.35 | 2.54 | 3.79 | 4.02 |
+| `taa` | 2.40 | 3.13 | 3.25 | 3.55 |
+| `taa_spec` | 2.59 | 3.41 | 3.28 | 3.51 |
+| `tsr77` | 2.10 | 5.23 | 2.41 | 2.65 |
+| `tsr67` | 1.84 | 2.67 | 2.07 | 2.25 |
+| `tsr50` | 1.44 | 1.94 | 1.63 | 1.82 |
+
+No way holds a frame back. `--dynamic` changes the drawn size to hold a time: with a target
+between the times of 100 % and 50 %, three runs had a median 7 to 16 % under it, with 5 to 16
+changes of size in 360 frames.
+
+## Without a history
+
+`--check` also breaks things on purpose. With its history thrown away before each frame,
+`taa` stays closer than no smoothing. When nobody says that the camera jumped, the old
+place is gone after six frames, within 5 dB. A wrong previous camera is forgotten after six
+frames. A size that changes every third frame does no harm.
+
+## Pixel art in 2D
+
+![Turned and drifting pixel art](results/pixel-art.png)
+
+`CrispSprites` of `sprout_render2d` smooths outlines without a filter over the picture.
+PSNR in dB at 480 × 270, and GPU milliseconds for four layers of turned sprites at 1080p:
+
+| | whole pixels | drift | turn | shrink | thin bars | ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| `off` | same | 25.04 | 26.58 | 18.21 | 28.81 | 0.251 |
+| `msaa4` | same | 25.17 | 26.70 | 18.37 | 37.88 | 0.339 |
+| `coverage` | same | 25.17 | 26.70 | 18.37 | 37.88 | 0.318 |
+| `analytic` | same | 43.63 | 37.52 | 38.72 | 38.98 | 0.406 |
+| `doubled` | same | 30.99 | 35.67 | 25.76 | 38.07 | 0.649 |
+
+On whole pixels at a whole-number scale, all of them give the same bytes as no smoothing.
+`analytic` takes the exact mean of the texels under each pixel, so texels keep one width at
+any scale. `msaa4` and `coverage` smooth the outline of the quad, not the texels in it.
+Games made in Studio draw 2D as `doubled`, unless their edges are `off`.
+
+## Limits
+
+- No 4 × MSAA and no alpha-to-coverage in 3D: Carrot's `gpu` has no multisampled depth
+  yet ([carrot#2183](https://github.com/RicardoMilos7/carrot/issues/2183)). In 2D both work.
+- Characters and particles have no motion of their own for each vertex, only that of the
+  whole object. What bends is smoothed less while it moves; it does not smear, because
+  colors that the new frame cannot explain are dropped.
+- Without a graphics card, games draw without smoothing: there is no time for more passes.
+- SMAA has no diagonal patterns, and is Sprout's own version without the published tables.
+- Nothing here makes up frames, and nothing comes from a maker of graphics cards.
+- Measured on Direct3D 12. On Vulkan `--check` runs with a software driver, where alpha to
+  coverage may choose other samples; Metal and WebGPU have not been measured.

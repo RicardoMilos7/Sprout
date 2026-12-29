@@ -62,6 +62,32 @@ These are **policy inputs, not measured 1080p timings or declarations that every
 
 The L2 basis has three bands and **nine RGB coefficients**. Irradiance is linear in those coefficients: the CPU interpolates the coefficients before convolution; the GPU interpolates signed per-probe polynomial evaluations before clamping. The real [matched-image timing record](../../games/mesh-demo/benchmarks/lavapipe-diffuse-probes.json) distinguishes the default hemisphere, one probe, and a 27-cell volume on software Vulkan at 256×192. Those results do not set a physical-device budget.
 
+## Smooth edges
+
+| | Use | Measured |
+| --- | --- | --- |
+| `GpuUpscaler` | frames shifted by parts of a pixel add up, drawn at 50 to 100 % of the shown size | [every way side by side](../../games/aa-demo/README.md) |
+| `GpuSmoother` with `SmoothKind.Fxaa` or `.Smaa` | one or three passes over a finished picture, no history | same |
+| `GpuTemporal` | the older resolve at one size, nearest history | [mesh-demo](../../games/mesh-demo/README.md) |
+
+```carrot
+// The renderer: Render3dConfig.hdr, motion and jitter on, set_auto_present(false).
+let mut up = GpuUpscaler.new(&device, r.radiance().unwrap(), r.motion_texture().unwrap(), r.depth(), 1920, 1080)?
+r.set_detail_bias((drawn_width as f32 / 1920.0).log2())?   // or textures get soft
+// Each frame: shift the camera, draw, resolve, present.
+let j = upscale_jitter(frame, drawn_width, 1920)
+let _ = camera.set_jitter(j[0], j[1], drawn_width, drawn_height)
+let view = UpscaleView { clip: camera.stable_clip(), previous_clip: camera.previous_clip(),
+                         jitter: r.raster_jitter(&camera), exposure: r.exposure().exposure_scale() }
+let picture = up.resolve(&device, &view, UpscaleTuning.default())?
+r.present_to(&device, picture, &shown, 0x000000ff)?
+```
+
+Give every `DrawInstance` its `previous_world`, or moving things blur. Call `reset()` when
+the camera jumps, and `connect` after `ForwardRenderer.resize`: the history stays, so
+`DynamicResController` can change the drawn size at any frame. A missing or wrong history
+costs smoothness, not correctness. Characters that bend have only the motion of the whole object.
+
 ## GPU temporal resolve
 
 `GpuTemporal` runs the 1:1 temporal resolve through the official `gpu` package. Create it from a `ForwardRenderer` with motion enabled after both have been sized; use the same device for the entire frame.

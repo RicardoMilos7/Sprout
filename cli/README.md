@@ -130,6 +130,16 @@ window, and whether it starts in fullscreen. The start scene is the one that
 the project's scenes name. Studio changes all of them in **File → Project
 settings…**.
 
+It also holds how the picture is made, in the same window under **Picture**:
+
+| Name | Value |
+| --- | --- |
+| `edges` | `temporal` (also when empty), `supersampled`, `smaa`, `fxaa` or `off`. In 2D, all but `off` draw at twice the size |
+| `drawn` | 50 to 100: the drawn size of 3D in percent of the window's, with `temporal` only. 0 is 100 |
+| `hold_rate` | `true` draws 3D smaller while the graphics card is too slow for 60 frames a second |
+
+[What each looks like and costs](../games/aa-demo/README.md). With `--software` edges are not smoothed.
+
 - `--file PATH` adds another file of the project, such as a level that code reads.
 - `--replace` puts the package in place of an older one.
 - `--engine FOLDER` names the folder with Sprout's source for a project without

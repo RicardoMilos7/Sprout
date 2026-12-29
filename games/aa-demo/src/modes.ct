@@ -1,0 +1,172 @@
+//! One way of drawing a frame each, from nothing to the temporal pass.
+priv use gpu.{Device, QuadBatch, SamplerFilter, Texture}
+priv use sprout_render3d.{Camera3d, DrawInstance, ForwardRenderer, Render3dConfig, RenderQueue, ToneMapMode}
+priv use sprout_render_advanced.{GpuSmoother, GpuUpscaler, SmoothKind, UpscaleTuning, UpscaleView, upscale_jitter}
+
+priv use world.World
+
+const BACK: u32 = 0x6080a0ff
+
+struct Mode : Copy, Clone {
+    name: str,
+    /// Drawn size over shown size, in percent.
+    percent: u32,
+    smooth: Option<SmoothKind>,
+    /// Frames remembered; 0 without a temporal pass.
+    memory: f32,
+    /// Jitter positions, or 0 to follow the drawn size.
+    samples: u32,
+    specular: f32,
+}
+const MODES: [Mode; 10] = [
+    Mode { name: "off", percent: 100, smooth: Option.None, memory: 0.0, samples: 0, specular: 0.0 },
+    Mode { name: "fxaa", percent: 100, smooth: Option.Some(.Fxaa), memory: 0.0, samples: 0, specular: 0.0 },
+    Mode { name: "smaa", percent: 100, smooth: Option.Some(.Smaa), memory: 0.0, samples: 0, specular: 0.0 },
+    Mode { name: "ssaa4", percent: 200, smooth: Option.None, memory: 0.0, samples: 0, specular: 0.0 },
+    Mode { name: "smaa_t2", percent: 100, smooth: Option.Some(.Smaa), memory: 1.0, samples: 2, specular: 0.0 },
+    Mode { name: "taa", percent: 100, smooth: Option.None, memory: 16.0, samples: 0, specular: 0.0 },
+    Mode { name: "taa_spec", percent: 100, smooth: Option.None, memory: 16.0, samples: 0, specular: 1.0 },
+    Mode { name: "tsr77", percent: 77, smooth: Option.None, memory: 16.0, samples: 0, specular: 0.0 },
+    Mode { name: "tsr67", percent: 67, smooth: Option.None, memory: 16.0, samples: 0, specular: 0.0 },
+    Mode { name: "tsr50", percent: 50, smooth: Option.None, memory: 16.0, samples: 0, specular: 0.0 },
+]
+
+struct Painter {
+    mode: Mode,
+    r: ForwardRenderer,
+    world: World,
+    priv smooth: List<GpuSmoother>,
+    priv upscale: Option<GpuUpscaler>,
+    priv shown: Texture,
+    priv batch: QuadBatch,
+    tuning: UpscaleTuning,
+    /// Tests: go on without the history, or never forget it.
+    lose_history: bool,
+    keep_through_cuts: bool,
+    width: u32,
+    height: u32,
+}
+Painter {
+    fn new(device: &Device, mode: Mode, width: u32, height: u32): Result<Painter> {
+        let part = |n: u32|: u32 { ((n * mode.percent + 50) / 100).max(1) }
+        let temporal = mode.memory > 0.0
+        let mut config = Render3dConfig.hdr(part(width), part(height))
+        config.tonemap = ToneMapMode.Neutral
+        config.motion_vectors_enabled = temporal
+        // The reference shifts the picture too.
+        config.jitter_enabled = true
+        let mut r = ForwardRenderer.new(device, config, 512, 16)?
+        r.set_auto_present(false)?
+        r.set_specular_filter(mode.specular)?
+        // Every way reads the texture detail of the shown size.
+        r.set_detail_bias((mode.percent as f32 / 100.0).log2())?
+        let world = World.new(device, &mut r)?
+        let mut smooth: List<GpuSmoother> = .new()
+        if let Option.Some(kind) = mode.smooth {
+            smooth.push(GpuSmoother.new(device, kind, width, height, .Rgba16Float)?)
+        }
+        let mut upscale: Option<GpuUpscaler> = Option.None
+        if temporal {
+            let color = if smooth.is_empty() { r.radiance().unwrap() } else { smooth[0].output() }
+            upscale = Option.Some(
+                GpuUpscaler.new(device, color, r.motion_texture().unwrap(), r.depth(), width, height)?,
+            )
+        }
+        let mut tuning = UpscaleTuning.default()
+        tuning.memory = mode.memory.max(1.0)
+        let mut batch = QuadBatch.new()
+        batch.set_filter(SamplerFilter.Linear)
+        batch.bind(0)
+        batch.image(0.0, 0.0, width as f32, height as f32, 0.0, 0.0, 1.0, 1.0, 0xffffffff)
+        Result.Ok(
+            Painter {
+                mode,
+                r,
+                world,
+                smooth,
+                upscale,
+                shown: device.render_target(width, height)?,
+                batch,
+                tuning,
+                lose_history: false,
+                keep_through_cuts: false,
+                width,
+                height,
+            },
+        )
+    }
+    fn output(&self): &Texture {
+        &self.shown
+    }
+    /// Draw at another size from now on, without losing the history.
+    fn set_drawn(&mut self, device: &Device, width: u32, height: u32): Result<()> {
+        self.r.resize(device, width, height)?
+        self.r.set_detail_bias((width as f32 / self.width as f32).log2())?
+        if let Option.Some(mut u) = self.upscale {
+            u.connect(self.r.radiance().unwrap(), self.r.motion_texture().unwrap(), self.r.depth())?
+        }
+        Result.Ok(())
+    }
+    fn draw(
+        &mut self,
+        device: &mut Device,
+        camera: Camera3d,
+        instances: [DrawInstance],
+        frame: usize,
+        cut: bool,
+    ): Result<()> {
+        let mut camera = camera
+        let drawn = self.r.radiance().unwrap().width()
+        let tall = self.r.radiance().unwrap().height()
+        if self.upscale.is_some() {
+            let mut j = upscale_jitter(frame as u32, drawn, self.width)
+            if self.mode.samples == 2 {
+                j = if frame % 2 == 0 { [0.25, -0.25] } else { [-0.25, 0.25] }
+            }
+            let _ = camera.set_jitter(j[0], j[1], drawn, tall)
+        }
+        let q = RenderQueue.build(&camera, instances)
+        let _ = self.r.draw(&*device, &camera, &q, BACK)?
+        let exposure = self.r.exposure().exposure_scale()
+        let mut picture = self.r.radiance().unwrap()
+        if !self.smooth.is_empty() {
+            picture = self.smooth[0].run(&*device, picture, exposure)?
+        }
+        if let Option.Some(mut u) = self.upscale {
+            if (cut && !self.keep_through_cuts) || self.lose_history {
+                u.reset()
+            }
+            picture = u.resolve(
+                &*device,
+                &UpscaleView {
+                    clip: camera.stable_clip(),
+                    previous_clip: camera.previous_clip(),
+                    jitter: self.r.raster_jitter(&camera),
+                    exposure,
+                },
+                self.tuning,
+            )?
+        }
+        if self.mode.percent > 100 {
+            self.r.present(&*device, picture, BACK)?
+            device.draw_batch(&self.shown, &self.batch, self.r.output(), BACK)?
+        } else {
+            self.r.present_to(&*device, picture, &self.shown, BACK)?
+        }
+        Result.Ok(())
+    }
+    /// Draw once with a chosen shift, for the reference.
+    fn draw_shifted(
+        &mut self,
+        device: &Device,
+        camera: Camera3d,
+        instances: [DrawInstance],
+        shift: [f32; 2],
+    ): Result<&Texture> {
+        let mut camera = camera
+        let _ = camera.set_jitter(shift[0], shift[1], self.width, self.height)
+        let _ = self.r.draw(device, &camera, &RenderQueue.build(&camera, instances), BACK)?
+        self.r.present_to(device, self.r.radiance().unwrap(), &self.shown, BACK)?
+        Result.Ok(&self.shown)
+    }
+}

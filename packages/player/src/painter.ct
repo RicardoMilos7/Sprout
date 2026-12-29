@@ -21,8 +21,10 @@ priv use sprout_render3d.{
     SkyEnvironment,
     ToneMapMode,
 }
+priv use sprout_render_advanced.GpuSmoother
 
 priv use deep_art.{CARD_MATERIALS, CAST_INSTANCES, DeepArt, bloom_of, weather}
+priv use finish.{Edges, Finish, Steady, part_name, part_of, smoother}
 priv use fixtures.Cast
 priv use flat_art.{FlatArt, FlatPart}
 priv use ground.{GroundColors, grid_plane, grid_step, ground_mesh}
@@ -261,17 +263,42 @@ struct Spatial {
     shadows: bool,
     // Keeps light brighter than the screen, which glow needs.
     bright: bool,
+    // How it was asked to be finished, and what does it.
+    finish: Finish,
+    priv steady: Option<Steady>,
+    priv smooth: Option<GpuSmoother>,
+    // Which thing each instance is, for its motion.
+    priv names: List<u64>,
     // The processor draws: shadows are coarser and corners are not darkened.
     software: bool,
+    // Of the picture, and of the drawing it is made from.
     w: u32,
     h: u32,
+    priv drawn: (u32, u32),
 }
 Spatial {
-    fn new(device: &Device, shot: &Shot, w: u32, h: u32, bright: bool): Result<Spatial, GpuError> {
-        let mut config = if bright { Render3dConfig.hdr(w, h) } else { Render3dConfig.portable(w, h) }
+    /// `finish` says how the edges are smoothed. `Supersampled` is the caller's
+    /// part: `w` and `h` are then those of the larger canvas.
+    fn new(
+        device: &Device,
+        shot: &Shot,
+        w: u32,
+        h: u32,
+        bright: bool,
+        finish: Finish = Finish.single(),
+    ): Result<Spatial, GpuError> {
+        let steady = finish.edges == Edges.Temporal
+        let bright = bright || steady
+        let drawn = if steady { part_of(w, h, finish.drawn) } else { (w, h) }
+        let mut config = if bright {
+            Render3dConfig.hdr(drawn.0, drawn.1)
+        } else {
+            Render3dConfig.portable(drawn.0, drawn.1)
+        }
         config.tonemap = ToneMapMode.Neutral
-        // Studio composites the colour target, never the temporal motion texture.
-        config.motion_vectors_enabled = false
+        // Only the temporal pass reads the motion.
+        config.motion_vectors_enabled = steady
+        config.jitter_enabled = steady
         let mut renderer = ForwardRenderer.new(device, config, MOST_INSTANCES, COLORS + 2 + CARD_MATERIALS + COATS)?
         let nothing = Bounds3.new(Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(1.0, 1.0, 1.0)).unwrap()
         let mut meshes: [(u32, Bounds3); 6] = [(0, nothing); 6]
@@ -316,6 +343,12 @@ Spatial {
         if daylight {
             renderer.set_procedural_sky(device)?
         }
+        let mut past: Option<Steady> = Option.None
+        if steady {
+            renderer.set_auto_present(false)?
+            renderer.set_detail_bias((drawn.0 as f32 / w as f32).log2())?
+            past = Option.Some(Steady.new(device, &renderer, w, h, finish)?)
+        }
         let software = device.info().software
         if let Option.Some(corners) = quality_of(software).ambient {
             if shadows {
@@ -342,16 +375,60 @@ Spatial {
                 daylight,
                 shadows,
                 bright,
+                finish,
+                steady: past,
+                smooth: smoother(device, finish.edges, w, h)?,
+                names: .new(),
                 software,
                 w,
                 h,
+                drawn,
             },
         )
     }
-    /// Whether it can draw what `cast` asks for. A scene that starts to glow
-    /// needs a new one.
-    fn fits(&self, cast: &Cast): bool {
-        self.bright || !cast.glows()
+    /// Whether it can draw what `cast` asks for in the way of `finish`. A scene
+    /// that starts to glow needs a new one.
+    fn fits(&self, cast: &Cast, finish: Finish = Finish.single()): bool {
+        self.finish == finish && (self.bright || !cast.glows())
+    }
+    /// The finished picture, as large as `paint` was told.
+    fn output(&self): &Texture {
+        if let Option.Some(s) = self.steady {
+            return s.output()
+        }
+        if let Option.Some(s) = self.smooth {
+            return s.output()
+        }
+        self.renderer.output()
+    }
+    /// The drawing follows the size of the picture and what the card can do.
+    priv fn fit(&mut self, device: &Device, w: u32, h: u32): Result<(), GpuError> {
+        let grown = self.w != w || self.h != h
+        let mut drawn = if self.steady.is_some() { part_of(w, h, self.finish.drawn) } else { (w, h) }
+        if let Option.Some(s) = self.steady {
+            if !grown {
+                drawn = s.drawn(self.finish)
+            }
+        }
+        if !grown && drawn == self.drawn {
+            return Result.Ok(())
+        }
+        self.renderer.resize(device, drawn.0, drawn.1)?
+        self.drawn = drawn
+        self.w = w
+        self.h = h
+        if self.steady.is_some() {
+            self.renderer.set_detail_bias((drawn.0 as f32 / w as f32).log2())?
+            if grown {
+                self.steady = Option.Some(Steady.new(device, &self.renderer, w, h, self.finish)?)
+            } else if let Option.Some(mut s) = self.steady {
+                s.connect(&self.renderer)?
+            }
+        }
+        if self.smooth.is_some() {
+            self.smooth = smoother(device, self.finish.edges, w, h)?
+        }
+        Result.Ok(())
     }
     priv fn material(&mut self, color: u32): Result<u32, GpuError> {
         if let Option.Some(id) = self.palette.get(&color) {
@@ -426,14 +503,13 @@ Spatial {
         h: u32,
         scale: f64,
     ): Result<(), GpuError> {
-        if self.w != w || self.h != h {
-            self.renderer.resize(device, w, h)?
-            self.w = w
-            self.h = h
+        self.fit(device, w, h)?
+        if let Option.Some(s) = self.steady {
+            s.begin(device)?
         }
         let mut orbit = shot.camera.spatial
         orbit.set_aspect(w as f32 / h as f32)
-        let cam = match shot.eye {
+        let mut cam = match shot.eye {
             Option.Some(eye) => Camera3d
                 .perspective(
                     eye.at,
@@ -446,6 +522,9 @@ Spatial {
                 )
                 .map_err(|_| problem("invalid scene camera"))?,
             Option.None => orbit.to_camera().map_err(|_| problem("invalid orbit camera"))?,
+        }
+        if let Option.Some(mut s) = self.steady {
+            cam = s.aim(cam, self.drawn)
         }
         let files = cast.art.refresh()
         let fresh = match self.built {
@@ -463,6 +542,7 @@ Spatial {
             self.bodies.retain(|b: &Body| { b.role == Role.Shape })
             self.relight(device, cast)?
             self.instances.clear()
+            self.names.clear()
             self.wardrobe.begin()
             for i in 0..self.bodies.len() {
                 let body = self.bodies[i]
@@ -480,14 +560,20 @@ Spatial {
                 }
                 // lint: expect(large_copy_in_loop, reason = "one DrawInstance per object, stored directly in the reused list")
                 self.instances.push(DrawInstance.new(mesh, paint, world, bounds, mode))
+                self.names.push(part_name(body.id, 0))
             }
             let cube = self.meshes[1]
             for (row, f) in cast.all.iter().enumerate() {
                 if f.is("Model3D") && self.instances.len() < self.bodies.len() + MODEL_INSTANCES {
+                    let first = self.instances.len()
                     self.wardrobe.show(&mut self.renderer, device, cast, row, cube, &mut self.instances)?
+                    for i in first..self.instances.len() {
+                        self.names.push(part_name(f.id, 0x1000 + i - first))
+                    }
                 }
             }
             self.instances.truncate(self.bodies.len() + MODEL_INSTANCES)
+            self.names.truncate(self.instances.len())
             self.solid = self.instances.len()
             if files != self.files {
                 self.wardrobe.tidy(&mut self.renderer, device)?
@@ -499,6 +585,7 @@ Spatial {
         // Outlines keep a constant width on screen, so they follow the camera.
         let solid = self.solid
         self.instances.truncate(solid)
+        self.names.truncate(solid)
         let lens = Lens.deep(orbit, Rect.new(0.0, 0.0, w as f64, h as f64))
         for i in 0..self.bodies.len() {
             let body = self.bodies[i]
@@ -529,7 +616,12 @@ Spatial {
                 Option.Some(eye) => eye.forward,
                 Option.None => orbit.forward(),
             }
-            self.art.show(&mut self.renderer, device, cast, ahead, &mut self.instances)?
+            // Outlines and the ground have no names.
+            self.names.resize(self.instances.len(), 0)
+            self.art.show(&mut self.renderer, device, cast, ahead, &mut self.instances, &mut self.names)?
+        }
+        if let Option.Some(mut s) = self.steady {
+            s.trail.tell(&self.names, &mut self.instances)
         }
         let range = match shot.eye {
             Option.Some(eye) => Option.Some((eye.near, eye.far.min(60.0).max(eye.near * 4.0))),
@@ -546,6 +638,12 @@ Spatial {
         let backdrop = self.weather.and_then(|a| a.clear) orelse shot.page.backdrop
         let q = RenderQueue.build(&cam, self.instances.as_slice())
         let _ = self.renderer.draw(device, &cam, &q, backdrop)?
+        if let Option.Some(mut s) = self.steady {
+            s.show(device, &self.renderer, &cam, backdrop)?
+        }
+        if let Option.Some(s) = self.smooth {
+            let _ = s.run(device, self.renderer.output())?
+        }
         Result.Ok(())
     }
     /// Lighting is the same without this, only slower, so a view that the bins
@@ -568,7 +666,7 @@ Spatial {
             near,
             far: far.min(250.0).max(near * 4.0),
         }
-        if self.renderer.update_light_clusters(device, cam, bins).is_err() {
+        if self.renderer.update_light_clusters(device, cam, bins, 1.0).is_err() {
             self.renderer.clear_light_clusters()
         }
     }

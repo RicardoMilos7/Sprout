@@ -23,6 +23,8 @@ Still open in Carrot:
 | [carrot#2180](https://github.com/RicardoMilos7/carrot/issues/2180) | `find` and `filter` do not compile for an iterator that owns its elements. | Write `find_reader` in `packages/export/src/native.ct` with `find`. |
 | [carrot#2176](https://github.com/RicardoMilos7/carrot/issues/2176) | A toolchain does not contain the license of Carrot, which programs made with it have to include. | Take the notice from the toolchain in `licences` of `packages/export/src/native.ct`, and remove the copy in `packages/export/src/licenses`. Mobile exports embed it, so give them the file too. |
 | [carrot#2182](https://github.com/RicardoMilos7/carrot/issues/2182) | Growing video memory stops a frame for about 9.5 ms on DirectX 12, and the block size cannot be chosen. | Choose a smaller block or make the memory ready while loading, then measure `spikes/world-services/check_content.py --only desktop-high` again. |
+| [carrot#2183](https://github.com/RicardoMilos7/carrot/issues/2183) | Multisampled drawing has no depth and no RGBA16F, so 3D cannot use it. | Add MSAA and alpha-to-coverage to `packages/render3d` and to the comparison of all kinds of anti-aliasing ([#78](https://github.com/RicardoMilos7/Sprout/issues/78)). |
+| [carrot#2184](https://github.com/RicardoMilos7/carrot/issues/2184) | No hardware ray queries; wgpu-native does not expose them in C either. | Add the hardware path beside the traced one ([#73](https://github.com/RicardoMilos7/Sprout/issues/73)). |
 
 Done at this pin (December 29, 2026): the workarounds for
 [#2154](https://github.com/RicardoMilos7/carrot/issues/2154),

@@ -1,0 +1,275 @@
+//! How a game's edges are smoothed and how large it is drawn, and the passes
+//! that turn what was drawn into the picture.
+priv use gpu.{Device, GpuError, Texture, TextureFormat}
+priv use sprout_math.Transform3
+priv use sprout_render3d.{Camera3d, DrawInstance, ForwardRenderer, FrameClock}
+priv use sprout_render_advanced.{
+    DynamicResController,
+    GpuSmoother,
+    GpuUpscaler,
+    SmoothKind,
+    UpscaleTuning,
+    UpscaleView,
+    upscale_jitter,
+}
+
+enum Edges : Copy, Clone, Eq, Debug {
+    Off,
+    /// One cheap pass over the finished picture.
+    Fxaa,
+    /// Three passes that follow the outlines.
+    Smaa,
+    /// Everything at twice the width and height, then averaged.
+    Supersampled,
+    /// Many frames, each shifted by a part of a pixel, add up.
+    Temporal,
+}
+/// The names in a game's settings. Empty chooses the usual way.
+fn edges_named(name: str): Option<Edges> {
+    match name {
+        "" | "temporal" => Option.Some(.Temporal),
+        "supersampled" => Option.Some(.Supersampled),
+        "smaa" => Option.Some(.Smaa),
+        "fxaa" => Option.Some(.Fxaa),
+        "off" => Option.Some(.Off),
+        _ => Option.None,
+    }
+}
+/// Milliseconds that a frame may take the graphics card while the size is
+/// adapted: a sixtieth of a second with room for everything else.
+priv const FRAME_BUDGET: f32 = 13.5
+/// Smallest drawn size, in percent.
+const LEAST_DRAWN: u32 = 50
+
+struct Finish : Copy, Clone, Eq, Debug {
+    edges: Edges,
+    /// Of the width and height, in percent. Only `Temporal` draws smaller.
+    drawn: u32,
+    /// Draw smaller while the graphics card is too slow for 60 frames a second.
+    hold_rate: bool,
+}
+Finish {
+    /// For one picture alone, without frames before it.
+    fn single(smooth: bool = true): Finish {
+        Finish { edges: if smooth { .Supersampled } else { .Off }, drawn: 100, hold_rate: false }
+    }
+    /// What the settings of a game say.
+    fn of(edges: str, drawn: u32, hold_rate: bool): Finish {
+        Finish {
+            edges: edges_named(edges) orelse Edges.Temporal,
+            drawn: if drawn == 0 { 100 } else { drawn.max(LEAST_DRAWN).min(100) },
+            hold_rate,
+        }
+    }
+    /// Whether the canvas is twice as wide and high. In 2D every way of
+    /// smoothing is this one, which keeps the edges of pixel art sharp.
+    fn doubles(self, spatial: bool): bool {
+        self.edges == Edges.Supersampled || (!spatial && self.edges != Edges.Off)
+    }
+    /// What can be done: a processor that draws has no time for more passes.
+    fn on(self, software: bool): Finish {
+        if software {
+            Finish.single(false)
+        } else {
+            self
+        }
+    }
+}
+
+/// Where everything was in the last frame.
+struct Trail {
+    priv names: List<u64>,
+    priv worlds: List<Transform3>,
+}
+Trail {
+    /// Tell every instance where it was in the last frame. `names` says which
+    /// thing each one is; 0 is one that cannot be recognized.
+    fn tell(&mut self, names: &List<u64>, all: &mut List<DrawInstance>) {
+        let mut elsewhere = Map<u64, usize>.new()
+        let mut listed = false
+        for i in 0..all.len() {
+            let name = if i < names.len() { names[i] } else { 0 }
+            let world = all[i].world
+            let mut before = world
+            if name != 0 {
+                if i < self.names.len() && self.names[i] == name {
+                    before = self.worlds[i]
+                } else {
+                    // Something was added or removed: look the rest up.
+                    if !listed {
+                        for (k, n) in self.names.iter().enumerate() {
+                            let _ = elsewhere.insert(n, k)
+                        }
+                        listed = true
+                    }
+                    if let Option.Some(k) = elsewhere.get(&name) {
+                        before = self.worlds[*k]
+                    }
+                }
+            }
+            all[i].previous_world = before
+        }
+        self.names.clear()
+        self.worlds.clear()
+        for i in 0..all.len() {
+            self.names.push(if i < names.len() { names[i] } else { 0 })
+            // lint: expect(large_copy_in_loop, reason = "one transform per instance, stored directly in the reused list")
+            self.worlds.push(all[i].world)
+        }
+    }
+}
+
+/// Frames that add up to a picture.
+struct Steady {
+    priv upscale: GpuUpscaler,
+    priv shown: Texture,
+    priv camera: Option<Camera3d>,
+    priv frame: u32,
+    trail: Trail,
+    priv clock: Option<FrameClock>,
+    priv control: DynamicResController,
+}
+Steady {
+    fn new(device: &Device, r: &ForwardRenderer, w: u32, h: u32, finish: Finish): Result<Steady, GpuError> {
+        let Option.Some(color) = r.radiance() else {
+            return Result.Err(trouble("the temporal pass needs radiance"))
+        }
+        let Option.Some(flow) = r.motion_texture() else {
+            return Result.Err(trouble("the temporal pass needs motion"))
+        }
+        Result.Ok(
+            Steady {
+                upscale: GpuUpscaler.new(device, color, flow, r.depth(), w, h)?,
+                shown: device.render_target(w, h)?,
+                camera: Option.None,
+                frame: 0,
+                trail: Trail { names: .new(), worlds: .new() },
+                clock: if finish.hold_rate { FrameClock.new(device)? } else { Option.None },
+                control: DynamicResController.new(
+                    FRAME_BUDGET,
+                    LEAST_DRAWN as f32 / 100.0,
+                    finish.drawn as f32 / 100.0,
+                    8,
+                ),
+            },
+        )
+    }
+    fn output(&self): &Texture {
+        &self.shown
+    }
+    /// The size to draw at now.
+    fn drawn(&self, finish: Finish): (u32, u32) {
+        if self.clock.is_some() {
+            return self.control.scaled_dimensions(self.shown.width(), self.shown.height())
+        }
+        part_of(self.shown.width(), self.shown.height(), finish.drawn)
+    }
+    fn begin(&self, device: &Device): Result<(), GpuError> {
+        match self.clock {
+            Option.Some(c) => c.start(device),
+            Option.None => Result.Ok(()),
+        }
+    }
+    /// The drawn size has changed.
+    fn connect(&mut self, r: &ForwardRenderer): Result<(), GpuError> {
+        self.upscale.connect(r.radiance().unwrap(), r.motion_texture().unwrap(), r.depth())
+    }
+    /// Shift `next` for this frame and tell it where the camera was. `drawn` is
+    /// the size of the drawing.
+    fn aim(&mut self, next: Camera3d, drawn: (u32, u32)): Camera3d {
+        let mut out = next
+        if let Option.Some(old) = self.camera {
+            let (a, b) = (old.forward(), next.forward())
+            // A turn of thirty degrees in one frame is a cut.
+            let cut = a.x * b.x + a.y * b.y + a.z * b.z < 0.866
+            if cut {
+                self.upscale.reset()
+            }
+            let mut moved = old
+            moved.advance(next, cut)
+            out = moved
+        }
+        self.camera = Option.Some(next)
+        let j = upscale_jitter(self.frame, drawn.0, self.shown.width())
+        let _ = out.set_jitter(j[0], j[1], drawn.0, drawn.1)
+        self.frame = self.frame.wrapping_add(1)
+        out
+    }
+    /// Add this frame to the picture.
+    fn show(&mut self, device: &Device, r: &ForwardRenderer, camera: &Camera3d, clear: u32): Result<(), GpuError> {
+        let view = UpscaleView {
+            clip: camera.stable_clip(),
+            previous_clip: camera.previous_clip(),
+            jitter: r.raster_jitter(camera),
+            exposure: r.exposure().exposure_scale(),
+        }
+        let picture = self.upscale.resolve(device, &view, UpscaleTuning.default())?
+        r.present_to(device, picture, &self.shown, clear)?
+        if let Option.Some(mut c) = self.clock {
+            if let Option.Some(ms) = c.finish(device)? {
+                let _ = self.control.update(ms)
+            }
+        }
+        Result.Ok(())
+    }
+}
+/// Name of a part of the thing `id`, or 0 for a thing without an id.
+fn part_name(id: u64, part: usize): u64 {
+    if id == 0 {
+        0
+    } else {
+        id ^ (part as u64).wrapping_mul(0x9e3779b97f4a7c15)
+    }
+}
+fn part_of(w: u32, h: u32, percent: u32): (u32, u32) {
+    (((w * percent + 50) / 100).max(1), ((h * percent + 50) / 100).max(1))
+}
+fn smoother(device: &Device, edges: Edges, w: u32, h: u32): Result<Option<GpuSmoother>, GpuError> {
+    let kind = match edges {
+        Edges.Fxaa => SmoothKind.Fxaa,
+        Edges.Smaa => SmoothKind.Smaa,
+        _ => return Result.Ok(Option.None),
+    }
+    Result.Ok(Option.Some(GpuSmoother.new(device, kind, w, h, TextureFormat.Rgba8Unorm)?))
+}
+priv fn trouble(why: str): GpuError {
+    GpuError { operation: "game picture".to_string(), message: why.to_string() }
+}
+
+test "a game's words choose how its edges are smoothed" {
+    assert_eq(Finish.of("", 0, false), Finish { edges: .Temporal, drawn: 100, hold_rate: false })?
+    assert_eq(Finish.of("smaa", 67, true).edges, Edges.Smaa)?
+    assert_eq(Finish.of("temporal", 10, false).drawn, LEAST_DRAWN)?
+    assert(edges_named("msaa").is_none())?
+    // Pixel art is never blurred by a pass over the picture.
+    assert(Finish.of("fxaa", 0, false).doubles(false) && !Finish.of("fxaa", 0, false).doubles(true))?
+    assert(!Finish.of("off", 0, false).doubles(false) && Finish.single().doubles(true))?
+    assert_eq(Finish.of("", 0, false).on(true).edges, Edges.Off)?
+    assert_eq(part_of(1920, 1080, 67), (1286 as u32, 724 as u32))?
+    assert(part_name(5, 0) == 5 && part_name(0, 3) == 0 && part_name(5, 1) != part_name(5, 2))?
+}
+
+priv use sprout_math.Vec3f
+priv use sprout_render3d.Bounds3
+
+test "things are followed although others come and go" {
+    let bounds = Bounds3.new(Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(1.0, 1.0, 1.0)).unwrap()
+    let at = |x: f32|: DrawInstance {
+        DrawInstance.new(
+            0,
+            0,
+            Transform3.trs(Vec3f.new(x, 0.0, 0.0), math.Quatf.identity(), Vec3f.new(1.0, 1.0, 1.0)).unwrap(),
+            bounds,
+        )
+    }
+    let was = |i: &DrawInstance|: f32 { i.previous_world.matrix().column_major()[12] }
+    let mut trail = Trail { names: .new(), worlds: .new() }
+    let mut all = [at(1.0), at(2.0), at(3.0)].to_list()
+    trail.tell(&[7 as u64, 8, 0].to_list(), &mut all)
+    // Nothing was there before the first frame.
+    assert_eq((was(&all[0]), was(&all[1])), (1.0 as f32, 2.0 as f32))?
+    // 7 is gone, 8 moved up in the list and on, 9 is new.
+    let mut all = [at(2.5), at(9.0), at(3.5)].to_list()
+    trail.tell(&[8 as u64, 9, 0].to_list(), &mut all)
+    assert_eq((was(&all[0]), was(&all[1]), was(&all[2])), (2.0 as f32, 9.0 as f32, 3.5 as f32))?
+}

@@ -1,0 +1,180 @@
+//! Pictures at any angle, size and position with smooth outlines. Pixel art
+//! keeps hard texels: nothing here is a filter over the finished picture.
+priv use gpu.{
+    BindGroup,
+    BlendMode,
+    Buffer,
+    BufferUsage,
+    Device,
+    GpuError,
+    MultisampledColor,
+    RenderConfig,
+    RenderPipeline,
+    Texture,
+}
+
+priv use sprites.AtlasRegion
+
+/// How the outlines of `CrispSprites` are smoothed. A picture that is not
+/// turned, has a whole-number scale and lies on whole pixels looks the same in
+/// every one of them.
+enum SpriteEdges : Copy, Clone, Eq, Debug {
+    /// Stairs, and texels of uneven width at fractional scales.
+    Off,
+    /// Four samples a pixel for the outline. Texels inside have stairs.
+    Msaa,
+    /// Four samples a pixel that the alpha of the picture chooses. Needs no
+    /// order from back to front; half-transparent pictures become coarse.
+    AlphaToCoverage,
+    /// Each pixel gets the exact mean of what it covers, texel borders too.
+    /// Pictures that share an edge at a fraction of a pixel show a faint seam
+    /// there: draw tile maps in another way.
+    Analytic,
+}
+SpriteEdges {
+    fn name(self): str {
+        match self {
+            SpriteEdges.Off => "off",
+            SpriteEdges.Msaa => "msaa4",
+            SpriteEdges.AlphaToCoverage => "coverage",
+            SpriteEdges.Analytic => "analytic",
+        }
+    }
+    priv fn sampled(self): bool {
+        self == SpriteEdges.Msaa || self == SpriteEdges.AlphaToCoverage
+    }
+}
+
+struct CrispSprite : Copy, Clone, Debug {
+    /// The middle, in pixels of the target from the top left.
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    /// Clockwise, in radians.
+    angle: f32,
+    region: AtlasRegion,
+    /// Straight 0xRRGGBBAA.
+    tint: u32,
+}
+priv const WORDS: usize = 16
+
+struct CrispSprites {
+    priv edges: SpriteEdges,
+    priv pipeline: RenderPipeline,
+    priv store: Buffer,
+    priv most: usize,
+    priv words: List<f32>,
+    // The samples of the target that was drawn to last.
+    priv samples: List<MultisampledColor>,
+    priv atlas: Texture,
+    priv group: BindGroup,
+}
+CrispSprites {
+    /// Sprites with the pictures of `atlas`, at most `most` in one drawing.
+    fn new(device: &Device, atlas: Texture, edges: SpriteEdges, most: usize): Result<CrispSprites, GpuError> {
+        let shader = device.shader(embed("crisp.wgsl"))?
+        let mut config = RenderConfig.new()
+        config.blend = if edges == SpriteEdges.AlphaToCoverage { BlendMode.Replace } else { BlendMode.Premultiplied }
+        config.vertex_entry = (if edges == SpriteEdges.Analytic { "vs_wide" } else { "vs" }).to_string()
+        config.fragment_entry = (
+            match edges {
+                SpriteEdges.Analytic => "fs_exact",
+                SpriteEdges.AlphaToCoverage => "fs_cover",
+                _ => "fs",
+            }
+        ).to_string()
+        let pipeline = match edges {
+            SpriteEdges.Msaa => device.render_pipeline_multisampled(&shader, &config)?,
+            SpriteEdges.AlphaToCoverage => device.render_pipeline_alpha_to_coverage(&shader, &config)?,
+            _ => device.render_pipeline(&shader, &config)?,
+        }
+        let most = most.max(1)
+        let store = device.buffer((most * WORDS * 4) as u64, BufferUsage.storage())?
+        let mut bindings = pipeline.bind_group_layout(0)?.bindings()?
+        bindings.buffer(0, &store)?
+        bindings.texture(1, &atlas.view()?)?
+        let group = bindings.finish()?
+        Result.Ok(
+            CrispSprites {
+                edges,
+                pipeline,
+                store,
+                most,
+                words: List<f32>.with_capacity(most * WORDS),
+                samples: .new(),
+                atlas,
+                group,
+            },
+        )
+    }
+    fn edges(&self): SpriteEdges {
+        self.edges
+    }
+    /// Clear `target` and draw `all` in order.
+    /// Sprites without a finite place and size are left out. Returns how many
+    /// were drawn; those over the limit of `new` are not.
+    fn draw(
+        &mut self,
+        device: &Device,
+        target: &Texture,
+        all: [CrispSprite],
+        clear: u32,
+    ): Result<usize, GpuError> {
+        self.words.clear()
+        let (w, h) = (target.width() as f32, target.height() as f32)
+        let (aw, ah) = (self.atlas.width() as f32, self.atlas.height() as f32)
+        for s in all {
+            if self.words.len() >= self.most * WORDS {
+                break
+            }
+            let sane = (s.x + s.y + s.w + s.h + s.angle).is_finite()
+            if !sane || s.w <= 0.0 || s.h <= 0.0 {
+                continue
+            }
+            let r = s.region
+            for v in [
+                s.x,
+                s.y,
+                s.w,
+                s.h,
+                s.angle.cos(),
+                s.angle.sin(),
+                1.0 / w,
+                1.0 / h,
+                (r.u0 * aw).round(),
+                (r.v0 * ah).round(),
+                (r.u1 * aw).round(),
+                (r.v1 * ah).round(),
+            ] {
+                self.words.push(v)
+            }
+            for shift in [24 as u32, 16, 8, 0] {
+                self.words.push(((s.tint >> shift) & 255) as f32 / 255.0)
+            }
+        }
+        let count = self.words.len() / WORDS
+        if count > 0 {
+            device.queue()?.write_f32(&self.store, 0, self.words.as_slice())?
+        }
+        let encoder = device.command_encoder()?
+        let mut pass = if self.edges.sampled() {
+            if self.samples.is_empty()
+                || self.samples[0].width() != target.width()
+                || self.samples[0].height() != target.height() {
+                self.samples.clear()
+                self.samples.push(device.multisampled_color(target.width(), target.height())?)
+            }
+            encoder.begin_render_resolve(&self.samples[0], target, clear)?
+        } else {
+            encoder.begin_render(target, clear)?
+        }
+        if count > 0 {
+            pass.set_pipeline(&self.pipeline)?
+            pass.set_bind_group(0, &self.group)?
+            pass.draw(6, count as u32)?
+        }
+        device.queue()?.submit(pass.end()?.finish()?)?
+        Result.Ok(count)
+    }
+}

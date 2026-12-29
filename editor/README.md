@@ -429,7 +429,8 @@ opens the place of the finished package. Save your changes first: an export
 takes what is stored.
 
 **File → Project settings…** has the title, the version, the icon, the size of
-the window, fullscreen and the start scene. They apply at once and are in
+the window, fullscreen, the start scene, and under **Picture** how edges are smoothed
+and how large 3D is drawn ([compared](../games/aa-demo/README.md)). They apply at once and are in
 `game.sprout.json`, except the start scene, which the project's scenes name.
 
 A package is for the system that Studio runs on. `sprout export desktop` makes
