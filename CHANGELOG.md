@@ -19,6 +19,9 @@ qualification.
   tracing hardware is needed.
 - Bounced light also comes without rays from every pixel, for slower cards: `Probes` and
   `Screen` in the same place. A card that cannot do one way gets the next cheaper one.
+- `sprout_clusters` draws meshes of hundreds of thousands of triangles: the graphics card chooses the
+  detail of every part of them, without gaps, and only what is needed is read from the disk.
+  `games/clusters-demo` shows 96 rocks with 50 million triangles.
 - **View → Reference picture** shows the 3D view with all light followed, to compare with.
 - `CrispSprites` draws turned and scaled pixel art with smooth outlines and sharp texels.
 - Games for several players over the network: `sprout_net` has a server that decides

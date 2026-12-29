@@ -1,0 +1,522 @@
+//! Standing meshes whose clusters the graphics card chooses for each frame.
+priv use gpu.{BindGroup, Buffer, BufferUsage, ComputePass, ComputePipeline, Device, GpuError, MapMode, Queue}
+priv use sprout_math.{Transform3, Vec3f}
+priv use sprout_render3d.{Bounds3, GpuMesh, MeshCut}
+
+priv use choose.{Sight, Stand}
+priv use soup.{Ball, NONE, filled}
+priv use tree.{ClusterTree, PAGE_BYTES, ROOT_ERROR}
+
+/// How many times a frame looks for a version that fits.
+priv const TRIES: usize = 4
+priv const DRAWS_AT: u64 = 8
+priv const IS_GROUP: u32 = 0x80000000
+
+/// What a frame may use. All of it is reserved when the field is made.
+struct ClusterLimits : Copy, Clone, Eq, Debug {
+    /// Pages on the card, of 128 KiB each.
+    pages: u32,
+    /// Meshes standing somewhere.
+    objects: u32,
+    /// Clusters of all meshes together, once more for shadows. At most 65535.
+    clusters: u32,
+    /// Triangles, likewise. Each takes 12 bytes.
+    triangles: u32,
+    /// Also choose what casts shadows from outside the picture.
+    shadows: bool,
+}
+ClusterLimits {
+    fn default(): ClusterLimits {
+        ClusterLimits { pages: 512, objects: 1024, clusters: 40000, triangles: 4000000, shadows: false }
+    }
+    /// Bytes on the graphics card, without the trees themselves.
+    fn bytes(&self): u64 {
+        let queue = self.queue()
+        let small = (queue * 2 + self.clusters as u64) * 8 + self.objects as u64 * (64 + 16 + 40)
+        self.pages as u64 * PAGE_BYTES as u64 + self.triangles as u64 * 12 + small
+    }
+    // Clusters that may turn out not to be needed.
+    priv fn queue(&self): u64 {
+        self.clusters as u64 * 2 + 4096
+    }
+}
+priv fn problem(text: str): GpuError {
+    GpuError { operation: "sprout_clusters".to_string(), message: text.to_string() }
+}
+priv struct Pipes {
+    open: ComputePipeline,
+    start: ComputePipeline,
+    turn: ComputePipeline,
+    walk: ComputePipeline,
+    pick: ComputePipeline,
+    close: ComputePipeline,
+    share: ComputePipeline,
+    write: ComputePipeline,
+}
+priv struct Binds {
+    open: BindGroup,
+    start: BindGroup,
+    turn: BindGroup,
+    walk: BindGroup,
+    pick: BindGroup,
+    close: BindGroup,
+    share: BindGroup,
+    write: BindGroup,
+    tree: Buffer,
+    places: Buffer,
+}
+priv struct Known {
+    /// Where its nodes and pages start among those of all trees.
+    root: u32,
+    cluster: u32,
+    page: u32,
+    pages: u32,
+    root_clusters: u32,
+    root_triangles: u32,
+    ball: Ball,
+}
+priv struct Standing : Copy, Clone {
+    tree: u32,
+    used: bool,
+    one_sided: bool,
+}
+/// What the graphics card chose for a frame.
+struct Chosen : Copy, Clone, Debug {
+    /// Pixels that were accepted: more than wished when a limit was reached.
+    accepted: f32,
+    clusters: u32,
+    triangles: u32,
+    /// Times that a frame's first choice did not fit.
+    misfits: u32,
+}
+
+struct ClusterField {
+    priv limits: ClusterLimits,
+    priv queue: Queue,
+    priv pipes: Pipes,
+    priv binds: Option<Binds>,
+    priv view: Buffer,
+    priv objects: Buffer,
+    priv work: Buffer,
+    priv counts: Buffer,
+    priv args: Buffer,
+    priv state: Buffer,
+    priv draws: Shared<Buffer>,
+    priv pool: Shared<Buffer>,
+    priv indices: Shared<Buffer>,
+    priv nodes: List<u32>,
+    priv groups: List<u32>,
+    priv clusters: List<u32>,
+    priv depth: usize,
+    priv trees: List<Known>,
+    /// For each page of all trees its place in the pool.
+    priv places: List<u32>,
+    priv free: List<u32>,
+    priv standing: List<Standing>,
+}
+ClusterField {
+    /// Whether this device can do it. Otherwise draw `whole` versions.
+    fn supported(device: &Device, limits: &ClusterLimits): bool {
+        let most = device.limits().max_storage_buffer_binding_size
+        device.features().indirect_first_instance
+            && limits.pages as u64 * PAGE_BYTES as u64 <= most
+            && limits.triangles as u64 * 12 <= most
+            && device.limits().max_compute_workgroups_per_dimension >= limits.clusters
+    }
+    fn new(device: &Device, limits: ClusterLimits): Result<ClusterField, GpuError> {
+        if limits.pages == 0 || limits.objects == 0 || limits.clusters == 0 || limits.triangles == 0 {
+            return Result.Err(problem("a limit is 0"))
+        }
+        if !ClusterField.supported(device, &limits) {
+            return Result.Err(problem("the device lacks indirect_first_instance or is too small for these limits"))
+        }
+        let sh = device.shader(embed("clusters.wgsl"))?
+        let storage = BufferUsage.storage()
+        let mut free = List<u32>.with_capacity(limits.pages as usize)
+        for i in (0..limits.pages).rev() {
+            free.push(i)
+        }
+        let queue = device.queue()?
+        let state = device.buffer(64, storage)?
+        queue.write_u32(&state, 0, filled(16, 0 as u32).as_slice())?
+        Result.Ok(
+            ClusterField {
+                limits,
+                queue,
+                pipes: Pipes {
+                    open: device.compute_pipeline(&sh, "open")?,
+                    start: device.compute_pipeline(&sh, "start")?,
+                    turn: device.compute_pipeline(&sh, "turn")?,
+                    walk: device.compute_pipeline(&sh, "walk")?,
+                    pick: device.compute_pipeline(&sh, "pick")?,
+                    close: device.compute_pipeline(&sh, "close")?,
+                    share: device.compute_pipeline(&sh, "share")?,
+                    write: device.compute_pipeline(&sh, "write")?,
+                },
+                binds: Option.None,
+                view: device.buffer(160, BufferUsage.uniform())?,
+                objects: device.buffer(limits.objects as u64 * 64, storage)?,
+                work: device.buffer((limits.queue() * 2 + limits.clusters as u64) * 8, storage)?,
+                counts: device.buffer((DRAWS_AT + limits.objects as u64 * 4) * 4, storage)?,
+                args: device.buffer(64, storage.combine(BufferUsage.indirect()))?,
+                state,
+                draws: Shared.new(device.buffer(limits.objects as u64 * 40, storage)?),
+                pool: Shared.new(
+                    device.buffer(limits.pages as u64 * PAGE_BYTES as u64, storage.combine(BufferUsage.vertex()))?,
+                ),
+                indices: Shared.new(
+                    device.buffer(limits.triangles as u64 * 12, storage.combine(BufferUsage.index()))?,
+                ),
+                nodes: .new(),
+                groups: .new(),
+                clusters: .new(),
+                depth: 0,
+                trees: .new(),
+                places: .new(),
+                free,
+                standing: .new(),
+            },
+        )
+    }
+    fn limits(&self): ClusterLimits {
+        self.limits
+    }
+    /// Make a tree known. None of its pages is there yet: `load` those of the
+    /// roots before the next frame. Returns its number.
+    fn add_tree(&mut self, tree: &ClusterTree): u32 {
+        let (node, group) = (self.nodes.len() as u32 / 8, self.groups.len() as u32 / 8)
+        let (cluster, page) = (self.clusters.len() as u32 / 12, self.places.len() as u32)
+        for n in tree.nodes.iter() {
+            push_ball(&mut self.nodes, &n.ball)
+            let first = if n.last { (n.first + group) | IS_GROUP } else { n.first + node }
+            let row: [u32; 4] = [n.off.to_bits(), first, n.count, 0]
+            self.nodes.extend_from_slice(row[0..4])
+        }
+        let mut root_clusters: u32 = 0
+        let mut root_triangles: u32 = 0
+        for g in tree.groups.iter() {
+            push_ball(&mut self.groups, &g.ball)
+            let row: [u32; 4] = [g.off.to_bits(), g.first + cluster, g.count, g.page + page]
+            self.groups.extend_from_slice(row[0..4])
+            if g.off >= ROOT_ERROR {
+                root_clusters += g.count
+                for c in tree.clusters.as_slice()[g.first as usize..(g.first + g.count) as usize] {
+                    root_triangles += c.count
+                }
+            }
+        }
+        for c in tree.clusters.iter() {
+            push_ball(&mut self.clusters, &c.ball)
+            let row: [u32; 8] = [
+                c.axis.x.to_bits(),
+                c.axis.y.to_bits(),
+                c.axis.z.to_bits(),
+                c.spread.to_bits(),
+                if c.made == NONE { NONE } else { c.made + group },
+                c.group + group,
+                c.corner,
+                c.triangle | (c.count << 16),
+            ]
+            self.clusters.extend_from_slice(row[0..8])
+        }
+        for _ in 0..tree.pages.len() {
+            self.places.push(NONE)
+        }
+        self.depth = self.depth.max(tree.depth)
+        self.binds = Option.None
+        self.trees.push(
+            Known {
+                root: node,
+                cluster,
+                page,
+                pages: tree.pages.len() as u32,
+                root_clusters,
+                root_triangles,
+                ball: tree.ball,
+            },
+        )
+        self.trees.len() as u32 - 1
+    }
+    /// Put a tree's mesh somewhere. Returns its number, and the mesh for
+    /// `ForwardRenderer.add_mesh`, which is drawn once, with the same `world`.
+    /// `one_sided` is what the renderer leaves out of the material's back.
+    fn place(&mut self, tree: u32, world: Transform3, one_sided: bool): Result<(u32, GpuMesh), GpuError> {
+        if tree as usize >= self.trees.len() {
+            return Result.Err(problem("unknown tree"))
+        }
+        // The roots of everything have to fit, or there would be holes.
+        let (mut clusters, mut triangles) = (0 as u64, 0 as u64)
+        for s in self.standing.iter() {
+            if s.used {
+                clusters += self.trees[s.tree as usize].root_clusters as u64
+                triangles += self.trees[s.tree as usize].root_triangles as u64
+            }
+        }
+        let known = &self.trees[tree as usize]
+        let twice: u64 = if self.limits.shadows { 2 } else { 1 }
+        if (clusters + known.root_clusters as u64) * twice > self.limits.clusters as u64
+            || (triangles + known.root_triangles as u64) * twice > self.limits.triangles as u64 {
+            return Result.Err(problem("not even the coarsest version of all meshes fits the limits"))
+        }
+        let (p, r) = (known.ball.at, known.ball.radius)
+        let bounds = Bounds3.new(Vec3f.new(p.x - r, p.y - r, p.z - r), Vec3f.new(p.x + r, p.y + r, p.z + r)).unwrap()
+        let mut id = self.standing.len()
+        for i in 0..self.standing.len() {
+            if !self.standing[i].used {
+                id = i
+                break
+            }
+        }
+        if id >= self.limits.objects as usize {
+            return Result.Err(problem("too many meshes standing"))
+        }
+        let row = Standing { tree, used: true, one_sided }
+        if id == self.standing.len() {
+            self.standing.push(row)
+        } else {
+            self.standing[id] = row
+        }
+        self.move_to(id as u32, world)?
+        let at = id as u64 * 40
+        let cut = MeshCut {
+            indices: self.indices.clone(),
+            args: self.draws.clone(),
+            seen: at,
+            casting: if self.limits.shadows { at + 20 } else { at },
+        }
+        Result.Ok((id as u32, GpuMesh.from_cut(self.pool.clone(), cut, bounds)))
+    }
+    fn move_to(&self, object: u32, world: Transform3): Result<(), GpuError> {
+        if object as usize >= self.standing.len() || !self.standing[object as usize].used {
+            return Result.Err(problem("nothing stands under this number"))
+        }
+        let s = &self.standing[object as usize]
+        let stand = Stand.new(world)
+        let m = world.matrix()
+        let a = m.column_major()
+        let mut row: [u32; 16] = [0; 16]
+        for r in 0..3 as usize {
+            for c in 0..4 as usize {
+                row[r * 4 + c] = a[c * 4 + r].to_bits()
+            }
+        }
+        row[12] = stand.scale.to_bits()
+        row[13] = self.trees[s.tree as usize].root
+        row[14] = if stand.even && s.one_sided { 1 } else { 0 }
+        self.queue.write_u32(&self.objects, object as u64 * 64, row[0..16])
+    }
+    /// Take a mesh away. Its number may be given to another one.
+    fn remove(&mut self, object: u32): Result<(), GpuError> {
+        if object as usize >= self.standing.len() || !self.standing[object as usize].used {
+            return Result.Err(problem("nothing stands under this number"))
+        }
+        self.standing[object as usize].used = false
+        let none: [u32; 1] = [NONE]
+        self.queue.write_u32(&self.objects, object as u64 * 64 + 52, none[0..1])
+    }
+    /// Places for pages that nobody uses.
+    fn free_pages(&self): usize {
+        self.free.len()
+    }
+    fn has_page(&self, tree: u32, page: u32): bool {
+        self.places[(self.trees[tree as usize].page + page) as usize] != NONE
+    }
+    priv fn page_at(&self, tree: u32, page: u32): Result<usize, GpuError> {
+        if tree as usize >= self.trees.len() || page >= self.trees[tree as usize].pages {
+            return Result.Err(problem("unknown page"))
+        }
+        Result.Ok((self.trees[tree as usize].page + page) as usize)
+    }
+    /// Bring a page. Those it needs have to be there already. Pages change
+    /// between a frame's last draw and the next `choose`.
+    fn load(&mut self, tree: u32, page: u32, bytes: [u8]): Result<(), GpuError> {
+        let at = self.page_at(tree, page)?
+        if bytes.len() != PAGE_BYTES {
+            return Result.Err(problem("a page has the wrong size"))
+        }
+        if self.places[at] != NONE {
+            return Result.Ok(())
+        }
+        let place = self.free.pop() orelse return Result.Err(problem("no place is free for a page"))
+        self.queue.write_buffer(self.pool.get(), place as u64 * PAGE_BYTES as u64, bytes)?
+        self.put(at, place)
+    }
+    /// Give up a page. Those that need it have to be gone already.
+    fn drop_page(&mut self, tree: u32, page: u32): Result<(), GpuError> {
+        let at = self.page_at(tree, page)?
+        if self.places[at] == NONE {
+            return Result.Ok(())
+        }
+        let place = self.places[at]
+        self.free.push(place)
+        self.put(at, NONE)
+    }
+    priv fn put(&mut self, at: usize, place: u32): Result<(), GpuError> {
+        self.places[at] = place
+        if let Option.Some(b) = self.binds {
+            let one: [u32; 1] = [place]
+            self.queue.write_u32(&b.places, at as u64 * 4, one[0..1])?
+        }
+        Result.Ok(())
+    }
+    priv fn bind(&mut self, device: &Device): Result<(), GpuError> {
+        let mut words = List<u32>.with_capacity(self.nodes.len() + self.groups.len() + self.clusters.len())
+        words.extend_from_slice(self.nodes.as_slice())
+        words.extend_from_slice(self.groups.as_slice())
+        words.extend_from_slice(self.clusters.as_slice())
+        let tree = device.buffer(words.len() as u64 * 4, BufferUsage.storage())?
+        let places = device.buffer(self.places.len() as u64 * 4, BufferUsage.storage())?
+        self.queue.write_u32(&tree, 0, words.as_slice())?
+        self.queue.write_u32(&places, 0, self.places.as_slice())?
+        let group = |pipe: &ComputePipeline, used: [u32]|: Result<BindGroup, GpuError> {
+            let mut b = pipe.bind_group_layout(0)?.bindings()?
+            for i in used {
+                let buffer = match i {
+                    0 => &self.view,
+                    1 => &tree,
+                    2 => &self.objects,
+                    3 => &places,
+                    4 => &self.work,
+                    5 => &self.counts,
+                    6 => &self.args,
+                    7 => self.draws.get(),
+                    8 => self.pool.get(),
+                    9 => self.indices.get(),
+                    _ => &self.state,
+                }
+                b.buffer(i, buffer)?
+            }
+            b.finish()
+        }
+        let p = &self.pipes
+        let open: [u32; 4] = [0, 5, 6, 10]
+        let start: [u32; 4] = [0, 2, 4, 5]
+        let walk: [u32; 7] = [0, 1, 2, 3, 4, 5, 10]
+        let share: [u32; 3] = [0, 5, 7]
+        let write: [u32; 7] = [0, 1, 3, 4, 5, 8, 9]
+        let made = Binds {
+            open: group(&p.open, open[0..4])?,
+            start: group(&p.start, start[0..4])?,
+            turn: group(&p.turn, open[0..4])?,
+            walk: group(&p.walk, walk[0..7])?,
+            pick: group(&p.pick, walk[0..7])?,
+            close: group(&p.close, open[0..4])?,
+            share: group(&p.share, share[0..3])?,
+            write: group(&p.write, write[0..7])?,
+            tree,
+            places,
+        }
+        self.binds = Option.Some(made)
+        Result.Ok(())
+    }
+    /// Choose what stands for every mesh in this frame, before the shadows and
+    /// the picture are drawn.
+    fn choose(&mut self, device: &Device, sight: &Sight): Result<(), GpuError> {
+        if self.standing.is_empty() {
+            return Result.Ok(())
+        }
+        if self.binds.is_none() {
+            self.bind(device)?
+        }
+        let mut v: [u32; 40] = [0; 40]
+        for i in 0..24 as usize {
+            v[i] = sight.planes[i].to_bits()
+        }
+        v[24] = sight.eye.x.to_bits()
+        v[25] = sight.eye.y.to_bits()
+        v[26] = sight.eye.z.to_bits()
+        v[27] = sight.focal.to_bits()
+        v[28] = sight.accepted.to_bits()
+        v[29] = if sight.flat { 1 } else { 0 }
+        v[30] = if self.limits.shadows { 1 } else { 0 }
+        v[31] = self.standing.len() as u32
+        v[32] = self.nodes.len() as u32 / 4
+        v[33] = (self.nodes.len() + self.groups.len()) as u32 / 4
+        v[34] = self.limits.queue() as u32
+        v[35] = self.limits.clusters
+        v[36] = self.limits.triangles
+        v[37] = sight.nearest.to_bits()
+        self.queue.write_u32(&self.view, 0, v[0..40])?
+        let b = match self.binds {
+            Option.Some(b) => &b,
+            Option.None => return Result.Err(problem("nothing to bind")),
+        }
+        let p = &self.pipes
+        let mut pass = device.command_encoder()?.begin_compute()?
+        for _ in 0..TRIES {
+            one(&mut pass, &p.open, &b.open)?
+            many(&mut pass, &p.start, &b.start, &self.args, 0)?
+            for _ in 0..self.depth + 1 {
+                one(&mut pass, &p.turn, &b.turn)?
+                many(&mut pass, &p.walk, &b.walk, &self.args, 16)?
+            }
+            one(&mut pass, &p.turn, &b.turn)?
+            many(&mut pass, &p.pick, &b.pick, &self.args, 32)?
+        }
+        // Sees whether the last try fitted, and sets the numbers for the rest.
+        one(&mut pass, &p.close, &b.close)?
+        pass.set_pipeline(&p.share)?
+        pass.set_bind_group(0, &b.share)?
+        pass.dispatch((self.standing.len() as u32 * 2 + 31) / 32)?
+        many(&mut pass, &p.write, &b.write, &self.args, 48)?
+        self.queue.submit(pass.end()?.finish()?)
+    }
+    /// What the last `choose` did. Waits for the card.
+    fn chosen(&self, device: &Device): Result<Chosen, GpuError> {
+        let s = copy(device, &self.state, 0, 64)?
+        Result.Ok(Chosen { accepted: f32.from_bits(s[0]), clusters: s[6], triangles: s[7], misfits: s[8] })
+    }
+    /// For a test: for each chosen cluster the object and its number in the
+    /// object's tree, in order. Waits for the card.
+    fn chosen_clusters(&self, device: &Device): Result<List<(u32, u32)>, GpuError> {
+        let n = self.chosen(device)?.clusters
+        let mut out: List<(u32, u32)> = .new()
+        if n == 0 {
+            return Result.Ok(out)
+        }
+        let rows = copy(device, &self.work, self.limits.queue() * 16, n as u64 * 8)?
+        for i in 0..n as usize {
+            let draw = rows[i * 2]
+            if draw % 2 == 0 {
+                let tree = self.standing[draw as usize / 2].tree as usize
+                out.push((draw / 2, rows[i * 2 + 1] - self.trees[tree].cluster))
+            }
+        }
+        out.sort()
+        Result.Ok(out)
+    }
+}
+priv fn push_ball(out: &mut List<u32>, b: &Ball) {
+    out.push(b.at.x.to_bits())
+    out.push(b.at.y.to_bits())
+    out.push(b.at.z.to_bits())
+    out.push(b.radius.to_bits())
+}
+priv fn one(pass: &mut ComputePass, pipe: &ComputePipeline, group: &BindGroup): Result<(), GpuError> {
+    pass.set_pipeline(pipe)?
+    pass.set_bind_group(0, group)?
+    pass.dispatch(1)
+}
+priv fn many(
+    pass: &mut ComputePass,
+    pipe: &ComputePipeline,
+    group: &BindGroup,
+    args: &Buffer,
+    at: u64,
+): Result<(), GpuError> {
+    pass.set_pipeline(pipe)?
+    pass.set_bind_group(0, group)?
+    pass.dispatch_indirect(args, at)
+}
+priv fn copy(device: &Device, from: &Buffer, at: u64, bytes: u64): Result<List<u32>, GpuError> {
+    let mut stage = device.buffer(bytes, BufferUsage.readback())?
+    let mut e = device.command_encoder()?
+    e.copy_buffer(from, at, &stage, 0, bytes)?
+    device.queue()?.submit(e.finish()?)?
+    stage.map_async(MapMode.Read)?
+    let mut out = List<u32>.with_capacity(bytes as usize / 4)
+    for x in stage.mapped_u32() {
+        out.push(x)
+    }
+    Result.Ok(out)
+}

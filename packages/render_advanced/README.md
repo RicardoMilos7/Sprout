@@ -18,7 +18,9 @@ Advanced rendering algorithms and CPU/compute fallback foundations for Sprout
 - **`meshlets` (#76)** — Virtualized geometry meshlet packing
   (`MAX_MESHLET_VERTS = 64`, `MAX_MESHLET_TRIS = 124`), Morton-ordered spatial
   clustering, bounding spheres, conservative normal cone backface culling, and
-  crack-free DAG LOD cut selection.
+  crack-free DAG LOD cut selection. An early study without a renderer: games use
+  [`sprout_clusters`](../clusters/README.md), which builds the hierarchy, chooses on
+  the graphics card and streams from disk.
 - **`gi` (#77)** — Scalable global illumination tier selection (`GiTier`) with
   measured costs and a fallback ladder, nine-coefficient, three-band L2 RGB
   spherical harmonics (`ShCoeffs`), and trilinear `ProbeGrid` interpolation with

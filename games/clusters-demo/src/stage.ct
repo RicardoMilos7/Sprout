@@ -1,0 +1,495 @@
+//! A field of rocks, camera paths through it, and every way of drawing it.
+priv use gpu.{Backend, Device, Features, Instance, Power}
+priv use sprout_clusters.{
+    Ball,
+    Choice,
+    Chosen,
+    ClusterField,
+    ClusterLimits,
+    ClusterStream,
+    ClusterStreamStats,
+    ClusterTree,
+    Sight,
+    Stand,
+    Standpoint,
+    StoredTree,
+    distances,
+}
+priv use sprout_math.{Quatf, Transform3, Vec3f}
+priv use sprout_render3d.{
+    Bounds3,
+    Camera3d,
+    CascadeConfig,
+    DirectionalLight,
+    DrawInstance,
+    ForwardRenderer,
+    GpuMesh,
+    LightRig,
+    MeshLodHistory,
+    MeshLodView,
+    PbrMaterial,
+    Render3dConfig,
+    RenderQueue,
+    SkyEnvironment,
+}
+priv use sprout_streaming.{LodChain, LodLevel}
+
+/// Nothing in the scene has this colour, so a hole shows.
+const NOTHING: u32 = 0xff00ffff
+const FRAMES: usize = 120
+
+enum Path : Copy, Clone, Eq, Debug {
+    /// Once around a rock, two hand's breadths from its surface.
+    Close,
+    /// From above the field away to where a rock is some pixels high.
+    Far,
+    /// Low between the rocks, half a metre a frame, looking around.
+    Fast,
+}
+const PATHS: [Path; 3] = [.Close, .Far, .Fast]
+Path {
+    fn name(self): str {
+        match self {
+            Path.Close => "close",
+            Path.Far => "far",
+            Path.Fast => "fast",
+        }
+    }
+}
+/// How the rocks are drawn.
+enum Way : Copy, Clone, Eq, Debug {
+    /// Every triangle of every rock: the reference.
+    Finest,
+    /// Whole meshes, one of five for each rock, as an ordinary game does.
+    Chain,
+    /// Clusters, with so many pages on the card.
+    Clusters(u32),
+}
+priv fn v(x: f32, y: f32, z: f32): Vec3f {
+    Vec3f.new(x, y, z)
+}
+/// The rocks stand in rows of 12.
+priv fn standing(count: usize): List<Transform3> {
+    let mut out: List<Transform3> = .new()
+    for i in 0..count {
+        let (x, z) = ((i % 12) as f32, (i / 12) as f32)
+        let k = i as f32
+        let turn = Quatf.from_axis_angle(v((k * 1.7).sin(), 1.3, (k * 2.9).cos()), k * 2.4).unwrap()
+        let size = 1.0 + 0.35 * (k * 5.1).sin()
+        let at = v(x * 3.3 - 18.0 + (k * 3.7).sin() * 0.4, (k * 1.3).sin() * 0.3, -z * 3.3 + (k * 4.1).cos() * 0.4)
+        // lint: expect(large_copy_in_loop, reason = "a rock keeps its own place")
+        out.push(Transform3.trs(at, turn, v(size, size, size)).unwrap())
+    }
+    out
+}
+priv fn camera_at(path: Path, f: f32, aspect: f32): Camera3d {
+    let (eye, aim) = match path {
+        Path.Close => {
+            let a = f * 0.0523599
+            let middle = v(1.8, 0.0, -9.9)
+            (v(middle.x + a.cos() * 1.9, 0.35, middle.z + a.sin() * 1.9), middle)
+        }
+        Path.Far => {
+            let d = 4.0 * (f * 0.0315).exp()
+            (v(0.0, d * 0.35, d), v(0.0, 0.0, -10.0))
+        }
+        Path.Fast => {
+            let x = -28.0 + f * 0.5
+            let a = f * 0.09
+            (v(x, 1.1, -8.2 + (f * 0.11).sin() * 0.8), v(x + a.cos() * 5.0, 0.4, -8.2 + a.sin() * 5.0))
+        }
+    }
+    Camera3d.perspective(eye, aim, v(0.0, 1.0, 0.0), 0.9, aspect, 0.05, 1000.0).unwrap()
+}
+
+/// What the renderer draws, and what chooses it.
+enum Drawn {
+    Whole(u32),
+    Chain(Levels),
+    Clusters(Fields),
+}
+struct Levels {
+    chain: LodChain,
+    /// The error that each was cut at.
+    limits: List<f32>,
+    /// The one of each rock in the last frame.
+    now: List<usize>,
+    past: List<MeshLodHistory>,
+}
+struct Fields {
+    field: ClusterField,
+    stream: ClusterStream,
+    meshes: List<u32>,
+}
+struct Stage {
+    d: Device,
+    r: ForwardRenderer,
+    w: u32,
+    h: u32,
+    way: Way,
+    drawn: Drawn,
+    worlds: List<Transform3>,
+    bounds: Bounds3,
+    paint: u32,
+    tree: Shared<ClusterTree>,
+    /// Pixels a picture may be off.
+    accepted: f32,
+    shadows: bool,
+    /// Of vertices, or of pages, indices and lists.
+    memory: u64,
+    triangles: u64,
+    stats: Option<ClusterStreamStats>,
+    /// Pixels that the picture is shifted by.
+    shift: [f32; 2],
+}
+priv fn bytes_of(corners: List<f32>): List<u8> {
+    let mut out = List<u8>.with_capacity(corners.len() * 4)
+    for x in corners.iter() {
+        for b in x.to_bits().to_le_bytes() {
+            out.push(b)
+        }
+    }
+    out
+}
+/// A device with all that clusters and time measurements need, if there is one.
+fn open(software: bool): Result<Device> {
+    let adapter = Instance.new(Backend.Auto)?.request_adapter(Power.High, software)?
+    let mut features = Features.none()
+    features.timestamp_query = adapter.features().timestamp_query
+    features.indirect_first_instance = adapter.features().indirect_first_instance
+    Result.Ok(adapter.request_device(features)?)
+}
+Stage {
+    fn new(
+        d: Device,
+        tree: &Shared<ClusterTree>,
+        stored: &Shared<StoredTree>,
+        way: Way,
+        w: u32,
+        h: u32,
+        count: usize,
+        accepted: f32,
+        shadows: bool,
+        limits: ClusterLimits = ClusterLimits.default(),
+    ): Result<Stage> {
+        let mut config = Render3dConfig.default(w, h)
+        config.hdr_enabled = false
+        config.motion_vectors_enabled = false
+        config.jitter_enabled = true
+        let mut r = ForwardRenderer.new(&d, config, count + 16, 4)?
+        let mut rig = LightRig.new()
+        let mut sky = SkyEnvironment.default()
+        sky.sun_intensity = 0.0
+        rig.set_sky(sky)?
+        let _ = rig.add_directional(DirectionalLight.new(v(-0.6, -1.0, -0.4), [1.0, 0.95, 0.85], 3.0, shadows)?)?
+        r.set_lights(&rig)?
+        let paint = r.add_material(PbrMaterial.new([1.0, 1.0, 1.0, 1.0], 0.0, 0.8, [0.0; 3], 0.5, .Opaque, false)?)?
+        let worlds = standing(count)
+        let whole = tree.get()
+        let (p, e) = (whole.ball.at, whole.ball.radius)
+        let bounds = Bounds3.new(v(p.x - e, p.y - e, p.z - e), v(p.x + e, p.y + e, p.z + e)).unwrap()
+        let mut memory: u64 = 0
+        let drawn = match way {
+            Way.Finest => {
+                let (corners, _) = whole.whole(-1.0)
+                let bytes = bytes_of(corners)
+                memory = bytes.len() as u64
+                Drawn.Whole(r.add_mesh(GpuMesh.from_vertices(&d, bytes.as_slice(), bounds)?)?)
+            }
+            Way.Chain => {
+                let mut levels: List<LodLevel> = .new()
+                let mut limits: List<f32> = .new()
+                for limit in [-1.0 as f32, 0.006, 0.02, 0.06, 0.2] {
+                    let (corners, off) = whole.whole(limit)
+                    let triangle_count = (corners.len() / 36) as u32
+                    if !levels.is_empty() && levels[levels.len() - 1].triangle_count == triangle_count {
+                        continue
+                    }
+                    let bytes = bytes_of(corners)
+                    memory += bytes.len() as u64
+                    limits.push(limit)
+                    let mesh_id = r.add_mesh(GpuMesh.from_vertices(&d, bytes.as_slice(), bounds)?)?
+                    levels.push(LodLevel { mesh_id, geometric_error: off, triangle_count, is_impostor: false })
+                }
+                let mut past: List<MeshLodHistory> = .new()
+                past.resize(count, MeshLodHistory.new())
+                Drawn.Chain(Levels { chain: LodChain.new(levels)?, limits, now: .new(), past })
+            }
+            Way.Clusters(pages) => {
+                let mut limits = limits
+                limits.pages = pages
+                limits.shadows = shadows
+                memory = limits.bytes()
+                r.enable_cuts(&d)?
+                let mut field = ClusterField.new(&d, limits)?
+                let mut stream = ClusterStream.new()?
+                let id = stream.add(&mut field, (*stored).clone())?
+                let mut meshes: List<u32> = .new()
+                for world in worlds.iter() {
+                    let (_, mesh) = field.place(id, world, true)?
+                    meshes.push(r.add_mesh(mesh)?)
+                }
+                Drawn.Clusters(Fields { field, stream, meshes })
+            }
+        }
+        Result.Ok(
+            Stage {
+                d,
+                r,
+                w,
+                h,
+                way,
+                drawn,
+                worlds,
+                bounds,
+                paint,
+                tree: (*tree).clone(),
+                accepted,
+                shadows,
+                memory,
+                triangles: 0,
+                stats: Option.None,
+                shift: [0.0, 0.0],
+            },
+        )
+    }
+    fn camera(&self, path: Path, frame: usize): Camera3d {
+        let mut camera = camera_at(path, frame as f32, self.w as f32 / self.h as f32)
+        let _ = camera.set_jitter(self.shift[0], self.shift[1], self.w, self.h)
+        camera
+    }
+    fn sight(&self, path: Path, frame: usize): Sight {
+        Sight.new(&self.camera(path, frame), self.h, self.accepted).unwrap()
+    }
+    /// Draw a frame. Triangles of clusters are only counted by `chosen`.
+    fn frame(&mut self, path: Path, frame: usize): Result<()> {
+        let camera = self.camera(path, frame)
+        let sight = self.sight(path, frame)
+        let mut things = List<DrawInstance>.with_capacity(self.worlds.len())
+        let (paint, bounds) = (self.paint, self.bounds)
+        match self.drawn {
+            Drawn.Whole(mesh) => {
+                for world in self.worlds.iter() {
+                    // lint: expect(large_copy_in_loop, reason = "the list of things to draw owns them")
+                    things.push(DrawInstance.new(mesh, paint, world, bounds))
+                }
+            }
+            Drawn.Chain(mut l) => {
+                let view = MeshLodView.new(&camera, self.h, self.accepted)?
+                l.now.clear()
+                let chain = &l.chain
+                let past = &mut l.past
+                for (i, world) in self.worlds.iter().enumerate() {
+                    let draw = DrawInstance.new(0, paint, world, bounds)
+                    let taken = past[i].select(&view, chain, draw)
+                    l.now.push(taken.level)
+                    // lint: expect(large_copy_in_loop, reason = "the list of things to draw owns them")
+                    things.push(taken.draw)
+                }
+            }
+            Drawn.Clusters(mut c) => {
+                let mut stand = List<Standpoint>.with_capacity(self.worlds.len())
+                for (i, world) in self.worlds.iter().enumerate() {
+                    // lint: expect(large_copy_in_loop, reason = "the list of stands owns them")
+                    stand.push(Standpoint { tree: 0, stand: Stand.new(world) })
+                    // lint: expect(large_copy_in_loop, reason = "the list of things to draw owns them")
+                    things.push(DrawInstance.new(c.meshes[i], paint, world, bounds))
+                }
+                self.stats = Option.Some(c.stream.update(&mut c.field, &sight, stand.as_slice())?)
+                c.field.choose(&self.d, &sight)?
+            }
+        }
+        if self.shadows {
+            let shape = CascadeConfig {
+                cascade_count: 2,
+                near: 0.1,
+                far: 40.0,
+                split_lambda: 0.7,
+                shadow_map_size: 2048,
+            }
+            let _ = self.r.update_sun_shadows(&self.d, &camera, 0, things.as_slice(), shape)?
+        }
+        let q = RenderQueue.build(&camera, things.as_slice())
+        let _ = self.r.draw(&self.d, &camera, &q, NOTHING)?
+        let mut sum: u64 = 0
+        for b in q.batches() {
+            let each: u64 = match self.drawn {
+                Drawn.Whole(_) => self.tree.get().triangles as u64,
+                Drawn.Chain(c) => {
+                    let mut n: u64 = 0
+                    for l in c.chain.levels() {
+                        n += if l.mesh_id == b.mesh_id { l.triangle_count as u64 } else { 0 }
+                    }
+                    n
+                }
+                Drawn.Clusters(_) => 0,
+            }
+            sum += each * b.instance_count as u64
+        }
+        self.triangles = sum
+        Result.Ok(())
+    }
+    fn pixels(&self): Result<List<u8>> {
+        Result.Ok(self.d.read_rgba(self.r.output())?)
+    }
+    /// The mean of 16 pictures, each shifted by a part of a pixel.
+    fn smooth(&mut self, path: Path, frame: usize): Result<List<u8>> {
+        let mut sums: List<u32> = .new()
+        for i in 0..16 as u32 {
+            // Every row and every column of sixteenths once.
+            let down = ((i & 1) << 3) | ((i & 2) << 1) | ((i & 4) >> 1) | ((i & 8) >> 3)
+            self.shift = [(i as f32 + 0.5) / 16.0 - 0.5, (down as f32 + 0.5) / 16.0 - 0.5]
+            self.frame(path, frame)?
+            let seen = self.pixels()?
+            sums.resize(seen.len(), 8)
+            for k in 0..seen.len() {
+                sums[k] += seen[k] as u32
+            }
+        }
+        self.shift = [0.0, 0.0]
+        let mut out = List<u8>.with_capacity(sums.len())
+        for n in sums.iter() {
+            out.push((n / 16) as u8)
+        }
+        Result.Ok(out)
+    }
+    /// Waits for the card. None unless clusters are drawn.
+    fn chosen(&self): Result<Option<Chosen>> {
+        match self.drawn {
+            Drawn.Clusters(c) => Result.Ok(Option.Some(c.field.chosen(&self.d)?)),
+            _ => Result.Ok(Option.None),
+        }
+    }
+    /// Draw the same frame until every page that it wants and that fits is there.
+    fn settle(&mut self, path: Path, frame: usize): Result<usize> {
+        let mut waited: usize = 0
+        while waited < 2000 {
+            self.frame(path, frame)?
+            waited += 1
+            let quiet = match self.stats {
+                Option.Some(s) => s.asked == 0 && s.arrived == 0 && (s.missing_pixels == 0.0 || waited > 400),
+                Option.None => true,
+            }
+            if quiet {
+                break
+            }
+            std.time.sleep(std.time.Duration.from_millis(1))
+        }
+        Result.Ok(waited)
+    }
+    fn move_rock(&mut self, rock: usize, world: Transform3): Result<()> {
+        self.worlds[rock] = world
+        if let Drawn.Clusters(c) = self.drawn {
+            c.field.move_to(rock as u32, world)?
+        }
+        Result.Ok(())
+    }
+    /// Take a rock from the field, and choose again.
+    fn lose_rock(&mut self, rock: usize, path: Path, frame: usize): Result<()> {
+        let sight = self.sight(path, frame)
+        if let Drawn.Clusters(mut c) = self.drawn {
+            c.field.remove(rock as u32)?
+            c.field.choose(&self.d, &sight)?
+        }
+        Result.Ok(())
+    }
+    /// The pages that are on the card.
+    fn there(&self): List<bool> {
+        let mut out: List<bool> = .new()
+        for p in 0..self.tree.get().pages.len() {
+            out.push(
+                match self.drawn {
+                    Drawn.Clusters(c) => c.field.has_page(0, p as u32),
+                    _ => false,
+                },
+            )
+        }
+        out
+    }
+    /// The triangles that stand for a rock, twelve numbers for each corner.
+    fn surface(&self, rock: usize, path: Path, frame: usize): Result<List<f32>> {
+        let tree = self.tree.get()
+        match self.drawn {
+            Drawn.Whole(_) => Result.Ok(tree.whole(-1.0).0),
+            Drawn.Chain(l) => Result.Ok(tree.whole(l.limits[l.now[rock]]).0),
+            Drawn.Clusters(c) => {
+                let mut sight = self.sight(path, frame)
+                sight.accepted = c.field.chosen(&self.d)?.accepted
+                let choice = Choice { sight, stand: Stand.new(self.worlds[rock]) }
+                let mut out: List<f32> = .new()
+                for i in choice.clusters(tree, self.there().as_slice()).iter() {
+                    tree.corners_of(&tree.clusters[i as usize], &mut out)
+                }
+                Result.Ok(out)
+            }
+        }
+    }
+    /// How many pixels the corners of the finest mesh that can be seen are from
+    /// what was drawn, for the nearest rock: at most, and in the middle.
+    fn geometry(&self, path: Path, frame: usize, corners: [f32]): Result<(f32, f32)> {
+        let sight = self.sight(path, frame)
+        let far = |p: Vec3f|: f32 {
+            let d = v(p.x - sight.eye.x, p.y - sight.eye.y, p.z - sight.eye.z)
+            d.dot(&d).sqrt()
+        }
+        let mut rock: usize = 0
+        let mut least: f32 = 1.0e30
+        for (i, world) in self.worlds.iter().enumerate() {
+            let d = far(world.transform_point(v(0.0, 0.0, 0.0)).unwrap())
+            if d < least {
+                least = d
+                rock = i
+            }
+        }
+        let stand = Stand.new(self.worlds[rock])
+        let mut points: List<Vec3f> = .new()
+        let mut sizes: List<f32> = .new()
+        let step = (corners.len() / 12 / 1500).max(1)
+        let mut i: usize = 0
+        while i < corners.len() / 12 {
+            let p = v(corners[i * 12], corners[i * 12 + 1], corners[i * 12 + 2])
+            let spot = Ball { at: stand.world.transform_point(p).unwrap(), radius: 0.0 }
+            if sight.shows(&spot) {
+                points.push(p)
+                sizes.push(stand.scale * sight.focal / far(spot.at).max(sight.nearest))
+            }
+            i += step
+        }
+        let surface = self.surface(rock, path, frame)?
+        let mut off: List<f32> = .new()
+        let found = distances(points.as_slice(), surface.as_slice())
+        for (i, d) in found.iter().enumerate() {
+            off.push(d * sizes[i])
+        }
+        if off.is_empty() {
+            return Result.Ok((0.0, 0.0))
+        }
+        off.sort_by(|a: &f32, b: &f32|: Ordering { a.total_cmp(*b) })
+        Result.Ok((off[off.len() - 1], off[off.len() / 2]))
+    }
+    /// The clusters of each rock that the processor would draw, out of sight ones
+    /// left out, and those of the card, both in order.
+    fn both_choices(&self, path: Path, frame: usize): Result<(List<(u32, u32)>, List<(u32, u32)>)> {
+        let mut here: List<(u32, u32)> = .new()
+        match self.drawn {
+            Drawn.Clusters(k) => {
+                let field = &k.field
+                let mut sight = self.sight(path, frame)
+                sight.accepted = field.chosen(&self.d)?.accepted
+                let tree = self.tree.get()
+                let there = self.there()
+                for (i, world) in self.worlds.iter().enumerate() {
+                    let choice = Choice { sight, stand: Stand.new(world) }
+                    for c in choice.clusters(tree, there.as_slice()).iter() {
+                        if !choice.hidden(&tree.clusters[c as usize]) {
+                            here.push((i as u32, c))
+                        }
+                    }
+                }
+                here.sort()
+                Result.Ok((here, field.chosen_clusters(&self.d)?))
+            }
+            _ => Result.Ok((.new(), .new())),
+        }
+    }
+}

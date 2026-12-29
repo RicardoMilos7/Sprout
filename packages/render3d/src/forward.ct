@@ -34,6 +34,7 @@ priv use sprout_math.{Transform3, Vec3f}
 priv use camera.Camera3d
 priv use cascades.DirectionalCascades
 priv use clusters.{ClusterCensus, ClusterConfig, ClusterLayout, LightClusters, cluster_layout}
+priv use cut.{CutDraws, draw_batch}
 priv use gpu_cull.{GpuBatch, GpuCullMemory, GpuCullPipeline, GpuForwardStats, GpuScene, append_instance, order}
 priv use lighting.{LightRig, MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SPOT_LIGHTS}
 priv use lighting.CascadeConfig
@@ -210,6 +211,7 @@ struct ForwardRenderer {
     priv points: Buffer,
     priv spots: Buffer,
     priv meshes: List<GpuMesh>,
+    priv cuts: Option<CutDraws>,
     priv modes: List<AlphaMode>,
     priv two_sided: List<bool>,
     priv resident: Option<ResidentScene>,
@@ -343,6 +345,7 @@ ForwardRenderer {
             points,
             spots,
             meshes: List<GpuMesh>.new(),
+            cuts: Option.None,
             modes: List<AlphaMode>.with_capacity(max_materials),
             two_sided: List<bool>.with_capacity(max_materials),
             resident: Option.None,
@@ -640,10 +643,32 @@ ForwardRenderer {
         self.resident = Option.None
         Result.Ok(())
     }
+    /// Allow meshes made by `GpuMesh.from_cut`. The device needs the feature
+    /// `indirect_first_instance`. They are drawn by `draw`, opaque or with holes,
+    /// not blended and not by `prepare_gpu`.
+    fn enable_cuts(&mut self, device: &Device): Result<(), GpuError> {
+        if self.cuts.is_none() {
+            self.cuts = Option.Some(CutDraws.new(device, self.max_instances)?)
+        }
+        Result.Ok(())
+    }
+    priv fn ready_cuts(&self, device: &Device, batches: [OpaqueBatch]): Result<(), GpuError> {
+        match self.cuts {
+            Option.Some(c) => c.ready(device, &self.queue, self.meshes.as_slice(), batches, false),
+            Option.None => Result.Ok(()),
+        }
+    }
+    priv fn check_cut(&self, mesh: &GpuMesh): Result<(), GpuError> {
+        if mesh.cut().is_some() && self.cuts.is_none() {
+            return Result.Err(reject("call enable_cuts before adding a mesh that is cut on the GPU"))
+        }
+        Result.Ok(())
+    }
     fn add_mesh(&mut self, mesh: GpuMesh): Result<u32, GpuError> {
         if self.meshes.len() >= 65536 {
             return Result.Err(reject("mesh table full"))
         }
+        self.check_cut(&mesh)?
         let id = self.meshes.len() as u32
         self.meshes.push(mesh)
         self.mesh_edits.push(0)
@@ -673,6 +698,7 @@ ForwardRenderer {
         if id as usize >= self.meshes.len() {
             return Result.Err(reject("unknown mesh"))
         }
+        self.check_cut(&mesh)?
         self.gpu_scene = Option.None // indirect vertex count belongs to the old mesh
         self.meshes[id as usize] = mesh
         self.resident = Option.None
@@ -923,16 +949,15 @@ ForwardRenderer {
         self.write_camera(camera)?
         let shadow_group = self.sun.sampled(camera)
         let cluster_group = self.clusters.blank()
+        self.ready_cuts(device, q.batches())?
         let mut p = device.command_encoder()?.begin_render_depth(&to.images.normal, &to.images.depth, 0)?
         p.set_pipeline(&to.pipe)?
         p.set_bind_group(0, &self.group)?
         p.set_bind_group(1, shadow_group)?
         p.set_bind_group(3, cluster_group)?
-        for b in q.batches() {
+        for (i, b) in q.batches().iter().enumerate() {
             p.set_bind_group(2, self.maps.get(b.material_id))?
-            let mesh = &self.meshes[b.mesh_id as usize]
-            p.set_vertex_buffer(mesh.buffer())?
-            p.draw(mesh.vertices(), b.instance_count, 0, b.first_instance)?
+            draw_batch(&mut p, &self.meshes[b.mesh_id as usize], &b, &self.cuts, i)?
         }
         submit_stage(device, &self.queue, &self.timer, .Surface, p.end()?.finish()?)?
         self.draw_motion(
@@ -1085,6 +1110,7 @@ ForwardRenderer {
             &self.maps,
             q.batches(),
             &self.meshes,
+            &self.cuts,
             self.modes.as_slice(),
             self.two_sided.as_slice(),
             q.instance_count(),
@@ -1122,6 +1148,7 @@ ForwardRenderer {
             capacity: self.max_instances,
             maps: &self.maps,
             meshes: self.meshes.as_slice(),
+            cuts: &self.cuts,
             mesh_edits: self.mesh_edits.as_slice(),
             material_edits: self.material_edits.as_slice(),
             modes: self.modes.as_slice(),
@@ -1206,13 +1233,13 @@ ForwardRenderer {
                 }
             }
             let m = &self.meshes[b.mesh_id as usize]
-            p.set_vertex_buffer(m.buffer())?
             if let Option.Some(scene) = gpu {
+                p.set_vertex_buffer(m.buffer())?
                 let b = &scene.batches[i]
                 p.set_bind_group(0, &b.color)?
                 p.draw_indirect(&b.args)?
             } else {
-                p.draw(m.vertices(), b.instance_count, 0, b.first_instance)?
+                draw_batch(&mut p, m, &b, &self.cuts, i)?
             }
         }
         submit_stage(d, &self.queue, &self.timer, .DepthPrepass, p.end()?.finish()?)?
@@ -1250,13 +1277,13 @@ ForwardRenderer {
                 let batch = batches[i]
                 p.set_bind_group(2, self.maps.get(batch.material_id))?
                 let mesh = &self.meshes[batch.mesh_id as usize]
-                p.set_vertex_buffer(mesh.buffer())?
                 if let Option.Some(scene) = gpu {
+                    p.set_vertex_buffer(mesh.buffer())?
                     let b = &scene.batches[i]
                     p.set_bind_group(0, &b.color)?
                     p.draw_indirect(&b.args)?
                 } else {
-                    p.draw(mesh.vertices(), batch.instance_count, 0, batch.first_instance)?
+                    draw_batch(&mut p, mesh, &batch, &self.cuts, i)?
                 }
             }
         }
@@ -1288,7 +1315,7 @@ ForwardRenderer {
             }
         }
         for d in q.transparent() {
-            if !self.valid_ids(d.mesh_id, d.material_id, true) {
+            if !self.valid_ids(d.mesh_id, d.material_id, true) || self.meshes[d.mesh_id as usize].cut().is_some() {
                 return Result.Err(reject("invalid mesh/material or alpha mode in transparent queue"))
             }
         }
@@ -1362,6 +1389,7 @@ ForwardRenderer {
         while start < ids.len() {
             let item = &instances[ids[start]]
             if !self.valid_ids(item.mesh_id, item.material_id, false)
+                || self.meshes[item.mesh_id as usize].cut().is_some()
                 || self.modes[item.material_id as usize] != item.alpha_mode {
                 return Result.Err(reject("GPU candidate has missing mesh/material or mismatched alpha mode"))
             }
@@ -1564,6 +1592,9 @@ ForwardRenderer {
         gpu: Option<&GpuScene>,
     ): Result<ForwardStats, GpuError> {
         self.write_camera(camera)?
+        if gpu.is_none() {
+            self.ready_cuts(device, batches)?
+        }
         let shadow_group = self.sun.sampled(camera)
         let (occlusion_depth_draws, occlusion_alpha_test) = self.ambient_prepass(
             device,

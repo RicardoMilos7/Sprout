@@ -1,0 +1,356 @@
+//! Brings the pages that the camera needs from the disk, and gives up others.
+priv use std.fs
+priv use std.time.Duration
+
+priv use crypto
+priv use gpu.GpuError
+priv use sprout_asset_stream.{
+    AssetStreamQueue,
+    DiskSource,
+    StreamAssetKind,
+    StreamConfig,
+    StreamRequest,
+    StreamSink,
+    StreamState,
+}
+
+priv use choose.{Choice, Sight, Stand}
+priv use field.ClusterField
+priv use files.{PageFile, StoredTree}
+priv use tree.PAGE_BYTES
+
+/// Pages that are asked for at a time.
+priv const ASKED: usize = 24
+
+error enum ClusterStreamError : Clone, Eq, Debug {
+    Roots(String) "the coarsest pages of a mesh cannot be read: {0}",
+    Room "the pages of the coarsest versions alone fill the card's",
+    Queue(String) "the stream refused a page: {0}",
+    Device(GpuError) "{0}",
+}
+priv struct PageState : Copy, Clone {
+    there: bool,
+    asked: bool,
+    /// Its file is missing or changed. The coarser version stays.
+    broken: bool,
+    root: bool,
+    /// The last frame that wanted it.
+    wanted: u64,
+}
+priv struct Source {
+    stored: Shared<StoredTree>,
+    tree: u32,
+    first: usize,
+}
+/// A mesh of a tree that `ClusterField.add_tree` numbered, standing somewhere.
+struct Standpoint : Copy, Clone {
+    tree: u32,
+    stand: Stand,
+}
+struct ClusterStreamStats : Copy, Clone, Debug {
+    /// Pages that the picture wants, and those of them that are there.
+    wanted: usize,
+    wanted_there: usize,
+    there: usize,
+    asked: usize,
+    arrived: usize,
+    given_up: usize,
+    broken: usize,
+    /// Pixels that the worst missing page makes a difference of.
+    missing_pixels: f32,
+}
+priv struct Arrivals {
+    pages: List<(u64, List<u8>)>,
+}
+Arrivals : StreamSink {
+    fn deliver(&mut self, asset_id: u64, kind: StreamAssetKind, bytes: List<u8>) {
+        self.pages.push((asset_id, bytes))
+    }
+}
+struct ClusterStream {
+    priv queue: AssetStreamQueue,
+    priv disk: DiskSource,
+    priv sources: List<Source>,
+    priv pages: List<PageState>,
+    /// Pages that need this one.
+    priv users: List<List<u32>>,
+    priv frame: u64,
+    priv stats: ClusterStreamStats,
+}
+ClusterStream {
+    /// `pages_per_frame` limits what is copied to the card in a frame. `latency`
+    /// is added to every read, to try a slow disk.
+    fn new(pages_per_frame: usize = 8, latency: Duration = Duration.from_millis(0)): Result<
+        ClusterStream,
+        ClusterStreamError,
+    > {
+        let most = pages_per_frame.max(1)
+        let config = StreamConfig {
+            max_concurrent_io: ASKED,
+            max_decode_per_frame: most,
+            max_upload_bytes_per_frame: most * PAGE_BYTES,
+        }
+        Result.Ok(
+            ClusterStream {
+                queue: AssetStreamQueue
+                    .new(config)
+                    .map_err(|e|: ClusterStreamError { ClusterStreamError.Queue(e.message.clone()) })?,
+                disk: DiskSource.new(workers: 2, max_file_bytes: PAGE_BYTES as u64, latency: latency),
+                sources: .new(),
+                pages: .new(),
+                users: .new(),
+                frame: 0,
+                stats: none(),
+            },
+        )
+    }
+    /// Add a tree to a field, and read the pages of its roots at once.
+    fn add(&mut self, field: &mut ClusterField, stored: Shared<StoredTree>): Result<u32, ClusterStreamError> {
+        let first = self.pages.len()
+        let from = stored.get()
+        if field.free_pages() <= from.tree.roots {
+            return Result.Err(ClusterStreamError.Room)
+        }
+        let id = field.add_tree(&from.tree)
+        for i in 0..from.tree.pages.len() {
+            let root = i < from.tree.roots
+            self.pages.push(PageState { there: root, asked: false, broken: false, root, wanted: 0 })
+            self.users.push(.new())
+            for n in from.tree.pages[i].needs.iter() {
+                self.users[first + n as usize].push((first + i) as u32)
+            }
+            if root {
+                let bytes = read_page(&from.files[i])?
+                field
+                    .load(id, i as u32, bytes.as_slice())
+                    .map_err(|e|: ClusterStreamError { ClusterStreamError.Device(e) })?
+            } else {
+                self.disk.insert((first + i) as u64, from.files[i].path.as_str())
+            }
+        }
+        self.sources.push(Source { stored: stored.clone(), tree: id, first })
+        Result.Ok(id)
+    }
+    fn stats(&self): ClusterStreamStats {
+        self.stats
+    }
+    /// Once a frame, before `ClusterField.choose`. Never waits for the disk.
+    fn update(&mut self, field: &mut ClusterField, sight: &Sight, standing: [Standpoint]): Result<
+        ClusterStreamStats,
+        ClusterStreamError,
+    > {
+        self.frame += 1
+        let mut worst: List<f32> = .new()
+        for s in self.sources.iter() {
+            let tree = &s.stored.get().tree
+            let mut own: List<f32> = .new()
+            own.resize(tree.pages.len(), 0.0)
+            for at in standing {
+                if at.tree == s.tree {
+                    let choice = Choice { sight: *sight, stand: at.stand }
+                    choice.pages(tree, &mut own)
+                }
+            }
+            // A page holds many groups, and may matter more than one it needs,
+            // which always has a lower number.
+            for i in (0..own.len()).rev() {
+                for n in tree.pages[i].needs.iter() {
+                    own[n as usize] = own[n as usize].max(own[i])
+                }
+            }
+            worst.extend_from_slice(own.as_slice())
+        }
+        self.plan(field, worst.as_slice())
+    }
+    // The pages with the most pixels, coarser ones first, as many as there is
+    // room for.
+    priv fn plan(&mut self, field: &mut ClusterField, worst: [f32]): Result<ClusterStreamStats, ClusterStreamError> {
+        let mut order: List<(u32, u32)> = .new()
+        let mut roots: usize = 0
+        for i in 0..self.pages.len() {
+            roots += if self.pages[i].root { 1 } else { 0 }
+            if worst[i] > 0.0 && !self.pages[i].root {
+                // Positive numbers sort like their bits.
+                order.push((!worst[i].to_bits(), i as u32))
+            }
+        }
+        order.sort()
+        let mut stats = none()
+        stats.wanted = order.len()
+        order.truncate((field.limits().pages as usize).max(roots) - roots)
+        let mut chosen: List<bool> = .new()
+        chosen.resize(self.pages.len(), false)
+        for e in order.iter() {
+            let i = e.1 as usize
+            chosen[i] = self.usable(i, chosen.as_slice())
+            self.pages[i].wanted = self.frame
+        }
+        // Nobody waits for these any more. The finest go first.
+        for i in (0..self.pages.len()).rev() {
+            if self.pages[i].asked && !chosen[i] && !self.used(i) {
+                let _ = self.queue.cancel(i as u64)
+                self.disk.forget(i as u64)
+                self.pages[i].asked = false
+            }
+        }
+        let mut asked: usize = 0
+        for p in self.pages.iter() {
+            asked += if p.asked { 1 } else { 0 }
+        }
+        let mut free = field.free_pages().saturating_sub(asked)
+        for e in order.iter() {
+            let i = e.1 as usize
+            if self.pages[i].there || self.pages[i].asked || !chosen[i] {
+                continue
+            }
+            if stats.missing_pixels == 0.0 {
+                stats.missing_pixels = worst[i]
+            }
+            if asked >= ASKED {
+                break
+            }
+            if free == 0 {
+                if !self.give_up(field, chosen.as_slice())? {
+                    break
+                }
+                stats.given_up += 1
+            } else {
+                free -= 1
+            }
+            self.ask(i, worst[i])?
+            asked += 1
+        }
+        let mut arrivals = Arrivals { pages: .new() }
+        let _ = self.queue.tick_into(&mut self.disk, &mut arrivals, self.frame)
+        for e in arrivals.pages.iter() {
+            let i = e.0 as usize
+            let (tree, page) = self.owner(i)
+            field.load(tree, page, e.1.as_slice()).map_err(|e|: ClusterStreamError { ClusterStreamError.Device(e) })?
+            self.pages[i].there = true
+            self.pages[i].asked = false
+            stats.arrived += 1
+        }
+        for i in 0..self.pages.len() {
+            if self.pages[i].asked && self.queue.state_of(i as u64) == Option.Some(StreamState.Corrupt) {
+                self.pages[i].asked = false
+                self.pages[i].broken = true
+            }
+            let p = &self.pages[i]
+            stats.there += if p.there { 1 } else { 0 }
+            stats.asked += if p.asked { 1 } else { 0 }
+            stats.broken += if p.broken { 1 } else { 0 }
+            stats.wanted_there += if p.there && worst[i] > 0.0 && !p.root { 1 } else { 0 }
+        }
+        self.stats = stats
+        Result.Ok(stats)
+    }
+    priv fn owner(&self, at: usize): (u32, u32) {
+        let mut found = (0 as u32, at as u32)
+        for s in self.sources.iter() {
+            if s.first <= at {
+                found = (s.tree, (at - s.first) as u32)
+            }
+        }
+        found
+    }
+    priv fn needs(&self, at: usize): List<usize> {
+        let mut out: List<usize> = .new()
+        for s in self.sources.iter() {
+            let tree = &s.stored.get().tree
+            if s.first <= at && at < s.first + tree.pages.len() {
+                for n in tree.pages[at - s.first].needs.iter() {
+                    out.push(s.first + n as usize)
+                }
+            }
+        }
+        out
+    }
+    priv fn usable(&self, at: usize, chosen: [bool]): bool {
+        if self.pages[at].broken {
+            return false
+        }
+        for n in self.needs(at).iter() {
+            if !self.pages[n].root && !chosen[n] {
+                return false
+            }
+        }
+        true
+    }
+    // Whether a page that needs this one is there or on its way.
+    priv fn used(&self, at: usize): bool {
+        for u in self.users[at].iter() {
+            if self.pages[u as usize].there || self.pages[u as usize].asked {
+                return true
+            }
+        }
+        false
+    }
+    priv fn ask(&mut self, at: usize, pixels: f32): Result<(), ClusterStreamError> {
+        let mut sum = String.new()
+        for s in self.sources.iter() {
+            let files = &s.stored.get().files
+            if s.first <= at && at < s.first + files.len() {
+                sum = files[at - s.first].sha256_hex.clone()
+            }
+        }
+        let mut dependencies: List<u64> = .new()
+        for n in self.needs(at).iter() {
+            if !self.pages[n].root {
+                dependencies.push(n as u64)
+            }
+        }
+        let request = StreamRequest {
+            asset_id: at as u64,
+            kind: StreamAssetKind.Mesh,
+            priority: (pixels.log2() * 10.0 + 60.0).max(1.0).min(250.0) as u8,
+            expected_sha256_hex: sum,
+            dependencies,
+            fallback_proxy_id: Option.None,
+        }
+        self.queue.enqueue(request).map_err(|e|: ClusterStreamError { ClusterStreamError.Queue(e.message.clone()) })?
+        self.pages[at].asked = true
+        Result.Ok(())
+    }
+    // Free the place of the page that was not wanted for longest.
+    priv fn give_up(&mut self, field: &mut ClusterField, chosen: [bool]): Result<bool, ClusterStreamError> {
+        let mut oldest = u64.MAX
+        let mut at = usize.MAX
+        for i in 0..self.pages.len() {
+            let p = &self.pages[i]
+            // Of pages of the same age the finer one goes.
+            if p.there && !p.root && !chosen[i] && p.wanted <= oldest && !self.used(i) {
+                oldest = p.wanted
+                at = i
+            }
+        }
+        if at == usize.MAX {
+            return Result.Ok(false)
+        }
+        let (tree, page) = self.owner(at)
+        field.drop_page(tree, page).map_err(|e|: ClusterStreamError { ClusterStreamError.Device(e) })?
+        let _ = self.queue.release(at as u64)
+        self.pages[at].there = false
+        Result.Ok(true)
+    }
+}
+priv fn none(): ClusterStreamStats {
+    ClusterStreamStats {
+        wanted: 0,
+        wanted_there: 0,
+        there: 0,
+        asked: 0,
+        arrived: 0,
+        given_up: 0,
+        broken: 0,
+        missing_pixels: 0.0,
+    }
+}
+priv fn read_page(file: &PageFile): Result<List<u8>, ClusterStreamError> {
+    let bytes = fs
+        .read(file.path.as_str())
+        .map_err(|e|: ClusterStreamError { ClusterStreamError.Roots(format("{e}")) })?
+    if bytes.len() != PAGE_BYTES || crypto.sha256(bytes.as_slice()).to_hex() != file.sha256_hex {
+        return Result.Err(ClusterStreamError.Roots(format("{file.path} was changed")))
+    }
+    Result.Ok(bytes)
+}
