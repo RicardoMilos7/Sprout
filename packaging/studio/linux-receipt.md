@@ -53,6 +53,6 @@ Reproduce with the commands in [README.md](README.md), writing only to fresh
 directories. Exact package bytes depend on compiler/build inputs; verify a real
 download with the fingerprint and signature of its release, not this receipt.
 
-Sprout's own MIT license does not resolve the separate [Carrot toolchain
-redistribution question](https://github.com/RicardoMilos7/carrot/issues/2170).
+When this was recorded, Sprout's own MIT license did not resolve the separate [Carrot toolchain
+redistribution question](https://github.com/RicardoMilos7/carrot/issues/2170). Carrot has been MIT since.
 This engineering receipt does not authorize public distribution.

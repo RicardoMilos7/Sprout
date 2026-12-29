@@ -78,7 +78,7 @@ class ThirdParty(unittest.TestCase):
             tree = ast.parse((ROOT / file).read_text(encoding="utf-8"))
             table = next(ast.literal_eval(n.value) for n in tree.body
                          if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == name)
-            self.assertEqual({v[len(prefix):] for v in table.values() if v.startswith(prefix)} - {"packages/physics/licenses/Jolt-MIT.txt"},
+            self.assertEqual({v[len(prefix):] for v in table.values() if v.startswith(prefix)},
                              exported, file)
         for path in exported:
             self.assertIn(PurePosixPath(path).name, self.page)

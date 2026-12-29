@@ -11,7 +11,8 @@ import re
 import shutil
 import subprocess as sp
 
-NATIVE={'jolt-mit':'packages/physics/licenses/Jolt-MIT.txt',
+NATIVE={'carrot':'packages/export/src/licenses/Carrot-MIT.txt',
+        'jolt-mit':'packages/physics/licenses/Jolt-MIT.txt',
         'wgpu-mit':'toolchain/packages/gpu/native/LICENSE.MIT',
         'wgpu-apache':'toolchain/packages/gpu/native/LICENSE.APACHE',
         'webgpu-c':'toolchain/packages/gpu/native/LICENSE.webgpu',

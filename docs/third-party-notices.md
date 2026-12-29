@@ -11,8 +11,8 @@ Individual sample art/audio files retain their adjacent notices or sidecar metad
 You may sell your game, keep its source closed and choose any license for it.
 Sprout asks for no fee, no credit on screen and no logo.
 
-1. **Ship the `licenses` folder of the export.** Sprout and the libraries inside every
-   game (Jolt, wgpu, the fonts, the Unicode tables) ask that their notices go along
+1. **Ship the `licenses` folder of the export.** Sprout and what is inside every
+   game (Carrot, Jolt, wgpu, the fonts, the Unicode tables) ask that their notices go along
    with copies. `sprout export` collects them, so leave the folder in the package: beside the
    game on Windows and Linux, and in `Contents/Resources/licenses` of a macOS app.
    If you build a game without `sprout export`, copy the files of the table below.
@@ -25,6 +25,7 @@ Sprout asks for no fee, no credit on screen and no logo.
 
 | Work | Pinned source / notice | Distribution |
 | --- | --- | --- |
+| Carrot: standard library and official packages | [MIT notice](../packages/export/src/licenses/Carrot-MIT.txt), copied from the Carrot repository | Part of every game and of Studio |
 | Jolt Physics 5.3.0 | [Verified source pin](../cmake/SproutJolt.cmake), [MIT notice](../packages/physics/licenses/Jolt-MIT.txt) | Statically linked native physics builds |
 | wgpu-native 29.0.1.1 | Carrot pin: `packages/gpu/native/LICENSE.MIT` and `LICENSE.APACHE` | Native graphics provider |
 | WebGPU C declarations | Carrot pin: `packages/gpu/native/LICENSE.webgpu` | BSD-3-Clause header notice |
@@ -63,7 +64,7 @@ audit the **actual** files, including transitive bundled provider dependencies,
 and collect the notices from their matching distributions. The table above
 is a starting inventory, not a blanket claim of clearance.
 
-Desktop scene-game exports include the Sprout MIT notice, adjacent Jolt notices and provider,
+Desktop scene-game exports include the Sprout and Carrot MIT notices, adjacent Jolt notices and provider,
 font and Unicode notices when the corresponding source is available. The
 archive's manifest records the included bytes. A game author must check the
 exported `licenses/` directory, include their own third-party asset notices

@@ -63,6 +63,7 @@ def inspect_notices(package, carrot_packages):
     engine = Path(__file__).resolve().parents[1] / "packages"
     expected = {name: carrot_packages / path for name, path in CARROT_NOTICES.items()}
     expected["Jolt-MIT.txt"] = engine / "physics" / "licenses" / "Jolt-MIT.txt"
+    expected["Carrot-MIT.txt"] = engine / "export" / "src" / "licenses" / "Carrot-MIT.txt"
     expected["Sprout-MIT.txt"] = engine.parent / "LICENSE"
     with zipfile.ZipFile(package) as archive:
         for name, source in expected.items():

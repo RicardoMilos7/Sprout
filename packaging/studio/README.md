@@ -42,7 +42,7 @@ release; `--allow-dev-llvm` is only a local engineering check.
 
 Extraction is not an OS installation, and checksum generation is not signing.
 No installer, signature, signing identity, notarization ticket or tag is implied
-by a source commit. Sprout itself is MIT; this does not automatically cover Carrot, LLVM or
+by a source commit. Sprout itself is MIT; so is Carrot. This does not cover LLVM or
 third-party payloads. Complete the distribution notice review before release.
 
 ## Tag and signing contract
@@ -144,7 +144,6 @@ open Studio and edit a project. To opt in to setup:
   dependencies. If you extracted it manually, the setup command prints the
   command to review; it does not use sudo on your behalf.
 
-For the *compiler's* currently unresolved redistribution terms, see
-[Carrot #2170](https://github.com/RicardoMilos7/carrot/issues/2170). Sprout's own
-MIT license is already chosen. It is not a license grant for the separate
-pinned compiler, standard library or official Carrot packages.
+Carrot is under the MIT License too since
+[Carrot #2170](https://github.com/RicardoMilos7/carrot/issues/2170). Its notice is
+`packages/export/src/licenses/Carrot-MIT.txt` and goes into the installed `licenses/carrot`.
