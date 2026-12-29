@@ -34,8 +34,10 @@ CARROT_NOTICES = {
     "Inter-font.txt": "fonts/LICENSE-INTER.txt",
     "Unicode.txt": "unicode/LICENSE-UNICODE.txt",
 }
-# Packages that only Studio has. A linked file leaves its path in the program.
-EDITOR = [b"editor_play", b"sprout_editor", b"editor3d", b"script_host", b"editor/desktop", b"editor\\desktop"]
+# Packages that only Studio and the CLI have, with the remote service. A linked
+# file leaves its path in the program.
+EDITOR = [b"editor_play", b"sprout_editor", b"editor3d", b"script_host", b"editor/desktop", b"editor\\desktop",
+          b"packages/remote", b"packages\\remote", b"SPROUT_REMOTE"]
 
 
 def inspect(package):

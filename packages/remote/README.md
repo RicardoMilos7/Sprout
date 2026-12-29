@@ -73,7 +73,9 @@ Each fresh CLI session starts with a fresh document. Run the native check:
   `screenshot.capture` is a legacy **scene-hash receipt**, not rendered
   pixels; `profiler.snapshot` reports deterministic counters, not timings.
 - No arbitrary command execution, filesystem read/write or script eval
-  tool is exposed. Zero unsafe code in the remote package.
+  tool is exposed, unless the owner starts the server with `--allow-game`, which
+  lets a client run the project's own game code. Zero unsafe code in the remote
+  package.
 
 After building/installing the CLI, run the real subprocess regression:
 
@@ -129,6 +131,46 @@ All command application is transactional against a validated candidate;
 rejected data leaves both canonical state and its journal untouched.
 This surface authors data and executes built-in replay, not an arbitrary
 live graphics editor or remote system command.
+
+### The project's real game
+
+`game.*` plays the project's own game: its components and systems, built as
+Studio builds them. Game code has every right of your account, so this is off
+until the server's owner adds `--allow-game`; without it every `game.*` call is
+refused with `game_not_allowed` and nothing is built.
+
+    sprout remote --enable --allow-game --project-root /absolute/project/path
+
+| Method | What it does |
+| --- | --- |
+| `game.start` | Builds and opens the game, paused at frame 0. It plays the edit document, or the scene file `scene` of the project. |
+| `game.status` | `Building`, `Paused` or `Failed` with the reason, the frame and the object count. |
+| `game.step` | Simulates `frames` (1–240) of 1/60 second with the axes `x` and `y`, the actions in `held` and the screen buttons in `press`. |
+| `game.restart` | Begins again from the first frame. |
+| `game.inspect` | Lists objects, 32 at a time or only those with `component`, with resources, states and events; with `object`, all its components. |
+| `game.set`, `game.system` | Change a field, or switch a system, until the next restart. |
+| `game.logs` | Log lines, build messages and printed text from line `after` on. |
+| `game.profiler` | Measured times of the steps and of each system. |
+| `game.picture` | The current frame as PNG, up to 1280×1280, drawn as an exported game draws it, with its screen controls. |
+| `game.stop` | Ends the game. |
+
+- `game.start`, `game.status`, `game.restart` and `game.logs` take `wait_ms`, up
+  to 300,000, to wait for a build or a new line. Prefer it to asking repeatedly:
+  a session has 4,096 requests.
+- The game stands still between orders. Equal steps from a restart give equal
+  games, except where the code itself asks the clock or the system.
+- It runs in a process of its own: a crash, an endless loop or printed text does
+  not touch the session or the protocol. A crash is answered with `game_ended`
+  and its message; the edit document stays. The game does not inherit the
+  session's credentials.
+- A changed source file is built and swapped into the running game; `game.logs`
+  says when, or shows the compiler's message while the old code goes on.
+- Object IDs are 16 hex digits, also those of objects made while playing.
+
+This check plays two demos: refusals, equal replays, inspection, pictures, a hot
+reload, a crash and MCP. It needs `carrot` on PATH and a GPU device:
+
+    python3 packages/remote/tests/check_live_game.py /path/to/sprout
 
 ### Actual sample Play simulation
 

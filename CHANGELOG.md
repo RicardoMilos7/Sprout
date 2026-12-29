@@ -22,6 +22,9 @@ qualification.
 - Desktop game export and a second-machine export/play CI gate for supported
   desktop platforms. The browser and mobile targets have separate gates.
 
+- `sprout remote --allow-game` plays the project's real game for a tool: exact
+  steps with input, the world and its systems, logs, times and pictures.
+
 ### Changed
 
 - An edit of a game's code reaches a game played from Studio about three times as
@@ -33,6 +36,10 @@ qualification.
 - Old scene script attachments migrate to components of the same name when
   opened. Custom script behavior/source may need manual porting; save a copy
   as described in the [upgrade guide](docs/release-policy.md).
+
+### Fixed
+
+- Text that game code prints with `println` shows up at once, also before a crash.
 
 ### Known limits
 

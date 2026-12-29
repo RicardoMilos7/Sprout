@@ -1,0 +1,461 @@
+//! The project's own game, played for a client in a process of its own: its code
+//! cannot write into the protocol, and a crash leaves the edited scene alone.
+//! The game stands still between orders, so equal orders give equal games.
+priv use sprout_commands.MAX_SCENE_BYTES
+priv use sprout_editor_play.{GameHost, GameLaunch, GameOrder, GamePhase, GameReport, GameStatus, StepTimes}
+priv use sprout_game.{
+    Controls,
+    EventInfo,
+    HudEvent,
+    Insight,
+    LogLine,
+    Part,
+    Poke,
+    StateValue,
+    SystemInfo,
+    Tally,
+    WorldRequest,
+}
+priv use sprout_script_host.script_folder
+
+priv use security.{RemoteError, contain_path, make_remote_error}
+
+/// A picture has to fit in a response with its base64.
+const MAX_PICTURE_SIDE: u32 = 1280
+priv const MAX_PNG_TEXT: usize = 900 * 1024
+const MAX_GAME_FRAMES: u32 = 240
+/// The first build of a game takes longest.
+const MAX_WAIT_MS: u64 = 300000
+priv const ORDER_MS: u64 = 60000
+priv const MAX_LINES: usize = 1000
+/// Lines in one answer.
+priv const MOST_LINES: usize = 200
+
+fn game_error(code: str, message: str, suggestion: str): RemoteError {
+    make_remote_error(code, "/game", message, suggestion)
+}
+
+/// How the game stands.
+struct GameState : Serialize {
+    phase: String,
+    frame: u64,
+    objects: u32,
+    /// Why it is not running.
+    problem: String,
+    /// The numbers of its resources.
+    values: List<Tally>,
+    /// Where the next line of `game.logs` will be.
+    next_log: u64,
+}
+
+struct GameLines : Serialize {
+    first: u64,
+    next: u64,
+    lines: List<LogLine>,
+}
+
+struct GameTimes : Serialize {
+    frame: u64,
+    steps: StepTimes,
+    systems: List<SystemInfo>,
+}
+
+/// IDs as text: those of spawned objects do not fit in a JavaScript number.
+struct GameObject : Serialize {
+    id: String,
+    name: String,
+    parent: Option<String>,
+    spawned: bool,
+}
+
+struct GameInside : Serialize {
+    frame: u64,
+    object: Option<String>,
+    components: List<Part>,
+    resources: List<Part>,
+    states: List<StateValue>,
+    events: List<EventInfo>,
+    counts: List<Tally>,
+    total: usize,
+    offset: usize,
+    objects: List<GameObject>,
+}
+
+struct GameShot : Serialize {
+    width: u32,
+    height: u32,
+    frame: u64,
+    adapter: String,
+    software: bool,
+    kind: String,
+    png_base64: String,
+}
+
+priv fn hex(id: u64): String {
+    format("{:016x}", id)
+}
+
+fn object_id(text: str): Result<u64, RemoteError> {
+    if text.len() == 16 && text.bytes().all(|b| b >= 48 && b <= 57 || b >= 97 && b <= 102) {
+        if let Result.Ok(id) = u64.parse_radix(text, 16) {
+            return Result.Ok(id)
+        }
+    }
+    Result.Err(
+        make_remote_error(
+            "invalid_id",
+            "/params/object",
+            "an object is named by 16 lowercase hex digits",
+            "take the id from game.inspect",
+        ),
+    )
+}
+
+priv fn scene_error(why: str): RemoteError {
+    make_remote_error("scene_file", "/params/scene", why, "name a scene file of the project, such as scene.sprout.json")
+}
+
+/// The text of the scene file `name`, which must be in the project, also after
+/// links are followed.
+priv fn scene_file(root: str, name: str): Result<String, RemoteError> {
+    let at = contain_path(root, name)?
+    let home = fs.canonicalize(root).map_err(|_| scene_error("the project folder cannot be read"))?
+    let real = fs.canonicalize(at.as_str()).map_err(|_| scene_error("there is no such scene file"))?
+    if !path.Path.new(real.as_str()).starts_with(home.as_str()) {
+        return Result.Err(scene_error("the scene file is outside the project"))
+    }
+    let size =
+        fs.metadata(real.as_str()).map(|m| if m.is_file() { m.size as usize } else { MAX_SCENE_BYTES + 1 }) orelse 0
+    if size == 0 || size > MAX_SCENE_BYTES {
+        return Result.Err(scene_error("the scene file is empty, too large or not a file"))
+    }
+    io.read_to_string(real.as_str()).map_err(|_| scene_error("the scene file is not readable text"))
+}
+
+struct LiveGame {
+    priv host: GameHost,
+    priv seq: u32,
+    priv lines: List<LogLine>,
+    priv first: u64,
+}
+
+LiveGame {
+    /// Build and open the game of the project at `root`. It begins paused, with
+    /// `scene`, or with the scene file `name` if that is not empty.
+    fn start(root: str, scene: String, name: str): Result<LiveGame, RemoteError> {
+        let home = fs
+            .canonicalize(root)
+            .map_err(
+                |_| game_error(
+                    "project_missing",
+                    "the project folder cannot be read",
+                    "start the server with an existing --project-root",
+                ),
+            )?
+        let text = if name.is_empty() { scene } else { scene_file(root, name)? }
+        let exe = env
+            .current_exe()
+            .map_err(
+                |_| game_error("game_start", "this program cannot be started again", "run an installed sprout"),
+            )?
+        let launch = GameLaunch {
+            title: "Game".to_string(),
+            scene: text,
+            scripts: script_folder(home.as_str()),
+            project: home,
+            scene_name: name.to_string(),
+            spatial: false,
+            quiet: true,
+            theme: String.new(),
+            accent: String.new(),
+            light: String.new(),
+            no_shadows: false,
+            no_smoothing: false,
+            stripes: String.new(),
+            debug: false,
+        }
+        let host = GameHost
+            .start(exe.as_str(), &launch)
+            .map_err(|e| game_error("game_start", format("{}", e).as_str(), "check the scene and try again"))?
+        Result.Ok(LiveGame { host, seq: 0, lines: .new(), first: 0 })
+    }
+
+    priv fn look(&mut self): GameStatus {
+        let status = self.host.poll()
+        let (lines, _) = self.host.take_logs()
+        self.lines.extend(lines)
+        while self.lines.len() > MAX_LINES {
+            let _ = self.lines.remove(0)
+            self.first += 1
+        }
+        status
+    }
+    priv fn gone(&self): RemoteError {
+        let words = self.host.last_words()
+        let why = if words.is_empty() { "the game ended".to_string() } else { format("the game ended: {}", words) }
+        game_error("game_ended", why.as_str(), "read game.logs, repair the code and call game.start")
+    }
+
+    /// Its process is gone; what it said is still here.
+    fn ended(&mut self): bool {
+        self.look().ended
+    }
+
+    /// Wait until the game is built, or for `ms` at most, and say how it stands.
+    fn state(&mut self, ms: u64): Result<GameState, RemoteError> {
+        let began = time.Instant.now()
+        loop {
+            let status = self.look()
+            if status.ended {
+                return Result.Err(self.gone())
+            }
+            let ready = status.report.is_some() && status.phase != GamePhase.Building
+            if !ready && (began.elapsed().as_millis() as u64) < ms {
+                time.sleep(time.Duration.from_millis(5))
+                continue
+            }
+            let (frame, objects, problem) = match status.report {
+                Option.Some(r) => (r.frame, r.objects, r.problem),
+                Option.None => (0, 0, String.new()),
+            }
+            return Result.Ok(
+                GameState {
+                    phase: format("{:?}", status.phase),
+                    frame,
+                    objects,
+                    problem,
+                    values: self.host.values(),
+                    next_log: self.first + self.lines.len() as u64,
+                },
+            )
+        }
+    }
+
+    /// Give an order and wait until the game has carried it out.
+    priv fn ask(&mut self, order: GameOrder): Result<GameReport, RemoteError> {
+        let mut order = order
+        self.seq += 1
+        order.seq = self.seq
+        if !self.host.order(&order) {
+            let status = self.look()
+            return Result.Err(
+                if status.ended {
+                    self.gone()
+                } else {
+                    game_error("game_busy", "the game takes no orders", "call game.stop and start it again")
+                },
+            )
+        }
+        let began = time.Instant.now()
+        loop {
+            // The report is read after the answer, so it is not older.
+            let answer = self.host.answer()
+            let status = self.look()
+            if let Option.Some(a) = answer {
+                if a.seq == self.seq {
+                    if !a.refused.is_empty() {
+                        return Result.Err(
+                            game_error("game_refused", a.refused.as_str(), "read game.status and game.logs"),
+                        )
+                    }
+                    if let Option.Some(report) = status.report {
+                        return Result.Ok(report)
+                    }
+                }
+            }
+            if status.ended {
+                return Result.Err(self.gone())
+            }
+            if began.elapsed().as_millis() as u64 > ORDER_MS {
+                return Result.Err(
+                    game_error(
+                        "game_silent",
+                        "the game does not answer; a system may be in an endless loop",
+                        "call game.stop, repair the code and start it again",
+                    ),
+                )
+            }
+            time.sleep(time.Duration.from_millis(1))
+        }
+    }
+
+    /// Simulate `frames` of 1/60 second with the same controls held.
+    fn step(&mut self, frames: u32, input: Controls): Result<GameState, RemoteError> {
+        let mut order = GameOrder.new("step")
+        order.frames = frames
+        order.input = Option.Some(input)
+        let _ = self.ask(order)?
+        self.state(0)
+    }
+    /// Begin again. Broken code is built anew.
+    fn restart(&mut self, ms: u64): Result<GameState, RemoteError> {
+        let _ = self.ask(GameOrder.new("restart"))?
+        self.state(ms)
+    }
+    fn set(&mut self, object: u64, component: str, field: str, value: str): Result<(), RemoteError> {
+        let _ = self.ask(
+            GameOrder.poke(
+                Poke {
+                    entity: object,
+                    part: component.to_string(),
+                    field: field.to_string(),
+                    value: value.to_string(),
+                },
+            ),
+        )?
+        Result.Ok(())
+    }
+    fn switch(&mut self, system: str, on: bool): Result<(), RemoteError> {
+        let _ = self.ask(GameOrder.switch(system, on))?
+        Result.Ok(())
+    }
+    priv fn insight(&mut self, request: WorldRequest): Result<Insight, RemoteError> {
+        let _ = self.ask(GameOrder.watch_world(request))?
+        match self.host.insight() {
+            Option.Some(seen) => Result.Ok(seen),
+            Option.None => Result.Err(
+                game_error(
+                    "game_not_ready",
+                    "the game shows nothing of its inside",
+                    "wait until game.status says Paused",
+                ),
+            ),
+        }
+    }
+    /// The world, 32 objects at a time, and the components of one object.
+    fn inspect(&mut self, object: u64, component: str, offset: usize): Result<GameInside, RemoteError> {
+        let seen = self.insight(WorldRequest { object, offset, component: component.to_string() })?
+        let mut objects = List<GameObject>.new()
+        let (mut total, mut from) = (0 as usize, offset)
+        if let Option.Some(page) = seen.listing {
+            total = page.total
+            from = page.offset
+            for row in page.rows.iter() {
+                objects.push(
+                    GameObject {
+                        id: hex(row.id),
+                        name: row.name.clone(),
+                        parent: if row.parent == 0 { Option.None } else { Option.Some(hex(row.parent)) },
+                        spawned: row.spawned,
+                    },
+                )
+            }
+        }
+        Result.Ok(
+            GameInside {
+                frame: seen.frame,
+                object: if object == 0 { Option.None } else { Option.Some(hex(object)) },
+                components: seen.components,
+                resources: seen.resources,
+                states: seen.states,
+                events: seen.events,
+                counts: seen.counts,
+                total,
+                offset: from,
+                objects,
+            },
+        )
+    }
+    /// Measured times; they differ from run to run.
+    fn times(&mut self): Result<GameTimes, RemoteError> {
+        let seen = self.insight(WorldRequest { object: 0, offset: 0, component: String.new() })?
+        let status = self.look()
+        let report = status.report orelse return Result.Err(self.gone())
+        Result.Ok(GameTimes { frame: report.frame, steps: report.times, systems: seen.systems })
+    }
+    /// What the game wrote from line `after` on, up to 200 lines. Waits up to `ms`
+    /// for one, so nobody has to ask again and again during a build.
+    fn lines(&mut self, after: u64, ms: u64): GameLines {
+        let began = time.Instant.now()
+        while !self.look().ended {
+            let next = self.first + self.lines.len() as u64
+            if next > after || began.elapsed().as_millis() as u64 >= ms {
+                break
+            }
+            time.sleep(time.Duration.from_millis(5))
+        }
+        let from = after.max(self.first).min(self.first + self.lines.len() as u64)
+        let at = (from - self.first) as usize
+        let end = (at + MOST_LINES).min(self.lines.len())
+        GameLines { first: from, next: self.first + end as u64, lines: self.lines.as_slice()[at..end].to_list() }
+    }
+    fn picture(&mut self, width: u32, height: u32, view: str): Result<GameShot, RemoteError> {
+        let mut order = GameOrder.new("picture")
+        order.width = width
+        order.height = height
+        order.view = view.to_string()
+        let report = self.ask(order)?
+        let shown =
+            self.host.answer().and_then(|a| a.picture)
+            orelse return Result.Err(
+                game_error("game_picture", "the game sent no picture", "read game.logs"),
+            )
+        if shown.png.len() > MAX_PNG_TEXT {
+            return Result.Err(
+                game_error(
+                    "picture_too_large",
+                    "the picture does not fit in a response",
+                    "ask for a smaller width and height",
+                ),
+            )
+        }
+        Result.Ok(
+            GameShot {
+                width: shown.width,
+                height: shown.height,
+                frame: report.frame,
+                adapter: shown.adapter,
+                software: shown.software,
+                kind: "live_game".to_string(),
+                png_base64: shown.png,
+            },
+        )
+    }
+    /// Let the game leave, and end it if it does not.
+    fn stop(&mut self) {
+        self.host.stop()
+        let began = time.Instant.now()
+        while !self.look().ended && began.elapsed().as_millis() < 5000 {
+            time.sleep(time.Duration.from_millis(5))
+        }
+    }
+}
+
+LiveGame : Drop {
+    /// A server that ends lets its game clean up too.
+    fn drop(&mut self) {
+        if !self.host.poll().ended {
+            self.stop()
+        }
+    }
+}
+
+/// The controls of a step. `press` names buttons of the game's screen.
+fn controls(x: f64, y: f64, held: List<String>, press: List<String>): Controls {
+    let mut out = Controls.axes(x as f32, y as f32)
+    out.held = held
+    for target in press.iter() {
+        out.hud_events.push(HudEvent.press(target.as_str()))
+    }
+    out
+}
+
+test "an object is named by its 16 digits, also a spawned one" {
+    let spawned: u64 = 0x8000000000000001
+    assert_eq(object_id("8000000000000001").ok(), Option.Some(spawned))?
+    assert_eq(hex(spawned).as_str(), "8000000000000001")?
+    for bad in ["1", "000000000000000G", "00000000000000001", "000000000000000A", ""] {
+        assert(object_id(bad).is_err())?
+    }
+}
+
+test "a scene file is read only inside the project" {
+    fs.create_dir_all("project").unwrap()
+    fs.write("project/scene.sprout.json", "{{}}".as_bytes()).unwrap()
+    fs.write("secret.json", "{{}}".as_bytes()).unwrap()
+    let root = fs.canonicalize("project").unwrap()
+    assert_eq(scene_file(root.as_str(), "scene.sprout.json").ok(), Option.Some("{{}}".to_string()))?
+    for bad in ["../secret.json", "missing.json", ".", ""] {
+        assert(scene_file(root.as_str(), bad).is_err())?
+    }
+}

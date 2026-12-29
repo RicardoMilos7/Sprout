@@ -205,6 +205,13 @@ Supported RPCs include `schema.describe`, `scene.dispatch`, `scene.snapshot`,
 bounds, security behavior, and whether a tool performs a real operation or
 returns a deterministic receipt.
 
+To try the project's real game without a screen, the owner starts the server
+with `--allow-game`. Then call `game.start` with `{"scene":"scene.sprout.json",
+"wait_ms":60000}`, `game.step` with frames and input, `game.inspect` for the
+world, `game.logs` for messages and `game.picture` for a PNG. Edit the sources
+while it runs; the new code is swapped in. Equal steps after `game.restart`
+give equal games, so a fix can be compared with what was before it.
+
 ## Engine Packages
 
 In addition to the authoring CLI foundation, the workspace includes modular
