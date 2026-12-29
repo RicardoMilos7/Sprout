@@ -68,6 +68,13 @@ struct CullStats : Copy, Clone, Eq, Debug {
     transparent_draws: usize,
 }
 
+priv struct Group : Copy, Clone {
+    // The mesh in the upper half, the material in the lower one.
+    key: u64,
+    count: usize,
+    // Where its next instance goes.
+    next: usize,
+}
 priv struct SortEntry : Copy, Clone {
     mesh_id: u32,
     material_id: u32,
@@ -100,19 +107,18 @@ priv fn center_depth(eye: Vec3f, facing: Vec3f, bounds: Bounds3, world: &Transfo
     (d2.min(f32.MAX as f64) as f32, depth)
 }
 
-priv fn pack_instance(dst: &mut List<f32>, inst: &DrawInstance) {
-    let curr = inst.world.matrix()
-    for f in curr.column_major() {
-        dst.push(f)
+/// Fill the row that starts at `at`; `dst` is already long enough and its last number stays 0.
+priv fn pack_instance(dst: &mut List<f32>, at: usize, inst: &DrawInstance) {
+    let now = inst.world.matrix()
+    let before = inst.previous_world.matrix()
+    let (now, before) = (now.column_major(), before.column_major())
+    for i in 0..16 as usize {
+        dst[at + i] = now[i]
+        dst[at + 16 + i] = before[i]
     }
-    let prev = inst.previous_world.matrix()
-    for f in prev.column_major() {
-        dst.push(f)
-    }
-    dst.push(inst.material_id as f32)
-    dst.push(inst.mesh_id as f32)
-    dst.push(inst.alpha_mode.as_u32() as f32)
-    dst.push(0.0)
+    dst[at + 32] = inst.material_id as f32
+    dst[at + 33] = inst.mesh_id as f32
+    dst[at + 34] = inst.alpha_mode.as_u32() as f32
 }
 
 /// Exact data used by culling and transparent-depth sorting. Prior pose and
@@ -195,7 +201,12 @@ RenderQueue {
         let frustum = camera.frustum()
         let eye = camera.eye()
         let facing = camera.forward()
-        let mut opaque = List<SortEntry>.new()
+        // Opaque instances of one mesh and material are drawn together, in the order
+        // they came. Counting each group finds every place without a sort.
+        let mut groups = List<Group>.new()
+        let mut known = Map<u64, usize>.new()
+        let mut opaque = List<(usize, usize)>.with_capacity(instances.len())
+        let mut last = usize.MAX
         let mut transparent = List<SortEntry>.new()
         let mut culled: usize = 0
 
@@ -217,26 +228,22 @@ RenderQueue {
                     },
                 )
             } else {
-                opaque.push(
-                    SortEntry {
-                        mesh_id: inst.mesh_id,
-                        material_id: inst.material_id,
-                        submitted_index: i,
-                        distance_sq: 0.0,
-                        view_depth: 0.0,
-                    },
-                )
+                let key = (inst.mesh_id as u64 << 32) | inst.material_id as u64
+                if last == usize.MAX || groups[last].key != key {
+                    last = match known.get(&key) {
+                        Option.Some(at) => *at,
+                        Option.None => {
+                            let _ = known.insert(key, groups.len())
+                            groups.push(Group { key, count: 0, next: 0 })
+                            groups.len() - 1
+                        }
+                    }
+                }
+                groups[last].count += 1
+                opaque.push((i, last))
             }
         }
 
-        opaque.sort_by(
-            |a: &SortEntry, b: &SortEntry|: Ordering {
-                a.mesh_id
-                    .cmp(&b.mesh_id)
-                    .then(a.material_id.cmp(&b.material_id))
-                    .then(a.submitted_index.cmp(&b.submitted_index))
-            },
-        )
         transparent.sort_by(
             |a: &SortEntry, b: &SortEntry|: Ordering {
                 b.view_depth.total_cmp(a.view_depth).then(a.submitted_index.cmp(&b.submitted_index))
@@ -245,26 +252,37 @@ RenderQueue {
 
         let total_visible = opaque.len() + transparent.len()
         let mut instance_data = List<f32>.with_capacity(total_visible * INSTANCE_STRIDE_F32)
+        instance_data.resize(total_visible * INSTANCE_STRIDE_F32, 0.0)
         let mut opaque_batches = List<OpaqueBatch>.new()
 
-        let mut i: usize = 0
-        while i < opaque.len() {
-            let mesh_id = opaque[i].mesh_id
-            let material_id = opaque[i].material_id
-            let first = (instance_data.len() / INSTANCE_STRIDE_F32) as u32
-            let mut count: u32 = 0
-            while i < opaque.len() && opaque[i].mesh_id == mesh_id && opaque[i].material_id == material_id {
-                pack_instance(&mut instance_data, &instances[opaque[i].submitted_index])
-                count += 1
-                i += 1
-            }
-            opaque_batches.push(OpaqueBatch { mesh_id, material_id, first_instance: first, instance_count: count })
+        let mut order = List<(u64, usize)>.with_capacity(groups.len())
+        for i in 0..groups.len() {
+            order.push((groups[i].key, i))
+        }
+        order.sort_by(|a: &(u64, usize), b: &(u64, usize)|: Ordering { a.0.cmp(&b.0) })
+        let mut place: usize = 0
+        for (key, at) in order.iter() {
+            groups[at].next = place
+            opaque_batches.push(
+                OpaqueBatch {
+                    mesh_id: (key >> 32) as u32,
+                    material_id: (key & 0xffffffff) as u32,
+                    first_instance: place as u32,
+                    instance_count: groups[at].count as u32,
+                },
+            )
+            place += groups[at].count
+        }
+        for (i, group) in opaque.iter() {
+            pack_instance(&mut instance_data, groups[group].next * INSTANCE_STRIDE_F32, &instances[i])
+            groups[group].next += 1
         }
 
         let mut transparent_draws = List<TransparentDraw>.with_capacity(transparent.len())
         for entry in transparent.iter() {
-            let idx = (instance_data.len() / INSTANCE_STRIDE_F32) as u32
-            pack_instance(&mut instance_data, &instances[entry.submitted_index])
+            let idx = place as u32
+            pack_instance(&mut instance_data, place * INSTANCE_STRIDE_F32, &instances[entry.submitted_index])
+            place += 1
             transparent_draws.push(
                 TransparentDraw {
                     mesh_id: entry.mesh_id,
