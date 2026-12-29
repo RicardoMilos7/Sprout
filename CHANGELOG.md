@@ -32,6 +32,10 @@ qualification.
 
 ### Changed
 
+- Fern Terrace, Pea Steps and Pong no longer sleep after a frame they showed: on a
+  165 Hz display Fern Terrace went from about 64 frames a second to 165. It also
+  blends between ticks, has sharper shadows and measures its own frame times.
+
 - `sprout remote` refuses a parameter that a method does not have, and names those
   it has; it used to leave a misspelt one out.
 

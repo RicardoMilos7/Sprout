@@ -12,7 +12,7 @@ The budgets of [ENGINE.md §14](../ENGINE.md) for games are measured on this PC:
 
 It is somebody's desktop, not a laboratory: other programs run on it, and each result says
 what else was busy. Results: [100,000 sprites](../games/sprites-demo/README.md),
-[physics](../games/physics-bench/README.md), [the viewport](../spikes/viewport/README.md),
+[physics](../games/physics-bench/README.md), [a small 3D game](../games/fern-terrace/README.md#frame-times), [the viewport](../spikes/viewport/README.md),
 [100,000 entities](../packages/ecs/bench/README.md).
 
 ## Build times

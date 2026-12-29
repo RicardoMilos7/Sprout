@@ -8,8 +8,8 @@ R starts a fresh game.
 
 ![Actual start scene: mint sprout with orange scarf, three golden pods along green island terraces, faceted trees and the distant gate](docs/start.png)
 
-*Actual software GPU readback of Fern Terrace, not a mockup, a web demo or a
-physical window screenshot. Original geometry, palette and pixel lettering.*
+*The game's own picture, read back from a Radeon RX 7800 XT. Original geometry,
+palette and pixel lettering.*
 
 ## Play
 
@@ -37,10 +37,41 @@ physical window screenshot. Original geometry, palette and pixel lettering.*
 
 Unfocused or hidden windows pause the fixed simulation. The renderer resizes
 with the real window target. One-shot jump/reset edges survive zero-tick
-presentation wakes and are consumed once; focus loss clears them. There is
+presentation wakes and are consumed once; focus loss clears them. The game runs
+at 60 ticks a second and the picture blends the last two, so motion stays even
+on a faster display. There is
 no fallback that pretends a window opened or presented successfully.
 
 ![Actual victory scene: all three seed indicators gold, player on the final terrace below the gold gate and YOU WIN banner](docs/won.png)
+
+## Frame times
+
+```sh
+carrot run games/fern-terrace --locked --release -- --frame-times 3000
+carrot run games/fern-terrace --locked --release -- --window-times 1200
+```
+
+Both play the script that wins the game, over and over, at 1920×1080 with two
+2048-pixel shadow cascades. The first counts from the start of a tick until the
+GPU has finished its picture, one frame at a time. The second is the real window
+and counts from one shown frame to the next. The
+[reference PC](../../docs/reference-hardware.md) (Radeon RX 7800 XT, Dx12, 165 Hz),
+December 29, 2026:
+
+| 1920×1080 | Median | p99 | Worst | Over 16.7 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Until the GPU is done, three runs of 3,000 | 0.72–0.79 ms | 1.3–1.7 ms | 11.5 ms | 0 of 9,000 |
+| of that, simulation and submission | 0.37–0.44 ms | 0.6–1.0 ms | 3.4 ms | 0 of 9,000 |
+| Shown in the window, six runs of 1,200 | 6.07–6.08 ms | 8.8–14.8 ms | 417 ms | 14 of 7,200 |
+
+The window keeps the display's 165 frames a second. The PC was in use: other
+programs took 3% to 48% of the processor. Ten of the 14 late frames came in the
+run at 48%, and one frame in another run waited 417 ms. The cause of that one was
+not found; offscreen, no frame of the same game took more than 11.5 ms. The
+process used at most 190 MiB. [Every run](benchmarks/radeon-windows.json).
+
+This is a small scene on a fast graphics card. It says nothing about slower ones,
+other systems or phones, and the draw lists are still built again every frame.
 
 ## Engine integration
 
@@ -131,8 +162,7 @@ coral pixels across the two rendered frames. Exact empty/collected HUD icon
 samples and victory lettering pass. **112,776** scene pixels in the original sample (outside the
 HUD) differ between the native replay states. Pixel-class thresholds are
 purposefully semantic rather than a claim of identical whole-screen bytes
-on different GPU drivers; the committed images are the observed software
-adapter output.
+on different GPU drivers.
 
 Verification at the pinned compiler: **4/4 locked Debug and 4/4 locked
 Release tests passed**, formatting/check/lint and unsafe-inventory clean.
@@ -153,3 +183,10 @@ lighting, tick and camera held fixed, removing the south beetle changed
 **310** pixels in its projected neighborhood; changing only its sampled
 body/feet pose changed **307**. No physical display or hardware GPU result is
 implied.
+
+On Windows with a Radeon RX 7800 XT (Dx12, Carrot `88ec79a98e23`, December 29,
+2026), `--replay`, `--patrol-replay`, `--offscreen` and `--smoke` all pass with the
+same replay result and pose digest. The shadow maps grew from 512 to 2048 pixels
+that day, so a few counts moved: **384 / 383** coral pixels, **262** beetle body
+pixels, **285** changed by its gait and **109,435** scene pixels between start and
+victory. The two pictures above are from this run.
