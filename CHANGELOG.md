@@ -13,6 +13,9 @@ qualification.
 - `Model3D` plays the animations of a GLB file: skeletons, skins and morph targets,
   fading from one to the next. Studio lists the animations of the chosen file, and the
   third-person starter has a plant that sways, waves and hops.
+- Screen readers can read and use the menus of a game in Studio's window and in an
+  exported Windows game. The export also puts the library for it into macOS and
+  Linux games, where no screen reader has been tried yet.
 - An exported game started with `--software` draws without the graphics card, to check
   what such a computer shows.
 - Sprout is now licensed under MIT; bundled third-party notices remain separate.

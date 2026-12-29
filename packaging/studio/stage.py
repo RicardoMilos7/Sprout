@@ -21,9 +21,11 @@ ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = {"linux-x64": ("linux", "x86_64", "libwgpu_native.so"),
              "macos-arm64": ("darwin", "arm64", "libwgpu_native.dylib"),
              "windows-x64": ("win32", "amd64", "wgpu_native.dll")}
+READERS = {"linux-x64": "libaccesskit-0.24.0.so", "macos-arm64": "libaccesskit-0.24.0.dylib",
+           "windows-x64": "accesskit-0.24.0.dll"}
 # The tagged tree, not filesystem globs: caches, recovery data, credentials and
 # untracked game projects are never collected from a build machine.
-ENGINE = ["carrot.toml", "carrot.lock", "toolchain/carrot.json", "packages", "cli", "games", "editor",
+ENGINE = ["carrot.toml", "carrot.lock", "toolchain/carrot.json", "toolchain/accesskit.json", "packages", "cli", "games", "editor",
           "spikes", "cmake", "docs", "skills", "README.md", "ENGINE.md", "LICENSE", "LICENSES", "NOTICE", "packaging/studio/notices"]
 
 
@@ -120,6 +122,7 @@ def stage(args):
         raise ValueError("release version must match Studio's package version")
     details = receipt(args.compiler, pin)
     if args.graphics.name != graphics: raise ValueError(f"expected {graphics}")
+    if args.reader.name != READERS[args.platform]: raise ValueError(f"expected {READERS[args.platform]}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent, prefix='.sprout-stage-') as scratch:
         out = Path(scratch) / 'payload'; out.mkdir()
@@ -129,6 +132,7 @@ def stage(args):
         for name, src in [('programs/sprout-studio',args.studio),('programs/sprout-cli',args.cli),('bin/sprout',args.launcher),('bin/sprout-studio',args.launcher),('toolchain/bin/carrot',args.compiler)]:
             checked_copy(src, out / (name+ext), True)
         checked_copy(args.graphics, out/'lib'/graphics)
+        checked_copy(args.reader, out/'lib'/args.reader.name)
         libs = ['sprout_physics2d.lib', 'Jolt.lib'] if family == 'win32' else ['libsprout_physics2d.a', 'libJolt.a']
         for name in libs: checked_copy(args.physics/name, out/'lib'/name)
         if family == 'win32':
@@ -147,7 +151,7 @@ def parser():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--engine',type=Path,default=ROOT);p.add_argument('--version',required=True)
     p.add_argument('--platform',choices=PLATFORMS,required=True)
-    for arg in ['output','carrot-source','studio','cli','launcher','compiler','graphics','physics']:
+    for arg in ['output','carrot-source','studio','cli','launcher','compiler','graphics','reader','physics']:
         p.add_argument('--'+arg,type=Path,required=True)
     p.add_argument('--llvm-dll',type=Path)
     return p

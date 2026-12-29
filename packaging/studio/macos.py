@@ -84,7 +84,7 @@ def link_closure(binaries,lib):
 def prepare(payload):
     # Do this on the build runner while exact Homebrew dependency bytes exist.
     binaries=[*payload.joinpath('bin').iterdir(), *payload.joinpath('programs').iterdir(),
-              payload/'toolchain/bin/carrot', payload/'lib/libwgpu_native.dylib']
+              payload/'toolchain/bin/carrot', payload/'lib/libwgpu_native.dylib',payload/'lib/libaccesskit-0.24.0.dylib']
     link_closure(binaries, payload/'lib')
     # This launcher is later copied to Contents/MacOS without an SDK lib/
     # sibling: require all of its own imports to be Apple system libraries.
@@ -117,7 +117,7 @@ def make(payload,out_dir):
         # processes that deliberately load local game code get this entitlement.
         ent=work/'game-plugin.plist';ent.write_bytes(plistlib.dumps({'com.apple.security.cs.disable-library-validation':True}))
         natives=[*root.joinpath('bin').iterdir(),*root.joinpath('programs').iterdir(),
-                 root/'toolchain/bin/carrot',root/'lib/libwgpu_native.dylib',exe]
+                 root/'toolchain/bin/carrot',root/'lib/libwgpu_native.dylib',root/'lib/libaccesskit-0.24.0.dylib',exe]
         sign=['codesign','--force','--sign',identity,'--timestamp','--options','runtime']
         closed=link_closure(natives,root/'lib')
         # The newest actual deployment minimum across editor/compiler/providers

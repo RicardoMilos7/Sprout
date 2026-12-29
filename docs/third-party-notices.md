@@ -32,7 +32,7 @@ Sprout asks for no fee, no credit on screen and no logo.
 | DejaVu (Carrot Mono) | Carrot pin: `packages/fonts/LICENSE-DEJAVU.txt` | Embedded bitmap fallback |
 | Inter 4.1 (Carrot Sans) | Carrot pin: `packages/fonts/LICENSE-INTER.txt` | Embedded outlines, SIL OFL |
 | Unicode data | Carrot pin: `packages/unicode/LICENSE-UNICODE.txt` | Embedded tables |
-| AccessKit C 0.24.0 | Carrot pin: `packages/radish/native/LICENSE.accesskit` | Optional native Studio accessibility provider |
+| AccessKit C 0.24.0 | [Verified release pin](../toolchain/accesskit.json); Carrot pin: `packages/radish/native/LICENSE.accesskit`; [Chromium notice](../packages/export/src/licenses/AccessKit-chromium.txt) for the parts that come from Chromium | The library for screen readers, beside desktop games and in Studio. It is built from Rust crates that the release does not list; the review of [#132](https://github.com/RicardoMilos7/Sprout/issues/132) covers them |
 | Original Studio icons | `editor/desktop/src/icons.ct`, brand files | Sprout-origin work; MIT |
 | Original sample sounds and art | [Sound notice](../games/script-demo/sound/LICENSE.txt), [sprite notice](../games/nodes-demo/art/LICENSE.txt), [HUD notice](../games/hud-demo/art/LICENSE.txt); adjacent `.sproutmeta` sidecars | Include corresponding credits when redistributing the media |
 
@@ -50,6 +50,7 @@ notice that exports do not copy.
 | `editor/demo/assets/botany/garden-plan.png` | Drawn for Sprout; see its sidecar | CC0-1.0 |
 | `editor/desktop/src/preview_fixtures/*`, `packages/asset_import/src/fixtures/*`, `games/mesh-demo/src/fixtures/*` | Test files made for Sprout; see the README beside them | CC0-1.0 |
 | `games/room-demo/art/*`, `packages/player/src/fixtures/crate.glb` | Written by [`make_sample_models.py`](../scripts/make_sample_models.py) | MIT |
+| `packages/player/src/fixtures/sapling.glb`, `games/room-demo/art/sapling.glb` | Copies of the test file written by [`sapling.py`](../packages/asset_import/src/fixtures/sapling.py) | CC0-1.0 |
 | `games/hop-demo/tiles.png` | Drawn for Sprout | MIT |
 | `editor/desktop/src/level_fixture/sheet.png` | Drawn for Sprout | MIT |
 | `games/hud-demo/art/sprout.png` | Drawn for Sprout; see [its notice](../games/hud-demo/art/LICENSE.txt) | CC0-1.0 |

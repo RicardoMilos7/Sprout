@@ -40,6 +40,7 @@ def build(v, output, scratch):
     for k in ('LIB','LIBRARY_PATH'):
         env[k]=str(libs)+(os.pathsep+env[k] if env.get(k) else '')
     gpu=sp.check_output([sys.executable,src/'packages/gpu/tools/provider.py',scratch/'wgpu'],text=True,env=env).strip()
+    reader=sp.check_output([sys.executable,ROOT/'scripts/fetch_accesskit.py',scratch/'accesskit'],text=True,env=env).strip()
     app=scratch/('studio'+ext);cli=scratch/('cli'+ext);launcher=scratch/('launcher'+ext)
     for project,exe in [('editor/desktop',app),('cli',cli),('packaging/studio/launcher.ct',launcher)]:
         cmd=[compiler,'build',project,'--release','--offline','-o',exe]
@@ -47,7 +48,7 @@ def build(v, output, scratch):
         call(cmd,cwd=ROOT,env=env)
     args=['--engine',str(ROOT),'--version',v,'--platform',target,'--output',str(output),
           '--carrot-source',str(src),'--studio',str(app),'--cli',str(cli),'--launcher',str(launcher),
-          '--compiler',str(compiler),'--graphics',gpu,'--physics',str(libs)]
+          '--compiler',str(compiler),'--graphics',gpu,'--reader',reader,'--physics',str(libs)]
     if win: args+=['--llvm-dll',str(Path(env['LLVM_SYS_231_PREFIX'])/'bin/LLVM-C.dll')]
     stage(parser().parse_args(args))
     first_party(output,strict=True)

@@ -96,22 +96,30 @@ use the HUD after the window regains focus.
 The widget tree exposes named buttons and sliders, text, progress, images
 and groups. A client of that **in-process tree** can activate a button or
 adjust a slider; a hidden, disabled or stale control must not accept an
-action. This is not yet a claim about a system screen reader in Play or an
-exported game. Sprout's pinned Radish does not publish an application-owned
-window to the OS. [Carrot #2158](https://github.com/RicardoMilos7/carrot/issues/2158)
-adds `NativeAccess` after Carrot 0.13.2; [Sprout #135](https://github.com/RicardoMilos7/Sprout/issues/135)
-tracks adopting a release that contains it. That adapter must be opened on
-the main thread **before the first show**, updated with the real window's
-focus, metrics and scale, and closed **before window destruction**. The
-editor and exported-game hosts both need the integration. No private native
-symbols or unsupported compiler overrides are needed by projects.
+action.
+
+**Screen readers.** Studio's game window and exported games hand the same tree
+to the system through [AccessKit](https://github.com/AccessKit/accesskit-c), so
+a project needs no code for it. AccessKit is a library of its own. An installed
+Studio has it. In a checkout of Sprout, run `python scripts/fetch_accesskit.py`
+once, which checks the pinned download. An export puts the library beside the
+game, and says so when it was not found; the game then works without screen
+readers.
+
+On Windows this is checked for every change: `python
+scripts/check_game_export.py names PACKAGE.zip` plays the exported HUD demo
+through UI Automation, the interface that Narrator uses. It finds the picture,
+texts, buttons, bar and slider by their names, presses the buttons, sets the
+slider, reads the new score, and sees that hidden menus are gone. The library is
+also in macOS and Linux exports, but nobody has tried VoiceOver or Orca yet, and
+phones have no names for the system yet.
 
 **Device check.** With the HUD demo open, use two connected controllers to
 navigate independently. Press and hold South on Start, then release: it must
 start once, not immediately harvest. Unplug a controller while held and
 reconnect it. On a touchscreen, hold Start, switch focus, and lift outside;
-a fresh tap must start the game once. Repeat in an exported build. When
-the public adapter is adopted, verify the same sample with Narrator, VoiceOver
+a fresh tap must start the game once. Repeat in an exported build. Try
+the same sample with Narrator, VoiceOver
 or Orca: read the seedling image, activate Start, read the changed score,
 change the pause slider, and verify that hidden menu items disappear.
 Synthetic window events and the in-process semantic tree do not substitute

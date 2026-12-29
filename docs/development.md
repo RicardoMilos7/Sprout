@@ -122,6 +122,10 @@ Repository-admin `main` branch protection is separate from defining tests in
 YAML. This project also uses direct `main` checkpoints: don't enable a required
 pre-merge policy silently or describe post-push checks as protection.
 
+`python scripts/fetch_accesskit.py` puts the pinned AccessKit library in
+`.toolchain/accesskit`. Studio and exported games need it to talk to screen
+readers, and work without it.
+
 Put `// SAFETY: <why the operation is sound here>` immediately before each
 `unsafe` block, or as the first line inside it. Name the live owner, lifetime,
 size, thread or other invariant that applies; a label alone is insufficient.

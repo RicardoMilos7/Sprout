@@ -4,8 +4,9 @@
   make SPROUT PROJECT PACKAGE.zip   export a project and inspect the package
   faults SPROUT                     projects that cannot be exported, and one without code
   run PACKAGE.zip [--picture FILE]  unpack it and play it with real key presses
+  names PACKAGE.zip                 play games/hud-demo as a screen reader does (Windows)
 
-`run` needs nothing from this repository, so that it can be copied to a computer
+`run` and `names` need nothing from this repository, so that it can be copied to a computer
 without Carrot or Sprout.
 """
 import argparse
@@ -68,6 +69,8 @@ def inspect_notices(package, carrot_packages):
     expected["Carrot-MIT.txt"] = engine / "export" / "src" / "licenses" / "Carrot-MIT.txt"
     expected["Sprout-MIT.txt"] = engine.parent / "LICENSE"
     with zipfile.ZipFile(package) as archive:
+        if any("accesskit-" in Path(name).name for name in archive.namelist()):
+            expected["AccessKit-chromium.txt"] = engine / "export" / "src" / "licenses" / "AccessKit-chromium.txt"
         for name, source in expected.items():
             matches = [path for path in archive.namelist() if path == f"licenses/{name}"
                        or path.endswith(f".app/Contents/Resources/licenses/{name}")]
@@ -106,6 +109,8 @@ def make(sprout, project, package):
     manifest = inspect(package)
     assert manifest["entry"] == receipt["entry"] and len(manifest["files"]) + 1 == receipt["files"]
     assert receipt["missing"] == [], receipt
+    assert receipt["screen_reader"] or not os.environ.get("CARROT_ACCESSKIT_LIBRARY"), receipt
+    assert receipt["screen_reader"] == any("accesskit-" in Path(r["path"]).name for r in manifest["files"]), receipt
     packages = Path(os.environ.get("CARROT_PACKAGES", Path(__file__).resolve().parents[1] / ".toolchain/carrot/packages"))
     inspect_notices(package, packages)
     system_only(package, manifest)
@@ -295,6 +300,84 @@ def run(package, picture, frames, need_keys, need_sound, software=False):
     print(f"{manifest['title']} {manifest['release']} plays from its package alone.")
 
 
+# What a screen reader does: find a control by its kind and name, press it, set
+# it, and read what is there now.
+READER = r"""
+param([int]$Game)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$A = [System.Windows.Automation.AutomationElement]
+$all = [System.Windows.Automation.Condition]::TrueCondition
+$end = (Get-Date).AddSeconds(45)
+function Rows {
+    $p = Get-Process -Id $Game
+    if ($p.MainWindowHandle -eq 0) { return @() }
+    foreach ($n in $A::FromHandle($p.MainWindowHandle).FindAll('Descendants', $all)) {
+        try { [pscustomobject]@{ Kind = $n.Current.ControlType.ProgrammaticName -replace 'ControlType.', ''; Name = $n.Current.Name; Node = $n } }
+        catch [System.Windows.Automation.ElementNotAvailableException] { }
+    }
+}
+function Wait-For($kind, $name) {
+    while ((Get-Date) -lt $end) {
+        $hit = @(Rows | Where-Object { $_.Kind -eq $kind -and $_.Name -eq $name })
+        if ($hit.Count) { return $hit[0].Node }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "no $kind called '$name'; there are: " + ((Rows | ForEach-Object { "$($_.Kind) '$($_.Name)'" }) -join ', ')
+}
+function Gone($name) {
+    while ((Get-Date) -lt $end) {
+        if (-not @(Rows | Where-Object { $_.Name -eq $name }).Count) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "'$name' is hidden and can still be read"
+}
+function Press($name) { (Wait-For Button $name).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); "pressed '$name'" }
+function Value($node) { $node.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern) }
+[void](Wait-For Image 'Young seedling')
+[void](Wait-For Text 'Seeds: 0')
+Press 'Start growing seeds'
+Gone 'Start growing seeds'
+Gone 'Young seedling'
+Press 'Harvest a seed'
+[void](Wait-For Text 'Seeds: 1')
+$full = (Value (Wait-For ProgressBar 'Basket fullness')).Current.Value
+if ($full -le 0) { throw "the basket stays at $full" }
+Press 'Pause'
+Gone 'Harvest a seed'
+$level = Value (Wait-For Slider 'Sample level')
+$level.SetValue($level.Current.Minimum + 0.5 * ($level.Current.Maximum - $level.Current.Minimum))
+[void](Wait-For Text 'Level: 50%')
+Press 'Resume'
+[void](Wait-For Button 'Harvest a seed')
+Gone 'Sample level'
+'every name was read, and every press and the slider arrived'
+"""
+
+
+def names(package):
+    assert sys.platform == "win32", "this check reads the window through Windows UI Automation"
+    manifest = inspect(package)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+        home = Path(temp).resolve() / "game"
+        with zipfile.ZipFile(package) as z:
+            z.extractall(home)
+        script = Path(temp) / "reader.ps1"
+        script.write_text(READER, encoding="utf-8")
+        env = bare()
+        env["APPDATA"] = env["LOCALAPPDATA"] = str(home.parent)
+        game = subprocess.Popen([str(home / manifest["entry"]), "--software"], cwd=temp, env=env)
+        try:
+            read = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                                   "-Game", str(game.pid)], capture_output=True, text=True, timeout=90)
+            print(read.stdout + read.stderr)
+            assert read.returncode == 0, "a screen reader cannot play this game"
+            assert game.poll() is None, f"the game ended with {game.returncode}"
+        finally:
+            game.kill()
+            game.wait()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     jobs = parser.add_subparsers(dest="job", required=True)
@@ -311,10 +394,14 @@ if __name__ == "__main__":
     two.add_argument("--need-keys", action="store_true")
     two.add_argument("--need-sound", action="store_true")
     two.add_argument("--software", action="store_true", help="draw on the processor, as without a graphics card")
+    four = jobs.add_parser("names")
+    four.add_argument("package")
     a = parser.parse_args()
     if a.job == "make":
         make(a.sprout, a.project, a.package)
     elif a.job == "faults":
         faults(a.sprout)
+    elif a.job == "names":
+        names(a.package)
     else:
         run(a.package, a.picture, a.frames, a.need_keys, a.need_sound, a.software)

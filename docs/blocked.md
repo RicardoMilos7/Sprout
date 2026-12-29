@@ -14,18 +14,19 @@ In the pin, still to be used here:
 | --- | --- | --- |
 | [carrot#2155](https://github.com/RicardoMilos7/carrot/issues/2155) | A window is stretched while it is resized | Resize Studio by its edges and see whether `editor/desktop/src/window_frame.ct` still needs its own handling. |
 | [carrot#2156](https://github.com/RicardoMilos7/carrot/issues/2156) | Round corners, outline and shadow for a window without decorations | Try a window without decorations in place of the native calls in `editor/desktop/src/window_frame.ct`. Keep them if snapping or the resize borders get worse. |
-| [carrot#2158](https://github.com/RicardoMilos7/carrot/issues/2158) | Screen reader names for a window the program drives itself | Hand the names of a game's menus to the system and finish [#108](https://github.com/RicardoMilos7/Sprout/issues/108); update `docs/game-hud.md`. |
 | [carrot#2167](https://github.com/RicardoMilos7/carrot/issues/2167) | Shared-library and `-g` builds compile every dependency again | An edit of `games/hop-demo` compiles in 1.6 s (4.2 s before), with `-g` in 4.8 s (9 s before). The goal is 1 s and the limit 3 s, so Studio only builds with `-g` for a debugger or after a crash. Measure on the hosted systems, and close [#36](https://github.com/RicardoMilos7/Sprout/issues/36) if the three desktop systems stay under 3 s. |
 
 Still open in Carrot:
 
 | Issue | What is wrong | Come back and do this |
 | --- | --- | --- |
+| [carrot#2180](https://github.com/RicardoMilos7/carrot/issues/2180) | `find` and `filter` do not compile for an iterator that owns its elements. | Write `find_reader` in `packages/export/src/native.ct` with `find`. |
 | [carrot#2176](https://github.com/RicardoMilos7/carrot/issues/2176) | A toolchain does not contain the license of Carrot, which programs made with it have to include. | Take the notice from the toolchain in `licences` of `packages/export/src/native.ct`, and remove the copy in `packages/export/src/licenses`. Mobile exports embed it, so give them the file too. |
 
 Done at this pin (December 29, 2026): the workarounds for
 [#2154](https://github.com/RicardoMilos7/carrot/issues/2154),
 [#2157](https://github.com/RicardoMilos7/carrot/issues/2157),
+[#2158](https://github.com/RicardoMilos7/carrot/issues/2158),
 [#2159](https://github.com/RicardoMilos7/carrot/issues/2159),
 [#2164](https://github.com/RicardoMilos7/carrot/issues/2164),
 [#2165](https://github.com/RicardoMilos7/carrot/issues/2165) and

@@ -116,8 +116,8 @@ license texts from the resolved compiler's target-specific Cargo dependency
 graph, its exact LLVM distribution, and every copied Homebrew keg. Missing
 notices fail the build; platform-specific reviewed copies can live in
 `packaging/studio/notices/{llvm/PLATFORM,homebrew/FORMULA-VERSION,crates/NAME-VERSION}/`.
-An optional disabled AccessKit dynamic provider is not claimed to be shipped
-simply because its header/notice is present. Verify the actual embedded native
+The AccessKit library comes from the release pinned in `toolchain/accesskit.json`.
+Verify the actual embedded native
 provider dependencies and Carrot's own redistribution rights in the review.
 
 `check_install.py --gpu` additionally checks that actual native 2D and 3D
