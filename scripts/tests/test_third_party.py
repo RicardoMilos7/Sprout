@@ -56,7 +56,7 @@ class ThirdParty(unittest.TestCase):
         self.assertEqual([str(f) for f in self.files if f.suffix.lower() in BINARY], [])
 
     def test_every_notice_file_and_downloaded_source_is_on_the_page(self):
-        texts = [f for f in self.files if (NOTICE.match(f.name) and f.suffix in ("", ".txt", ".md") or "licenses" in f.parts)
+        texts = [f for f in self.files if (NOTICE.match(f.name) and f.suffix.lower() in ("", ".txt", ".md", ".regex") or "licenses" in f.parts)
                  and f.parts[0] != "spikes" and str(f) != "LICENSE"]
         self.assertGreater(len(texts), 3)
         self.assertEqual([str(f) for f in texts if f"../{f}" not in self.page], [])

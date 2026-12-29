@@ -33,6 +33,7 @@ Sprout asks for no fee, no credit on screen and no logo.
 | Inter 4.1 (Carrot Sans) | Carrot pin: `packages/fonts/LICENSE-INTER.txt` | Embedded outlines, SIL OFL |
 | Unicode data | Carrot pin: `packages/unicode/LICENSE-UNICODE.txt` | Embedded tables |
 | AccessKit C 0.24.0 | [Verified release pin](../toolchain/accesskit.json); Carrot pin: `packages/radish/native/LICENSE.accesskit`; [Chromium notice](../packages/export/src/licenses/AccessKit-chromium.txt) for the parts that come from Chromium | The library for screen readers, beside desktop games and in Studio. It is built from Rust crates that the release does not list; the review of [#132](https://github.com/RicardoMilos7/Sprout/issues/132) covers them |
+| LLVM 23.1 | Part of the Carrot compiler that Studio brings. Windows: [license](../packaging/studio/notices/llvm/windows-x64/LICENSE.TXT), [BLAKE3](../packaging/studio/notices/llvm/windows-x64/LICENSE-BLAKE3.txt) and [regex](../packaging/studio/notices/llvm/windows-x64/COPYRIGHT.regex) notices of the tag `llvmorg-23.1.7`, because its archive has none. Linux and macOS: taken from the installed LLVM while packaging | Studio's downloads only, never a game |
 | Original Studio icons | `editor/desktop/src/icons.ct`, brand files | Sprout-origin work; MIT |
 | Original sample sounds and art | [Sound notice](../games/script-demo/sound/LICENSE.txt), [sprite notice](../games/nodes-demo/art/LICENSE.txt), [HUD notice](../games/hud-demo/art/LICENSE.txt); adjacent `.sproutmeta` sidecars | Include corresponding credits when redistributing the media |
 
