@@ -59,6 +59,8 @@ qualification.
 
 ### Fixed
 
+- The first Play of a project no longer builds its code twice: the lock file that the
+  build writes was taken for an edit.
 - A 3D game no longer loses its device on a Windows computer without a graphics card:
   it draws a lighter picture there, about 3.5 times faster.
 - Text that game code prints with `println` shows up at once, also before a crash.

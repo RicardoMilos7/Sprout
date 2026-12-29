@@ -231,6 +231,8 @@ def check(exe, home, pictures):
     # A changed file is built and swapped in; the edited scene stays apart.
     garden = game / "src/garden.ct"
     good = garden.read_text()
+    before = [line["text"] for line in call("game.logs", after=0)["lines"]]
+    assert not any("The code changed" in line for line in before), before
     after = call("game.status")["next_log"]
     garden.write_text(good.replace('"seed {} found"', '"kernel {} found"'))
     after = call.until("The new code is running", after)
