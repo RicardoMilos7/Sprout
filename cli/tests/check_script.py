@@ -320,6 +320,11 @@ def check_platformer(binary, cwd):
         live.close()
         errors.close()
     assert presses == [places[0][0]], f"a held jump was pressed again: {presses}"
+    # BLOCKED(carrot#2259): starting the compiler while the game writes a line can send that line twice.
+    # A frame that really ran again would have moved the hopper on.
+    once = [b for a, b in zip([None] + places, places) if b != a]
+    assert len(places) - len(once) <= len(times) + 3, f"more lines came twice than builds were started: {places}"
+    places = once
     for a, b in zip(places, places[1:]):
         assert b[0] == a[0] + 1, f"a frame was lost or repeated: {a}, {b}"
         assert abs(b[1] - a[1]) < 0.03 and b[3] >= a[3], f"the hopper lost its place: {a}, {b}"
