@@ -15,7 +15,9 @@ qualification.
   a light are drawn again only when it or something near it changes.
 - 3D scenes with many lamps are drawn faster: each pixel looks only at those near it.
 - Without a graphics card, 3D is drawn at half the size and scaled up, so games run
-  several times faster there. Text and menus keep their full size.
+  more than twice as fast there. Text and menus keep their full size.
+- Systems go through many entities more than twice as fast, and scenes with very many
+  objects spend about a third less time on each frame outside the systems.
 - `Model3D` plays the animations of a GLB file: skeletons, skins and morph targets,
   fading from one to the next. Studio lists the animations of the chosen file, and the
   third-person starter has a plant that sways, waves and hops.
