@@ -56,7 +56,7 @@ ray tracing without forcing games onto a single high-end path.
 | `Baked` | `0.2 ms` | Static lightmaps | — |
 | `IrradianceProbes` | `0.8 ms` | Regular, trilinear L2 SH volume | `Baked` |
 | `ScreenSpace` | `2.0 ms` | Screen-space indirect-light trace with temporal filtering | `IrradianceProbes` |
-| `RayTraced` | `4.0 ms` | Hardware ray-traced indirect light with denoising | `ScreenSpace` |
+| `RayTraced` | `4.0 ms` | Ray-traced indirect light with denoising (`sprout_render_trace`) | `ScreenSpace` |
 
 These are **policy inputs, not measured 1080p timings or declarations that every tier ships**. Selecting a tier does not synthesize the corresponding GPU feature. The authored diffuse probe path is wired into [the actual forward renderer](../render3d/README.md#diffuse-lighting-from-an-authored-probe-volume). The CPU helper can smooth new coefficients provided by an application or baker, but it does not calculate new bounces from moving objects. The regular grid has no per-cell visibility or specular representation. Screen-space *ambient occlusion* is available separately and is not screen-space *indirect light*.
 

@@ -137,6 +137,7 @@ It also holds how the picture is made, in the same window under **Picture**:
 | `edges` | `temporal` (also when empty), `supersampled`, `smaa`, `fxaa` or `off`. In 2D, all but `off` draw at twice the size |
 | `drawn` | 50 to 100: the drawn size of 3D in percent of the window's, with `temporal` only. 0 is 100 |
 | `hold_rate` | `true` draws 3D smaller while the graphics card is too slow for 60 frames a second |
+| `rays` | `low`, `medium` or `high`: bounced light, soft shadows and (from `medium`) reflections by following rays, with `temporal` only. `off` and empty leave it out, and so does a graphics card that cannot do it |
 
 [What each looks like and costs](../games/aa-demo/README.md). With `--software` edges are not smoothed.
 

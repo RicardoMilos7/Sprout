@@ -49,6 +49,7 @@ priv use scene.DrawInstance
 priv use shadows.{ShadowStats, SunShadows, sample_layout, tile_layout}
 priv use skin.SkinPipeline
 priv use skybox.SkyBackground
+priv use surface.{SurfaceImages, SurfacePass, TracedImages}
 priv use timing.{PassTimer, RenderMemory, RenderStage, StageTime, submit_stage, texels}
 priv fn reject(message: str): GpuError {
     GpuError { operation: "ForwardRenderer".to_string(), message: message.to_string() }
@@ -196,7 +197,8 @@ struct ForwardRenderer {
     // All forward variants use the same validated, device-local WGSL module.
     priv shader: ShaderModule,
     priv flow: Option<RenderPipeline>,
-    priv feature_pipes: [Option<Shared<ColorPipelines>>; 4],
+    priv feature_pipes: [Option<Shared<ColorPipelines>>; 5],
+    priv surface: Option<SurfacePass>,
     priv ao_prepass: Option<AmbientDepthPipes>,
     priv group: BindGroup,
     priv queue: Queue,
@@ -328,7 +330,8 @@ ForwardRenderer {
             layouts: Shared.new(layouts),
             shader,
             flow,
-            feature_pipes: [Option.None, Option.None, Option.None, Option.None],
+            feature_pipes: [Option.None, Option.None, Option.None, Option.None, Option.None],
+            surface: Option.None,
             ao_prepass: Option.None,
             group,
             queue: device.queue()?,
@@ -537,6 +540,10 @@ ForwardRenderer {
                 Option.Some(o) => texels(&o.image, 4),
                 Option.None => 0,
             },
+            traced: match self.surface {
+                Option.Some(s) => s.images.bytes(),
+                Option.None => 0,
+            },
             tables,
             meshes,
         }
@@ -614,6 +621,10 @@ ForwardRenderer {
         if let Option.Some(occ) = self.clusters.ambient_depth() {
             let settings = occ.config
             self.clusters.enable_ao(device, &kinds.get()[3], w, h, settings)?
+        }
+        if let Option.Some(mut s) = self.surface {
+            s.images = SurfaceImages.new(device, w, h)?
+            self.clusters.enable_traced(device, &kinds.get()[3], w, h)?
         }
         self.color = color
         if let Option.Some(mut t) = self.hdr {
@@ -796,7 +807,7 @@ ForwardRenderer {
     // Bit 0 = clustered direct lights; bit 1 = diffuse probes. Compile only
     // requested fragment variants so plain shading has neither lookup loop.
     priv fn ensure_features(&mut self, d: &Device, mask: usize): Result<(), GpuError> {
-        if mask == 0 || mask > 4 {
+        if mask == 0 || mask > 5 {
             return Result.Err(reject("unsupported lighting pipeline variant"))
         }
         if self.feature_pipes[mask - 1].is_none() {
@@ -806,8 +817,10 @@ ForwardRenderer {
                 "fs_probes_color"
             } else if mask == 3 {
                 "fs_clustered_probes_color"
-            } else {
+            } else if mask == 4 {
                 "fs_ssao_color"
+            } else {
+                "fs_traced_color"
             }
             self.feature_pipes[mask - 1] = Option.Some(Shared.new(self.color_pipes(d, entry)?))
         }
@@ -855,6 +868,108 @@ ForwardRenderer {
             })
         }
         self.clusters.enable_ao(d, &kinds.get()[3], self.settings.width, self.settings.height, cfg)
+    }
+    /// Take indirect light, reflections and the shadows of a directional light
+    /// from the images that `traced_images` returns, which someone fills after
+    /// `draw_surface` and before `draw`. Needs an HDR renderer with motion.
+    /// Transparent things keep the ambient light and the shadow maps, and
+    /// screen-space occlusion is left out.
+    fn set_traced_light(&mut self, d: &Device, on: bool): Result<(), GpuError> {
+        let kinds = self.layouts.clone()
+        if !on {
+            self.surface = Option.None
+            return self.clusters.disable_traced(&kinds.get()[3])
+        }
+        if self.surface.is_some() {
+            return Result.Ok(())
+        }
+        if self.hdr.is_none() || self.motion.is_none() {
+            return Result.Err(reject("traced light needs Render3dConfig.hdr with motion vectors"))
+        }
+        let (w, h) = (self.settings.width, self.settings.height)
+        self.ensure_features(d, 5)?
+        let layout = d.pipeline_layout(kinds.get()[0..4])?
+        let made = SurfacePass {
+            images: SurfaceImages.new(d, w, h)?,
+            pipe: build_pipe(d, &self.shader, &layout, .Rgba16Float, "fs_surface", false)?,
+        }
+        self.clusters.enable_traced(d, &kinds.get()[3], w, h)?
+        self.surface = Option.Some(made)
+        Result.Ok(())
+    }
+    fn traced_images(&self): Option<&TracedImages> {
+        self.clusters.traced()
+    }
+    fn surface_images(&self): Option<&SurfaceImages> {
+        match self.surface {
+            Option.Some(s) => Option.Some(&s.images),
+            Option.None => Option.None,
+        }
+    }
+    /// Draw normals, roughness, depth and motion for a tracer. `draw` with the
+    /// same camera and queue follows; it does not draw the motion again.
+    fn draw_surface(&self, device: &Device, camera: &Camera3d, q: &RenderQueue): Result<(), GpuError> {
+        let to = match self.surface {
+            Option.Some(s) => &s,
+            Option.None => return Result.Err(reject("call set_traced_light first")),
+        }
+        self.validate_queue(q)?
+        if !q.matches_view(camera) {
+            return Result.Err(reject("queue was culled for a different camera; rebuild"))
+        }
+        if q.instance_count() > 0 {
+            self.queue.write_f32(&self.instances, 0, q.instance_f32())?
+        }
+        self.write_camera(camera)?
+        let shadow_group = self.sun.sampled(camera)
+        let cluster_group = self.clusters.blank()
+        let mut p = device.command_encoder()?.begin_render_depth(&to.images.normal, &to.images.depth, 0)?
+        p.set_pipeline(&to.pipe)?
+        p.set_bind_group(0, &self.group)?
+        p.set_bind_group(1, shadow_group)?
+        p.set_bind_group(3, cluster_group)?
+        for b in q.batches() {
+            p.set_bind_group(2, self.maps.get(b.material_id))?
+            let mesh = &self.meshes[b.mesh_id as usize]
+            p.set_vertex_buffer(mesh.buffer())?
+            p.draw(mesh.vertices(), b.instance_count, 0, b.first_instance)?
+        }
+        submit_stage(device, &self.queue, &self.timer, .Surface, p.end()?.finish()?)?
+        self.draw_motion(
+            device,
+            q.batches(),
+            q.transparent(),
+            &self.group,
+            shadow_group,
+            cluster_group,
+            Option.None,
+        )
+    }
+    priv fn draw_motion(
+        &self,
+        device: &Device,
+        batches: [OpaqueBatch],
+        transparent: [TransparentDraw],
+        group: &BindGroup,
+        shadow_group: &BindGroup,
+        cluster_group: &BindGroup,
+        gpu: Option<&GpuScene>,
+    ): Result<(), GpuError> {
+        let img = match self.motion {
+            Option.Some(m) => &m,
+            Option.None => return Result.Ok(()),
+        }
+        self.submit(
+            device,
+            device.command_encoder()?.begin_render_depth(&img.encoded, &img.depth, 0)?,
+            batches,
+            transparent,
+            group,
+            shadow_group,
+            cluster_group,
+            Option.None,
+            gpu,
+        )
     }
     /// Release the depth target and remove the extra prepass and all samples.
     fn clear_ssao(&mut self): Result<(), GpuError> {
@@ -1045,6 +1160,10 @@ ForwardRenderer {
         sun: &BindGroup,
         gpu: Option<&GpuScene>,
     ): Result<(usize, bool), GpuError> {
+        // Traced light already knows how dark the corners are.
+        if self.surface.is_some() {
+            return Result.Ok((0, false))
+        }
         let occ = self.clusters.ambient_depth() orelse return Result.Ok((0, false))
         occ.write_view(&self.queue, c)?
         let pipe = match self.ao_prepass {
@@ -1403,18 +1522,7 @@ ForwardRenderer {
             Option.None,
         )
     }
-    priv fn frame(
-        &self,
-        device: &Device,
-        camera: &Camera3d,
-        batches: [OpaqueBatch],
-        transparent: [TransparentDraw],
-        group: &BindGroup,
-        count: usize,
-        clear: u32,
-        uploaded: usize,
-        gpu: Option<&GpuScene>,
-    ): Result<ForwardStats, GpuError> {
+    priv fn write_camera(&self, camera: &Camera3d): Result<(), GpuError> {
         let jitter = camera.jitter_ndc()
         if !self.settings.jitter_enabled && (jitter[0] != 0.0 || jitter[1] != 0.0) {
             return Result.Err(reject("camera has raster jitter but renderer jitter is disabled"))
@@ -1441,7 +1549,21 @@ ForwardRenderer {
         cam[41] = jitter[1]
         cam[42] = self.detail_bias
         cam[43] = self.specular_filter
-        self.queue.write_f32(&self.view, 0, cam[0..44])?
+        self.queue.write_f32(&self.view, 0, cam[0..44])
+    }
+    priv fn frame(
+        &self,
+        device: &Device,
+        camera: &Camera3d,
+        batches: [OpaqueBatch],
+        transparent: [TransparentDraw],
+        group: &BindGroup,
+        count: usize,
+        clear: u32,
+        uploaded: usize,
+        gpu: Option<&GpuScene>,
+    ): Result<ForwardStats, GpuError> {
+        self.write_camera(camera)?
         let shadow_group = self.sun.sampled(camera)
         let (occlusion_depth_draws, occlusion_alpha_test) = self.ambient_prepass(
             device,
@@ -1451,10 +1573,13 @@ ForwardRenderer {
             shadow_group,
             gpu,
         )?
-        let ao = self.clusters.ambient_depth().is_some()
+        let traced = self.surface.is_some()
+        let ao = self.clusters.ambient_depth().is_some() && !traced
         let cluster_group = self.clusters.sampled(camera)
         let mut features: usize = 0
-        if ao {
+        if traced {
+            features = 5
+        } else if ao {
             features = 4
         } else {
             features += if self.clusters.applies(camera) { 1 } else { 0 }
@@ -1483,18 +1608,8 @@ ForwardRenderer {
         )?
         let calls = batches.len() + transparent.len()
         let mut motion_draws: usize = 0
-        if let Option.Some(img) = self.motion {
-            self.submit(
-                device,
-                device.command_encoder()?.begin_render_depth(&img.encoded, &img.depth, 0)?,
-                batches,
-                transparent,
-                group,
-                shadow_group,
-                cluster_group,
-                Option.None,
-                gpu,
-            )?
+        if self.motion.is_some() && self.surface.is_none() {
+            self.draw_motion(device, batches, transparent, group, shadow_group, cluster_group, gpu)?
             motion_draws = calls
         }
         if let Option.Some(h) = self.hdr {

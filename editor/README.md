@@ -91,6 +91,10 @@ failure behavior](RECOVERY.md), including limits on power-loss durability.
   the shortcuts. Changes apply at once. They are stored for your user account,
   not in the project. If that file cannot be read, Studio says so and starts
   with the defaults.
+- **View → Reference picture**, or the star above the 3D view, follows whole paths of light
+  through the scene, 1024 for each pixel, and starts again when something changes. Compare the
+  usual picture and a game's traced light with it. The grid, characters that bend, and what is
+  transparent are not in it. It needs a graphics card.
 - On Windows the top bar replaces the system title bar. Drag its empty parts to
   move the window and double-click them to maximize. Save is lit while there are
   unsaved changes.
@@ -430,7 +434,8 @@ takes what is stored.
 
 **File → Project settings…** has the title, the version, the icon, the size of
 the window, fullscreen, the start scene, and under **Picture** how edges are smoothed
-and how large 3D is drawn ([compared](../games/aa-demo/README.md)). They apply at once and are in
+how large 3D is drawn ([compared](../games/aa-demo/README.md)) and how far its light is
+followed ([compared](../games/trace-demo/README.md)). They apply at once and are in
 `game.sprout.json`, except the start scene, which the project's scenes name.
 
 A package is for the system that Studio runs on. `sprout export desktop` makes

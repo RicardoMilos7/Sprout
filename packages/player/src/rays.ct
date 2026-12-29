@@ -1,0 +1,335 @@
+//! Light by rays in a game: what is on the graphics card is put into a second
+//! scene that rays can be followed through. Whatever cannot be done leaves the
+//! game with its shadow maps and the light of the sky.
+priv use gpu.{Device, GpuError}
+priv use sprout_render3d.{
+    AlphaMode,
+    Camera3d,
+    DrawInstance,
+    ForwardRenderer,
+    LightRig,
+    MeshData,
+    MipChain,
+    PbrMaterial,
+    RenderQueue,
+}
+priv use sprout_render_trace.{LiveTracer, TraceLimits, TracePlace, TraceQuality, TraceScene}
+
+priv use stock.{Coat, ModelGoods}
+
+enum RayTier : Copy, Clone, Eq, Debug {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+/// The names in a game's settings. Empty is off.
+fn rays_named(name: str): Option<RayTier> {
+    match name {
+        "" | "off" => Option.Some(.Off),
+        "low" => Option.Some(.Low),
+        "medium" => Option.Some(.Medium),
+        "high" => Option.Some(.High),
+        _ => Option.None,
+    }
+}
+RayTier {
+    fn quality(self): Option<TraceQuality> {
+        match self {
+            RayTier.Off => Option.None,
+            RayTier.Low => Option.Some(TraceQuality.low()),
+            RayTier.Medium => Option.Some(TraceQuality.medium()),
+            RayTier.High => Option.Some(TraceQuality.high()),
+        }
+    }
+}
+
+/// Where the corners of a mesh on the card can still be read.
+priv enum Form {
+    Built(MeshData),
+    /// A surface of a model.
+    Piece(Shared<ModelGoods>, usize),
+}
+priv struct Look {
+    paint: PbrMaterial,
+    picture: Option<(String, Shared<MipChain>)>,
+}
+/// What the renderer's numbers of meshes and materials stand for. A mesh that
+/// is not here has no fixed shape.
+struct Ledger {
+    priv forms: Map<u32, (u64, Form)>,
+    priv looks: Map<u32, (u64, Look)>,
+    priv entries: u64,
+}
+Ledger {
+    fn new(): Ledger {
+        Ledger { forms: .new(), looks: .new(), entries: 0 }
+    }
+    fn built(&mut self, mesh: u32, data: MeshData) {
+        self.entries += 1
+        let _ = self.forms.insert(mesh, (self.entries, Form.Built(data)))
+    }
+    fn piece(&mut self, mesh: u32, of: Shared<ModelGoods>, number: usize) {
+        self.entries += 1
+        let _ = self.forms.insert(mesh, (self.entries, Form.Piece(of, number)))
+    }
+    fn gone(&mut self, mesh: u32) {
+        let _ = self.forms.remove(&mesh)
+    }
+    fn plain(&mut self, material: u32, paint: PbrMaterial) {
+        self.entries += 1
+        let _ = self.looks.insert(material, (self.entries, Look { paint, picture: Option.None }))
+    }
+    /// Rays see the colours of a picture, and the mean of the other maps.
+    fn coat(&mut self, material: u32, coat: &Coat) {
+        let mut paint = coat.look
+        if let Option.Some(m) = coat.maps[1] {
+            if let Option.Some(c) = m.chain.get().mean() {
+                paint.roughness = paint.roughness * c[1]
+                paint.metallic = paint.metallic * c[2]
+            }
+        }
+        if let Option.Some(m) = coat.maps[4] {
+            if let Option.Some(c) = m.chain.get().mean() {
+                for i in 0..3 as usize {
+                    paint.emissive[i] = paint.emissive[i] * c[i].powf(2.2)
+                }
+            }
+        }
+        let picture = match coat.maps[0] {
+            Option.Some(m) => Option.Some((m.key.clone(), m.chain.clone())),
+            Option.None => Option.None,
+        }
+        self.entries += 1
+        let _ = self.looks.insert(material, (self.entries, Look { paint, picture }))
+    }
+    priv fn triangles(&self, mesh: u32): usize {
+        match self.forms.get(&mesh) {
+            Option.Some(e) => e.1.data().vertices() as usize / 3,
+            Option.None => 0,
+        }
+    }
+}
+Form {
+    fn data(&self): &MeshData {
+        match *self {
+            Form.Built(m) => &m,
+            Form.Piece(goods, i) => &goods.get().pieces[i].mesh,
+        }
+    }
+}
+
+/// Pictures are read by rays at no more than this size.
+priv const PICTURE_SIDE: u32 = 256
+/// Things that rays can meet at once; the ones after these are left out.
+priv const MOST_PLACES: usize = 32768
+
+/// A `TraceScene` that follows what the renderer draws.
+struct RayWorld {
+    scene: TraceScene,
+    priv limits: TraceLimits,
+    priv shapes: Map<u32, (u64, u32)>,
+    priv paints: Map<u32, (u64, u32)>,
+    priv pictures: Map<String, u32>,
+    priv places: List<TracePlace>,
+    priv rig: Option<LightRig>,
+}
+RayWorld {
+    fn new(device: &Device): Result<RayWorld, GpuError> {
+        let limits = TraceLimits { triangles: 65536, places: 1024, paints: 256, lights: 128, texels: 1048576 }
+        RayWorld.sized(device, limits)
+    }
+    priv fn sized(device: &Device, limits: TraceLimits): Result<RayWorld, GpuError> {
+        Result.Ok(
+            RayWorld {
+                scene: TraceScene.new(device, limits)?,
+                limits,
+                shapes: .new(),
+                paints: .new(),
+                pictures: .new(),
+                places: .new(),
+                rig: Option.None,
+            },
+        )
+    }
+    fn light(&mut self, device: &Device, rig: &LightRig): Result<(), GpuError> {
+        self.rig = Option.Some((*rig).clone())
+        self.scene.set_lights(device, rig)
+    }
+    /// Take over where things are. False when something throws a shadow that
+    /// rays do not know: a character that bends, or a thing with holes.
+    fn place(&mut self, device: &Device, book: &Ledger, all: [DrawInstance]): Result<bool, GpuError> {
+        // Things that went away leave gaps, so a full scene starts again.
+        if !self.fill(device, book, all)? {
+            let mut need: usize = 0
+            let mut seen = Set<u32>.new()
+            for i in all {
+                if seen.insert(i.mesh_id) {
+                    need += book.triangles(i.mesh_id)
+                }
+            }
+            let more = |now: usize, want: usize|: usize { now.max((want + want / 2).next_power_of_two()) }
+            let limits = TraceLimits {
+                triangles: more(self.limits.triangles, need),
+                places: more(self.limits.places, all.len()).min(MOST_PLACES),
+                paints: more(self.limits.paints, book.looks.len()),
+                lights: self.limits.lights,
+                texels: self.limits.texels * 2,
+            }
+            let mut grown = RayWorld.sized(device, limits)?
+            if let Option.Some(rig) = self.rig {
+                grown.light(device, &rig)?
+            }
+            *self = grown
+            if !self.fill(device, book, all)? {
+                return Result.Err(
+                    GpuError {
+                        operation: "traced light".to_string(),
+                        message: "the scene has more triangles than rays can search".to_string(),
+                    },
+                )
+            }
+        }
+        self.scene.place(device, self.places.as_slice())?
+        let mut whole = true
+        for i in all {
+            whole =
+                whole
+                && (
+                    i.alpha_mode.is_transparent()
+                        || (i.alpha_mode == AlphaMode.Opaque && book.forms.contains_key(&i.mesh_id))
+                )
+        }
+        Result.Ok(whole)
+    }
+    // False when there is no room.
+    priv fn fill(&mut self, device: &Device, book: &Ledger, all: [DrawInstance]): Result<bool, GpuError> {
+        self.places.clear()
+        for i in all {
+            if i.alpha_mode != AlphaMode.Opaque {
+                continue
+            }
+            let (stamp, form) = match book.forms.get(&i.mesh_id) {
+                Option.Some(e) => (e.0, &e.1),
+                Option.None => continue,
+            }
+            let shape = match self.shapes.get(&i.mesh_id) {
+                Option.Some(e) if e.0 == stamp => e.1,
+                _ => {
+                    if self.scene.triangles() + form.data().vertices() as usize / 3 > self.limits.triangles {
+                        return Result.Ok(false)
+                    }
+                    let id = self.scene.add_shape(device, form.data())?
+                    let _ = self.shapes.insert(i.mesh_id, (stamp, id))
+                    id
+                }
+            }
+            let paint = match self.paint(device, book, i.material_id)? {
+                Option.Some(id) => id,
+                Option.None => return Result.Ok(false),
+            }
+            if self.places.len() == self.limits.places {
+                if self.limits.places >= MOST_PLACES {
+                    break
+                }
+                return Result.Ok(false)
+            }
+            // lint: expect(large_copy_in_loop, reason = "one place per thing, stored directly in the reused list")
+            self.places.push(TracePlace { shape, paint, world: i.world })
+        }
+        Result.Ok(true)
+    }
+    priv fn paint(&mut self, device: &Device, book: &Ledger, material: u32): Result<Option<u32>, GpuError> {
+        let known = self.paints.get(&material).map(|p| *p)
+        let blank = PbrMaterial {
+            base_color: [0.5, 0.5, 0.5, 1.0],
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive: [0.0; 3],
+            alpha_cutoff: 0.5,
+            alpha_mode: .Opaque,
+            double_sided: false,
+        }
+        let mut stamp: u64 = 0
+        let mut look = blank
+        let mut picture: Option<u32> = Option.None
+        if let Option.Some(entry) = book.looks.get(&material) {
+            let l = &entry.1
+            stamp = entry.0
+            look = l.paint
+            if known.is_none_or(|k| k.0 != stamp) {
+                if let Option.Some(p) = l.picture {
+                    let (key, chain) = (&p.0, &p.1)
+                    if let Option.Some(id) = self.pictures.get(key) {
+                        picture = Option.Some(*id)
+                    } else {
+                        let (w, h, pixels) = chain.get().at_most(PICTURE_SIDE)
+                        // Without room for its picture a thing has one colour.
+                        if let Result.Ok(id) = self.scene.add_picture(device, w, h, pixels) {
+                            let _ = self.pictures.insert((*key).clone(), id)
+                            picture = Option.Some(id)
+                        }
+                    }
+                }
+            }
+        }
+        if let Option.Some((s, id)) = known {
+            if s != stamp {
+                self.scene.set_paint(device, id, &look, picture)?
+                let _ = self.paints.insert(material, (stamp, id))
+            }
+            return Result.Ok(Option.Some(id))
+        }
+        if self.paints.len() == self.limits.paints {
+            return Result.Ok(Option.None)
+        }
+        let id = self.scene.add_paint(device, &look, picture)?
+        let _ = self.paints.insert(material, (stamp, id))
+        Result.Ok(Option.Some(id))
+    }
+}
+
+/// The rays of a game's frames.
+struct RayLight {
+    world: RayWorld,
+    priv tier: TraceQuality,
+    priv live: LiveTracer,
+}
+RayLight {
+    /// Turns the traced light of the renderer on. After an error it is off.
+    fn new(device: &Device, renderer: &mut ForwardRenderer, tier: TraceQuality): Result<RayLight, GpuError> {
+        let world = RayWorld.new(device)?
+        let live = LiveTracer.new(device, tier)?
+        renderer.set_traced_light(device, true)?
+        Result.Ok(RayLight { world, tier, live })
+    }
+    /// Work out the light of a frame that is about to be drawn. `solid` are the
+    /// things in it, `sun` whether its first light throws shadows.
+    fn shine(
+        &mut self,
+        device: &Device,
+        renderer: &ForwardRenderer,
+        book: &Ledger,
+        solid: [DrawInstance],
+        camera: &Camera3d,
+        queue: &RenderQueue,
+        sun: bool,
+        cut: bool,
+    ): Result<(), GpuError> {
+        let whole = self.world.place(device, book, solid)?
+        let mut quality = self.tier
+        quality.shadows = quality.shadows && sun && whole
+        self.live.quality = quality
+        if cut {
+            self.live.reset()
+        }
+        renderer.draw_surface(device, camera, queue)?
+        self.live.run(device, renderer, &self.world.scene, camera)
+    }
+}
+test "a game's words choose how far light is followed" {
+    assert_eq(rays_named(""), Option.Some(RayTier.Off))?
+    assert_eq(rays_named("medium"), Option.Some(RayTier.Medium))?
+    assert(rays_named("ultra").is_none() && RayTier.Off.quality().is_none())?
+    assert(RayTier.Low.quality().unwrap().half && !RayTier.High.quality().unwrap().half)?
+}

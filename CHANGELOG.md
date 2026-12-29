@@ -14,6 +14,10 @@ qualification.
   things move, for less time than before. Under **File → Project settings… → Picture** a project
   can choose another way (`supersampled`, `smaa`, `fxaa`, `off`), draw 3D smaller than the
   window, and draw smaller only while the graphics card is too slow for 60 frames a second.
+- 3D games can have soft shadows, bounced light and reflections that are followed by rays:
+  **File → Project settings… → Picture → Traced light** with low, medium or high. No ray
+  tracing hardware is needed, and a card that cannot do it draws as before.
+- **View → Reference picture** shows the 3D view with all light followed, to compare with.
 - `CrispSprites` draws turned and scaled pixel art with smooth outlines and sharp texels.
 - Games for several players over the network: `sprout_net` has a server that decides
   everything and a client that shows a player's own steps at once (`NetServer`,

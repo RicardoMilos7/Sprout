@@ -1,0 +1,544 @@
+//! Light by rays for a game: a few rays for each pixel and frame, made calm by
+//! the frames before and the pixels around. Runs in fragment shaders, so on
+//! every graphics card, without hardware for rays.
+priv use gpu.{
+    BindGroup,
+    Buffer,
+    BufferUsage,
+    CommandEncoder,
+    Device,
+    GpuError,
+    MapMode,
+    RenderConfig,
+    RenderPipeline,
+    ShaderModule,
+    Texture,
+    TextureFormat,
+    TextureUsage,
+    TimestampQueries,
+}
+priv use sprout_math.Vec3f
+priv use sprout_render3d.{Camera3d, ForwardRenderer, SurfaceImages}
+
+priv use scene.{TraceScene, trace_problem}
+priv use view.{TraceView, scene_group}
+
+priv const VIEW: str = embed("view.wgsl")
+priv const RAYS: str = embed("rays.wgsl")
+priv const LIGHT: str = embed("light.wgsl")
+priv const BOUNCE: str = embed("bounce.wgsl")
+priv const LIVE: str = embed("live.wgsl")
+priv const FILTER: str = embed("filter.wgsl")
+
+/// Light that does not come straight from a lamp.
+enum TracedIndirect : Copy, Clone, Eq, Debug {
+    /// The ambient light or the probes of the renderer.
+    Off,
+    /// The sky, as far as things within `reach` do not hide it.
+    Sky,
+    /// Light that bounced: lamps and glowing things reach around corners.
+    Bounced,
+}
+
+struct TraceQuality : Copy, Clone, Debug {
+    /// Shadows of the first directional light instead of its shadow map.
+    shadows: bool,
+    reflections: bool,
+    indirect: TracedIndirect,
+    /// One ray for every two pixels a side instead of for each pixel.
+    half: bool,
+    /// Further bounces after the first thing that a ray meets, 0 to 4.
+    bounces: u32,
+    /// Reflections of rougher surfaces are the indirect light. 0.2 to 1.
+    roughest: f32,
+    /// Radius of the sun as seen from here, in radians: how soft shadows get.
+    sun: f32,
+    /// How far things darken with `TracedIndirect.Sky`.
+    reach: f32,
+    /// Frames that a pixel remembers, 1 to 64. More is calmer and slower to follow.
+    memory: u32,
+}
+TraceQuality {
+    /// Shadows of the sun and light that bounced once, for small cards.
+    fn low(): TraceQuality {
+        TraceQuality {
+            shadows: true,
+            reflections: false,
+            indirect: .Bounced,
+            half: true,
+            bounces: 0,
+            roughest: 0.5,
+            sun: 0.006,
+            reach: 6.0,
+            memory: 24,
+        }
+    }
+    /// Everything, at half the width and height.
+    fn medium(): TraceQuality {
+        let mut out = TraceQuality.low()
+        out.reflections = true
+        out.bounces = 1
+        out
+    }
+    /// Everything, for each pixel.
+    fn high(): TraceQuality {
+        let mut out = TraceQuality.medium()
+        out.half = false
+        out.bounces = 2
+        out
+    }
+    fn valid(&self): bool {
+        self.bounces <= 4
+            && self.roughest >= 0.2
+            && self.roughest <= 1.0
+            && self.sun >= 0.0
+            && self.sun <= 0.5
+            && self.reach > 0.0
+            && self.reach.is_finite()
+            && self.memory >= 1
+            && self.memory <= 64
+    }
+    priv fn scale(&self): u32 {
+        if self.half {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Room for the times of the passes of one frame.
+priv const SLOTS: u32 = 32
+
+enum TraceStep : Copy, Clone, Eq, Debug {
+    /// Which surface each ray starts from.
+    Surfaces,
+    IndirectRays,
+    /// Rays for reflections and to the sun.
+    SharpRays,
+    /// Taking in what the frames before found.
+    Gather,
+    /// Averaging along surfaces.
+    Smooth,
+    /// From the traced pixels to all pixels.
+    Fill,
+}
+TraceStep {
+    fn name(self): str {
+        match self {
+            TraceStep.Surfaces => "surfaces",
+            TraceStep.IndirectRays => "indirect rays",
+            TraceStep.SharpRays => "reflection and sun rays",
+            TraceStep.Gather => "gathering",
+            TraceStep.Smooth => "smoothing",
+            TraceStep.Fill => "filling",
+        }
+    }
+}
+/// How long the graphics card took for one step of a frame.
+struct TraceTime : Copy, Clone, Debug {
+    step: TraceStep,
+    microseconds: f64,
+}
+priv struct Clock {
+    queries: TimestampQueries,
+    ticks: Buffer,
+    raw: Buffer,
+}
+
+priv struct Pipes {
+    guide: RenderPipeline,
+    around: RenderPipeline,
+    ahead: RenderPipeline,
+    gather_around: RenderPipeline,
+    gather_ahead: RenderPipeline,
+    smooth_around: RenderPipeline,
+    smooth_ahead: RenderPipeline,
+    fill_around: RenderPipeline,
+    fill_ahead: RenderPipeline,
+}
+/// Images as wide as there are rays. `raw` and `spare` trade places.
+priv struct Images {
+    width: u32,
+    height: u32,
+    guide: [Texture; 2],
+    around: [Texture; 2],
+    around_raw: [Texture; 2],
+    ahead: [Texture; 2],
+    ahead_raw: [Texture; 2],
+}
+priv fn images(d: &Device, width: u32, height: u32): Result<Images, GpuError> {
+    let usage = TextureUsage.render_attachment().combine(TextureUsage.texture_binding())
+    let pair = ||: Result<[Texture; 2], GpuError> {
+        let make = || d.texture_with_usage(width, height, TextureFormat.Rgba16Float, usage)
+        Result.Ok([make()?, make()?])
+    }
+    Result.Ok(
+        Images {
+            width,
+            height,
+            guide: pair()?,
+            around: pair()?,
+            around_raw: pair()?,
+            ahead: pair()?,
+            ahead_raw: pair()?,
+        },
+    )
+}
+
+struct LiveTracer {
+    /// Takes effect with the next frame.
+    quality: TraceQuality,
+    priv pipes: Pipes,
+    priv images: Images,
+    priv view: Buffer,
+    // Settings of the passes: gather around, gather ahead, then each smoothing.
+    priv hops: [Buffer; 6],
+    priv last: usize,
+    priv frame: u32,
+    priv fresh: bool,
+    priv eye: Vec3f,
+    priv looked: Vec3f,
+    priv clock: Option<Clock>,
+    priv steps: List<TraceStep>,
+}
+LiveTracer {
+    /// For a renderer with `set_traced_light` on. Fails where the card cannot
+    /// hold the shaders or the images: turn the traced light off again then, and
+    /// the renderer draws with shadow maps and ambient light.
+    fn new(device: &Device, quality: TraceQuality): Result<LiveTracer, GpuError> {
+        if !quality.valid() {
+            return Result.Err(trace_problem("invalid quality of traced light"))
+        }
+        let rays = device.shader(format("{VIEW}{RAYS}{LIGHT}{BOUNCE}{LIVE}").as_str())?
+        let calm = device.shader(format("{VIEW}{FILTER}").as_str())?
+        let pipe = |shader: &ShaderModule, entry: str|: Result<RenderPipeline, GpuError> {
+            let mut c = RenderConfig.new()
+            c.color = TextureFormat.Rgba16Float
+            c.fragment_entry = entry.to_string()
+            device.render_pipeline(shader, &c)
+        }
+        let hop = || device.buffer(16, BufferUsage.uniform())
+        Result.Ok(
+            LiveTracer {
+                quality,
+                pipes: Pipes {
+                    guide: pipe(&calm, "fs_guide")?,
+                    around: pipe(&rays, "fs_around")?,
+                    ahead: pipe(&rays, "fs_ahead")?,
+                    gather_around: pipe(&calm, "fs_gather_around")?,
+                    gather_ahead: pipe(&calm, "fs_gather_ahead")?,
+                    smooth_around: pipe(&calm, "fs_smooth_around")?,
+                    smooth_ahead: pipe(&calm, "fs_smooth_ahead")?,
+                    fill_around: pipe(&calm, "fs_fill_around")?,
+                    fill_ahead: pipe(&calm, "fs_fill_ahead")?,
+                },
+                images: images(device, 1, 1)?,
+                view: device.buffer(TraceView.bytes(), BufferUsage.uniform())?,
+                hops: [hop()?, hop()?, hop()?, hop()?, hop()?, hop()?],
+                last: 0,
+                frame: 0,
+                fresh: true,
+                eye: Vec3f.new(0.0, 0.0, 0.0),
+                looked: Vec3f.new(0.0, 0.0, -1.0),
+                clock: Option.None,
+                steps: .new(),
+            },
+        )
+    }
+    /// Forget the frames so far: after a cut or a change of scene.
+    fn reset(&mut self) {
+        self.fresh = true
+    }
+    /// Bytes of texels it keeps, besides those of the scene and the renderer.
+    fn memory(&self): u64 {
+        self.images.width as u64 * self.images.height as u64 * 80
+    }
+    /// Measure each step of the coming frames. Needs the `timestamp_query` feature.
+    fn set_timing(&mut self, device: &Device, on: bool): Result<(), GpuError> {
+        self.clock = if on {
+            Option.Some(
+                Clock {
+                    queries: device.timestamp_queries(SLOTS)?,
+                    ticks: device.buffer(SLOTS as u64 * 8, BufferUsage.query_resolve())?,
+                    raw: device.buffer(SLOTS as u64 * 8, BufferUsage.readback())?,
+                },
+            )
+        } else {
+            Option.None
+        }
+        Result.Ok(())
+    }
+    /// Times of the last frame. Waits for the card.
+    fn read_times(&mut self, device: &Device): Result<List<TraceTime>, GpuError> {
+        let mut out: List<TraceTime> = .new()
+        let mut c = self.clock.take() orelse return Result.Err(trace_problem("timing is off"))
+        let queue = device.queue()?
+        let slots = self.steps.len() as u32 * 2
+        if slots > 0 {
+            let mut e = device.command_encoder()?
+            e.resolve_timestamps(&c.queries, 0, slots, &c.ticks)?
+            e.copy_buffer(&c.ticks, 0, &c.raw, 0, slots as u64 * 8)?
+            queue.submit(e.finish()?)?
+            c.raw.map_async(MapMode.Read)?
+            for i in 0..self.steps.len() {
+                let first = c.raw.timestamp_ticks(i as u64 * 16)?
+                let last = c.raw.timestamp_ticks(i as u64 * 16 + 8)?
+                let spent = queue.timestamp_delta_ns(first, last.max(first))? / 1000.0
+                out.push(TraceTime { step: self.steps[i], microseconds: spent })
+            }
+            c.raw.unmap()?
+        }
+        self.clock = Option.Some(c)
+        Result.Ok(out)
+    }
+    /// Work out the light for what `draw_surface` drew with this camera, into the
+    /// images that `draw` of the renderer reads.
+    fn run(&mut self, device: &Device, renderer: &ForwardRenderer, scene: &TraceScene, camera: &Camera3d): Result<
+        (),
+        GpuError,
+    > {
+        let q = self.quality
+        if !q.valid() {
+            return Result.Err(trace_problem("invalid quality of traced light"))
+        }
+        let surface =
+            renderer.surface_images()
+            orelse return Result.Err(
+                trace_problem("the renderer has no traced light; call set_traced_light"),
+            )
+        let result = renderer.traced_images() orelse return Result.Err(trace_problem("no images for traced light"))
+        let flow = renderer.motion_texture() orelse return Result.Err(trace_problem("the renderer draws no motion"))
+        let (w, h) = (surface.normal.width(), surface.normal.height())
+        let scale = q.scale()
+        let (tw, th) = ((w + scale - 1) / scale, (h + scale - 1) / scale)
+        if self.images.width != tw || self.images.height != th {
+            self.images = images(device, tw, th)?
+            self.fresh = true
+        }
+        let shadows = q.shadows && scene.has_sun()
+        let mut v = TraceView.new(camera, scene, w, h)?
+        v.frame(self.frame, q.bounces)
+        let shift = renderer.raster_jitter(camera)
+        v.shift(shift[0], shift[1])
+        let brightest = 6.0 / renderer.exposure().exposure_scale()
+        v.tune([scale as f32, q.sun, q.roughest, brightest])
+        let indirect: f32 = match q.indirect {
+            TracedIndirect.Off => 0.0,
+            TracedIndirect.Sky => 1.0,
+            TracedIndirect.Bounced => 2.0,
+        }
+        v.more([
+            if shadows { 1.0 } else { 0.0 },
+            if q.reflections { 1.0 } else { 0.0 },
+            indirect,
+            q.reach,
+        ])
+        let (eye, looked) = (camera.eye(), camera.forward())
+        if self.fresh {
+            self.eye = eye
+            self.looked = looked
+        }
+        v.before(self.eye, self.looked)
+        let queue = device.queue()?
+        queue.write_u32(&self.view, 0, v.words())?
+        let forget: f32 = if self.fresh { 1.0 } else { 0.0 }
+        let memory = q.memory as f32
+        let hops: [[f32; 4]; 6] = [
+            [memory, 1.0, 0.0, forget],
+            [memory, 1.0, 0.0, forget],
+            [1.0, 2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0, 0.0],
+            [4.0, 2.0, 0.0, 0.0],
+            [8.0, 2.0, 0.0, 0.0],
+        ]
+        for i in 0..6 as usize {
+            queue.write_f32(&self.hops[i], 0, hops[i][0..4])?
+        }
+        self.steps.clear()
+        let p = &self.pipes
+        let g = &self.images
+        let old = self.last
+        let new = 1 - old
+        let guide = &g.guide[new]
+        let mut e = device.command_encoder()?
+        let mut go = Passes { device, view: &self.view, clock: &self.clock, steps: &mut self.steps }
+        e = go.calm(
+            e,
+            .Surfaces,
+            guide,
+            &p.guide,
+            [(0 as u32, &surface.depth), (1, &surface.normal)],
+            Option.None,
+        )?
+        let bright = q.indirect != TracedIndirect.Off
+        // Which image holds the result of the last pass.
+        if bright {
+            e = go.rays(e, .IndirectRays, &g.around_raw[0], &p.around, scene, surface)?
+        }
+        e = go.calm(
+            e,
+            .Gather,
+            &g.around[new],
+            &p.gather_around,
+            [
+                (2 as u32, flow),
+                (3, guide),
+                (4, &g.guide[old]),
+                (5, &g.around_raw[0]),
+                (6, &g.around[old]),
+                (8, &g.around[old]),
+            ],
+            Option.Some(&self.hops[0]),
+        )?
+        let mut around = &g.around[new]
+        if bright {
+            for i in 0..4 as usize {
+                let to = &g.around_raw[i % 2]
+                e = go.calm(
+                    e,
+                    .Smooth,
+                    to,
+                    &p.smooth_around,
+                    [(3 as u32, guide), (5, around)],
+                    Option.Some(&self.hops[2 + i]),
+                )?
+                around = to
+            }
+        }
+        let mut ahead = &g.ahead[new]
+        if shadows || q.reflections {
+            e = go.rays(e, .SharpRays, &g.ahead_raw[0], &p.ahead, scene, surface)?
+            e = go.calm(
+                e,
+                .Gather,
+                &g.ahead[new],
+                &p.gather_ahead,
+                [
+                    (2 as u32, flow),
+                    (3, guide),
+                    (4, &g.guide[old]),
+                    (5, &g.ahead_raw[0]),
+                    (6, &g.ahead[old]),
+                    (8, &g.around[old]),
+                ],
+                Option.Some(&self.hops[1]),
+            )?
+            for i in 0..2 as usize {
+                let to = &g.ahead_raw[i % 2]
+                e = go.calm(
+                    e,
+                    .Smooth,
+                    to,
+                    &p.smooth_ahead,
+                    [(3 as u32, guide), (5, ahead)],
+                    Option.Some(&self.hops[2 + i]),
+                )?
+                ahead = to
+            }
+        }
+        e = go.calm(
+            e,
+            .Fill,
+            &result.indirect,
+            &p.fill_around,
+            [(0 as u32, &surface.depth), (1, &surface.normal), (3, guide), (5, around)],
+            Option.None,
+        )?
+        e = go.calm(
+            e,
+            .Fill,
+            &result.reflection,
+            &p.fill_ahead,
+            [(0 as u32, &surface.depth), (1, &surface.normal), (3, guide), (5, ahead), (8, around)],
+            Option.None,
+        )?
+        queue.submit(e.finish()?)?
+        self.last = new
+        self.fresh = false
+        self.eye = eye
+        self.looked = looked
+        self.frame = self.frame.wrapping_add(1)
+        Result.Ok(())
+    }
+}
+
+/// Records passes over whole images.
+priv struct Passes {
+    device: &Device,
+    view: &Buffer,
+    clock: &Option<Clock>,
+    steps: &mut List<TraceStep>,
+}
+Passes {
+    priv fn draw(
+        &mut self,
+        e: CommandEncoder,
+        step: TraceStep,
+        to: &Texture,
+        pipe: &RenderPipeline,
+        first: &BindGroup,
+        second: &BindGroup,
+    ): Result<CommandEncoder, GpuError> {
+        let slot = self.steps.len() as u32 * 2
+        let mut p = match *self.clock {
+            Option.Some(c) => e.begin_render_timed(to, &c.queries, slot, slot + 1)?,
+            Option.None => e.begin_render(to, 0)?,
+        }
+        p.set_pipeline(pipe)?
+        p.set_bind_group(0, first)?
+        p.set_bind_group(1, second)?
+        p.draw(3, 1)?
+        self.steps.push(step)
+        p.end()
+    }
+    /// A pass that follows rays through the scene.
+    fn rays(
+        &mut self,
+        e: CommandEncoder,
+        step: TraceStep,
+        to: &Texture,
+        pipe: &RenderPipeline,
+        scene: &TraceScene,
+        surface: &SurfaceImages,
+    ): Result<CommandEncoder, GpuError> {
+        let first = scene_group(pipe, scene, self.view)?
+        let mut b = pipe.bind_group_layout(1)?.bindings()?
+        b.texture(0, &surface.depth.view()?)?
+        b.texture(1, &surface.normal.view()?)?
+        self.draw(e, step, to, pipe, &first, &b.finish()?)
+    }
+    /// A pass that only reads images.
+    fn calm<const N: usize>(
+        &mut self,
+        e: CommandEncoder,
+        step: TraceStep,
+        to: &Texture,
+        pipe: &RenderPipeline,
+        reads: [(u32, &Texture); N],
+        hop: Option<&Buffer>,
+    ): Result<CommandEncoder, GpuError> {
+        let mut a = pipe.bind_group_layout(0)?.bindings()?
+        a.buffer(0, self.view)?
+        let mut b = pipe.bind_group_layout(1)?.bindings()?
+        for r in reads {
+            b.texture(r.0, &r.1.view()?)?
+        }
+        if let Option.Some(h) = hop {
+            b.buffer(7, h)?
+        }
+        self.draw(e, step, to, pipe, &a.finish()?, &b.finish()?)
+    }
+}
+test "every quality is valid, and each costs more than the one before" {
+    for q in [TraceQuality.low(), TraceQuality.medium(), TraceQuality.high()] {
+        assert(q.valid())?
+    }
+    assert(!TraceQuality.low().reflections && TraceQuality.medium().half && !TraceQuality.high().half)?
+    let mut q = TraceQuality.low()
+    q.memory = 0
+    assert(!q.valid())?
+    q = TraceQuality.low()
+    q.sun = f32.NAN
+    assert(!q.valid())?
+}

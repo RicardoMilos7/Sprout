@@ -45,7 +45,7 @@ notice that exports do not copy.
 
 | Files | Origin | License |
 | --- | --- | --- |
-| `editor/studio*.png`, `games/*/docs/*.png` | Screenshots of Sprout | MIT |
+| `editor/studio*.png`, `games/*/docs/*.png`, `games/*/results/*.png` | Screenshots of Sprout | MIT |
 | `editor/icon/sprout.*`, `packages/export/src/default_icon.png` | Drawn for Sprout | MIT |
 | `editor/demo/assets/botany/garden-plan.png` | Drawn for Sprout; see its sidecar | CC0-1.0 |
 | `editor/desktop/src/preview_fixtures/*`, `packages/asset_import/src/fixtures/*`, `games/mesh-demo/src/fixtures/*` | Test files made for Sprout; see the README beside them | CC0-1.0 |

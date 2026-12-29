@@ -1,0 +1,338 @@
+//! Draws one room with every tier of indirect light, and compares each with
+//! whole paths of light. See README.md.
+use std.env
+use std.fs
+use std.process
+
+use gpu.{Backend, Device, Features, Instance, Power, Texture}
+use images.{ColorType, Image, encode_png}
+use sprout_render3d.{CascadeConfig, ForwardRenderer, Render3dConfig, RenderQueue, SsaoConfig, ToneMapMode}
+use sprout_render_trace.{LiveTracer, PathTracer, TraceQuality, TraceScene}
+
+use checks.check
+use world.{CASES, Case, World}
+
+/// Ways to light the room, from the cheapest.
+enum Tier : Copy, Clone, Eq, Debug {
+    /// Shadow maps and the light of the sky everywhere.
+    Raster,
+    /// The same with darkened corners.
+    Corners,
+    Low,
+    Medium,
+    High,
+}
+/// What `measure` found.
+struct Row {
+    pixels: List<u8>,
+    before: List<u8>,
+    ms: f64,
+    text: String,
+}
+const TIERS: [Tier; 5] = [.Raster, .Corners, .Low, .Medium, .High]
+Tier {
+    fn name(self): str {
+        match self {
+            Tier.Raster => "raster",
+            Tier.Corners => "corners",
+            Tier.Low => "low",
+            Tier.Medium => "medium",
+            Tier.High => "high",
+        }
+    }
+    fn quality(self): Option<TraceQuality> {
+        match self {
+            Tier.Raster => Option.None,
+            Tier.Corners => Option.None,
+            Tier.Low => Option.Some(TraceQuality.low()),
+            Tier.Medium => Option.Some(TraceQuality.medium()),
+            Tier.High => Option.Some(TraceQuality.high()),
+        }
+    }
+}
+
+priv fn save(name: str, w: u32, h: u32, pixels: List<u8>): Result<()> {
+    fs.write(name, encode_png(&Image.from_raw(w, h, ColorType.Rgba8, pixels)?)?.as_slice())?
+    Result.Ok(())
+}
+fn compare(a: [u8], b: [u8]): (f64, f64) {
+    let mut squares: f64 = 0.0
+    let mut sums: [f64; 2] = [0.0; 2]
+    for i in 0..a.len() {
+        if i % 4 != 3 {
+            let d = a[i] as f64 - b[i] as f64
+            squares += d * d
+            sums[0] += a[i] as f64
+            sums[1] += b[i] as f64
+        }
+    }
+    let mean = squares / (a.len() as f64 * 0.75)
+    let quality = if mean > 0.0 { 10.0 * (65025.0 / mean).log10() } else { 99.0 }
+    (quality, sums[0] / sums[1].max(1.0) - 1.0)
+}
+
+struct Stage {
+    d: Device,
+    r: ForwardRenderer,
+    t: TraceScene,
+    world: World,
+    shown: Texture,
+    w: u32,
+    h: u32,
+    timed: bool,
+}
+Stage {
+    /// `software`: the processor draws, as on a computer without a graphics card.
+    fn new(w: u32, h: u32, timed: bool, software: bool): Result<Stage> {
+        let adapter = Instance.new(Backend.Auto)?.request_adapter(Power.High, software)?
+        let mut features = Features.none()
+        features.timestamp_query = adapter.features().timestamp_query
+        let d = adapter.request_device(features)?
+        let mut config = Render3dConfig.hdr(w, h)
+        config.tonemap = ToneMapMode.Neutral
+        config.motion_vectors_enabled = true
+        let mut r = ForwardRenderer.new(&d, config, 256, 32)?
+        r.set_procedural_sky(&d)?
+        let timed = timed && adapter.features().timestamp_query
+        r.set_pass_timing(&d, timed)?
+        let mut t = TraceScene.new(&d)?
+        let world = World.new(&d, &mut r, &mut t)?
+        let shown = d.render_target(w, h)?
+        Result.Ok(Stage { d, r, t, world, shown, w, h, timed })
+    }
+    fn pixels(&self): Result<List<u8>> {
+        Result.Ok(self.d.read_rgba(self.r.output())?)
+    }
+    fn reference(&mut self, case: Case, frame: usize, paths: u32): Result<List<u8>> {
+        self.t.set_lights(&self.d, &self.world.rig(case, frame)?)?
+        let (_, traced) = self.world.things(case, frame)
+        self.t.place(&self.d, traced.as_slice())?
+        let camera = self.world.camera(case, frame, self.w as f32 / self.h as f32)
+        let mut p = PathTracer.new(&self.d, self.w, self.h)?
+        p.brightest = 30.0
+        for _ in 0..(paths + 7) / 8 {
+            p.trace(&self.d, &self.t, &camera, 8)?
+            self.d.queue()?.on_submitted_work_done()?
+        }
+        self.r.present_to(&self.d, p.output(), &self.shown, 0x000000ff)?
+        Result.Ok(self.d.read_rgba(&self.shown)?)
+    }
+    fn frame(&mut self, case: Case, frame: usize, tracer: &mut Option<LiveTracer>): Result<()> {
+        let rig = self.world.rig(case, frame)?
+        if self.timed {
+            self.r.start_pass_times()?
+        }
+        self.r.set_lights(&rig)?
+        let (drawn, traced) = self.world.things(case, frame)
+        let camera = self.world.camera(case, frame, self.w as f32 / self.h as f32)
+        if rig.directional_lights().len() > 0 && tracer.is_none() {
+            let shape = CascadeConfig {
+                cascade_count: 2,
+                near: 0.1,
+                far: 14.0,
+                split_lambda: 0.6,
+                shadow_map_size: 2048,
+            }
+            let _ = self.r.update_sun_shadows(&self.d, &camera, 0, drawn.as_slice(), shape)?
+        }
+        let _ = self.r.update_local_shadows(&self.d, drawn.as_slice())?
+        let q = RenderQueue.build(&camera, drawn.as_slice())
+        if let Option.Some(mut live) = *tracer {
+            self.t.set_lights(&self.d, &rig)?
+            self.t.place(&self.d, traced.as_slice())?
+            self.r.draw_surface(&self.d, &camera, &q)?
+            live.run(&self.d, &self.r, &self.t, &camera)?
+        }
+        let _ = self.r.draw(&self.d, &camera, &q, 0x000000ff)?
+        Result.Ok(())
+    }
+}
+
+Stage {
+    /// Draw `frames` of a case with a tier.
+    fn play(&mut self, case: Case, tier: Tier, frames: usize): Result<Row> {
+        if tier == Tier.Corners {
+            self.r.set_ssao(&self.d, SsaoConfig { radius: 0.5, bias: 0.02, strength: 0.7, samples: 16 })?
+        } else {
+            self.r.clear_ssao()?
+        }
+        let quality = tier.quality()
+        self.r.set_traced_light(&self.d, quality.is_some())?
+        self.r.clear_sun_shadows()
+        let mut live: Option<LiveTracer> = Option.None
+        if let Option.Some(q) = quality {
+            let mut made = LiveTracer.new(&self.d, q)?
+            made.set_timing(&self.d, self.timed)?
+            live = Option.Some(made)
+        }
+        let mut before: List<u8> = .new()
+        let mut ms: f64 = 0.0
+        let mut steps: List<(String, f64)> = .new()
+        // One frame alone can be disturbed by whatever else the card does.
+        let measured: usize = if self.timed { 16 } else { 0 }
+        for f in 0..frames {
+            self.frame(case, f, &mut live)?
+            if f + 2 == frames {
+                before = self.pixels()?
+            }
+            if f + measured >= frames {
+                let mut n: usize = 0
+                let mut note = |name: str, us: f64| {
+                    if n == steps.len() {
+                        steps.push((name.to_string(), 0.0))
+                    }
+                    if n < steps.len() {
+                        steps[n].1 += us / 1000.0 / measured as f64
+                    }
+                    ms += us / 1000.0 / measured as f64
+                    n += 1
+                }
+                for t in self.r.read_pass_times(&self.d)?.iter() {
+                    note(t.stage.name(), t.microseconds)
+                }
+                if live.is_some() {
+                    let mut l = live.take().unwrap()
+                    for t in l.read_times(&self.d)?.iter() {
+                        note(t.step.name(), t.microseconds)
+                    }
+                    live = Option.Some(l)
+                }
+            }
+        }
+        let mut text = String.new()
+        let mut i: usize = 0
+        while i < steps.len() {
+            // Passes of one kind that follow each other are one step.
+            let mut sum = steps[i].1
+            let mut j = i + 1
+            while j < steps.len() && steps[j].0 == steps[i].0 {
+                sum += steps[j].1
+                j += 1
+            }
+            text.push_str(format("  {steps[i].0} {sum:.2}").as_str())
+            i = j
+        }
+        Result.Ok(Row { pixels: self.pixels()?, before, ms, text })
+    }
+}
+
+priv struct Options {
+    width: u32,
+    height: u32,
+    paths: u32,
+    frames: usize,
+    out: Option<String>,
+    check: bool,
+    software: bool,
+    case: Option<Case>,
+}
+priv const USAGE: str = "trace-demo [--check] [--software] [--size 960x540] [--paths 2048] [--frames 90] [--case still|lamp|box|walk|dark] [--out FOLDER]"
+priv fn options(): Result<Options, String> {
+    let mut o = Options {
+        width: 960,
+        height: 540,
+        paths: 2048,
+        frames: 91,
+        out: Option.None,
+        check: false,
+        software: false,
+        case: Option.None,
+    }
+    let all = env.args()
+    let mut i: usize = 1
+    while i < all.len() {
+        let name = all[i].as_str()
+        if name == "--check" {
+            o.check = true
+            i += 1
+            continue
+        }
+        if name == "--software" {
+            o.software = true
+            i += 1
+            continue
+        }
+        if i + 1 >= all.len() {
+            return Result.Err(USAGE.to_string())
+        }
+        let value = all[i + 1].as_str()
+        if name == "--size" {
+            let sides: List<str> = value.split("x").collect()
+            if sides.len() != 2 {
+                return Result.Err("expected --size 960x540".to_string())
+            }
+            o.width = u32.parse(sides[0]) orelse 0
+            o.height = u32.parse(sides[1]) orelse 0
+        } else if name == "--paths" {
+            o.paths = u32.parse(value) orelse 0
+        } else if name == "--frames" {
+            o.frames = usize.parse(value) orelse 0
+        } else if name == "--out" {
+            o.out = Option.Some(value.to_string())
+        } else if name == "--case" {
+            for c in CASES {
+                if c.name() == value {
+                    o.case = Option.Some(c)
+                }
+            }
+            if o.case.is_none() {
+                return Result.Err(USAGE.to_string())
+            }
+        } else {
+            return Result.Err(USAGE.to_string())
+        }
+        i += 2
+    }
+    if o.width < 64 || o.height < 64 || o.width > 4096 || o.height > 4096 {
+        return Result.Err("the size must be 64 to 4096 pixels a side".to_string())
+    }
+    if o.paths == 0 || o.paths > 65536 || o.frames < 17 || o.frames > 10000 {
+        return Result.Err("expected 1 to 65536 paths and 17 to 10000 frames".to_string())
+    }
+    Result.Ok(o)
+}
+
+/// Every case with every tier, against the reference.
+priv fn measure(s: &mut Stage, o: &Options): Result<()> {
+    if let Option.Some(folder) = o.out {
+        fs.create_dir_all(folder.as_str())?
+    }
+    for case in CASES {
+        if o.case.is_some() && o.case != Option.Some(case) {
+            continue
+        }
+        let truth = s.reference(case, o.frames - 1, o.paths)?
+        if let Option.Some(folder) = o.out {
+            save(format("{folder}/{case.name()}-reference.png").as_str(), o.width, o.height, truth.clone())?
+        }
+        for tier in TIERS {
+            let row = s.play(case, tier, o.frames)?
+            let (quality, bright) = compare(row.pixels.as_slice(), truth.as_slice())
+            let (calm, _) = compare(row.pixels.as_slice(), row.before.as_slice())
+            println(
+                "{case.name():6} {tier.name():8} {quality:.1} dB, brightness {bright * 100.0:+.1} %, next frame {calm:.1} dB, {row.ms:.2} ms:{row.text}",
+            )
+            if let Option.Some(folder) = o.out {
+                save(format("{folder}/{case.name()}-{tier.name()}.png").as_str(), o.width, o.height, row.pixels)?
+            }
+        }
+    }
+    println("memory: scene {s.t.memory() / 1048576} MB for {s.t.triangles()} triangles in {s.t.places()} places")
+    Result.Ok(())
+}
+
+fn main(): Result<()> {
+    let o = match options() {
+        Result.Ok(o) => o,
+        Result.Err(why) => {
+            eprintln(why)
+            process.exit(2)
+        }
+    }
+    let mut s = Stage.new(o.width, o.height, !o.check, o.software)?
+    println("{s.d.info().name}, {o.width}x{o.height}")
+    if o.check {
+        return check(&mut s)
+    }
+    measure(&mut s, &o)
+}

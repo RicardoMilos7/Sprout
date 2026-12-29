@@ -1,0 +1,464 @@
+//! What rays can hit: shapes with a tree of boxes each, and a tree over the
+//! places where they stand. Moving things rebuilds only the small upper tree.
+//! It lies in ordinary storage buffers, so any card that WebGPU runs on can
+//! trace it in a shader.
+priv use gpu.{Buffer, BufferUsage, Device, GpuError}
+priv use sprout_math.{Transform3, Vec3f}
+priv use sprout_render3d.{LightRig, MeshData, PbrMaterial}
+priv use sprout_render_advanced.{Aabb, Bvh, Triangle}
+
+priv const NODE_WORDS: usize = 8
+priv const TRI_WORDS: usize = 16
+priv const PLACE_WORDS: usize = 16
+priv const PAINT_WORDS: usize = 12
+priv const LIGHT_WORDS: usize = 16
+
+fn trace_problem(message: str): GpuError {
+    GpuError { operation: "TraceScene".to_string(), message: message.to_string() }
+}
+
+/// One thing in the scene.
+struct TracePlace : Copy, Clone {
+    shape: u32,
+    paint: u32,
+    world: Transform3,
+}
+
+/// How much there is room for.
+struct TraceLimits : Copy, Clone, Eq, Debug {
+    triangles: usize,
+    places: usize,
+    paints: usize,
+    lights: usize,
+    /// Texels of all pictures together.
+    texels: usize,
+}
+TraceLimits {
+    fn default(): TraceLimits {
+        TraceLimits { triangles: 262144, places: 4096, paints: 1024, lights: 64, texels: 4194304 }
+    }
+}
+
+priv struct Shape : Copy, Clone {
+    root: u32,
+    bounds: Aabb,
+}
+
+struct TraceScene {
+    priv limits: TraceLimits,
+    priv shapes: List<Shape>,
+    priv triangles: usize,
+    priv nodes_used: usize,
+    priv texels_used: usize,
+    // Where a picture lies: first texel, width, height.
+    priv pictures: List<(u32, u32, u32)>,
+    priv paints: usize,
+    priv places: usize,
+    priv lights: usize,
+    priv suns: usize,
+    priv sky: [f32; 16],
+    priv words: List<u32>,
+    nodes: Buffer,
+    tris: Buffer,
+    spots: Buffer,
+    coats: Buffer,
+    lamps: Buffer,
+    texels: Buffer,
+}
+
+priv fn packed_direction(x: f32, y: f32, z: f32): u32 {
+    let sum = (x.abs() + y.abs() + z.abs()).max(1.0e-20)
+    let mut u = x / sum
+    let mut v = y / sum
+    if z < 0.0 {
+        let a = (1.0 - v.abs()) * if u >= 0.0 { 1.0 } else { -1.0 }
+        v = (1.0 - u.abs()) * if v >= 0.0 { 1.0 } else { -1.0 }
+        u = a
+    }
+    let code = |c: f32|: u32 { ((c.max(-1.0).min(1.0) * 32767.0).round() as i32 as u32) & 0xffff }
+    code(u) | code(v) << 16
+}
+priv fn push_node(out: &mut List<u32>, b: &Aabb, first: u32, second: u32) {
+    for v in [b.min.x, b.min.y, b.min.z] {
+        out.push(v.to_bits())
+    }
+    out.push(first)
+    for v in [b.max.x, b.max.y, b.max.z] {
+        out.push(v.to_bits())
+    }
+    out.push(second)
+}
+
+TraceScene {
+    fn new(device: &Device, limits: TraceLimits = TraceLimits.default()): Result<TraceScene, GpuError> {
+        if limits.triangles == 0
+            || limits.places == 0
+            || limits.paints == 0
+            || limits.lights == 0
+            || limits.triangles > 16777216
+            || limits.places > 1048576
+            || limits.paints > 1048576
+            || limits.lights > 65536 {
+            return Result.Err(
+                trace_problem("there must be room for something, and not for more than shaders can count"),
+            )
+        }
+        let most = device.limits().max_storage_buffer_binding_size
+        let room = |words: usize|: Result<Buffer, GpuError> {
+            let bytes = words.max(16) as u64 * 4
+            if bytes > most {
+                return Result.Err(trace_problem("more than one buffer of this card can hold"))
+            }
+            device.buffer(bytes, BufferUsage.storage())
+        }
+        // A tree with n leaves has fewer than 2n nodes.
+        let nodes = room((limits.triangles + limits.places) * 2 * NODE_WORDS)?
+        Result.Ok(
+            TraceScene {
+                limits,
+                shapes: .new(),
+                triangles: 0,
+                nodes_used: limits.places * 2,
+                texels_used: 0,
+                pictures: .new(),
+                paints: 0,
+                places: 0,
+                lights: 0,
+                suns: 0,
+                sky: [0.0; 16],
+                words: .new(),
+                nodes,
+                tris: room(limits.triangles * TRI_WORDS)?,
+                spots: room(limits.places * PLACE_WORDS)?,
+                coats: room(limits.paints * PAINT_WORDS)?,
+                lamps: room(limits.lights * LIGHT_WORDS)?,
+                texels: room(limits.texels)?,
+            },
+        )
+    }
+    fn triangles(&self): usize {
+        self.triangles
+    }
+    fn places(&self): usize {
+        self.places
+    }
+    fn lights(&self): usize {
+        self.lights
+    }
+    /// Whether the first light is a directional one.
+    fn has_sun(&self): bool {
+        self.suns > 0
+    }
+    fn sky(&self): [f32; 16] {
+        self.sky
+    }
+    /// Bytes of its buffers.
+    fn memory(&self): u64 {
+        // BLOCKED(carrot#2185): `iter().fold` over references adds up garbage.
+        let mut sum: u64 = 0
+        for b in [&self.nodes, &self.tris, &self.spots, &self.coats, &self.lamps, &self.texels] {
+            sum += b.size()
+        }
+        sum
+    }
+    /// Add a mesh. Its tree is built here, which takes about a millisecond for
+    /// a thousand triangles: do it while loading.
+    fn add_shape(&mut self, device: &Device, mesh: &MeshData): Result<u32, GpuError> {
+        let from = mesh.corners()
+        let count = from.len() / 36
+        if count == 0 || self.triangles + count > self.limits.triangles {
+            return Result.Err(trace_problem("no room for the triangles of this mesh"))
+        }
+        let point = |n: usize|: Vec3f { Vec3f.new(from[n], from[n + 1], from[n + 2]) }
+        let mut flat = List<Triangle>.with_capacity(count)
+        for t in 0..count {
+            flat.push(Triangle.new(point(t * 36), point(t * 36 + 12), point(t * 36 + 24)))
+        }
+        let tree = Bvh.build(flat.as_slice())
+        if self.nodes_used + tree.nodes.len() > (self.limits.triangles + self.limits.places) * 2 {
+            return Result.Err(trace_problem("no room for the boxes of this mesh"))
+        }
+        let queue = device.queue()?
+        self.words.clear()
+        for id in tree.tri_indices.iter() {
+            let at = id as usize * 36
+            let t = &tree.triangles[id as usize]
+            let edges = [
+                t.v0,
+                Vec3f.new(t.v1.x - t.v0.x, t.v1.y - t.v0.y, t.v1.z - t.v0.z),
+                Vec3f.new(t.v2.x - t.v0.x, t.v2.y - t.v0.y, t.v2.z - t.v0.z),
+            ]
+            for (k, e) in edges.iter().enumerate() {
+                let n = at + k * 12
+                self.words.push(e.x.to_bits())
+                self.words.push(e.y.to_bits())
+                self.words.push(e.z.to_bits())
+                self.words.push(packed_direction(from[n + 4], from[n + 5], from[n + 6]))
+            }
+            for k in 0..3 as usize {
+                self.words.push(packed_pair(from[at + k * 12 + 3], from[at + k * 12 + 7]))
+            }
+            self.words.push(packed_color(from, at))
+        }
+        queue.write_u32(&self.tris, (self.triangles * TRI_WORDS * 4) as u64, self.words.as_slice())?
+        self.words.clear()
+        for n in tree.nodes.iter() {
+            if n.tri_count > 0 {
+                push_node(&mut self.words, &n.bounds, self.triangles as u32 + n.left_or_first, n.tri_count)
+            } else {
+                // The left one always comes right after its parent.
+                push_node(&mut self.words, &n.bounds, self.nodes_used as u32 + n.right_child, 0)
+            }
+        }
+        queue.write_u32(&self.nodes, (self.nodes_used * NODE_WORDS * 4) as u64, self.words.as_slice())?
+        self.shapes.push(Shape { root: self.nodes_used as u32, bounds: tree.nodes[0].bounds })
+        self.triangles += count
+        self.nodes_used += tree.nodes.len()
+        Result.Ok(self.shapes.len() as u32 - 1)
+    }
+    /// Add a picture for base colours: sRGB with straight alpha, from the top.
+    fn add_picture(&mut self, device: &Device, width: u32, height: u32, pixels: [u8]): Result<u32, GpuError> {
+        let count = width as usize * height as usize
+        if count == 0 || pixels.len() != count * 4 {
+            return Result.Err(trace_problem("a picture needs four bytes for each texel"))
+        }
+        if self.texels_used + count > self.limits.texels {
+            return Result.Err(trace_problem("no room for this picture"))
+        }
+        device.queue()?.write_buffer(&self.texels, self.texels_used as u64 * 4, pixels)?
+        self.pictures.push((self.texels_used as u32, width, height))
+        self.texels_used += count
+        Result.Ok(self.pictures.len() as u32 - 1)
+    }
+    fn add_paint(&mut self, device: &Device, m: &PbrMaterial, picture: Option<u32>): Result<u32, GpuError> {
+        if self.paints == self.limits.paints {
+            return Result.Err(trace_problem("no room for this material"))
+        }
+        self.paints += 1
+        let id = self.paints as u32 - 1
+        self.set_paint(device, id, m, picture)?
+        Result.Ok(id)
+    }
+    fn set_paint(&mut self, device: &Device, id: u32, m: &PbrMaterial, picture: Option<u32>): Result<(), GpuError> {
+        if id as usize >= self.paints {
+            return Result.Err(trace_problem("unknown material"))
+        }
+        let mut image: (u32, u32, u32) = (0, 0, 0)
+        if let Option.Some(p) = picture {
+            if p as usize >= self.pictures.len() {
+                return Result.Err(trace_problem("unknown picture"))
+            }
+            image = self.pictures[p as usize]
+        }
+        let mut words: [u32; PAINT_WORDS] = [0; PAINT_WORDS]
+        for i in 0..4 as usize {
+            words[i] = m.base_color[i].to_bits()
+        }
+        for i in 0..3 as usize {
+            words[4 + i] = m.emissive[i].to_bits()
+        }
+        words[7] = m.metallic.to_bits()
+        words[8] = m.roughness.max(0.04).to_bits()
+        words[9] = image.0
+        words[10] = image.1
+        words[11] = image.2
+        device.queue()?.write_u32(&self.coats, id as u64 * PAINT_WORDS as u64 * 4, words[0..PAINT_WORDS])
+    }
+    /// The lights and the sky, as the forward renderer has them.
+    fn set_lights(&mut self, device: &Device, rig: &LightRig): Result<(), GpuError> {
+        let p = rig.pack_uniforms().map_err(|e|: GpuError { trace_problem(format("{e}").as_str()) })?
+        let (suns, points, spots) = (p.directional.len() / 8, p.points.len() / 12, p.spots.len() / 16)
+        if suns + points + spots > self.limits.lights {
+            return Result.Err(trace_problem("no room for all lights"))
+        }
+        let mut words = List<f32>.with_capacity((suns + points + spots) * LIGHT_WORDS)
+        for i in 0..suns {
+            let d = i * 8
+            let l = p.directional.as_slice()
+            let row: [f32; 16] = [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                l[d],
+                l[d + 1],
+                l[d + 2],
+                0.0,
+                l[d + 4] * l[d + 3],
+                l[d + 5] * l[d + 3],
+                l[d + 6] * l[d + 3],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ]
+            for v in row {
+                words.push(v)
+            }
+        }
+        for i in 0..points {
+            let d = i * 12
+            let l = p.points.as_slice()
+            let row: [f32; 16] = [
+                l[d],
+                l[d + 1],
+                l[d + 2],
+                1.0,
+                0.0,
+                -1.0,
+                0.0,
+                l[d + 3],
+                l[d + 4] * l[d + 7],
+                l[d + 5] * l[d + 7],
+                l[d + 6] * l[d + 7],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ]
+            for v in row {
+                words.push(v)
+            }
+        }
+        for i in 0..spots {
+            let d = i * 16
+            let l = p.spots.as_slice()
+            let bright = l[d + 12]
+            let row: [f32; 16] = [
+                l[d],
+                l[d + 1],
+                l[d + 2],
+                2.0,
+                l[d + 4],
+                l[d + 5],
+                l[d + 6],
+                l[d + 3],
+                l[d + 8] * bright,
+                l[d + 9] * bright,
+                l[d + 10] * bright,
+                l[d + 7],
+                l[d + 11],
+                0.0,
+                0.0,
+                0.0,
+            ]
+            for v in row {
+                words.push(v)
+            }
+        }
+        self.lights = suns + points + spots
+        self.suns = suns
+        for i in 0..16 as usize {
+            self.sky[i] = p.sky[i]
+        }
+        if !words.is_empty() {
+            device.queue()?.write_f32(&self.lamps, 0, words.as_slice())?
+        }
+        Result.Ok(())
+    }
+    /// Say where everything is now. Costs the processor about a microsecond for
+    /// each thing.
+    fn place(&mut self, device: &Device, all: [TracePlace]): Result<(), GpuError> {
+        if all.len() > self.limits.places {
+            return Result.Err(trace_problem("no room for so many things"))
+        }
+        let mut boxes = List<Triangle>.with_capacity(all.len())
+        for p in all {
+            if p.shape as usize >= self.shapes.len() || p.paint as usize >= self.paints {
+                return Result.Err(trace_problem("unknown shape or material"))
+            }
+            let own = self.shapes[p.shape as usize].bounds
+            let whole = p.world.matrix()
+            let m = whole.column_major()
+            let mut b = Aabb.empty()
+            for i in 0..8 as usize {
+                let x = if i & 1 == 0 { own.min.x } else { own.max.x }
+                let y = if i & 2 == 0 { own.min.y } else { own.max.y }
+                let z = if i & 4 == 0 { own.min.z } else { own.max.z }
+                b.expand_point(
+                    Vec3f.new(
+                        m[0] * x + m[4] * y + m[8] * z + m[12],
+                        m[1] * x + m[5] * y + m[9] * z + m[13],
+                        m[2] * x + m[6] * y + m[10] * z + m[14],
+                    ),
+                )
+            }
+            // The tree is made for triangles; this one fills its box.
+            boxes.push(Triangle.new(b.min, b.max, b.center()))
+        }
+        self.places = all.len()
+        if all.is_empty() {
+            return Result.Ok(())
+        }
+        let tree = Bvh.build(boxes.as_slice())
+        self.words.clear()
+        for n in tree.nodes.iter() {
+            push_node(
+                &mut self.words,
+                &n.bounds,
+                if n.tri_count > 0 { n.left_or_first } else { n.right_child },
+                n.tri_count,
+            )
+        }
+        let queue = device.queue()?
+        queue.write_u32(&self.nodes, 0, self.words.as_slice())?
+        self.words.clear()
+        for id in tree.tri_indices.iter() {
+            let p = &all[id as usize]
+            let back = p.world.inverse() orelse return Result.Err(trace_problem("a thing without a size"))
+            let whole = back.matrix()
+            let m = whole.column_major()
+            for row in 0..3 as usize {
+                for column in 0..4 as usize {
+                    self.words.push(m[column * 4 + row].to_bits())
+                }
+            }
+            let root = self.shapes[p.shape as usize].root
+            self.words.push(root)
+            self.words.push(p.paint)
+            self.words.push(0)
+            self.words.push(0)
+        }
+        queue.write_u32(&self.spots, 0, self.words.as_slice())
+    }
+}
+/// Two numbers as half floats.
+priv fn packed_pair(x: f32, y: f32): u32 {
+    half(x) | half(y) << 16
+}
+priv fn half(v: f32): u32 {
+    let bits = v.to_bits()
+    let sign = bits >> 16 & 0x8000
+    let exponent = (bits >> 23 & 255) as i32 - 112
+    if exponent <= 0 {
+        return sign
+    }
+    if exponent >= 31 {
+        return sign | 0x7bff
+    }
+    // Rounded to the nearest; a carry goes into the exponent, as it should.
+    let code = (exponent as u32) << 10 | (bits >> 13 & 1023)
+    sign | (code + (bits >> 12 & 1)).min(0x7bff)
+}
+/// The mean colour of the corners of a triangle.
+priv fn packed_color(from: [f32], at: usize): u32 {
+    let mut out: u32 = 0
+    for c in 0..4 as usize {
+        let mean = (from[at + 8 + c] + from[at + 20 + c] + from[at + 32 + c]) / 3.0
+        out = out | ((mean.max(0.0).min(1.0) * 255.0 + 0.5) as u32) << (c as u32 * 8)
+    }
+    out
+}
+
+test "numbers survive being packed" {
+    assert_eq(half(1.0), 0x3c00)?
+    assert_eq(half(-2.0), 0xc000)?
+    assert_eq(half(0.5), 0x3800)?
+    assert_eq(half(1.0e9), 0x7bff)?
+    assert_eq(half(1.0e-9), 0)?
+    assert_eq(packed_direction(0.0, 0.0, 1.0), 0)?
+    assert_eq(packed_direction(1.0, 0.0, 0.0), 32767)?
+    assert_eq(packed_direction(0.0, -1.0, 0.0), 0x80010000)?
+}
