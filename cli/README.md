@@ -226,7 +226,27 @@ packages require Apple Silicon macOS and Xcode: device and Simulator are
 is 15. Export never installs apps, starts a simulator, signs a binary, fetches
 an SDK, grants permissions, notarizes it or submits it to a store. A device
 IPA alone cannot be installed without the owner's certificate and profile.
-Signing, provisioning and any device-install steps are separate.
+Signing, provisioning and any device-install steps are separate: the receipt says
+`"signing": "unsigned"`, `"installed": false` and `"executed": false`.
+
+**Sign it yourself**, with keys that stay outside the project and the repository:
+
+- Android: `apksigner sign --ks YOUR.keystore --out signed.apk pong.apk`, then
+  `adb install signed.apk`. The package is already aligned; do not run `zipalign` after signing.
+- iPhone: put your provisioning profile into `Payload/SproutGame.app/embedded.mobileprovision`,
+  then `codesign --force --sign "Apple Development: …" --entitlements YOUR.plist Payload/SproutGame.app`
+  and zip `Payload` again. The bundle ID must be the profile's.
+- Simulator: `codesign --force --sign - SproutGame.app`, then `xcrun simctl install booted SproutGame.app`.
+
+**What the app does with the screen.** The picture is 32-bit sRGB in the size that the game
+names, at most 2048 by 2048. It is enlarged without smoothing to fit between notches, bars and
+round corners, and centered. No compressed textures are used, so there is nothing to choose
+between ASTC and ETC2. Up to eight fingers keep their own number. Leaving the app or turning
+the screen lets go of all fingers, and time away does not count. The match is kept while the
+app stays in memory; a new start begins a new one.
+
+`python3 scripts/play_mobile_game.py` plays an exported package on an emulator or simulator and
+judges pictures of the screen. The **Mobile spikes** workflow does so for both sample games.
 
 Set the application ID, display name, version and build in
 `sprout.mobile.json`; see the [sample and C ABI](../games/pong/mobile).
