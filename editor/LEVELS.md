@@ -80,6 +80,34 @@ yet, but not for those in `blank`. Tiles keep their numbers. It is one undo step
 is the tile with that shape, to give to `LevelEdit.DefineTile`. An outline is in pixels of
 the tile's picture, and `one_way` makes it hold up only what comes from above.
 
+## The parts of the level pane
+
+Studio's **Tile map** pane has four parts. Each change is one command of the level and one
+step to undo, and `sprout remote` and the command line take the same commands.
+
+- **Paint**: brush, eraser, fill and picker on the chosen layer. The other layers show
+  fainter behind and in front of it. A new level has square, diamond or hexagonal cells, and cuts
+  its tiles from the picture of the scene's tile map: their size, the edge around them
+  and the gap between them can be chosen.
+- **Tile** (`define_tile`): drag the corners of the outline that is solid, or press beside
+  it for a new corner; the pivot; the pictures of an animation and its speed in ticks of
+  1/60 second; other looks, chosen by place; and the terrain with a picture for each way
+  that the same terrain lies around it. *All neighbours from this part* takes 16 parts of
+  the picture in a row, or 64 for hexagons: add 1 for right, 2 down, 4 left and 8 up
+  (hexagons: right, down right, down left, left, up left, up right).
+- **Layers** (`put_layer`, `drop_layer`): order, name, opacity, and how fast a layer moves
+  with the view, for far hills or near leaves. A deleted layer comes back with its cells.
+- **Map** (`set_layout`): guides, lights and walls for the light. Drag them, or type where
+  they go; they keep to the grid, and to a guide that is near. *Walls from solid tiles*
+  makes few boxes out of the solid tiles of a layer with square cells. *Show the light*
+  darkens the map, and *Screen* frames what a device shows of the level at its scale, with
+  the safe part inside.
+
+Positions on the map are pixels of the level from the **middle** of its first cell. The 2D
+scene view and the game add each light over the picture, up to its walls: `light_reach` is
+the outline of what a light reaches, and `sample_light` the light at one pixel. A light does
+not darken the rest of a level.
+
 ## Brush commands and undo
 
 On press, `LevelStroke.begin(&doc, view, layer, tile, radius, point)` returns

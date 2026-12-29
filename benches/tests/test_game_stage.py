@@ -10,7 +10,7 @@ import game_stage as bench
 
 def mock_receipt():
     r = dict(workload="fixture", machine_id="same-host", system=["host"], compiler="pinned", processes=3, frames=5)
-    r["results"] = {str(n): {op: {"max_heap_requests": int(op not in bench.FRAMED), "time_ns": {"median": 100, "p99": 200}}
+    r["results"] = {str(n): {op: {"max_heap_requests": int(op not in bench.FRAMED), "time_ns": {"median": 100, "p99": 1_000_000}}
                               for op in bench.OPS} for n in bench.SIZES}
     return r
 
@@ -19,9 +19,18 @@ class Gate(unittest.TestCase):
     def test_exact_budget_and_same_host(self):
         base = mock_receipt()
         r = copy.deepcopy(base)
-        r["results"]["1000"]["events"]["time_ns"]["p99"] = 220
+        r["results"]["1000"]["events"]["time_ns"]["p99"] = 1_100_000
         self.assertEqual(bench.verify(r, base), [])
-        r["results"]["1000"]["events"]["time_ns"]["p99"] = 221
+        r["results"]["1000"]["events"]["time_ns"]["p99"] = 1_100_001
+        self.assertTrue(bench.verify(r, base))
+        r = copy.deepcopy(base)
+        r["results"]["1000"]["events"]["time_ns"]["median"] = 111
+        self.assertTrue(bench.verify(r, base))
+        # One late sample of a few microseconds is the machine, not the code.
+        for x, late in ((base, 10_700), (r, 30_700)):
+            x["results"]["1000"]["events"]["time_ns"] = {"median": 100, "p99": late}
+        self.assertEqual(bench.verify(r, base), [])
+        r["results"]["1000"]["events"]["time_ns"]["p99"] = 30_701
         self.assertTrue(bench.verify(r, base))
         r["machine_id"] = "elsewhere"
         with self.assertRaises(ValueError):

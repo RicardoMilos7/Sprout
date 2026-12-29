@@ -22,6 +22,9 @@ qualification.
 - Desktop game export and a second-machine export/play CI gate for supported
   desktop platforms. The browser and mobile targets have separate gates.
 
+- The level pane edits more than cells: outlines by dragging their corners, pivots,
+  animation, neighbour rules, layers, guides, lights and walls, on square, diamond and
+  hexagonal levels. The lights of a level shine in the game, and its walls stop them.
 - `sprout remote --allow-game` plays the project's real game for a tool: exact
   steps with input, the world and its systems, logs, times and pictures.
 - `sprout remote --allow-write` saves scenes, levels and other files of the

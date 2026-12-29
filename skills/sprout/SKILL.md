@@ -214,7 +214,8 @@ To build a level without a screen, the owner starts the server with
    `set_visual`, and `set_node` with a `TileMap` whose `texture` is the picture.
    For an existing scene, `asset.read` it and pass its text to `scene.load`.
 3. Make the level with `level.new`, name its tiles with `define_tile`, and paint
-   with `brush`, `flood` and `stamp`; `undo` takes a step back.
+   with `brush`, `flood` and `stamp`; `undo` takes a step back. `put_layer` and
+   `drop_layer` change layers, and `set_layout` guides, lights and walls.
 4. Write both with `scene.save` and `level.save`. Pass `replaces` for a file that
    exists.
 

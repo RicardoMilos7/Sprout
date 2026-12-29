@@ -74,6 +74,40 @@ def build_level(call):
     edit("redo")
 
 
+def build_tools(call):
+    """What the Tile, Layers and Map parts of the pane do, as commands. The other
+    half is editor/desktop/src/level_desk_tests.ct."""
+    def edit(method, **params):
+        return call("level.dispatch", method=method, params=params)
+
+    def at(x, y):
+        return dict(x=x, y=y)
+
+    call("level.new", width=8, height=8, seed=1234, grid=dict(kind="Diamond", width=16, height=8),
+         atlas=dict(width=64, height=16, tile_w=16, tile_h=16, margin=0, gap=0))
+    plain = dict(terrain=0, frame_ticks=1, variations=[], rules=[], pivot=at(0, 0), collision=[], one_way=False)
+    for id, frame in ((1, 0), (2, 1), (3, 3)):
+        edit("define_tile", **dict(plain, id=id, frames=[frame]))
+    edit("put_layer", id=2, name="Hills", order=-1, visible=True, locked=True, opacity=229,
+         parallax_x256=192, parallax_y256=256)
+    edit("define_tile", **dict(plain, id=1, frames=[0, 1], frame_ticks=3, pivot=at(0, 1),
+                               collision=[at(8, 2), at(16, 8), at(8, 12), at(0, 8)]))
+    edit("define_tile", **dict(plain, id=2, frames=[1], terrain=1, variations=[3], rules=[dict(mask=1, frame=3)]))
+    edit("brush", layer=1, tile=2, radius=0, cells=[at(1, 0)])
+    layout = dict(
+        guides_x=[24], guides_y=[], snap_grid=16,
+        lights=[dict(id=1, center=at(24, 32), radius=80, rgba=0x8ecbffff, strength256=288)],
+        occluders=[dict(id=1, origin=at(-16, 40), vertices=[at(0, 0), at(32, 0), at(32, 8), at(0, 8)])],
+        preview=dict(width=2556, height=1179, scale256=768, left=177, top=0, right=177, bottom=63))
+    edit("set_layout", **layout)
+    # A layer that goes away and comes back has its cells again.
+    edit("put_layer", id=3, name="Gone", order=1, visible=True, locked=False, opacity=255,
+         parallax_x256=256, parallax_y256=256)
+    edit("drop_layer", id=1)
+    edit("undo")
+    edit("drop_layer", id=3)
+
+
 def link(at, to):
     """A link to a folder, which needs no right on Windows as a junction."""
     if os.name == "nt":
@@ -123,6 +157,17 @@ def check(exe, home):
     assert [f["path"] for f in call("asset.list")["files"]] == \
         ["level.sprout.json", "scene.sprout.json", "sheet.png"]
     assert base64.b64decode(call("asset.read", path="sheet.png")["base64"]) == sheet
+
+    # The other tools of the pane, on a diamond level of its own project.
+    other = home / "tools"
+    other.mkdir()
+    tools = Remote(exe, other, allow=False, more=["--allow-write"])
+    build_tools(tools)
+    tools("level.save")
+    made, wanted = ((folder / name).read_bytes() for folder, name in
+                    ((other, "level.sprout.json"), (FIXTURE, "tools.sprout.json")))
+    assert made == wanted, f"tools.sprout.json is not what Studio saves:\n{made.decode(errors='replace')}"
+    tools.close()
 
     # A file is replaced only by who knows what is in it.
     call("level.dispatch", method="undo", params={})
