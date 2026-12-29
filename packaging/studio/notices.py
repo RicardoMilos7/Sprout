@@ -21,6 +21,18 @@ NATIVE={'carrot':'packages/export/src/licenses/Carrot-MIT.txt',
         'carrot-sans':'toolchain/packages/fonts/LICENSE-INTER.txt',
         'carrot-mono':'toolchain/packages/fonts/LICENSE-DEJAVU.txt',
         'unicode-data':'toolchain/packages/unicode/LICENSE-UNICODE.txt'}
+# What the text of each notice above says: (what it is, license).
+TERMS={'sprout-engine':('Sprout: engine, Studio, command line and templates','MIT'),
+       'carrot':('Carrot: compiler, standard library and packages','MIT'),
+       'jolt-mit':('Jolt Physics','MIT'),
+       'wgpu-mit':('wgpu-native, either of two licenses','MIT'),
+       'wgpu-apache':('wgpu-native, either of two licenses','Apache-2.0'),
+       'webgpu-c':('WebGPU C declarations','BSD-3-Clause'),
+       'accesskit-c':('AccessKit: screen readers','MIT'),
+       'accesskit-chromium':('AccessKit: parts from Chromium','BSD-3-Clause'),
+       'carrot-sans':('Inter, the font Carrot Sans','OFL-1.1'),
+       'carrot-mono':('DejaVu, the font Carrot Mono','Bitstream-Vera'),
+       'unicode-data':('Unicode tables','Unicode-3.0')}
 TRIPLES={'linux-x64':'x86_64-unknown-linux-gnu','macos-arm64':'aarch64-apple-darwin','windows-x64':'x86_64-pc-windows-msvc'}
 
 
@@ -155,6 +167,35 @@ def llvm_notices(root,prefix,platform):
         # Different release components sometimes use the same filename.
         dest=root/'licenses/llvm'/(digest(f)[:12]+'-'+f.name)
         copy_notice(f,dest)
+
+
+def overview(root):
+    """licenses/README.md: every part of this package, its license and its text."""
+    base=root/'licenses'
+    link=lambda f: f'[{f.name}]({f.relative_to(base).as_posix()})'
+    texts=lambda d: ', '.join(link(f) for f in sorted(d.rglob('*')) if f.is_file())
+    lines=['# Licenses in this package','','Sprout is under the MIT License. It brings the work of others, under these terms.','',
+           '| Part | License | Text |','| --- | --- | --- |']
+    for row in json.loads((base/'sources.json').read_text(encoding='utf-8')):
+        name,terms=TERMS[row['component']]
+        lines.append(f'| {name} | {terms} | {link(root/row["file"])} |')
+    if (base/'llvm').is_dir():
+        lines.append(f'| LLVM, in the compiler | Apache-2.0 WITH LLVM-exception, and what its files name | {texts(base/"llvm")} |')
+    if (base/'rust').is_dir():
+        lines.append(f'| Rust standard library, in the compiler | MIT OR Apache-2.0, and what its list names | {link(base/"rust/COPYRIGHT-library.html")} |')
+    for keg in sorted((base/'homebrew').glob('*')):
+        lines.append(f'| {keg.name} | See its text | {texts(keg)} |')
+    if (root/'lib/vcruntime140.dll').is_file():
+        lines.append('| Visual C++ runtime, `vcruntime140.dll` | Microsoft Visual Studio terms | [Microsoft](https://learn.microsoft.com/visualstudio/releases/2022/redistribution) |')
+    if (base/'cargo.json').is_file():
+        crates={}
+        for row in json.loads((base/'cargo.json').read_text(encoding='utf-8')):
+            key=(row['crate'],row['version'],row['licenseExpression'] or 'See its text')
+            crates.setdefault(key,[]).append(link(root/row['file']))
+        lines+=['','## Rust crates in the compiler','','| Crate | License | Text |','| --- | --- | --- |']
+        lines+=[f'| {n} {v} | {terms} | {", ".join(found)} |' for (n,v,terms),found in sorted(crates.items())]
+    lines+=['','Sample pictures, sounds and models are listed in [docs/third-party-notices.md](../docs/third-party-notices.md).','']
+    (base/'README.md').write_text('\n'.join(lines),encoding='utf-8',newline='\n')
 
 
 def homebrew_notices(source,brew,root):

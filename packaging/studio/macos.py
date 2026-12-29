@@ -12,7 +12,7 @@ import subprocess as sp
 import tempfile
 
 from stage import version
-from notices import homebrew_notices
+from notices import homebrew_notices, overview
 
 
 def run(cmd): sp.run(cmd,check=True)
@@ -86,6 +86,7 @@ def prepare(payload):
     binaries=[*payload.joinpath('bin').iterdir(), *payload.joinpath('programs').iterdir(),
               payload/'toolchain/bin/carrot', payload/'lib/libwgpu_native.dylib',payload/'lib/libaccesskit-0.24.0.dylib']
     link_closure(binaries, payload/'lib')
+    overview(payload)  # with what Homebrew has just added
     # This launcher is later copied to Contents/MacOS without an SDK lib/
     # sibling: require all of its own imports to be Apple system libraries.
     if not all(system(r) for r in dependencies(payload/'bin/sprout-studio')):

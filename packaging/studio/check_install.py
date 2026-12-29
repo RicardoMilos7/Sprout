@@ -23,7 +23,12 @@ def run(cmd,cwd,env):
 
 
 def verify_notices(root):
-    from notices import NATIVE
+    from notices import NATIVE, TERMS
+    listed=(root/'licenses/README.md').read_text(encoding='utf-8')
+    for name,terms in TERMS.values():
+        if f'| {name} | {terms} |' not in listed: raise ValueError(f'licenses/README.md does not list {name}')
+    for link in re.findall(r'\]\((?!https:)([^)]+)\)',listed):
+        if not (root/'licenses'/link).is_file(): raise ValueError(f'licenses/README.md names a missing file: {link}')
     known={'sprout-engine':'LICENSE', **NATIVE}
     rows=json.loads((root/'licenses/sources.json').read_text())
     if not isinstance(rows,list) or len(rows)!=len(known) or {r.get('component') for r in rows}!=set(known):

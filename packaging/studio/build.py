@@ -8,7 +8,7 @@ import subprocess as sp
 import sys
 
 from stage import ROOT, parser, stage, version
-from notices import first_party, llvm_notices, rust_notices, rust_std_notices
+from notices import first_party, llvm_notices, overview, rust_notices, rust_std_notices
 from windows_runtime import find
 
 
@@ -56,6 +56,7 @@ def build(v, output, scratch):
     rust_notices(output,src,target)
     rust_std_notices(output,src)
     llvm_notices(output,Path(env['LLVM_SYS_231_PREFIX']).resolve(),target)
+    overview(output)
 
 
 if __name__=='__main__':

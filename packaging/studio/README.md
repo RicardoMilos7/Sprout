@@ -75,8 +75,8 @@ release, change a setting or upload a file to a public release on its own.
 `.github/workflows/studio-rehearsal.yml` does everything of a release that needs
 no key: it builds the SDK on the three systems, packages it, and installs,
 starts and removes it on three other fresh machines, with `check_install.py`.
-It runs when packaging changes, once a week, and by hand
-(`gh workflow run "Studio packages, unsigned"`).
+No release is planned for now ([#131](https://github.com/RicardoMilos7/Sprout/issues/131)),
+so it runs only by hand: `gh workflow run "Studio packages, unsigned"`.
 
 The packagers write these only when asked with `--unsigned` (`-Unsigned` on
 Windows), and the files end in `-unsigned`: the checksum step of a release looks
@@ -85,11 +85,16 @@ publisher checks nor notarization, and the macOS one runs without the hardened
 runtime, because Apple Silicon starts only signed programs and an ad hoc
 signature has no publisher. Do not give these files to players or users.
 
+## Licenses
+
+Every package has `licenses/README.md`: each part, its license and a link to its
+text. `check_install.py --require-notices` fails when a part or a text is missing.
+
 ## What to review
 
 `python packaging/studio/review.py SDK contents.md` lists every native file of
 an SDK with its size, digest and the libraries it asks the system for, and
-every notice beside it. A rehearsal attaches one list for each system
+the license of every part. A rehearsal attaches one list for each system
 (`contents-*`) and shows it in its summary. It decides nothing: read the three
 lists, then write `notices/DISTRIBUTION.md`.
 

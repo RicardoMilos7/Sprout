@@ -5,6 +5,29 @@ from pathlib import Path
 import notices
 
 
+class LicenseListTests(unittest.TestCase):
+    def test_every_part_has_a_license_and_a_text_that_exists(self):
+        import json, re, tempfile
+        from pathlib import Path
+        from notices import NATIVE, TERMS, first_party, overview
+        self.assertEqual(set(TERMS),{'sprout-engine',*NATIVE})
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t)
+            for f in ['LICENSE',*NATIVE.values()]:
+                (root/f).parent.mkdir(parents=True,exist_ok=True);(root/f).write_text(f)
+            first_party(root,strict=True)
+            crate=root/'licenses/cargo/some-1.0/LICENSE';crate.parent.mkdir(parents=True);crate.write_text('text')
+            (root/'licenses/cargo.json').write_text(json.dumps([{'crate':'some','version':'1.0','licenseExpression':'ISC',
+                                                                 'file':'licenses/cargo/some-1.0/LICENSE'}]))
+            overview(root)
+            text=(root/'licenses/README.md').read_text(encoding='utf-8')
+            self.assertIn('| Jolt Physics | MIT | [Jolt-MIT.txt](jolt-mit/Jolt-MIT.txt) |',text)
+            self.assertIn('| some 1.0 | ISC |',text)
+            links=[x for x in re.findall(r'\]\(([^)]+)\)',text) if not x.startswith('../')]
+            self.assertEqual(len(links),len(TERMS)+1)
+            for link in links: self.assertTrue((root/'licenses'/link).is_file(),link)
+
+
 class NoticeTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)

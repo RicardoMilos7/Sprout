@@ -2,10 +2,9 @@
 """List what a Studio SDK distributes, for the owner's review. It decides nothing.
 
 Every native file with its size, digest and the system libraries it asks for, and
-every notice beside it. `notices/DISTRIBUTION.md` is written by a person who read this.
+the license of every part. `notices/DISTRIBUTION.md` is written by a person who read this.
 """
 import argparse
-from collections import defaultdict
 import json
 from pathlib import Path
 import re
@@ -45,17 +44,7 @@ def report(root):
            '','## Native files','','| File | MB | SHA-256 | Asks the system for |','| --- | --- | --- | --- |']
     for f in natives(root):
         lines.append(f'| `{f.relative_to(root).as_posix()}` | {f.stat().st_size/1e6:.1f} | `{digest(f)[:16]}` | {", ".join(needs(f,platform))} |')
-    lines+=['','## Notices of parts','','| Part | File |','| --- | --- |']
-    for row in json.loads((root/'licenses/sources.json').read_text(encoding='utf-8')):
-        lines.append(f'| {row["component"]} | `{row["file"]}` |')
-    for name in ('llvm','rust','homebrew'):
-        for f in sorted((root/'licenses'/name).rglob('*')):
-            if f.is_file(): lines.append(f'| {name} | `{f.relative_to(root).as_posix()}` |')
-    crates=defaultdict(set)
-    for row in json.loads((root/'licenses/cargo.json').read_text(encoding='utf-8')):
-        crates[row['licenseExpression'] or 'none stated'].add(f'{row["crate"]} {row["version"]}')
-    lines+=['','## Rust crates in the compiler','','| License they state | Crates |','| --- | --- |']
-    lines+=[f'| {k} | {", ".join(sorted(v))} |' for k,v in sorted(crates.items())]
+    lines+=['',(root/'licenses/README.md').read_text(encoding='utf-8').replace('# ','## ').replace('](','](licenses/').replace('](licenses/https:','](https:')]
     return '\n'.join(lines)+'\n'
 
 
