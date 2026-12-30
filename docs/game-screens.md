@@ -169,7 +169,7 @@ unfold a tree. Tab leaves the table.
 
 | | |
 | --- | --- |
-| A frame that scrolls | 1.0 ms with the picture, 99 % below 1.6 ms |
+| A frame that scrolls | 1.2 to 1.6 ms with the picture, 99 % below 2.6 ms |
 | Sort, or a letter in the search | 3 to 5 ms |
 | A frame of the game in which nothing changes | 1.4 ms |
 | A day that changes 400 rows | 8 ms in the game |
