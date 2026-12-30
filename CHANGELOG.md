@@ -10,6 +10,12 @@ qualification.
 
 ### Added
 
+- Games can keep items, units, prices and the like in data files. A struct marked `#[data]` has its
+  entries in `data/**/*.data.json`, and systems get them with `Data<Item>` by a typed `DataId<Item>`.
+  Every mistake is told at once with its file and line, and a changed file is taken over while the
+  game runs. Studio's new **Data** panel lists, searches, makes and changes entries, several at once,
+  and shows where one is used. `Files` reads text, tables and pictures for formats of a game's own.
+  `games/data-demo` is made this way. See [the guide](docs/game-data.md).
 - Games can draw what the engine did not foresee. Systems make textures, buffers and meshes
   with `Graphics`, change parts of them and use them on objects in 2D and 3D, and the component
   `ShaderMaterial` draws an object with a WGSL file of the project. The Inspector shows the values

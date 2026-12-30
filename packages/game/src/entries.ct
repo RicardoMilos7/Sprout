@@ -1,0 +1,591 @@
+//! Entries of data files, such as kinds of items or enemies: values that many objects
+//! share. A struct with `#[data]` says what an entry holds, the project's `data` folder
+//! has the entries, and systems read them through `Data`.
+priv use std.mem
+priv use std.reflect.TypeKind
+priv use std.serialize.{DeError, Deserializer, Serializer}
+
+priv use json
+priv use sprout_data.{DataFault, Library, MAX_ENTRY_NAME, NodeKind, Sheet, Tree}
+
+priv use changes.ChangeKey
+priv use core.{Access, Cell, Core, SystemParam}
+priv use params.dirty
+priv use value.{Component, fields_of}
+priv use wire.Part
+
+priv const WORDS: usize = 6
+/// The name of an entry as numbers, so that an id is copied and compared at once.
+struct DataKey : Copy, Clone, Eq, Hash {
+    priv words: [u64; WORDS],
+}
+DataKey {
+    fn new(name: str): Option<DataKey> {
+        if name.len() > MAX_ENTRY_NAME {
+            return Option.None
+        }
+        let mut words = [0 as u64; WORDS]
+        let mut i: usize = 0
+        for b in name.bytes() {
+            words[i / 8] = words[i / 8] | (b as u64) << ((i % 8) as u64 * 8)
+            i += 1
+        }
+        Option.Some(DataKey { words })
+    }
+    fn text(&self): String {
+        let mut bytes = List<u8>.with_capacity(MAX_ENTRY_NAME)
+        for i in 0..MAX_ENTRY_NAME {
+            let b = (self.words[i / 8] >> ((i % 8) as u64 * 8)) as u8
+            if b == 0 {
+                break
+            }
+            bytes.push(b)
+        }
+        String.from_utf8(bytes) orelse String.new()
+    }
+    fn is_none(&self): bool {
+        self.words[0] == 0
+    }
+}
+
+/// Which entry of a type, by its name. A field of a component, a resource or another entry
+/// can hold one; files write it as the name, and an empty one stands for none.
+struct DataId<T> : Copy, Clone {
+    key: DataKey,
+}
+DataId<T> {
+    /// The entry of this name, whether there is one or not. One that is too long for a
+    /// name is none.
+    fn new(name: str): DataId<T> {
+        DataId<T> { key: DataKey.new(name) orelse DataKey { words: [0 as u64; WORDS] } }
+    }
+    fn none(): DataId<T> {
+        DataId<T>.new("")
+    }
+    fn is_none(&self): bool {
+        self.key.is_none()
+    }
+    fn name(&self): String {
+        self.key.text()
+    }
+}
+DataId<T> : Default {
+    fn default(): DataId<T> {
+        DataId<T>.none()
+    }
+}
+DataId<T> : Eq {
+    fn eq(&self, other: &DataId<T>): bool {
+        self.key == other.key
+    }
+}
+DataId<T> : Hash {
+    fn hash_from(&self, state: u64): u64 {
+        self.key.hash_from(state)
+    }
+}
+DataId<T> : Display {
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(self.name().as_str())
+    }
+}
+DataId<T> : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        f.write_str(format("{} {:?}", T.name, self.name()).as_str())
+    }
+}
+DataId<T> : Serialize {
+    fn serialize<S: Serializer>(&self, s: &mut S): Result<(), DeError> {
+        s.serialize_str(self.name().as_str())
+    }
+}
+DataId<T> : Deserialize {
+    fn deserialize<D: Deserializer>(d: &mut D): Result<DataId<T>, DeError> {
+        let name = d.deserialize_str()?
+        match DataKey.new(name.as_str()) {
+            Option.Some(key) => Result.Ok(DataId<T> { key }),
+            Option.None => Result.Err(
+                DeError {
+                    message: format("a name of an entry has at most {} letters", MAX_ENTRY_NAME),
+                    path: String.new(),
+                },
+            ),
+        }
+    }
+}
+
+/// An entry that some value names.
+struct DataLink : Clone {
+    /// The full name of its type, and the short one.
+    path: String,
+    short: String,
+    key: DataKey,
+}
+/// Values that can name entries, themselves or in what they hold.
+priv interface DataLinks {
+    fn links(&self, out: &mut List<DataLink>)
+}
+DataId<T> : DataLinks {
+    fn links(&self, out: &mut List<DataLink>) {
+        if !self.is_none() {
+            out.push(DataLink { path: T.path.to_string(), short: T.name.to_string(), key: self.key })
+        }
+    }
+}
+List<T> : DataLinks {
+    fn links(&self, out: &mut List<DataLink>) {
+        for item in self.iter() {
+            links_of(&item, out)
+        }
+    }
+}
+Option<T> : DataLinks {
+    fn links(&self, out: &mut List<DataLink>) {
+        if let Option.Some(item) = *self {
+            links_of(&item, out)
+        }
+    }
+}
+Map<K, V> : DataLinks where K: Hash + Eq {
+    fn links(&self, out: &mut List<DataLink>) {
+        for (key, value) in self.iter() {
+            links_of(&key, out)
+            links_of(&value, out)
+        }
+    }
+}
+/// Every entry that a value names.
+fn links_of<T>(value: &T, out: &mut List<DataLink>) {
+    if implements<T, DataLinks>() {
+        value.links(out)
+    } else if T.kind == TypeKind.Struct {
+        for f in T.fields {
+            // Only what files and scenes can hold.
+            if f.is_pub && implements<f.Type, Serialize>() {
+                links_of<f.Type>(&value.{f.name}, out)
+            }
+        }
+    }
+}
+/// The names of entries there are, by the full name of their type.
+struct Known {
+    priv types: Map<String, Map<DataKey, bool>>,
+}
+Known {
+    fn new(): Known {
+        Known { types: .new() }
+    }
+    fn open(&mut self, path: str) {
+        let _ = self.types.insert(path.to_string(), .new())
+    }
+    fn add(&mut self, path: str, key: DataKey) {
+        if let Option.Some(all) = self.types.get_mut(&path.to_string()) {
+            let _ = all.insert(key, true)
+        }
+    }
+    /// Why a link leads nowhere.
+    fn missing(&self, link: &DataLink): Option<String> {
+        match self.types.get(&link.path) {
+            Option.None => Option.Some(format("{} has no #[data] above it", link.short)),
+            Option.Some(all) if all.contains_key(&link.key) => Option.None,
+            Option.Some(_) => Option.Some(format("there is no {} called {}", link.short, link.key.text())),
+        }
+    }
+    /// What `value` names in vain.
+    fn lacking<T>(&self, value: &T, out: &mut List<String>) {
+        let mut links = List<DataLink>.new()
+        links_of(value, &mut links)
+        for link in links.iter() {
+            if let Option.Some(why) = self.missing(&link) {
+                out.push(why)
+            }
+        }
+    }
+}
+
+/// All entries of one type.
+struct Table<T> {
+    ids: List<DataId<T>>,
+    values: List<T>,
+    index: Map<DataKey, usize>,
+    /// Another one after each change.
+    revision: u64,
+}
+Table<T> {
+    fn new(): Table<T> {
+        Table<T> { ids: .new(), values: .new(), index: .new(), revision: 0 }
+    }
+}
+Table<T> : ChangeKey {
+    fn change_key(&self): String {
+        format("{}", self.revision)
+    }
+}
+
+/// Read the entries of a type with `#[data]`.
+struct Data<T> {
+    priv table: &Table<T>,
+    priv dirty: bool,
+}
+Data<T> : SystemParam {
+    fn access(out: &mut Access) {
+        out.table<T, Table<T>>()
+    }
+    fn fetch(cell: &Cell): Data<T> {
+        let flag = dirty<Table<T>>(cell)
+        Data<T> { table: cell.core().world.resource_ref<Table<T>>().unwrap(), dirty: flag }
+    }
+}
+Data<T> {
+    /// The entry, or None when there is none of this name.
+    fn get(&self, id: DataId<T>): Option<&T> {
+        let at = self.table.index.get(&id.key)?
+        Option.Some(&self.table.values[*at])
+    }
+    /// The id of the entry with this name, if there is one.
+    fn find(&self, name: str): Option<DataId<T>> {
+        let id = DataId<T>.new(name)
+        if self.table.index.contains_key(&id.key) {
+            Option.Some(id)
+        } else {
+            Option.None
+        }
+    }
+    fn len(&self): usize {
+        self.table.values.len()
+    }
+    /// Every entry, in the order of the files and the lines in them.
+    fn all(&self): [T] {
+        self.table.values.as_slice()
+    }
+    /// The ids of `all`, in the same order.
+    fn ids(&self): [DataId<T>] {
+        self.table.ids.as_slice()
+    }
+    /// Whether the files were read since this system ran last.
+    fn changed(&self): bool {
+        self.dirty
+    }
+}
+
+/// One data type, without its type.
+interface TableKind {
+    fn name(&self): String
+    fn path(&self): String
+    fn blank(&self): Part
+    fn open(&self, core: &mut Core)
+    /// Read the entries of this type and what they name. Nothing changes until `put`.
+    fn read(&self, from: &Library, links: &mut List<PlacedLink>, faults: &mut List<DataFault>): any Loaded
+}
+/// Entries that were read and can take the place of the old ones.
+interface Loaded {
+    fn put(&mut self, core: &mut Core)
+}
+/// An entry that a file names.
+struct PlacedLink {
+    link: DataLink,
+    file: String,
+    line: usize,
+    whose: String,
+}
+struct TableOf<T> {
+    name: String,
+}
+priv struct Fresh<T> {
+    table: Option<Table<T>>,
+}
+Fresh<T> : Loaded {
+    fn put(&mut self, core: &mut Core) {
+        let mut table = self.table.take() orelse return
+        table.revision = core.world.resource_ref<Table<T>>().map(|old| old.revision + 1) orelse 1
+        let _ = core.world.set_resource(table)
+    }
+}
+TableOf<T> : TableKind where T: Component {
+    fn name(&self): String {
+        self.name.clone()
+    }
+    fn path(&self): String {
+        T.path.to_string()
+    }
+    fn blank(&self): Part {
+        Part { name: self.name.clone(), fields: fields_of(&T.blank()) }
+    }
+    fn open(&self, core: &mut Core) {
+        let _ = core.world.set_resource(Table<T>.new())
+    }
+    fn read(&self, from: &Library, links: &mut List<PlacedLink>, faults: &mut List<DataFault>): any Loaded {
+        let mut table = Table<T>.new()
+        for sheet in from.sheets.iter() {
+            if sheet.of != self.name {
+                continue
+            }
+            for e in sheet.entries.iter() {
+                let mut value = T.blank()
+                let whose = format("{} {}", self.name, e.name)
+                for node in sheet.tree.kids(e.node).iter() {
+                    read_field(&mut value, &sheet, node, whose.as_str(), links, faults)
+                }
+                let id = DataId<T>.new(e.name.as_str())
+                let _ = table.index.insert(id.key, table.values.len())
+                table.ids.push(id)
+                table.values.push(value)
+            }
+        }
+        Fresh<T> { table: Option.Some(table) }
+    }
+}
+
+priv fn read_field<T>(
+    value: &mut T,
+    sheet: &Sheet,
+    node: usize,
+    whose: str,
+    links: &mut List<PlacedLink>,
+    faults: &mut List<DataFault>,
+) {
+    let tree = &sheet.tree
+    let key = tree.key(node)
+    let mut fault = |line: usize, text: String| {
+        faults.push(DataFault { file: sheet.file.clone(), line, text: format("{}: {}", whose, text) })
+    }
+    let mut names = List<String>.new()
+    for f in T.fields {
+        if implements<f.Type, Deserialize>() && implements<f.Type, Serialize>() {
+            names.push(f.name.clone())
+            if f.name == key {
+                match read_value<f.Type>(tree, node) {
+                    Option.Some(v) => {
+                        let mut found = List<DataLink>.new()
+                        links_of(&v, &mut found)
+                        for link in found.into_iter() {
+                            let line = line_of(tree, node, link.key.text().as_str())
+                            links.push(PlacedLink { link, file: sheet.file.clone(), line, whose: whose.to_string() })
+                        }
+                        value.{f.name} = v
+                    }
+                    Option.None => {
+                        let mut wrong = List<(usize, String)>.new()
+                        problems<f.Type>(tree, node, &mut wrong)
+                        for (at, why) in wrong.into_iter() {
+                            // An error that names a field needs no value to be understood.
+                            let told = if why.contains("field '") {
+                                format("{}: {}", key, why)
+                            } else {
+                                format("{}: {}, not {}", key, why, clipped(tree.code(at)))
+                            }
+                            fault(
+                                if why.starts_with("unknown field") { tree.nodes[at].key_line } else { tree.line(at) },
+                                told,
+                            )
+                        }
+                    }
+                }
+                return
+            }
+        }
+    }
+    fault(tree.nodes[node].key_line, format("there is no field {}; it has: {}", key, names.join(", ")))
+}
+priv fn clipped(code: str): String {
+    let mut end = code.len().min(40)
+    while !code.is_char_boundary(end) {
+        end -= 1
+    }
+    let text = code[0..end].split_whitespace().map(|w| w.to_string()).collect<List<String>>().join(" ")
+    if end < code.len() {
+        format("{}…", text)
+    } else {
+        text
+    }
+}
+priv fn read_value<T: Deserialize>(tree: &Tree, node: usize): Option<T> {
+    if let Result.Ok(v) = json.from_str<T>(tree.code(node)) {
+        return Option.Some(v)
+    }
+    // A colour such as "0xffcc33".
+    let text = tree.words(node)?
+    let n = u64.parse_radix(text.strip_prefix("0x")?, 16).ok()?
+    json.from_str<T>(format("{}", n).as_str()).ok()
+}
+priv interface Items {}
+List<T> : Items {}
+// Everything that keeps a value from being a `T`. A reader stops at the first of it, so
+// each part is read by itself.
+priv fn problems<T: Deserialize>(tree: &Tree, node: usize, out: &mut List<(usize, String)>) {
+    let Result.Err(e) = json.from_str<T>(tree.code(node)) else {
+        return
+    }
+    let before = out.len()
+    if implements<T, Items>() {
+        if tree.nodes[node].kind == NodeKind.List {
+            // BLOCKED(carrot#2275): the item type of any list, without asking what `u128` implements.
+            for param in T.params {
+                // The other one is its allocator.
+                if param.index == 0 {
+                    for k in tree.kids(node).iter() {
+                        problems<param.Type>(tree, k, out)
+                    }
+                }
+            }
+        }
+    } else if T.kind == TypeKind.Struct {
+        for f in T.fields {
+            if f.is_pub && implements<f.Type, Deserialize>() {
+                if let Option.Some(k) = tree.kid(node, f.name.as_str()) {
+                    problems<f.Type>(tree, k, out)
+                }
+            }
+        }
+    }
+    let said = e.message.as_str()
+    if out.len() == before || said.starts_with("unknown field") || said.starts_with("missing field") {
+        let last = blame(tree, node, &e)
+        if !out.contains(&last) {
+            out.push(last)
+        }
+    }
+}
+// Which value a reader stumbled over, and why. Its error counts lines and columns from the
+// start of the text it was given, or only names the field.
+// BLOCKED(carrot#2274): the path in the error leaves out places in lists and maps.
+priv fn blame(tree: &Tree, node: usize, e: &DeError): (usize, String) {
+    let said = e.message.as_str()
+    if let (Option.Some(rest), Option.Some(colon)) = (said.strip_prefix("line "), said.find_str(": ")) {
+        let numbers = rest[0..colon - 5].replace(" column ", "")
+        let mut parts = numbers.split(",")
+        let line = usize.parse(parts.next() orelse "") orelse 1
+        let column = usize.parse(parts.next() orelse "") orelse 1
+        let code = tree.code(node)
+        let mut start: usize = 0
+        for _ in 1..line {
+            start = code[start..code.len()].find('\n').map(|i| start + i + 1) orelse start
+        }
+        let place = tree.nodes[node].from + start + column - 1
+        let mut at = node
+        for i in node..tree.nodes[node].next {
+            if tree.nodes[i].from <= place {
+                at = i
+            }
+        }
+        return (at, said[colon + 2..said.len()].to_string())
+    }
+    let top = follow(tree, node, e.path.as_str())
+    let field = said.split("'").nth(1) orelse ""
+    let (unknown, missing) = (said.starts_with("unknown field"), said.starts_with("missing field"))
+    if unknown || missing {
+        for i in node..tree.nodes[node].next {
+            if tree.nodes[i].kind != NodeKind.Object || i < top && !unknown {
+                continue
+            }
+            match tree.kid(i, field) {
+                Option.Some(k) if unknown => return (k, said.to_string()),
+                Option.None if missing => return (i, said.to_string()),
+                _ => {}
+            }
+        }
+    }
+    (top, said.to_string())
+}
+// The value that a path such as `stops[2].wait` leads to, as far as it goes.
+priv fn follow(tree: &Tree, node: usize, path: str): usize {
+    let mut at = node
+    let parts = path.replace("[", ".").replace("]", "")
+    for part in parts.split(".") {
+        if part.is_empty() || part == "Some" {
+            continue
+        }
+        let next = match tree.nodes[at].kind {
+            NodeKind.Object => tree.kid(at, part),
+            NodeKind.List => {
+                let all = tree.kids(at)
+                let i = usize.parse(part) orelse all.len()
+                if i < all.len() {
+                    Option.Some(all[i])
+                } else {
+                    Option.None
+                }
+            }
+            _ => Option.None,
+        }
+        at = next orelse return at
+    }
+    at
+}
+priv fn line_of(tree: &Tree, node: usize, name: str): usize {
+    for i in node..tree.nodes[node].next {
+        if tree.nodes[i].kind == NodeKind.Text && tree.words(i).is_some_and(|w| w.as_str() == name) {
+            return tree.line(i)
+        }
+    }
+    tree.line(node)
+}
+/// Read data files for a game that has these types. True when they are in use now; with
+/// `careful` a single mistake keeps everything as it was.
+fn take_data(
+    core: &mut Core,
+    kinds: &List<any TableKind>,
+    files: [sprout_data.DataText],
+    careful: bool,
+): (bool, List<DataFault>) {
+    let mut from = Library.read(files)
+    let mut faults = mem.replace(&mut from.faults, List<DataFault>.new())
+    let types: List<String> = kinds.iter().map(|k| k.name()).collect()
+    for sheet in from.sheets.iter() {
+        if !types.contains(&sheet.of) {
+            let have = if types.is_empty() {
+                "this game has none".to_string()
+            } else {
+                format("there are: {}", types.join(", "))
+            }
+            faults.push(DataFault {
+                file: sheet.file.clone(),
+                line: sheet.type_line,
+                text: format("there is no struct {} with #[data]; {}", sheet.of, have),
+            })
+        }
+    }
+    let mut known = Known.new()
+    for kind in kinds.iter() {
+        let path = kind.path()
+        known.open(path.as_str())
+        for name in from.names(kind.name().as_str()).iter() {
+            if let Option.Some(key) = DataKey.new(name.as_str()) {
+                known.add(path.as_str(), key)
+            }
+        }
+    }
+    let mut links = List<PlacedLink>.new()
+    let mut loaded = List<any Loaded>.new()
+    for kind in kinds.iter() {
+        loaded.push(kind.read(&from, &mut links, &mut faults))
+    }
+    for placed in links.iter() {
+        if let Option.Some(why) = known.missing(&placed.link) {
+            faults.push(DataFault {
+                file: placed.file.clone(),
+                line: placed.line,
+                text: format("{}: {}", placed.whose, why),
+            })
+        }
+    }
+    // In the order of files and lines, whoever found them.
+    let order: Map<String, usize> = files.iter().enumerate().map(|(i, f)| (f.file.clone(), i)).collect()
+    faults.sort_by(|a: &DataFault, b: &DataFault|: Ordering {
+        let (x, y) = (order.get(&a.file).map(|i| *i) orelse 0, order.get(&b.file).map(|i| *i) orelse 0)
+        if x == y {
+            a.line.cmp(&b.line)
+        } else {
+            x.cmp(&y)
+        }
+    })
+    if careful && !faults.is_empty() {
+        return (false, faults)
+    }
+    for mut table in loaded.into_iter() {
+        table.put(core)
+    }
+    core.known = known
+    core.data = files.to_list()
+    (true, faults)
+}

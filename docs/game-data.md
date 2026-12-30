@@ -1,0 +1,149 @@
+# Keep items, units and levels in data files
+
+What many things share, such as the kinds of items, crops or enemies, does not belong in code or
+in every scene. Mark a struct with `#[data]`, and its entries are files of the project: change them
+in Studio's **Data** panel or by hand, while the game runs.
+
+Open `games/data-demo` in Studio and press **Play**. Its grounds and crops are data files, and the
+island itself is a picture.
+
+![An island made of data files](images/data-island.png)
+
+## Say what an entry is
+
+```carrot
+priv use sprout_game.{Data, DataId, Log, Pick, Query, component, data, edit, system}
+
+/// Something that grows and is sold.
+#[data]
+struct Crop {
+    title: String,
+    #[edit(pick: Pick.Color)] tint: u32,
+    #[edit(min: 0.5, unit: "s")] seconds: f32,
+    price: i32,
+    /// What it turns into when nobody picks it.
+    becomes: DataId<Crop>,
+}
+
+#[component]
+struct Field {
+    crop: DataId<Crop>,
+}
+
+#[system]
+fn count(fields: Query<&Field>, crops: Data<Crop>, log: Log) {
+    let mut worth = 0
+    for field in fields.iter() {
+        if let Option.Some(crop) = crops.get(field.crop) {
+            worth += crop.price
+        }
+    }
+    if crops.changed() {
+        log.info(format("{} kinds of crops, {} coins on the fields", crops.len(), worth).as_str())
+    }
+}
+```
+
+| Of `Data<Crop>` | Gives |
+| --- | --- |
+| `get(id)` | The entry, or nothing for the empty id |
+| `find("wheat")` | The id of a name |
+| `all()`, `ids()`, `len()` | Every entry and every id, in the order of files and lines |
+| `changed()` | True in the first frame and after a file changed |
+
+- A `DataId<Crop>` is as cheap to copy as a number. Scenes, saves and data files hold it as the
+  entry's name.
+- Fields can be numbers, text, `bool`, `Vec3`, enums, structs, `Option`, `List` and ids of any data
+  type. `#[edit(…)]` means the same as in the [Inspector](../packages/game/README.md).
+- Views get `Data<Crop>` as well, and are made again when it changed.
+
+## Write entries
+
+Any file below `data/` that ends in `.data.json` holds entries of one type. A type can have many files.
+
+```json
+{
+  "type": "Crop",
+  "entries": {
+    "wheat": { "title": "Wheat", "tint": "0xe8c65a", "seconds": 4, "price": 3 },
+    "weeds": { "title": "Weeds" }
+  }
+}
+```
+
+A field that is left out has the value of the struct's `Default`, or else zero, `false` or nothing.
+
+**All mistakes are told at once**, each with its file and line: fields that do not exist, values of
+another type, names used twice, and ids of entries that are missing, also those in components and
+resources of a scene:
+
+```text
+data/crops.data.json:8: Crop wheat: there is no field prize; it has: title, tint, seconds, price
+```
+
+A game starts with what is right. While it runs, a changed file is taken over within a second; if
+anything is wrong with it, the game keeps the data it had. An export with a mistake is refused.
+
+## The Data panel
+
+![The Data panel](../editor/studio-data.png)
+
+**View → Data** (Ctrl+5) lists the entries of each type.
+
+- **Search** looks in names and values. The field below it names a new entry.
+- Turn on **Pick several entries** to change them together. A field where they differ says so.
+- Every change is written at once, so a playing game shows it. **Undo** takes it back, unless
+  another program changed the file since.
+- **Used by** lists what names the entry: other entries, objects and resources of every scene and
+  prefab, and text in the code that is exactly its name. Renaming an entry also changes the data
+  files that name it; scenes and code are only told about.
+- Mistakes are listed without building the game. Click one to open its line.
+
+A component with a `DataId` field offers the entries in the Inspector.
+
+## Read other files
+
+`Files` reads anything else below `data/`, for formats of your own:
+
+```carrot
+priv use sprout_game.{Files, Log, system}
+
+struct Colour : Deserialize {
+    colour: String,
+    ground: String,
+}
+
+#[system]
+fn read_map(files: Files, log: Log) {
+    if !files.changed() {
+        return
+    }
+    match (files.picture("data/island.png"), files.rows<Colour>("data/colours.csv")) {
+        (Result.Ok(map), Result.Ok(colours)) => log.info(
+            format("{} by {}, {:08x} in the corner, {} colours", map.width, map.height, map.at(0, 0), colours.len())
+                .as_str(),
+        ),
+        (Result.Err(why), _) | (_, Result.Err(why)) => log.warn(why.as_str()),
+    }
+}
+```
+
+| Of `Files` | Gives |
+| --- | --- |
+| `text(file)`, `bytes(file)` | The whole file |
+| `table(file)` | A CSV table with `get(row, column)` and `number(row, column)`; `split: ';'` for others |
+| `rows<T>(file)` | Its rows as values of a struct |
+| `picture(file)` | `width`, `height` and `at(x, y)` as `0xrrggbbaa`, from PNG, JPEG, WebP and others |
+| `list("data/maps")` | The files in a folder |
+| `changed()` | True in the first frame and after any file below `data/` changed |
+
+Reading takes time: do it when `changed()` says so and keep what you made of it in a resource.
+
+## Limits
+
+- 10,000 entries in 20 files start in 85 ms on the reference PC in an optimised build, and in
+  0.3 s in a debug build. A change in the Data panel then takes 0.1 s.
+- An entry's name is at most 48 bytes: a to z, A to Z, digits, `_`, `-` and `.`.
+- Files other than entries can be up to 256 MiB each.
+- Games in a browser have no `data/` folder yet.
+- The game cannot write to `data/`.

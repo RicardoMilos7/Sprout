@@ -1,0 +1,888 @@
+//! The entries of a project's data files as Studio edits them. Every change is written
+//! to its file at once, so a game that plays takes it over, and can be undone. What is
+//! wrong anywhere in the files is known without building the game.
+priv use std.path.Path
+priv use std.time.Instant
+
+priv use sprout_commands.PartUse
+priv use sprout_data.{
+    DATA_ENDING,
+    DATA_FOLDER,
+    DataDoc,
+    DataFault,
+    DataText,
+    DocEntry,
+    Library,
+    data_stamp,
+    name_trouble,
+    read_data,
+}
+priv use sprout_script_host.{DataUse, Found, FoundField, FoundKind, GameCode, bare_type, is_number, plain_text}
+priv use tempfile.TempFile
+
+priv use part_desk.FieldKey
+priv use studio.{Msg, Studio}
+
+/// Entries shown at once.
+const ENTRY_PAGE: usize = 100
+/// How many changes can be undone.
+priv const STEPS: usize = 200
+priv const MAX_SOURCE: usize = 4000000
+
+enum DataEvent : Clone, Eq, Debug {
+    /// Show the entries of a type.
+    Kind(String),
+    /// Pick an entry of the type on show; with `More` on, one more or one less.
+    Pick(String),
+    More,
+    PickAll,
+    /// Show an entry of any type.
+    Open(String, String),
+    Search(String),
+    Page(i32),
+    /// The name for a new entry as typed, and making it.
+    Name(String),
+    Add,
+    Duplicate,
+    /// Asks first when something names an entry; then `true` deletes it.
+    Delete(bool),
+    Keep,
+    Undo,
+    Redo,
+    /// A line of a file of the project.
+    Source(String, usize),
+}
+/// Something that names the picked entry, and what shows it.
+struct UsedBy : Clone {
+    icon: String,
+    label: String,
+    detail: String,
+    go: Msg,
+}
+/// One line of the list.
+struct EntryRow : Clone, Eq, Debug {
+    name: String,
+    file: usize,
+    /// Something is wrong with it.
+    wrong: bool,
+}
+// The texts of files before and after a change; None is no file.
+priv struct Step : Clone {
+    label: String,
+    files: List<(String, Option<String>, Option<String>)>,
+}
+struct DataDesk {
+    root: String,
+    texts: List<DataText>,
+    known: Library,
+    faults: List<DataFault>,
+    // The entries with a mistake, by type.
+    priv bad: Set<(String, String)>,
+    kind: String,
+    rows: List<EntryRow>,
+    picked: List<String>,
+    more: bool,
+    search: String,
+    first: usize,
+    /// The name typed for a new entry.
+    name: String,
+    /// Waiting for a yes to delete the picked entries.
+    asking: bool,
+    used: List<UsedBy>,
+    /// The panel was used last, so Undo is about data.
+    context: bool,
+    priv past: List<Step>,
+    priv next: List<Step>,
+    // How often the source had been read when this was checked.
+    priv seen: usize,
+    priv stamp: u64,
+    priv looked: Option<Instant>,
+    priv pause: u64,
+}
+
+DataDesk {
+    fn new(root: str): DataDesk {
+        DataDesk {
+            root: root.to_string(),
+            texts: .new(),
+            known: Library.new(),
+            faults: .new(),
+            bad: .new(),
+            kind: String.new(),
+            rows: .new(),
+            picked: .new(),
+            more: false,
+            search: String.new(),
+            first: 0,
+            name: String.new(),
+            asking: false,
+            used: .new(),
+            context: false,
+            past: .new(),
+            next: .new(),
+            seen: 0,
+            stamp: 0,
+            looked: Option.None,
+            pause: 0,
+        }
+    }
+    fn undo_name(&self): Option<String> {
+        self.past.last().map(|s| s.label.clone())
+    }
+    fn redo_name(&self): Option<String> {
+        self.next.last().map(|s| s.label.clone())
+    }
+    fn count(&self, of: str): usize {
+        let mut n: usize = 0
+        for sheet in self.known.sheets.iter() {
+            if sheet.of.as_str() == of {
+                n += sheet.entries.len()
+            }
+        }
+        n
+    }
+    /// The file of an entry and the line it starts in.
+    fn place(&self, of: str, name: str): Option<(String, usize)> {
+        let (s, e) = self.known.find(of, name)?
+        let sheet = &self.known.sheets[s]
+        Option.Some((sheet.file.clone(), sheet.entries[e].line))
+    }
+    /// The JSON that a file gives a field of an entry.
+    priv fn given(&self, of: str, name: str, field: str): Option<String> {
+        let (s, e) = self.known.find(of, name)?
+        let tree = &self.known.sheets[s].tree
+        for k in tree.kids(self.known.sheets[s].entries[e].node).iter() {
+            if tree.key(k).as_str() == field {
+                return Option.Some(tree.code(k).to_string())
+            }
+        }
+        Option.None
+    }
+    /// What the files say a field is, for each picked entry.
+    fn values(&self, of: str, field: str): List<(String, Option<String>)> {
+        let mut out = List<(String, Option<String>)>.new()
+        for name in self.picked.iter() {
+            out.push((name.clone(), self.given(of, name.as_str(), field).map(|v| plain_text(v.as_str()))))
+        }
+        out
+    }
+
+    // ---- Reading ----
+
+    /// Whether a file of the folder changed since the last look. A slow disk is asked
+    /// less often.
+    fn changed(&mut self): bool {
+        if let Option.Some(last) = self.looked {
+            if (last.elapsed().as_millis() as u64) < self.pause {
+                return false
+            }
+        }
+        let t = Instant.now()
+        let now = data_stamp(self.root.as_str())
+        self.pause = (700 as u64).max(t.elapsed().as_millis() as u64 * 20)
+        self.looked = Option.Some(Instant.now())
+        now != self.stamp
+    }
+    fn read(&mut self, game: &GameCode) {
+        self.stamp = data_stamp(self.root.as_str())
+        self.texts = read_data(self.root.as_str())
+        self.check(game)
+    }
+    /// Look at everything again, as the source of the game is now.
+    fn check(&mut self, game: &GameCode) {
+        self.known = Library.read(self.texts.as_slice())
+        self.faults = game.check_data(self.texts.as_slice())
+        self.bad.clear()
+        for fault in self.faults.iter() {
+            for sheet in self.known.sheets.iter() {
+                if sheet.file != fault.file {
+                    continue
+                }
+                let mut whose = String.new()
+                for e in sheet.entries.iter() {
+                    if e.line > fault.line {
+                        break
+                    }
+                    whose = e.name.clone()
+                }
+                if !whose.is_empty() {
+                    let _ = self.bad.insert((sheet.of.clone(), whose))
+                }
+            }
+        }
+        let kinds = game.of(FoundKind.Data)
+        if !kinds.iter().any(|f| f.name == self.kind) {
+            self.kind = kinds.first().map(|f| f.name.clone()) orelse String.new()
+            self.picked.clear()
+        }
+        self.list()
+    }
+    // The lines of the list, for the type and what is searched for.
+    priv fn list(&mut self) {
+        let sought = self.search.trim().to_lowercase()
+        let mut rows = List<EntryRow>.new()
+        let mut there = Set<String>.new()
+        for sheet in self.known.sheets.iter() {
+            if sheet.of != self.kind {
+                continue
+            }
+            let file = self.texts.iter().position(|t| t.file == sheet.file) orelse 0
+            for e in sheet.entries.iter() {
+                let _ = there.insert(e.name.clone())
+                let fits =
+                    sought.is_empty()
+                    || e.name.to_lowercase().contains(sought.as_str())
+                    || sheet.tree.code(e.node).to_lowercase().contains(sought.as_str())
+                if fits {
+                    let wrong = self.bad.contains(&(self.kind.clone(), e.name.clone()))
+                    rows.push(EntryRow { name: e.name.clone(), file, wrong })
+                }
+            }
+        }
+        self.rows = rows
+        self.picked.retain(|p| there.contains(p))
+        if self.first >= self.rows.len() {
+            self.first = 0
+        }
+    }
+    // So that the panel shows at once what an entry is.
+    priv fn pick_first(&mut self) {
+        if self.picked.is_empty() && !self.rows.is_empty() {
+            self.picked = [self.rows[0].name.clone()].to_list()
+        }
+    }
+    priv fn reveal(&mut self) {
+        if let Option.Some(last) = self.picked.last() {
+            if let Option.Some(at) = self.rows.iter().position(|r| r.name == *last) {
+                self.first = at / ENTRY_PAGE * ENTRY_PAGE
+            }
+        }
+    }
+
+    // ---- Writing ----
+
+    priv fn text_of(&self, file: str): Option<String> {
+        self.texts.iter().find(|t| t.file.as_str() == file).map(|t| t.text.clone())
+    }
+    // Put these texts in their files, all or none. A file that somebody else changed
+    // since it was read is left alone.
+    priv fn put(&self, files: &List<(String, Option<String>, Option<String>)>): Result<(), String> {
+        for (file, before, _) in files.iter() {
+            let at = Path.new(self.root.as_str()).join(file.as_str())
+            let now = io.read_to_string(at.as_str()).ok()
+            if now != before {
+                return Result.Err(format("{} was changed by another program just now; look at it again.", file))
+            }
+        }
+        let mut done: usize = 0
+        let mut why = String.new()
+        for (file, _, after) in files.iter() {
+            if let Result.Err(e) = store(self.root.as_str(), file.as_str(), &after) {
+                why = e
+                break
+            }
+            done += 1
+        }
+        if why.is_empty() {
+            return Result.Ok(())
+        }
+        for i in 0..done {
+            let _ = store(self.root.as_str(), files[i].0.as_str(), &files[i].1)
+        }
+        Result.Err(why)
+    }
+    priv fn write(
+        &mut self,
+        game: &GameCode,
+        label: String,
+        after: List<(String, Option<String>)>,
+    ): Result<(), String> {
+        let mut files = List<(String, Option<String>, Option<String>)>.new()
+        for (file, text) in after.into_iter() {
+            let before = self.text_of(file.as_str())
+            if before != text {
+                files.push((file, before, text))
+            }
+        }
+        if files.is_empty() {
+            return Result.Ok(())
+        }
+        let r = self.put(&files)
+        if r.is_ok() {
+            self.past.push(Step { label, files })
+            if self.past.len() > STEPS {
+                let _ = self.past.remove(0)
+            }
+            self.next.clear()
+        }
+        self.read(game)
+        r
+    }
+    // Take back the last change, or make it again. Its name when that worked.
+    priv fn step(&mut self, game: &GameCode, back: bool): Result<String, String> {
+        let last = if back { self.past.pop() } else { self.next.pop() }
+        let step = last.ok_or("There is nothing to do again or to take back.".to_string())?
+        let mut files = step.files.clone()
+        if back {
+            files = step.files.iter().map(|f| (f.0.clone(), f.2.clone(), f.1.clone())).collect()
+        }
+        let r = self.put(&files)
+        let label = step.label.clone()
+        if back {
+            if r.is_ok() {
+                self.next.push(step)
+            } else {
+                self.past.push(step)
+            }
+        } else if r.is_ok() {
+            self.past.push(step)
+        } else {
+            self.next.push(step)
+        }
+        self.read(game)
+        r.map(|_| label)
+    }
+    // The files as documents, to change some and write those back.
+    priv fn doc(&self, file: str): Result<DataDoc, String> {
+        let text = self.text_of(file).ok_or(format("{} is gone.", file))?
+        DataDoc
+            .read(&DataText { file: file.to_string(), text })
+            .map_err(|why| format("Put this right in Code first: {}", why))
+    }
+    /// Give a field of these entries a value, or the first one again with None.
+    fn set(&mut self, game: &GameCode, field: str, next: List<(String, Option<String>)>): Result<(), String> {
+        let mut docs = List<DataDoc>.new()
+        for (name, value) in next.into_iter() {
+            let (file, _) = self.place(self.kind.as_str(), name.as_str()).ok_or(format("{} is gone.", name))?
+            let at = docs.iter().position(|d| d.file == file) orelse docs.len()
+            if at == docs.len() {
+                docs.push(self.doc(file.as_str())?)
+            }
+            if let Option.Some(e) = docs[at].at(name.as_str()) {
+                docs[at].entries[e].set(field, value)
+            }
+        }
+        let whose = if self.picked.len() == 1 {
+            self.picked[0].clone()
+        } else {
+            format("{} entries", self.picked.len())
+        }
+        let label = format("Set {} of {}", field.replace("_", " "), whose)
+        self.write(game, label, docs.iter().map(|d| (d.file.clone(), Option.Some(d.write()))).collect())
+    }
+    // A name like this one that no entry of the type has.
+    priv fn free_name(&self, wanted: str): String {
+        let mut stem = wanted
+        while let Option.Some(c) = stem.chars().last() {
+            if !c.is_ascii_digit() || stem.len() == 1 {
+                break
+            }
+            stem = stem[0..stem.len() - 1]
+        }
+        let mut n: usize = 2
+        let mut out = wanted.to_string()
+        while self.known.find(self.kind.as_str(), out.as_str()).is_some() {
+            out = format("{}{}", stem, n)
+            n += 1
+        }
+        out
+    }
+    // The file a new entry goes to: that of the picked one, or the first of its type.
+    priv fn home(&self): Option<String> {
+        if let Option.Some(last) = self.picked.last() {
+            if let Option.Some((file, _)) = self.place(self.kind.as_str(), last.as_str()) {
+                return Option.Some(file)
+            }
+        }
+        for sheet in self.known.sheets.iter() {
+            if sheet.of == self.kind {
+                return Option.Some(sheet.file.clone())
+            }
+        }
+        Option.None
+    }
+    priv fn add(&mut self, game: &GameCode): Result<(), String> {
+        let typed = self.name.trim().to_string()
+        if typed.is_empty() {
+            return Result.Err("Type a name for the new entry first.".to_string())
+        }
+        if let Option.Some(why) = name_trouble(typed.as_str()) {
+            return Result.Err(why)
+        }
+        if self.known.find(self.kind.as_str(), typed.as_str()).is_some() {
+            return Result.Err(format("There is a {} called {} already.", self.kind, typed))
+        }
+        let mut doc = match self.home() {
+            Option.Some(file) => self.doc(file.as_str())?,
+            Option.None => {
+                let stem = format("{}/{}s", DATA_FOLDER, bare_type(self.kind.as_str()).to_lowercase())
+                let mut file = format("{}{}", stem, DATA_ENDING)
+                let mut n: usize = 2
+                while fs.exists(Path.new(self.root.as_str()).join(file.as_str()).as_str()) {
+                    file = format("{}{}{}", stem, n, DATA_ENDING)
+                    n += 1
+                }
+                DataDoc.new(file.as_str(), self.kind.as_str())
+            }
+        }
+        doc.entries.push(DocEntry.new(typed.as_str()))
+        let label = format("Add {} {}", self.kind, typed)
+        self.write(
+            game,
+            label,
+            [(doc.file.clone(), Option.Some(doc.write()))].to_list(),
+        )?
+        self.name.clear()
+        self.search.clear()
+        self.list()
+        self.picked = [typed].to_list()
+        self.reveal()
+        Result.Ok(())
+    }
+    priv fn duplicate(&mut self, game: &GameCode): Result<(), String> {
+        let mut docs = List<DataDoc>.new()
+        let mut made = List<String>.new()
+        for name in self.picked.iter() {
+            let (file, _) = self.place(self.kind.as_str(), name.as_str()).ok_or(format("{} is gone.", name))?
+            let at = docs.iter().position(|d| d.file == file) orelse docs.len()
+            if at == docs.len() {
+                docs.push(self.doc(file.as_str())?)
+            }
+            let e = docs[at].at(name.as_str()) orelse continue
+            let mut copy = docs[at].entries[e].clone()
+            copy.name = self.free_name(name.as_str())
+            let mut n: usize = 2
+            while made.contains(&copy.name) {
+                copy.name = self.free_name(format("{}{}", name, n).as_str())
+                n += 1
+            }
+            made.push(copy.name.clone())
+            docs[at].entries.insert(e + 1, copy)
+        }
+        let label = format("Duplicate {}", self.picked.join(", "))
+        self.write(game, label, docs.iter().map(|d| (d.file.clone(), Option.Some(d.write()))).collect())?
+        self.search.clear()
+        self.list()
+        self.picked = made
+        self.reveal()
+        Result.Ok(())
+    }
+    priv fn delete(&mut self, game: &GameCode): Result<(), String> {
+        let mut docs = List<DataDoc>.new()
+        for name in self.picked.iter() {
+            let (file, _) = self.place(self.kind.as_str(), name.as_str()).ok_or(format("{} is gone.", name))?
+            let at = docs.iter().position(|d| d.file == file) orelse docs.len()
+            if at == docs.len() {
+                docs.push(self.doc(file.as_str())?)
+            }
+            if let Option.Some(e) = docs[at].at(name.as_str()) {
+                let _ = docs[at].entries.remove(e)
+            }
+        }
+        let label = format("Delete {}", self.picked.join(", "))
+        self.write(game, label, docs.iter().map(|d| (d.file.clone(), Option.Some(d.write()))).collect())
+    }
+    /// Give the picked entry another name, also wherever a data file names it.
+    fn rename(&mut self, game: &GameCode, typed: str): Result<(), String> {
+        let new = typed.trim().to_string()
+        let Option.Some(old) = self.picked.last().map(|p| (*p).clone()) else {
+            return Result.Ok(())
+        }
+        if new == old || new.is_empty() {
+            return Result.Ok(())
+        }
+        if let Option.Some(why) = name_trouble(new.as_str()) {
+            return Result.Err(why)
+        }
+        if self.known.find(self.kind.as_str(), new.as_str()).is_some() {
+            return Result.Err(format("There is a {} called {} already.", self.kind, new))
+        }
+        let put = json.to_string(&new) orelse return Result.Ok(())
+        let mut after = List<(String, Option<String>)>.new()
+        for sheet in self.known.sheets.iter() {
+            let mut spots = List<(usize, usize)>.new()
+            for e in sheet.entries.iter() {
+                if sheet.of == self.kind && e.name == old {
+                    spots.push(sheet.tree.nodes[e.node].key)
+                }
+                for u in game.entry_links(sheet.of.as_str(), &sheet.tree, e.node).iter() {
+                    if u.of == self.kind && u.name == old {
+                        spots.push(u.at)
+                    }
+                }
+            }
+            if spots.is_empty() {
+                continue
+            }
+            spots.sort()
+            let whole = self.text_of(sheet.file.as_str()) orelse continue
+            let mut text = String.new()
+            let mut from: usize = 0
+            for (a, b) in spots.iter() {
+                text.push_str(whole[from..a])
+                text.push_str(put.as_str())
+                from = b
+            }
+            text.push_str(whole[from..whole.len()])
+            after.push((sheet.file.clone(), Option.Some(text)))
+        }
+        let label = format("Rename {} to {}", old, new)
+        // Kept through the reading that follows, where the old name is gone.
+        self.write(game, label, after)?
+        self.picked = [new].to_list()
+        self.list()
+        self.reveal()
+        Result.Ok(())
+    }
+}
+priv fn store(root: str, file: str, text: &Option<String>): Result<(), String> {
+    let at = Path.new(root).join(file)
+    let Option.Some(text) = (*text).clone() else {
+        return fs.remove_file(at.as_str()).map_err(|e| format("Delete {}: {}", file, e))
+    }
+    let folder = at.parent().ok_or("This is not a file of the project.".to_string())?
+    fs.create_dir_all(folder.as_str()).map_err(|e| format("Make a folder for {}: {}", file, e))?
+    let real = fs.canonicalize(folder.as_str()).map_err(|e| format("{}: {}", file, e))?
+    let home = fs.canonicalize(root).map_err(|e| format("{}: {}", root, e))?
+    if !Path.new(real.as_str()).starts_with(home.as_str()) {
+        return Result.Err(format("{} is outside the project.", file))
+    }
+    let mut pending = TempFile.new_in(real.as_str()).map_err(|e| format("Save {}: {}", file, e))?
+    pending.write_all(text.as_bytes()).map_err(|e| format("Save {}: {}", file, e))?
+    pending.persist_closed(at.as_str()).map_err(|e| format("Save {}: {}", file, e))
+}
+
+// ---- What Studio asks ----
+
+DataEvent {
+    /// Typing in a field of the panel itself.
+    fn typed(&self): bool {
+        match *self {
+            DataEvent.Search(_) | DataEvent.Name(_) => true,
+            _ => false,
+        }
+    }
+}
+DataDesk {
+    /// Know from what the user does whether Undo is about data.
+    fn follow(&mut self, message: &Msg) {
+        let field = |key: &String|: bool { key.starts_with("data") }
+        self.context = match *message {
+            Msg.Data(_) => true,
+            Msg.Field(key, _) | Msg.Draft(key, _) | Msg.FieldReset(key) | Msg.NodeFiles(key) => field(&key),
+            Msg.Pick(_)
+                | Msg.ViewportSelect(_)
+                | Msg.Tiles(_)
+                | Msg.MoveBy(_)
+                | Msg.NodeSet(_, _)
+                | Msg.NodeMake(_)
+                | Msg.Property(_, _)
+                | Msg.Mesh(_)
+                | Msg.AddPart(_)
+                | Msg.RemovePart(_)
+                | Msg.Name(_) => false,
+            _ => self.context,
+        }
+    }
+}
+/// Read the files of a project that was just opened.
+fn load(ui: &mut Studio) {
+    ui.data.read(&ui.code.game)
+    ui.data.pick_first()
+    ui.data.seen = ui.code.lists
+    look_for_uses(ui)
+}
+
+/// Notice files that changed on disk. True when the panel looks different now.
+fn watch(ui: &mut Studio): bool {
+    if ui.in_hub || !ui.data.changed() {
+        return false
+    }
+    ui.data.read(&ui.code.game)
+    look_for_uses(ui)
+    true
+}
+/// The source of the game was read again, so other things can be right or wrong now.
+fn recheck(ui: &mut Studio) {
+    if ui.data.seen == ui.code.lists {
+        return
+    }
+    ui.data.seen = ui.code.lists
+    ui.data.check(&ui.code.game)
+    look_for_uses(ui)
+}
+/// What the fields of a data type are.
+fn data_info(ui: &Studio, of: str): Option<Found> {
+    ui.code.game.named(FoundKind.Data, of)
+}
+/// Store what was typed into a field of the picked entries, as plain text.
+fn set_data(ui: &mut Studio, info: &FoundField, key: &FieldKey, next: List<(String, Option<String>)>): Result<
+    (),
+    String,
+> {
+    if key.name != ui.data.kind {
+        return Result.Err("These entries are no longer on show.".to_string())
+    }
+    let shapes = &ui.code.game.shapes
+    let mut out = List<(String, Option<String>)>.new()
+    for (name, value) in next.into_iter() {
+        let value = value.map(|v| {
+            // A colour stays as it is written.
+            if is_number(info.of.as_str()) && v.starts_with("0x") {
+                format("\"{}\"", v)
+            } else {
+                shapes.as_json(info.of.as_str(), v.as_str())
+            }
+        })
+        out.push((name, value))
+    }
+    let r = ui.data.set(&ui.code.game, key.field.as_str(), out)
+    look_for_uses(ui)
+    r
+}
+fn rename(ui: &mut Studio, typed: str) {
+    let left = ui.data.used.iter().filter(|u| u.icon.as_str() != "file").count()
+    let old = ui.data.picked.last().map(|p| (*p).clone())
+    let r = ui.data.rename(&ui.code.game, typed)
+    let done = r.is_ok() && ui.data.picked.last().map(|p| (*p).clone()) != old
+    tell(ui, r)
+    if done && left > 0 {
+        ui.warn(format("{} places in scenes and code still have the old name.", left))
+    }
+    look_for_uses(ui)
+}
+priv fn tell(ui: &mut Studio, r: Result<(), String>) {
+    match r {
+        Result.Ok(_) => {}
+        Result.Err(why) => ui.fail(why),
+    }
+}
+
+fn handle(ui: &mut Studio, event: DataEvent) {
+    match event {
+        DataEvent.Kind(name) => {
+            ui.data.kind = name
+            ui.data.picked.clear()
+            ui.data.first = 0
+            ui.data.asking = false
+            ui.data.list()
+            ui.data.pick_first()
+        }
+        DataEvent.Pick(name) => {
+            ui.data.asking = false
+            if ui.data.more {
+                if let Option.Some(at) = ui.data.picked.iter().position(|p| *p == name) {
+                    let _ = ui.data.picked.remove(at)
+                } else {
+                    ui.data.picked.push(name)
+                }
+            } else {
+                ui.data.picked = [name].to_list()
+            }
+        }
+        DataEvent.More => {
+            ui.data.more = !ui.data.more
+            return
+        }
+        DataEvent.PickAll => {
+            ui.data.asking = false
+            let all = ui.data.rows.iter().map(|r| r.name.clone()).collect<List<String>>()
+            ui.data.picked = if ui.data.picked.len() == all.len() { List<String>.new() } else { all }
+        }
+        DataEvent.Open(of, name) => {
+            ui.data.kind = of
+            ui.data.search.clear()
+            ui.data.asking = false
+            ui.data.picked = [name].to_list()
+            ui.data.list()
+            ui.data.reveal()
+        }
+        DataEvent.Search(typed) => {
+            ui.data.search = typed
+            ui.data.first = 0
+            ui.data.list()
+            return
+        }
+        DataEvent.Page(by) => {
+            if by < 0 {
+                ui.data.first = ui.data.first.saturating_sub(ENTRY_PAGE)
+            } else if ui.data.first + ENTRY_PAGE < ui.data.rows.len() {
+                ui.data.first += ENTRY_PAGE
+            }
+            return
+        }
+        DataEvent.Name(typed) => {
+            ui.data.name = typed
+            return
+        }
+        DataEvent.Add => {
+            let r = ui.data.add(&ui.code.game)
+            tell(ui, r)
+        }
+        DataEvent.Duplicate => {
+            let r = ui.data.duplicate(&ui.code.game)
+            tell(ui, r)
+        }
+        DataEvent.Delete(sure) => {
+            if ui.data.picked.is_empty() {
+                return
+            }
+            // What names one of several entries is looked for here only.
+            let named = !ui.data.used.is_empty() || ui.data.picked.len() > 1
+            if named && !sure {
+                ui.data.asking = true
+                return
+            }
+            ui.data.asking = false
+            let r = ui.data.delete(&ui.code.game)
+            tell(ui, r)
+        }
+        DataEvent.Keep => {
+            ui.data.asking = false
+            return
+        }
+        DataEvent.Undo | DataEvent.Redo => {
+            let back = event == DataEvent.Undo
+            if if back { ui.data.past.is_empty() } else { ui.data.next.is_empty() } {
+                return
+            }
+            match ui.data.step(&ui.code.game, back) {
+                Result.Ok(label) => ui.note(format("{}: {}", if back { "Undo" } else { "Redo" }, label)),
+                Result.Err(why) => ui.fail(why),
+            }
+        }
+        DataEvent.Source(_, _) => return,
+    }
+    ui.draft = Option.None
+    ui.files = Option.None
+    look_for_uses(ui)
+}
+
+// ---- Where an entry is used ----
+
+priv fn look_for_uses(ui: &mut Studio) {
+    let found = if ui.data.picked.len() == 1 {
+        let (of, name) = (ui.data.kind.clone(), ui.data.picked[0].clone())
+        uses(&*ui, of.as_str(), name.as_str())
+    } else {
+        List<UsedBy>.new()
+    }
+    ui.data.used = found
+}
+priv fn same(u: &DataUse, of: str, name: str): bool {
+    u.of.as_str() == of && u.name.as_str() == name
+}
+// Whether a component or resource of a scene names the entry.
+priv fn holds(game: &GameCode, part: &PartUse, resource: bool, of: str, name: str): bool {
+    let kind = if resource { FoundKind.Resource } else { FoundKind.Component }
+    let Option.Some(found) = game.named(kind, part.name.as_str()) else {
+        return false
+    }
+    for f in found.fields.iter() {
+        if let Option.Some(value) = part.get(f.name.as_str()) {
+            for u in game.data_links(f.of.as_str(), value.as_str()).iter() {
+                if same(&u, of, name) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+/// Everything that names an entry: other entries, objects and resources of every scene
+/// and prefab, and text in the code that is exactly its name.
+fn uses(ui: &Studio, of: str, name: str): List<UsedBy> {
+    let mut out = List<UsedBy>.new()
+    let game = &ui.code.game
+    let quoted = json.to_string(&name.to_string()) orelse String.new()
+    for sheet in ui.data.known.sheets.iter() {
+        if !sheet.tree.text.contains(quoted.as_str()) {
+            continue
+        }
+        for e in sheet.entries.iter() {
+            if game.entry_links(sheet.of.as_str(), &sheet.tree, e.node).iter().any(|u| same(u, of, name)) {
+                out.push(
+                    UsedBy {
+                        icon: "file".to_string(),
+                        label: e.name.clone(),
+                        detail: sheet.of.clone(),
+                        go: Msg.Data(DataEvent.Open(sheet.of.clone(), e.name.clone())),
+                    },
+                )
+            }
+        }
+    }
+    // The open scene as it is on screen, then the others as they are on disk.
+    let scene = ui.editor.scene()
+    for row in scene.game_component_rows().iter() {
+        if holds(game, &row.part, false, of, name) {
+            let whose = scene.entity(row.entity.as_str()).map(|e| e.name) orelse row.entity.clone()
+            out.push(
+                UsedBy {
+                    icon: "target".to_string(),
+                    label: whose,
+                    detail: row.part.name.clone(),
+                    go: Msg.Pick(row.entity.clone()),
+                },
+            )
+        }
+    }
+    for part in scene.resources().iter() {
+        if holds(game, &part, true, of, name) {
+            out.push(
+                UsedBy {
+                    icon: "resource".to_string(),
+                    label: part.name.clone(),
+                    detail: "Resource".to_string(),
+                    go: Msg.Open("world".to_string()),
+                },
+            )
+        }
+    }
+    if let Option.Some(book) = ui.project.book.clone() {
+        for prefab in [false, true] {
+            for entry in book.entries(prefab) {
+                if entry.name.as_str() == ui.project.opened_scene() && prefab == ui.project.prefab {
+                    continue
+                }
+                let other = book.document(entry.name.as_str(), prefab) orelse continue
+                let mut n: usize = 0
+                for row in other.game_component_rows().iter() {
+                    n += if holds(game, &row.part, false, of, name) { 1 } else { 0 }
+                }
+                for part in other.resources().iter() {
+                    n += if holds(game, &part, true, of, name) { 1 } else { 0 }
+                }
+                if n > 0 {
+                    out.push(
+                        UsedBy {
+                            icon: if prefab { "layers" } else { "tree" }.to_string(),
+                            label: entry.name.clone(),
+                            detail: format("{} in a {}", n, if prefab { "prefab" } else { "scene" }),
+                            go: Msg.Open("hierarchy".to_string()),
+                        },
+                    )
+                }
+            }
+        }
+    }
+    for (file, text) in ui.code.texts().iter() {
+        if !text.contains(quoted.as_str()) {
+            continue
+        }
+        for (i, line) in text.lines().enumerate() {
+            let code = line.trim()
+            if !code.starts_with("//") && code.contains(quoted.as_str()) {
+                out.push(
+                    UsedBy {
+                        icon: "code".to_string(),
+                        label: code.to_string(),
+                        detail: format("{}:{}", file, i + 1),
+                        go: Msg.OpenLine(file.clone(), i + 1),
+                    },
+                )
+            }
+        }
+    }
+    out
+}

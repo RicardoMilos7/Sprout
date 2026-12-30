@@ -758,6 +758,25 @@ shading.set_texture("owners", owners)
 They are freed with the last object that uses them. `ShaderMaterial` draws an object with a
 WGSL file of the project. See [the guide](../../docs/game-drawing.md) and `games/atlas-demo`.
 
+### Data files
+
+The entries of a struct with `#[data]` are files of the project, `data/**/*.data.json`:
+
+```carrot,ignore
+#[data]
+struct Crop { title: String, price: i32 }
+
+#[system]
+fn sell(plants: Query<&Plant>, crops: Data<Crop>) {
+    for plant in plants.iter() {
+        let price = crops.get(plant.crop).map(|c| c.price) orelse 0
+    }
+}
+```
+
+`DataId<Crop>` in a component, resource or entry names one. `Files` reads text, tables and
+pictures from the same folder. See [the guide](../../docs/game-data.md) and `games/data-demo`.
+
 ### Groups and run conditions
 
 A condition is a normal boolean function with the same typed parameters as a

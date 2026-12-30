@@ -255,6 +255,15 @@ before you run or ship the game without Studio. A prefab cannot be put in itself
 prefab stay as they are. In code, `commands.prefab("Moth")` spawns one by name
 ([more](../packages/game/README.md#scene-changes-and-named-prefabs)).
 
+### Data files
+
+Games with a struct marked `#[data]` keep its entries in files, and the **Data** panel (Ctrl+5) lists,
+searches and changes them, several at once, and shows what uses an entry and what is wrong. Changes are
+written at once, so a playing game shows them; **Undo** in the panel takes them back.
+See [the guide](../docs/game-data.md#the-data-panel).
+
+![The Data panel](studio-data.png)
+
 ### Inspect and refactor the running World
 
 Open **World** beside the Scene tree. **List** is the source outline; **Order** shows
