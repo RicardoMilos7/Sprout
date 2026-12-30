@@ -68,6 +68,12 @@ qualification.
   steps with input, the world and its systems, logs, times and pictures.
 - `sprout remote --allow-write` saves scenes, levels and other files of the
   project for a tool; a level built this way is the same file Studio saves.
+- A system can pause a game, slow it down or run it up to 1000 times as fast (`GameTime`),
+  and choose whether physics, animations, particles, timers and sounds follow. The rate of
+  `Phase.Fixed` can change while playing, within a time limit for each frame, and a game
+  that the computer cannot keep up with can run slower instead of leaving steps out.
+  `RealTime` goes on during a pause. A game can no longer name a resource of its own
+  `GameTime` or `RealTime`.
 
 ### Changed
 

@@ -1,12 +1,12 @@
 //! The clock shared by the game's fixed systems, its draw systems and reload.
 //! All accumulation uses the engine's integer nanosecond clock.
-priv use sprout_core.{FixedClock, StepBatch}
-
 priv use value.Component
 priv use wire.{StageError, refuse}
 
 const DEFAULT_STEP_NS: u64 = 16_666_667
 const DEFAULT_STEP_LIMIT: u32 = 8
+/// Nobody waits for more than an hour of game time.
+priv const MOST_OWED_NS: u64 = 3_600_000_000_000
 
 /// Snapshot visible to systems through `Res<FixedTime>`. `alpha` is the leftover
 /// fraction after this frame's whole steps. Draw a blend of the previous and
@@ -18,7 +18,7 @@ struct FixedTime : Copy, Clone, Debug {
     tick: u64,
     elapsed: f64,
     alpha: f32,
-    /// Whole steps skipped by this frame's catch-up limit.
+    /// Whole steps left out in this frame, because of `GameTime.step_limit` or `budget_ms`.
     dropped: u64,
 }
 FixedTime : Component {}
@@ -31,33 +31,147 @@ struct ClockSave : Copy, Clone, Serialize, Deserialize {
     elapsed: f64,
 }
 
+/// How fast the time of the game runs. A system changes it through
+/// `ResMut<GameTime>`, and it counts from the next frame on. `Time` is the time
+/// of the game; `RealTime` goes on as always, for the interface, the camera and
+/// the controls.
+struct GameTime : Copy, Clone, Eq, Debug {
+    /// 1 is as fast as real time, 0 pauses, at most 1000.
+    speed: f32,
+    /// Steps of `Phase.Fixed` in a second of game time, 1 to 100000.
+    steps: f64,
+    /// Most steps in one frame at speed 1. At a higher speed it is as many times more.
+    step_limit: u32,
+    /// Milliseconds that the steps of one frame may take. 0 is no limit.
+    budget_ms: f32,
+    /// When the computer cannot do all steps: let time run slower instead of
+    /// leaving steps out.
+    slow_down: bool,
+    /// What follows `speed`. Everything else goes on in real time.
+    physics: bool,
+    animations: bool,
+    particles: bool,
+    timers: bool,
+    /// Sounds stand still while `speed` is 0, except on the buses `music` and `ui`.
+    sounds: bool,
+}
+GameTime : Default {
+    fn default(): GameTime {
+        GameTime {
+            speed: 1.0,
+            steps: 60.0,
+            step_limit: DEFAULT_STEP_LIMIT,
+            budget_ms: 0.0,
+            slow_down: false,
+            physics: true,
+            animations: true,
+            particles: true,
+            timers: true,
+            sounds: true,
+        }
+    }
+}
+GameTime : Component {}
+GameTime {
+    /// A speed that can be used, whatever a system wrote.
+    fn wanted(&self): f64 {
+        if self.speed.is_finite() {
+            self.speed.max(0.0).min(1000.0) as f64
+        } else {
+            1.0
+        }
+    }
+    fn step_ns(&self): u64 {
+        let steps = if self.steps.is_finite() { self.steps.max(1.0).min(100000.0) } else { 60.0 }
+        (1_000_000_000.0 / steps).round() as u64
+    }
+    fn limit(&self): u64 {
+        (self.step_limit.max(1) as f64 * self.wanted().max(1.0)).ceil() as u64
+    }
+}
+
+/// The time that `GameTime` does not change.
+struct RealTime : Copy, Clone, Debug {
+    /// Seconds since the last frame.
+    delta: f32,
+    /// Seconds since the start.
+    elapsed: f64,
+    /// How fast the time of the game runs in this frame. Less than
+    /// `GameTime.speed` while `slow_down` holds it back.
+    speed: f32,
+}
+RealTime : Default {
+    fn default(): RealTime {
+        RealTime { delta: 0.0, elapsed: 0.0, speed: 1.0 }
+    }
+}
+RealTime : Component {}
+
+/// Game time that is owed to the simulation in whole steps.
 struct SimClock {
-    priv clock: FixedClock,
     data: ClockSave,
+    /// What one step takes the computer, in milliseconds. 0 is not known yet.
+    cost_ms: f64,
 }
 SimClock {
     fn new(step_ns: u64, limit: u32): Result<SimClock> {
-        if step_ns == 0 || step_ns > 1_000_000_000 || limit == 0 || limit > 256 {
-            return refuse(StageError.Field("fixed step must be 1..1000000000 ns and catch-up limit 1..256".to_string()))
+        if step_ns < 10_000 || step_ns > 1_000_000_000 || limit == 0 || limit > 256 {
+            return refuse(
+                StageError.Field("fixed step must be 10000..1000000000 ns and catch-up limit 1..256".to_string()),
+            )
         }
         Result.Ok(SimClock {
-            clock: FixedClock.new(step_ns, limit).unwrap(),
             data: ClockSave { step_ns, limit, remainder_ns: 0, tick: 0, elapsed: 0.0 },
+            cost_ms: 0.0,
         })
     }
     fn restore(saved: ClockSave): Result<SimClock> {
-        let mut out = SimClock.new(saved.step_ns, saved.limit)?
-        if saved.remainder_ns >= saved.step_ns || !saved.elapsed.is_finite() || saved.elapsed < 0.0 {
+        if saved.step_ns == 0
+            || saved.step_ns > 1_000_000_000
+            || saved.remainder_ns > MOST_OWED_NS
+            || !saved.elapsed.is_finite()
+            || saved.elapsed < 0.0 {
             return refuse(StageError.Save("invalid fixed clock".to_string()))
         }
-        let _ = out.clock.advance(saved.remainder_ns)
-        out.data = saved
-        Result.Ok(out)
+        Result.Ok(SimClock { data: saved, cost_ms: 0.0 })
     }
-    fn advance(&mut self, seconds: f32): StepBatch {
-        let batch = self.clock.advance((seconds as f64 * 1_000_000_000.0).round() as u64)
-        self.data.remainder_ns = batch.remainder_ns
-        batch
+    /// Let game time pass.
+    fn owe(&mut self, seconds: f64) {
+        let ns = (seconds * 1_000_000_000.0).round().max(0.0).min(MOST_OWED_NS as f64) as u64
+        self.data.remainder_ns = (self.data.remainder_ns + ns).min(MOST_OWED_NS)
+    }
+    /// Whole steps that are owed.
+    fn due(&self): u64 {
+        self.data.remainder_ns / self.data.step_ns
+    }
+    /// Begin one step.
+    fn begin(&mut self) {
+        self.data.remainder_ns -= self.data.step_ns
+        self.data.tick = self.data.tick.saturating_add(1)
+        self.data.elapsed += self.data.step_ns as f64 * 1.0e-9
+    }
+    /// Forget the steps that are still owed, but not the part of one. Returns how many.
+    fn drop_steps(&mut self): u64 {
+        let missed = self.due()
+        self.data.remainder_ns %= self.data.step_ns
+        missed
+    }
+    /// The fastest that game time can run in a frame of `seconds`, so that no step is left over.
+    fn fastest(&self, rule: &GameTime, seconds: f64): f64 {
+        let mut most = rule.limit() as f64
+        if rule.budget_ms > 0.0 && self.cost_ms > 0.0 {
+            most = most.min((rule.budget_ms as f64 / self.cost_ms).floor()).max(1.0)
+        }
+        // Up to the last nanosecond before one step more.
+        let room = (most + 1.0) * self.data.step_ns as f64 - 1.0 - self.data.remainder_ns as f64
+        (room * 1.0e-9 / seconds).max(0.0)
+    }
+    /// Learn what a step costs from `steps` that took `ms`.
+    fn learn(&mut self, steps: u64, ms: f64) {
+        if steps > 0 {
+            let one = (ms / steps as f64).max(0.000001)
+            self.cost_ms = if self.cost_ms == 0.0 { one } else { self.cost_ms * 0.8 + one * 0.2 }
+        }
     }
     fn snapshot(&self, missed: u64): FixedTime {
         FixedTime {

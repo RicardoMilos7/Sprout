@@ -237,7 +237,7 @@ goes through many entities can use several threads with
 | | |
 | --- | --- |
 | Components | `Transform`, `Look`, `Name`, `Tags`, `Camera`, `Timer`, `Area`, [bodies and joints](#physics), and [every kind of node](#nodes-from-code) |
-| Resources | `Time` (`delta`, `elapsed`, `frame`), [`SoundLevels`](#sound-from-code), `Input` (`stick`, `held`, `pressed`, `released`), [`Physics`](#physics), `Random` (`next`, `between`) |
+| Resources | `Time` (`delta`, `elapsed`, `frame`), [`GameTime` and `RealTime`](#pause-and-speed), [`SoundLevels`](#sound-from-code), `Input` (`stick`, `held`, `pressed`, `released`), [`Physics`](#physics), `Random` (`next`, `between`) |
 | Events | `Entered` and `Left` from an `Area`, `Rang` from a `Timer`, `AnimationEnded` from an `AnimatedSprite2D`, [`ContactStarted` and `ContactEnded`](#physics) |
 
 A game cannot give a component, resource or event of its own one of these names.
@@ -598,16 +598,58 @@ See the [sample game](../../games/script-demo/README.md) for all of it together.
 Use `#[system(Phase.Fixed)]` for physics and simulation. The game runs Startup
 once, First, zero or more Fixed ticks, Update, then Last. Within Fixed,
 `Res<Time>.value.delta` and `.elapsed` are simulation time; Update and Last
-see the original render-frame delta. A slow frame catches up at most eight
+see the time of the frame. A slow frame catches up at most eight
 60-Hz steps by default. From a headless driver, call
 `stage.configure_fixed(10_000_000, 4)?` before the first tick for 100 Hz with a
 four-step cap. Remaining *whole* steps are dropped and counted; fractional time
-carries forward. Save/reload preserves that remainder, tick number and policy.
+carries forward. Save/reload preserves that remainder, tick number and policy. While the
+game runs, [`GameTime`](#pause-and-speed) changes the rate and the limits.
 
 In a draw system, use `Res<FixedTime>.value.alpha` (0 up to, but not including,
 1) to blend the previous and current simulation samples. `tick`, `delta`,
 `elapsed` and `dropped` are also available. Use the actual fixed samples for
 collision and gameplay, not the interpolated draw position.
+
+### Pause and speed
+
+`GameTime` says how fast the time of the game runs. Any system may set it, and it
+counts from the next frame on:
+
+```carrot
+priv use sprout_game.{GameTime, Input, RealTime, Res, ResMut, system}
+
+#[system]
+fn choose_speed(input: Res<Input>, time: ResMut<GameTime>) {
+    if input.value.pressed("pause") {
+        time.value.speed = if time.value.speed == 0.0 { 1.0 } else { 0.0 }
+    }
+    if input.value.pressed("faster") {
+        time.value.speed = 10.0
+        time.value.slow_down = true
+    }
+}
+```
+
+| Field | What it does |
+| --- | --- |
+| `speed` | 1 is real time, 0 pauses, at most 1000. `Time.delta` is 0 during a pause. |
+| `physics`, `animations`, `particles`, `timers`, `sounds` | Whether each follows `speed`. All do at first; the others go on in real time. |
+| `steps` | Steps of `Phase.Fixed` in a second of game time, 1 to 100000. It can change at any time. |
+| `step_limit` | Most steps in one frame at speed 1; ten times as many at speed 10. |
+| `budget_ms` | Milliseconds that the steps of one frame may take, at least one step. 0 is no limit. |
+| `slow_down` | What happens at a limit. `false` leaves steps out and counts them in `FixedTime.dropped`. `true` lets the time of the game run slower, so none is lost. |
+
+Systems of every phase run during a pause, except those of `Phase.Fixed`. The
+interface, the camera that Sprout moves, and `Input` keep real time. A system that
+must do so too reads `Res<RealTime>`: `delta`, `elapsed`, and `speed`, which is
+less than `GameTime.speed` while `slow_down` holds the game back.
+
+At another speed sounds keep their pitch. During a pause they stand still and go on
+later, except on the buses `music` and `ui`; play the sounds of a pause menu on `ui`.
+
+A saved game has all of this in it. For a save slot, name the resource:
+`app.keep_resource("GameTime")`. Studio's own pause, speed and **Next frame** are
+apart from it and work with every game.
 
 ### Game states
 

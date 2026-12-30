@@ -1,6 +1,7 @@
 //! Runs a game frame by frame and moves its state between two builds of it.
 priv use std.mem
 priv use std.serialize.default
+priv use std.time.Instant
 
 priv use json
 priv use sprout_core.{RuntimeHandle, WorldId}
@@ -9,7 +10,7 @@ priv use sprout_ecs.World
 priv use app.App
 priv use changes.{Changes, SavedChanges}
 priv use core.{Core, Home, WORLD}
-priv use fixed.{ClockSave, DEFAULT_STEP_LIMIT, DEFAULT_STEP_NS, FixedTime, SimClock}
+priv use fixed.{ClockSave, DEFAULT_STEP_LIMIT, DEFAULT_STEP_NS, FixedTime, GameTime, RealTime, SimClock}
 priv use local.SavedLocal
 priv use nodes.{AnimationEnded, NodeLane, animate, hear_sliders, note_nodes, scan_nodes, write_hud}
 priv use notes.Phase
@@ -33,6 +34,7 @@ priv use wire.{
     LiveObject,
     LogLevel,
     Moved,
+    Pace,
     Param,
     Part,
     Placement,
@@ -51,6 +53,8 @@ priv use wire.{
 priv const SAVE_VERSION: u32 = 2
 /// A longer step hides collisions and makes speeds unusable.
 priv const MAX_STEP: f32 = 1.0
+/// Of one timer in one frame.
+priv const MOST_RINGS: i32 = 64
 
 priv struct SavedEntity : Clone, Serialize, Deserialize {
     id: u64,
@@ -71,6 +75,8 @@ priv struct Saved : Clone, Serialize, Deserialize {
     blank_resources: List<Part>,
     off: List<String>,
     #[default] fixed: Option<ClockSave>,
+    #[default] physics_clock: Option<ClockSave>,
+    #[default] pace: Option<Pace>,
     #[default] states: List<StateValue>,
     #[default] locals: List<SavedLocal>,
     #[default] changes: Option<SavedChanges>,
@@ -111,6 +117,10 @@ struct Stage {
     priv scenes: scenes.MountedScenes,
     priv app: App,
     priv fixed: SimClock,
+    // Physics that goes on in real time while the game does not.
+    priv physics_clock: SimClock,
+    // None as long as the host can count the frames.
+    priv pace: Option<Pace>,
     // In id order, as reported last.
     priv shown: List<Body>,
     priv picture_changes: List<u8>,
@@ -303,6 +313,8 @@ Stage {
                 scenes: scenes.MountedScenes.new(scenes.SceneLibrary.new()),
                 app,
                 fixed: SimClock.new(DEFAULT_STEP_NS, DEFAULT_STEP_LIMIT)?,
+                physics_clock: SimClock.new(DEFAULT_STEP_NS, DEFAULT_STEP_LIMIT)?,
+                pace: Option.None,
                 shown: .new(),
                 picture_changes: .new(),
                 tallies: .new(),
@@ -712,14 +724,31 @@ Stage {
         }
         let events = mem.replace(&mut input.hud_events, List<hud.HudEvent>.new())
         let first = self.home.get().frame == 0
+        let real = seconds as f64
+        let rule = *self.home.get_mut().world.resource_mut<GameTime>().unwrap()
+        // A new rate keeps the time that is owed.
+        self.fixed.data.step_ns = rule.step_ns()
+        self.fixed.data.limit = rule.step_limit.max(1)
+        self.physics_clock.data.step_ns = rule.step_ns()
+        let mut speed = rule.wanted()
+        if rule.slow_down {
+            speed = speed.min(self.fixed.fastest(&rule, real))
+        }
+        let passed = real * speed
+        self.keep_pace(&rule, real, passed, speed)
         {
             let core = self.home.get_mut()
             core.frame += 1
             let frame = core.frame
             if let Option.Some(time) = core.world.resource_mut<Time>() {
-                time.delta = seconds
-                time.elapsed += seconds as f64
+                time.delta = passed as f32
+                time.elapsed += passed
                 time.frame = frame
+            }
+            if let Option.Some(time) = core.world.resource_mut<RealTime>() {
+                time.delta = seconds
+                time.elapsed += real
+                time.speed = speed as f32
             }
             if let Option.Some(now) = core.world.resource_mut<Input>() {
                 now.turn(input)
@@ -734,8 +763,9 @@ Stage {
                 mail.items.extend(events)
             }
         }
-        self.ring(seconds as f64)
-        let ended = animate(self.home.get_mut(), seconds)
+        self.ring(if rule.timers { passed } else { real })
+        let moved = if rule.animations { passed as f32 } else { seconds }
+        let ended = if moved > 0.0 { animate(self.home.get_mut(), moved) } else { .new() }
         if let Option.Some(mail) = self.home.get_mut().world.resource_mut<Mail<AnimationEnded>>() {
             mail.items.extend(ended)
         }
@@ -749,25 +779,62 @@ Stage {
         }
         self.transition()
         self.run_phase(Phase.First)
-        let batch = self.fixed.advance(seconds)
+        self.fixed.owe(passed)
+        // Steps that are still owed wait while the game is paused.
+        let limit: u64 = if rule.wanted() == 0.0 { 0 } else { self.fixed.due().min(rule.limit()) }
+        let missed: u64 = if rule.slow_down { 0 } else { self.fixed.due() - limit }
+        let began = if rule.budget_ms > 0.0 { Option.Some(Instant.now()) } else { Option.None }
+        let mut done: u64 = 0
         let variable = *self.home.get_mut().world.resource_mut<Time>().unwrap()
-        for _ in 0..batch.steps {
-            self.fixed.data.tick = self.fixed.data.tick.saturating_add(1)
-            self.fixed.data.elapsed += self.fixed.data.step_ns as f64 * 1.0e-9
-            let snapshot = self.fixed.snapshot(batch.dropped)
+        while done < limit {
+            // At least one step, so that a game never stands still.
+            if done > 0 && began.is_some_and(|t| t.elapsed().as_micros() as f64 >= rule.budget_ms as f64 * 1000.0) {
+                break
+            }
+            done += 1
+            self.fixed.begin()
+            let snapshot = self.fixed.snapshot(missed)
             *self.home.get_mut().world.resource_mut<FixedTime>().unwrap() = snapshot
             let time = self.home.get_mut().world.resource_mut<Time>().unwrap()
             time.delta = snapshot.delta
             time.elapsed = snapshot.elapsed
             self.run_phase(Phase.Fixed)
-            physics_step.physics_tick(self.home.get_mut(), snapshot.delta)?
+            if rule.physics {
+                physics_step.physics_tick(self.home.get_mut(), snapshot.delta)?
+            }
+        }
+        if let Option.Some(t) = began {
+            self.fixed.learn(done, t.elapsed().as_micros() as f64 / 1000.0)
+        }
+        let missed: u64 = if rule.slow_down { 0 } else { self.fixed.drop_steps() }
+        if rule.physics {
+            self.physics_clock.data.remainder_ns = 0
+        } else {
+            self.physics_clock.owe(real)
+            for _ in 0..self.physics_clock.due().min(rule.step_limit.max(1) as u64) {
+                self.physics_clock.begin()
+                physics_step.physics_tick(self.home.get_mut(), self.physics_clock.snapshot(0).delta)?
+            }
+            let _ = self.physics_clock.drop_steps()
         }
         *self.home.get_mut().world.resource_mut<Time>().unwrap() = variable
-        *self.home.get_mut().world.resource_mut<FixedTime>().unwrap() = self.fixed.snapshot(batch.dropped)
+        *self.home.get_mut().world.resource_mut<FixedTime>().unwrap() = self.fixed.snapshot(missed)
         self.run_phase(Phase.Update)
         self.run_phase(Phase.Last)
         self.home.get_mut().system.clear()
         Result.Ok(())
+    }
+    // Tell the host only when it could not know: most games run at speed 1.
+    priv fn keep_pace(&mut self, rule: &GameTime, real: f64, passed: f64, speed: f64) {
+        let hush = rule.sounds && speed == 0.0
+        if self.pace.is_none() && passed == real && !hush {
+            return
+        }
+        let before = match self.pace {
+            Option.Some(p) => p.particles,
+            Option.None => self.home.get_mut().world.resource_mut<RealTime>().unwrap().elapsed,
+        }
+        self.pace = Option.Some(Pace { particles: before + (if rule.particles { passed } else { real }), hush })
     }
     fn finish_frame(&mut self): Result<Frame> {
         let mut frame = Frame.empty()
@@ -804,7 +871,17 @@ Stage {
             return refuse(StageError.Field("set the fixed step before the first tick".to_string()))
         }
         self.fixed = SimClock.new(step_ns, limit)?
+        self.set_rate()
         Result.Ok(())
+    }
+    // The clock knows the rate and the systems see it in `GameTime`.
+    priv fn set_rate(&mut self) {
+        let clock = self.fixed.data
+        let rule = self.home.get_mut().world.resource_mut<GameTime>().unwrap()
+        if rule.step_ns() != clock.step_ns {
+            rule.steps = 1_000_000_000.0 / clock.step_ns as f64
+        }
+        rule.step_limit = clock.limit
     }
     priv fn run_phase(&mut self, phase: Phase) {
         let (start, end) = self.phases[phase_slot(phase)]
@@ -1649,6 +1726,8 @@ Stage {
                     blank_resources: blanks.resources,
                     off: self.off.clone(),
                     fixed: Option.Some(self.fixed.data),
+                    physics_clock: Option.Some(self.physics_clock.data),
+                    pace: self.pace,
                     states: core.states.clone(),
                     locals,
                     changes: Option.Some(core.changes.save(&core.books)),
@@ -1733,7 +1812,15 @@ Stage {
         stage.off = saved.off.clone()
         if let Option.Some(clock) = saved.fixed {
             stage.fixed = SimClock.restore(clock)?
+            // Saves from before games could set their time.
+            if !saved.resources.iter().any(|r| r.name.as_str() == "GameTime") {
+                stage.set_rate()
+            }
         }
+        if let Option.Some(clock) = saved.physics_clock {
+            stage.physics_clock = SimClock.restore(clock)?
+        }
+        stage.pace = saved.pace
         for old in saved.resources.iter() {
             if let Option.Some(i) = stage.app.shelf(old.name.as_str()) {
                 let part = stage.carry(&old, &saved.blank_resources, &now.resources, old.name.as_str(), Owner.Resource)
@@ -2046,6 +2133,9 @@ Stage {
 
     // Send `Rang` for timers whose time is up.
     priv fn ring(&mut self, seconds: f64) {
+        if seconds <= 0.0 {
+            return
+        }
         let mut rung = List<Rang>.new()
         for id in self.with<Timer>().iter() {
             let core = self.home.get_mut()
@@ -2060,8 +2150,15 @@ Stage {
                 if t.passed + 0.000001 >= t.seconds {
                     rung.push(Rang { timer: Entity { id }, message: t.message.clone() })
                     if t.repeat {
-                        // A period shorter than a frame rings once per frame.
-                        t.passed = (t.passed - t.seconds).clamp(0.0, t.seconds)
+                        t.passed = (t.passed - t.seconds).max(0.0)
+                        // A game at a high speed gets every ring that is due, within reason.
+                        let mut rings = 1
+                        while t.seconds > 0.0 && t.passed + 0.000001 >= t.seconds && rings < MOST_RINGS {
+                            rung.push(Rang { timer: Entity { id }, message: t.message.clone() })
+                            t.passed = (t.passed - t.seconds).max(0.0)
+                            rings += 1
+                        }
+                        t.passed = t.passed.min(t.seconds)
                     } else {
                         t.running = false
                     }
@@ -2353,6 +2450,7 @@ Stage {
         frame.nodes = nodes
         frame.sounds = mem.replace(&mut core.cues, .new())
         frame.levels = if levels == self.levels { Option.None } else { levels }
+        frame.pace = self.pace
         frame.values.clear()
         frame.logs = mem.replace(&mut core.logs, .new())
         frame.lost_logs = mem.replace(&mut core.lost_logs, 0)
