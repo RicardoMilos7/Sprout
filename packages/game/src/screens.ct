@@ -1,0 +1,529 @@
+//! Screens that a game shows: made by a system or a view function, or designed in a
+//! screen file. The host gets a screen once and then only what changed in it.
+priv use std.mem
+priv use std.serialize.default
+
+priv use json
+priv use sprout_screens.{Change, Note, ScreenFile, Ui, UiKind, Values, compare, fill_in, links}
+
+priv use core.{Access, Cell, Core, SystemParam}
+priv use wire.{LogLevel, Param, Part}
+
+const MAX_SCREENS: usize = 32
+const MAX_SCREEN_EVENTS: usize = 64
+priv const MAX_ENTERED: usize = 16_384
+
+/// A screen file of the project, as the game gets it when it starts.
+struct NamedScreen : Clone, Debug, Serialize, Deserialize {
+    /// Its file, without the folder and `.screen.json`.
+    name: String,
+    /// What is in the file.
+    text: String,
+}
+
+/// What the host has to do with a screen.
+enum ScreenNews : Clone, Eq, Debug, Serialize, Deserialize {
+    /// Show it, or show this in place of what it was. A higher layer is in front.
+    Open { name: String, layer: i32, view: Ui },
+    Change { name: String, changes: List<Change> },
+    Close { name: String },
+}
+/// The player used an element that sends an event.
+struct ScreenEvent : Clone, Eq, Debug, Serialize, Deserialize {
+    screen: String,
+    note: Note,
+    /// What was entered, in JSON. Empty for a button.
+    entered: String,
+    /// The key of the element, from a client that knows no more than that. The game looks
+    /// up its event.
+    #[default] element: String,
+}
+/// An open screen, as tools see it.
+struct ScreenInfo : Clone, Eq, Debug, Serialize, Deserialize {
+    name: String,
+    layer: i32,
+    /// The elements with a key, at most 200.
+    elements: List<ElementInfo>,
+}
+struct ElementInfo : Clone, Eq, Debug, Serialize, Deserialize {
+    key: String,
+    kind: UiKind,
+    text: String,
+    enabled: bool,
+}
+priv const MOST_TOLD: usize = 200
+priv fn list_keys(ui: &Ui, on: bool, out: &mut List<ElementInfo>) {
+    let enabled = on && ui.is_enabled()
+    if !ui.key.is_empty() && out.len() < MOST_TOLD {
+        out.push(ElementInfo { key: ui.key.clone(), kind: ui.kind, text: ui.words().to_string(), enabled })
+    }
+    for one in ui.items.iter() {
+        list_keys(&one, enabled, out)
+    }
+}
+ScreenEvent {
+    /// The event of an element that was pressed. None if it sends none.
+    fn press(screen: str, from: &Ui): Option<ScreenEvent> {
+        Option.Some(
+            ScreenEvent {
+                screen: screen.to_string(),
+                note: from.note()?,
+                entered: String.new(),
+                element: String.new(),
+            },
+        )
+    }
+    /// A press of the button or check with this key.
+    fn named(screen: str, element: str): ScreenEvent {
+        ScreenEvent {
+            screen: screen.to_string(),
+            note: Note { event: String.new(), fields: .new(), into: String.new() },
+            entered: String.new(),
+            element: element.to_string(),
+        }
+    }
+    /// The same with the event of its element in `view`, or why it cannot be pressed.
+    fn found(&self, view: &Ui): Result<ScreenEvent, String> {
+        let name = self.element.as_str()
+        let one =
+            view.usable(name)
+            orelse return Result.Err(
+                if view.find(name).is_some() {
+                    format("{} is disabled", name)
+                } else {
+                    format("there is no element {}", name)
+                },
+            )
+        let made = match one.kind {
+            UiKind.Button => ScreenEvent.press(self.screen.as_str(), one),
+            UiKind.Check => ScreenEvent.enter(self.screen.as_str(), one, &!one.is_on()),
+            _ => return Result.Err(format("{} is no button", name)),
+        }
+        made.ok_or(format("{} sends nothing", name))
+    }
+    /// The event of an element that got another text, number or yes and no.
+    fn enter<T: Serialize>(screen: str, from: &Ui, value: &T): Option<ScreenEvent> {
+        Option.Some(
+            ScreenEvent {
+                screen: screen.to_string(),
+                note: from.note()?,
+                entered: json.to_string(value).ok()?,
+                element: String.new(),
+            },
+        )
+    }
+    fn valid(&self): bool {
+        !self.screen.is_empty()
+            && self.note.event.is_empty() != self.element.is_empty()
+            && self.entered.len() <= MAX_ENTERED
+    }
+    /// The event as the game reads it.
+    fn part(&self, name: str): Part {
+        let mut out = Part.new(name)
+        for f in self.note.fields.iter() {
+            if self.entered.is_empty() || f.name != self.note.into {
+                out.fields.push(Param.new(f.name.as_str(), plain_text(f.value.as_str()).as_str()))
+            }
+        }
+        if !self.entered.is_empty() && !self.note.into.is_empty() {
+            out.fields.push(Param.new(self.note.into.as_str(), plain_text(self.entered.as_str()).as_str()))
+        }
+        out
+    }
+}
+
+/// An open screen in a saved game.
+struct SavedScreen : Clone, Serialize, Deserialize {
+    name: String,
+    layer: i32,
+    shown: bool,
+    view: Option<Ui>,
+    given: Map<String, String>,
+    lists: Map<String, List<Map<String, String>>>,
+}
+/// One open screen.
+struct Shown {
+    name: String,
+    layer: i32,
+    /// A system made it, not a view function or a file.
+    shown: bool,
+    /// What the host shows. None before it was told.
+    view: Option<Ui>,
+    /// Values that systems gave a screen file, by name.
+    given: Map<String, String>,
+    lists: Map<String, List<Map<String, String>>>,
+    next: Option<Ui>,
+    /// It has to be made again whatever changed.
+    stale: bool,
+    /// What was already complained about.
+    told: List<String>,
+}
+/// All of a game's screens.
+struct Desk {
+    open: List<Shown>,
+    closed: List<String>,
+    files: List<NamedScreen>,
+    /// Read from `files`, at the same places. None for a broken one.
+    read: List<Option<ScreenFile>>,
+    /// The screens that view functions make.
+    views: List<String>,
+}
+Desk {
+    fn new(views: List<String>): Desk {
+        Desk { open: .new(), closed: .new(), files: .new(), read: .new(), views }
+    }
+    fn at(&self, name: str): Option<usize> {
+        for i in 0..self.open.len() {
+            if self.open[i].name.as_str() == name {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+    fn file(&self, name: str): Option<usize> {
+        self.files.iter().position(|f| f.name.as_str() == name)
+    }
+    /// Whether a view function or a file makes the screen with this name.
+    fn made(&self, name: str): bool {
+        self.views.iter().any(|v| v.as_str() == name) || self.file(name).is_some()
+    }
+    /// The whole event of an element that was named by its key.
+    fn press(&self, event: &ScreenEvent): Result<ScreenEvent, String> {
+        for one in self.open.iter() {
+            if one.name == event.screen {
+                if let Option.Some(view) = one.view {
+                    return event.found(&view)
+                }
+            }
+        }
+        Result.Err("it is not open".to_string())
+    }
+    fn told(&self): List<ScreenInfo> {
+        let mut out = List<ScreenInfo>.new()
+        for one in self.open.iter() {
+            let mut elements = List<ElementInfo>.new()
+            if let Option.Some(view) = one.view {
+                list_keys(&view, true, &mut elements)
+            }
+            out.push(ScreenInfo { name: one.name.clone(), layer: one.layer, elements })
+        }
+        out
+    }
+    /// The open screens, for a host that knows none.
+    fn whole(&self): List<ScreenNews> {
+        let mut out = List<ScreenNews>.new()
+        for one in self.open.iter() {
+            if let Option.Some(view) = one.view.clone() {
+                out.push(ScreenNews.Open { name: one.name.clone(), layer: one.layer, view })
+            }
+        }
+        out
+    }
+    fn save(&self): List<SavedScreen> {
+        let mut out = List<SavedScreen>.new()
+        for one in self.open.iter() {
+            out.push(
+                SavedScreen {
+                    name: one.name.clone(),
+                    layer: one.layer,
+                    shown: one.shown,
+                    view: one.view.clone(),
+                    given: one.given.clone(),
+                    lists: one.lists.clone(),
+                },
+            )
+        }
+        out
+    }
+    /// Go on with the screens of a saved game. What nothing makes any more is
+    /// closed, and all others are made again.
+    fn resume(&mut self, open: List<SavedScreen>) {
+        for one in open.into_iter() {
+            if !one.shown && !self.made(one.name.as_str()) {
+                if one.view.is_some() {
+                    self.closed.push(one.name)
+                }
+                continue
+            }
+            self.open.push(
+                Shown {
+                    name: one.name,
+                    layer: one.layer,
+                    shown: one.shown,
+                    view: one.view,
+                    given: one.given,
+                    lists: one.lists,
+                    next: Option.None,
+                    stale: true,
+                    told: .new(),
+                },
+            )
+        }
+    }
+    /// Open it if it is not. None when there are too many.
+    priv fn enter(&mut self, name: str, shown: bool): Option<usize> {
+        if let Option.Some(i) = self.at(name) {
+            return Option.Some(i)
+        }
+        if self.open.len() >= MAX_SCREENS {
+            return Option.None
+        }
+        let mut layer: i32 = 0
+        for one in self.open.iter() {
+            layer = layer.max(one.layer + 1)
+        }
+        self.open.push(
+            Shown {
+                name: name.to_string(),
+                layer,
+                shown,
+                view: Option.None,
+                given: .new(),
+                lists: .new(),
+                next: Option.None,
+                stale: true,
+                told: .new(),
+            },
+        )
+        Option.Some(self.open.len() - 1)
+    }
+    /// What the host has to hear, and forget it.
+    fn news(&mut self): List<ScreenNews> {
+        let mut out = List<ScreenNews>.new()
+        for name in mem.replace(&mut self.closed, .new()).into_iter() {
+            out.push(ScreenNews.Close { name })
+        }
+        for one in self.open.iter_mut() {
+            let next = one.next.take() orelse continue
+            match one.view.take() {
+                Option.None => out.push(
+                    ScreenNews.Open { name: one.name.clone(), layer: one.layer, view: next.clone() },
+                ),
+                Option.Some(old) => {
+                    let changes = compare(&old, &next)
+                    if !changes.is_empty() {
+                        out.push(ScreenNews.Change { name: one.name.clone(), changes })
+                    }
+                }
+            }
+            one.view = Option.Some(next)
+        }
+        out
+    }
+}
+/// The view function of the open screen at `i` made this.
+fn offer(core: &mut Core, i: usize, view: Ui) {
+    if let Option.Some(why) = view.problem() {
+        let text = format("the screen {} stays as it was: {}", core.screens.open[i].name, why)
+        // Once, not in every frame.
+        if !core.screens.open[i].told.contains(&text) {
+            core.write(LogLevel.Error, text.as_str())
+            core.screens.open[i].told.push(text)
+        }
+        return
+    }
+    core.screens.open[i].next = Option.Some(view)
+}
+/// Take the screen files, and say which of them cannot be read.
+fn take_screens(core: &mut Core, files: List<NamedScreen>) {
+    for one in files.into_iter() {
+        if core.screens.made(one.name.as_str()) {
+            core.write(LogLevel.Error, format("there are two screens {}", one.name).as_str())
+            continue
+        }
+        let file = match ScreenFile.read(one.text.as_str()) {
+            Result.Ok(file) => Option.Some(file),
+            Result.Err(why) => {
+                core.write(LogLevel.Error, format("the screen {} cannot be shown: {}", one.name, why).as_str())
+                Option.None
+            }
+        }
+        core.screens.files.push(one)
+        core.screens.read.push(file)
+    }
+}
+
+/// JSON as it is read by people: text without its quotes.
+fn plain_text(text: str): String {
+    if text.starts_with("\"") {
+        return json.from_str<String>(text) orelse text.to_string()
+    }
+    text.to_string()
+}
+
+/// The values that a screen file asks for.
+struct Known {
+    from: &Shown,
+    /// Of resources, as `Treasury.gold`.
+    found: Map<String, String>,
+}
+Known : Values {
+    fn value(&self, name: str): Option<String> {
+        let name = name.to_string()
+        self.from.given.get(&name).or(self.found.get(&name)).map(|v| (*v).clone())
+    }
+    fn rows(&self, name: str): Option<List<Map<String, String>>> {
+        self.from.lists.get(&name.to_string()).map(|v| (*v).clone())
+    }
+}
+/// Fill in the screen file at `file` for the open screen at `i`. `found` has the
+/// values of the resources it names.
+fn fill_screen(core: &mut Core, i: usize, file: usize, found: Map<String, String>) {
+    let (view, missing) = {
+        let desk = &core.screens
+        match desk.read[file] {
+            Option.Some(read) => fill_in(&read.root, &Known { from: &desk.open[i], found }),
+            Option.None => return,
+        }
+    }
+    let mut lines = List<String>.new()
+    let one = &mut core.screens.open[i]
+    for name in missing.into_iter() {
+        if !one.told.contains(&name) {
+            lines.push(format("the screen {} asks for {:?}, which has no value", one.name, name))
+            one.told.push(name)
+        }
+    }
+    one.next = Option.Some(view)
+    one.stale = false
+    for line in lines.iter() {
+        core.write(LogLevel.Warning, line.as_str())
+    }
+}
+/// Every name that the screen file at `file` asks for.
+fn screen_links(core: &Core, file: usize): List<String> {
+    match core.screens.read[file] {
+        Option.Some(read) => links(&read.root),
+        Option.None => .new(),
+    }
+}
+
+/// Show, hide and fill screens.
+///
+/// ```carrot,ignore
+/// #[system]
+/// fn menu(input: Res<Input>, screens: Screens) {
+///     if input.value.pressed("ledger") {
+///         screens.toggle("ledger")
+///     }
+/// }
+/// ```
+struct Screens {
+    priv cell: Cell,
+}
+Screens : SystemParam {
+    fn access(out: &mut Access) {
+        out.orders = true
+    }
+    fn fetch(cell: &Cell): Screens {
+        Screens { cell: cell.share() }
+    }
+}
+Screens {
+    priv fn enter(&self, name: str, shown: bool): Option<usize> {
+        let core = self.cell.core()
+        let place = core.screens.enter(name, shown)
+        if place.is_none() {
+            core.write(
+                LogLevel.Warning,
+                format("the screen {} is not shown: at most {} can be open", name, MAX_SCREENS).as_str(),
+            )
+        }
+        place
+    }
+    /// Show this under a name, or in place of what the screen showed. The same view
+    /// again costs only the comparison.
+    fn show(&self, name: str, view: Ui) {
+        let desk = &self.cell.core().screens
+        if desk.made(name) {
+            self.cell
+                .core()
+                .write(LogLevel.Error, format("the screen {} has a view function or a file; open it", name).as_str())
+            return
+        }
+        if let Option.Some(why) = view.problem() {
+            self.cell.core().write(LogLevel.Error, format("the screen {} is not shown: {}", name, why).as_str())
+            return
+        }
+        if let Option.Some(i) = self.enter(name, true) {
+            self.cell.core().screens.open[i].next = Option.Some(view)
+        }
+    }
+    /// Show the screen of a view function or of a file with this name.
+    fn open(&self, name: str) {
+        let core = self.cell.core()
+        if !core.screens.made(name) {
+            core.write(LogLevel.Error, format("there is no screen {}", name).as_str())
+            return
+        }
+        let _ = self.enter(name, false)
+    }
+    fn hide(&self, name: str) {
+        let core = self.cell.core()
+        if let Option.Some(i) = core.screens.at(name) {
+            let old = core.screens.open.remove(i)
+            if old.view.is_some() {
+                core.screens.closed.push(old.name)
+            }
+        }
+    }
+    fn is_open(&self, name: str): bool {
+        self.cell.core().screens.at(name).is_some()
+    }
+    /// Open it, or hide it if it is open.
+    fn toggle(&self, name: str) {
+        if self.is_open(name) {
+            self.hide(name)
+        } else {
+            self.open(name)
+        }
+    }
+    priv fn opened(&self, name: str): Option<&mut Shown> {
+        let core = self.cell.core()
+        let Option.Some(i) = core.screens.at(name) else {
+            core.write(LogLevel.Warning, format("the screen {} is not open and gets no values", name).as_str())
+            return Option.None
+        }
+        Option.Some(&mut core.screens.open[i])
+    }
+    /// Give the open screen of a file the value it calls `name`.
+    fn set<T: Serialize>(&self, screen: str, name: str, value: T) {
+        let text = plain_text((json.to_string(&value) orelse String.new()).as_str())
+        if let Option.Some(one) = self.opened(screen) {
+            let name = name.to_string()
+            if let Option.Some(old) = one.given.get(&name) {
+                if *old == text {
+                    return
+                }
+            }
+            let _ = one.given.insert(name, text)
+            one.stale = true
+        }
+    }
+    /// Give the open screen of a file the rows of the list it calls `name`. The
+    /// fields of a row are its values.
+    fn fill<T>(&self, screen: str, name: str, rows: &List<T>) {
+        let mut out = List<Map<String, String>>.with_capacity(rows.len())
+        for row in rows.iter() {
+            let mut one = Map<String, String>.new()
+            for f in T.fields {
+                if implements<f.Type, Serialize>() {
+                    let text = json.to_string(&row.{f.name}) orelse String.new()
+                    let _ = one.insert(f.name.clone(), plain_text(text.as_str()))
+                } else {
+                    const assert(false, "every field of a row must be Serialize")
+                }
+            }
+            out.push(one)
+        }
+        if let Option.Some(one) = self.opened(screen) {
+            if let Option.Some(old) = one.lists.get(&name.to_string()) {
+                if *old == out {
+                    return
+                }
+            }
+            let _ = one.lists.insert(name.to_string(), out)
+            one.stale = true
+        }
+    }
+}

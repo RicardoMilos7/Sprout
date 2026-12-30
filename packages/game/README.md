@@ -727,6 +727,24 @@ pointer and touches; connected pads have separate player IDs. Query
 list order. Both sticks, both triggers, mouse buttons, scroll units and touch
 edges are data, not window handles. See [coordinates, persistent rebinding,
 vibration, and testing](../../docs/game-input.md).
+### Screens
+
+A function marked `#[view]` makes a whole screen from what it reads, and a file
+`screens/NAME.screen.json` holds one:
+
+```carrot,ignore
+#[view]
+fn purse(money: Res<Money>): Ui {
+    Ui.column([
+        Ui.text(format("{} coins", money.value.coins).as_str()),
+        Ui.button("Give one away").sends(&Give { coins: 1 }),
+    ])
+}
+```
+
+`Screens` opens, closes and fills them, and an `EventReader<Give>` hears the button. See
+[the guide](../../docs/game-screens.md) and `games/screens-demo`.
+
 ### Groups and run conditions
 
 A condition is a normal boolean function with the same typed parameters as a

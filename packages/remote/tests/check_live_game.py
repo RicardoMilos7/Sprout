@@ -154,6 +154,34 @@ def check_buttons(exe, home, pictures):
     call.close()
 
 
+def check_screens(exe, home, pictures):
+    """A screen of a file and one that code makes: seen, pressed by name, and drawn."""
+    call = Remote(exe, copy_game("screens-demo", home))
+    call("game.start", scene="scene.sprout.json", wait_ms=200000)
+    call("game.step", frames=2)
+
+    def opened():
+        return {s["name"]: {e["key"]: e for e in s["elements"]} for s in call("game.inspect")["screens"]}
+
+    assert list(opened()) == ["welcome"], opened()
+    welcome = call("game.picture", width=640, height=360)
+    call("game.step", frames=2, press=["welcome/begin"])
+    market = opened()["market"]
+    assert market["coins"]["text"] == "20 coins" and market["Rake"]["enabled"], market
+    call("game.step", frames=2, press=["market/Rake"])
+    market = opened()["market"]
+    assert market["coins"]["text"] == "11 coins" and not market["Rake"]["enabled"], market
+    call("game.step", frames=2, press=["market/Rake", "market/hide", "nowhere/x"])
+    call.until("the screen market: Rake is disabled")
+    call.until("the screen nowhere: it is not open")
+    assert "Rake" not in opened()["market"], "what is sold out is still there"
+    stall = call("game.picture", width=640, height=360)
+    assert png_pixels(welcome["png_base64"]) != png_pixels(stall["png_base64"]), "the screen was not drawn"
+    keep(pictures, "welcome", welcome)
+    keep(pictures, "market", stall)
+    call.close()
+
+
 def keep(folder, name, shot):
     if folder:
         folder.mkdir(parents=True, exist_ok=True)
@@ -294,7 +322,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sprout-live-game-", ignore_cleanup_errors=True) as folder:
         try:
             with ThreadPoolExecutor(2) as both:
-                for part in [both.submit(f, exe, Path(folder), given.picture) for f in (check, check_buttons)]:
+                for part in [both.submit(f, exe, Path(folder), given.picture) for f in (check, check_buttons, check_screens)]:
                     part.result()
         finally:
             for left in Remote.running:

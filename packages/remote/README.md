@@ -167,7 +167,7 @@ refused with `game_not_allowed` and nothing is built.
 | --- | --- |
 | `game.start` | Builds and opens the game, paused at frame 0. It plays the edit document, or the scene file `scene` of the project. |
 | `game.status` | `Building`, `Paused` or `Failed` with the reason, the frame and the object count. |
-| `game.step` | Simulates `frames` (1–240) of 1/60 second with the axes `x` and `y`, the actions in `held` and the screen buttons in `press`. |
+| `game.step` | Simulates `frames` (1–240) of 1/60 second with the axes `x` and `y`, the actions in `held` and the buttons in `press`: the name of one in the scene, or `screen/key` for an element of an open [screen](../../docs/game-screens.md). `game.inspect` lists those. |
 | `game.restart` | Begins again from the first frame. |
 | `game.inspect` | Lists objects, 32 at a time or only those with `component`, with resources, states and events; with `object`, all its components. |
 | `game.set`, `game.system` | Change a field, or switch a system, until the next restart. |

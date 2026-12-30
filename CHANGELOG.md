@@ -10,6 +10,12 @@ qualification.
 
 ### Added
 
+- Games can have whole screens: lists, tables, forms and menus with text, pictures, buttons,
+  inputs, checks, sliders and scroll areas. A function marked `#[view]` makes one from the
+  game's data, or a file `screens/NAME.screen.json` holds it, and systems open, close and fill
+  it with `Screens`. A screen is made again only when something it shows changed, and what the
+  player typed, focused and scrolled to stays, also when the code is swapped.
+  `games/screens-demo` has both kinds. See [the guide](docs/game-screens.md).
 - Exported 3D games and Studio's game window have smooth edges that stay steady while
   things move, for less time than before. Under **File → Project settings… → Picture** a project
   can choose another way (`supersampled`, `msaa`, `smaa`, `fxaa`, `off`), draw 3D smaller than the
@@ -96,6 +102,9 @@ qualification.
 
 ### Fixed
 
+- `LinkServer.open` with port 0 finds a port that is free for both TCP and UDP. On Windows it
+  could fail, because the system reserves blocks of UDP ports.
+- Buttons, sliders and bars of a game no longer take the colours of Studio's theme.
 - Studio's update check reads a release list of real size. It refused more than 1 MB, which some 20
   releases with installers reach, and a list of more than eight pages (#136).
 - The first Play of a project no longer builds its code twice: the lock file that the
