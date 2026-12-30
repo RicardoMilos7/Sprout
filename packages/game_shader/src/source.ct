@@ -1,0 +1,928 @@
+priv use words.{Word, WordKind, words}
+
+/// Pictures and textures of one shader.
+const MOST_SHADER_TEXTURES: usize = 8
+const MOST_SHADER_BUFFERS: usize = 4
+priv const MOST_BYTES: usize = 262144
+/// Largest element of a buffer.
+priv const MOST_ELEMENT: usize = 1024
+/// Before the names that a shader declares, so that they meet none of the engine.
+priv const OWN: str = "own_"
+
+/// Why a shader cannot be used, and at which line of its file, counted from 1.
+/// Line 0 is about the file as a whole.
+struct ShaderMistake : Clone, Eq, Debug {
+    line: u32,
+    message: String,
+}
+enum NumberKind : Copy, Clone, Eq, Debug {
+    /// With a fraction.
+    Float,
+    /// Whole, below 0 too.
+    Whole,
+    /// Whole, from 0 on.
+    Count,
+}
+/// A value of the shader: one number or a vector of up to four.
+struct ShaderNumber : Clone, Debug {
+    name: String,
+    kind: NumberKind,
+    count: usize,
+    // Its first word among all.
+    priv at: usize,
+    /// What it is when nothing else is said.
+    start: [f64; 4],
+}
+ShaderNumber {
+    /// What it starts as, the way a component writes it.
+    fn start_text(&self): String {
+        let mut out = String.new()
+        for i in 0..self.count {
+            if i > 0 {
+                out.push(' ')
+            }
+            out.push_str(format("{}", self.start[i]).as_str())
+        }
+        out
+    }
+}
+enum SlotKind : Copy, Clone, Eq, Debug {
+    /// Colours of a picture, or numbers with a fraction.
+    Picture,
+    /// A texture of whole numbers.
+    Whole,
+    /// A buffer.
+    Rows,
+}
+struct ShaderSlot : Clone, Debug {
+    name: String,
+    kind: SlotKind,
+}
+/// The numbers of a shader as its uniform buffer holds them.
+struct Packed {
+    words: List<u32>,
+    /// What was asked for and cannot be, in words for the user.
+    problems: List<String>,
+}
+struct ShaderSource {
+    // The declarations and functions of the file on lines of their own, for group 9.
+    priv text: String,
+    /// In the order of the file.
+    numbers: List<ShaderNumber>,
+    slots: List<ShaderSlot>,
+    // Words of the uniform buffer.
+    priv size: usize,
+}
+
+// BLOCKED(carrot#2271): `own_bits`, `own_whole` and `own_number` go once there are
+// textures of whole numbers and of 32-bit floats.
+priv const PRELUDE: str = r#"
+struct Surface {place:vec3f,normal:vec3f,uv:vec2f,color:vec4f,pixel:vec2f,time:f32};
+struct Paint {color:vec4f,glow:vec3f,metallic:f32,roughness:f32,normal:vec3f};
+fn painted(at:Surface)->Paint {return Paint(at.color,vec3f(0.0),0.0,0.6,at.normal);}
+@group(9) @binding(0) var<uniform> own_clock:vec4f;
+@group(9) @binding(1) var<uniform> own_kinds:array<vec4f,2>;
+@group(9) @binding(3) var linear:sampler;
+@group(9) @binding(4) var nearest:sampler;
+@group(9) @binding(5) var repeating:sampler;
+fn own_bits(v:vec4f)->u32 {let b=vec4u(round(v*255.0));return b.x|(b.y<<8u)|(b.z<<16u)|(b.w<<24u);}
+fn own_whole(v:vec4f)->vec4u {return vec4u(own_bits(v),0u,0u,1u);}
+fn own_number(v:vec4f,data:bool)->vec4f {
+    if data {return vec4f(bitcast<f32>(own_bits(v)),0.0,0.0,1.0);}
+    return v;
+}
+"#
+/// The binding of the first texture or buffer.
+priv const FIRST_SLOT: usize = 6
+
+/// Whether a WGSL file is a shader of this kind, and not one of a program.
+fn is_shader(text: str): bool {
+    let Result.Ok(all) = words(text) else {
+        return text.contains("fn paint")
+    }
+    for i in 1..all.len().max(1) {
+        if text[all[i].start..all[i].end] == "paint" && text[all[i - 1].start..all[i - 1].end] == "fn" {
+            return true
+        }
+    }
+    false
+}
+
+priv struct Member {
+    name: String,
+    // The first word of its type.
+    kind: usize,
+    line: u32,
+}
+priv struct Shape {
+    name: String,
+    members: List<Member>,
+}
+priv struct Variable {
+    name: String,
+    uniform: bool,
+    storage: bool,
+    // Its words, and the first of its type.
+    first: usize,
+    kind: usize,
+    last: usize,
+}
+priv struct Reader {
+    text: str,
+    all: List<Word>,
+    at: usize,
+    names: List<String>,
+    shapes: List<Shape>,
+    vars: List<Variable>,
+}
+priv struct Size : Copy, Clone {
+    bytes: usize,
+    align: usize,
+    // The word after the type.
+    next: usize,
+}
+priv fn at_line<T>(line: u32, message: str): Result<T, ShaderMistake> {
+    Result.Err(ShaderMistake { line, message: message.to_string() })
+}
+
+Reader {
+    priv fn word(&self, i: usize): str {
+        if i >= self.all.len() {
+            return ""
+        }
+        self.text[self.all[i].start..self.all[i].end]
+    }
+    priv fn line(&self, i: usize): u32 {
+        if self.all.is_empty() {
+            return 0
+        }
+        self.all[i.min(self.all.len() - 1)].line
+    }
+    priv fn name(&self, i: usize): Result<String, ShaderMistake> {
+        if i >= self.all.len() || self.all[i].kind != WordKind.Name {
+            return at_line(self.line(i), "a name is missing here")
+        }
+        Result.Ok(self.word(i).to_string())
+    }
+    // The word after the bracket that closes the one at `from`.
+    priv fn past(&self, from: usize): Result<usize, ShaderMistake> {
+        let mut deep: usize = 0
+        for i in from..self.all.len() {
+            match self.word(i) {
+                "{{" | "(" | "[" => deep += 1,
+                "}}" | ")" | "]" => {
+                    deep -= 1
+                    if deep == 0 {
+                        return Result.Ok(i + 1)
+                    }
+                }
+                _ => {}
+            }
+        }
+        at_line(self.line(from), "this bracket is never closed")
+    }
+    // The next `;` or the end.
+    priv fn semicolon(&self, from: usize): usize {
+        let mut i = from
+        while i < self.all.len() && self.word(i) != ";" {
+            i += 1
+        }
+        i
+    }
+    // Everything that the file declares.
+    priv fn declarations(&mut self): Result<(), ShaderMistake> {
+        while self.at < self.all.len() {
+            let i = self.at
+            let line = self.line(i)
+            match self.word(i) {
+                ";" => self.at = i + 1,
+                "fn" => {
+                    let name = self.name(i + 1)?
+                    self.names.push(name)
+                    let mut body = i + 2
+                    while body < self.all.len() && self.word(body) != "{{" {
+                        body += 1
+                    }
+                    self.at = self.past(body.min(self.all.len() - 1))?
+                }
+                "struct" => {
+                    let name = self.name(i + 1)?
+                    if self.word(i + 2) != "{{" {
+                        return at_line(line, "a struct has its members in braces")
+                    }
+                    let end = self.past(i + 2)?
+                    let mut members = List<Member>.new()
+                    let mut deep: usize = 0
+                    for k in i + 3..end - 1 {
+                        match self.word(k) {
+                            "<" | "(" => deep += 1,
+                            ">" | ")" => deep = deep.saturating_sub(1),
+                            ":" if deep == 0 => members.push(
+                                Member { name: self.name(k - 1)?, kind: k + 1, line: self.line(k) },
+                            ),
+                            "@" => return at_line(self.line(k), "members of a struct have no attributes here"),
+                            _ => {}
+                        }
+                    }
+                    self.names.push(name.clone())
+                    self.shapes.push(Shape { name, members })
+                    self.at = end
+                }
+                "const" | "alias" => {
+                    let name = self.name(i + 1)?
+                    self.names.push(name)
+                    self.at = self.semicolon(i)
+                }
+                "const_assert" => self.at = self.semicolon(i),
+                "var" => self.variable()?,
+                "@" => match self.word(i + 1) {
+                    "group" | "binding" => return at_line(
+                        line,
+                        "leave out @group and @binding: the engine gives each value, texture and buffer its place",
+                    ),
+                    "must_use" => self.at = i + 2,
+                    "vertex" | "fragment" | "compute" | "workgroup_size" => return at_line(
+                        line,
+                        "a shader of a project has `fn paint(at: Surface) -> Paint` and no entry points of its own",
+                    ),
+                    other => return at_line(line, format("@{} cannot be used here", other).as_str()),
+                }
+                "enable" | "requires" | "diagnostic" | "override" => return at_line(
+                    line,
+                    format("`{}` cannot be used in a shader of a project", self.word(i)).as_str(),
+                ),
+                other => return at_line(line, format("`{}` does not start a declaration", other).as_str()),
+            }
+        }
+        Result.Ok(())
+    }
+    priv fn variable(&mut self): Result<(), ShaderMistake> {
+        let first = self.at
+        let line = self.line(first)
+        let mut i = first + 1
+        let (mut uniform, mut storage) = (false, false)
+        if self.word(i) == "<" {
+            match self.word(i + 1) {
+                "uniform" => uniform = true,
+                "storage" => storage = true,
+                "private" => {}
+                other => return at_line(line, format("var<{}> cannot be used here", other).as_str()),
+            }
+            i += 2
+            if self.word(i) == "," {
+                if self.word(i + 1) != "read" {
+                    return at_line(line, "a shader of a project can only read its buffers")
+                }
+                i += 2
+            }
+            if self.word(i) != ">" {
+                return at_line(line, "a `>` is missing here")
+            }
+            i += 1
+        }
+        let name = self.name(i)?
+        let last = self.semicolon(i)
+        self.at = last
+        let private = i > first + 1 && !uniform && !storage
+        self.names.push(name.clone())
+        if private {
+            return Result.Ok(())
+        }
+        if self.word(i + 1) != ":" {
+            return at_line(line, "the type is missing here")
+        }
+        self.vars.push(Variable { name, uniform, storage, first, kind: i + 2, last })
+        Result.Ok(())
+    }
+    priv fn unknown_type<T>(&self, at: usize): Result<T, ShaderMistake> {
+        at_line(self.line(at), format("the type `{}` cannot be used in a buffer here", self.word(at)).as_str())
+    }
+    // How much room a value of a buffer takes.
+    priv fn size_of(&self, at: usize, deep: usize = 0): Result<Size, ShaderMistake> {
+        let word = self.word(at)
+        if deep > 16 {
+            return at_line(self.line(at), "this type holds itself")
+        }
+        if matches_one(word, ["f32", "i32", "u32"]) {
+            return Result.Ok(Size { bytes: 4, align: 4, next: at + 1 })
+        }
+        // `vec3f` or `vec3<f32>`.
+        let short = word.ends_with("f") || word.ends_with("i") || word.ends_with("u")
+        let next = if short { at + 1 } else { at + 4 }
+        let typed =
+            short
+            || (
+                self.word(at + 1) == "<"
+                    && matches_one(self.word(at + 2), ["f32", "i32", "u32"])
+                    && self.word(at + 3) == ">"
+            )
+        let b = word.as_bytes()
+        if word.starts_with("vec") && b.len() == (if short { 5 } else { 4 }) && typed {
+            let n = b[3] as usize - '0' as usize
+            if n >= 2 && n <= 4 {
+                return Result.Ok(Size { bytes: n * 4, align: if n == 2 { 8 } else { 16 }, next })
+            }
+        }
+        if word.starts_with("mat") && b.len() == (if short { 7 } else { 6 }) && typed && b[4] == 'x' as u8 {
+            let (columns, rows) = (b[3] as usize - '0' as usize, b[5] as usize - '0' as usize)
+            if columns >= 2 && columns <= 4 && rows >= 2 && rows <= 4 {
+                let step: usize = if rows == 2 { 8 } else { 16 }
+                return Result.Ok(Size { bytes: columns * step, align: step, next })
+            }
+        }
+        if word == "array" && self.word(at + 1) == "<" {
+            let one = self.size_of(at + 2, deep + 1)?
+            let step = up(one.bytes, one.align)
+            if self.word(one.next) == ">" {
+                return Result.Ok(Size { bytes: step, align: one.align, next: one.next + 1 })
+            }
+            let digits = self.word(one.next + 1)
+            let count = usize.parse(digits.strip_suffix("u") orelse digits) orelse 0
+            if self.word(one.next) != "," || self.word(one.next + 2) != ">" || count == 0 || count > 4096 {
+                return at_line(self.line(at), "an array here is `array<type>` or `array<type, number>`")
+            }
+            return Result.Ok(Size { bytes: step * count, align: one.align, next: one.next + 3 })
+        }
+        for shape in self.shapes.iter() {
+            if shape.name.as_str() == word {
+                let (mut bytes, mut align): (usize, usize) = (0, 4)
+                for m in shape.members.iter() {
+                    let one = self.size_of(m.kind, deep + 1)?
+                    bytes = up(bytes, one.align) + one.bytes
+                    align = align.max(one.align)
+                }
+                return Result.Ok(Size { bytes: up(bytes, align), align, next: at + 1 })
+            }
+        }
+        self.unknown_type(at)
+    }
+    // The values of the one uniform variable, and their words altogether.
+    priv fn values(&self, v: &Variable): Result<(List<ShaderNumber>, usize), ShaderMistake> {
+        let line = self.line(v.first)
+        let kind = self.word(v.kind)
+        let shape =
+            self.shapes.iter().find(|s| s.name.as_str() == kind)
+            orelse return at_line(
+                line,
+                "the values of a shader are a struct: `struct Values {{ speed: f32 }} var<uniform> values: Values;`",
+            )
+        let mut out = List<ShaderNumber>.new()
+        let mut bytes: usize = 0
+        for m in shape.members.iter() {
+            let word = self.word(m.kind)
+            let size = self.size_of(m.kind)?
+            if size.bytes > 16 || word == "array" || self.shapes.iter().any(|s| s.name.as_str() == word) {
+                return at_line(m.line, "a value is a number or a vector of up to four numbers")
+            }
+            let inside = if word.ends_with(">") || word.len() == 4 { self.word(m.kind + 2) } else { word }
+            let kind = if inside.ends_with("f") || inside == "f32" {
+                NumberKind.Float
+            } else if inside.ends_with("i") || inside == "i32" {
+                NumberKind.Whole
+            } else {
+                NumberKind.Count
+            }
+            bytes = up(bytes, size.align)
+            let mut number = ShaderNumber {
+                name: m.name.clone(),
+                kind,
+                count: size.bytes / 4,
+                at: bytes / 4,
+                start: [0.0; 4],
+            }
+            let Option.Some(found) = remark(self.text, m.line) else {
+                bytes += size.bytes
+                out.push(number)
+                continue
+            }
+            match numbers_of(found, number.count) {
+                Option.Some(start) => number.start = start,
+                Option.None => return at_line(
+                    m.line,
+                    format("after `// =` there have to be {} numbers", number.count).as_str(),
+                ),
+            }
+            bytes += size.bytes
+            out.push(number)
+        }
+        Result.Ok((out, up(bytes, 16) / 4))
+    }
+}
+priv fn matches_one(word: str, all: [str; 3]): bool {
+    word == all[0] || word == all[1] || word == all[2]
+}
+priv fn up(bytes: usize, align: usize): usize {
+    (bytes + align - 1) / align * align
+}
+// What follows `// =` on a line.
+priv fn remark(text: str, line: u32): Option<str> {
+    let row = text.lines().nth(line as usize - 1)?
+    let at = row.find_str("// =")?
+    Option.Some(row[at + 4..row.len()].trim())
+}
+/// The numbers in a text such as `1 0.5`, or in a colour such as `#ff8000ff`.
+/// One number stands for all of them.
+priv fn numbers_of(text: str, count: usize): Option<[f64; 4]> {
+    let mut out: [f64; 4] = [0.0; 4]
+    if let Option.Some(digits) = text.strip_prefix("#") {
+        if (digits.len() != 6 && digits.len() != 8) || count < 3 {
+            return Option.None
+        }
+        let given = u32.parse_radix(digits, 16).ok()?
+        let color = if digits.len() == 6 { given << 8 | 255 } else { given }
+        for i in 0..count {
+            out[i] = ((color >> (24 - 8 * i as u32)) & 255) as f64 / 255.0
+        }
+        return Option.Some(out)
+    }
+    let mut n: usize = 0
+    for part in text.split_whitespace() {
+        if n == 4 {
+            return Option.None
+        }
+        let v = f64.parse(part).ok()?
+        if !v.is_finite() {
+            return Option.None
+        }
+        out[n] = v
+        n += 1
+    }
+    if n == 1 {
+        for i in 1..count {
+            out[i] = out[0]
+        }
+        n = count
+    }
+    if n == count {
+        Option.Some(out)
+    } else {
+        Option.None
+    }
+}
+
+priv struct Change {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// Read the shader in `text`. What only a compiler sees, such as a wrong type,
+/// is found when the graphics card gets it: see `ShaderSource.explain`.
+fn read_shader(text: str): Result<ShaderSource, ShaderMistake> {
+    if text.len() > MOST_BYTES {
+        return at_line(0, "a shader may be 256 KB long")
+    }
+    let all = match words(text) {
+        Result.Ok(all) => all,
+        Result.Err(line) => return at_line(line, "this comment never ends"),
+    }
+    let mut r = Reader { text, all, at: 0, names: .new(), shapes: .new(), vars: .new() }
+    r.declarations()?
+    if !r.names.iter().any(|n| n.as_str() == "paint") {
+        return at_line(0, "it has no `fn paint(at: Surface) -> Paint`")
+    }
+    for i in 0..r.names.len() {
+        for k in 0..i {
+            if r.names[i] == r.names[k] {
+                return at_line(0, format("`{}` is declared twice", r.names[i]).as_str())
+            }
+        }
+    }
+    let mut changes = List<Change>.new()
+    let mut out = ShaderSource { text: String.new(), numbers: .new(), slots: .new(), size: 0 }
+    let mut valued = false
+    // Words that a replaced declaration covers.
+    let mut covered = List<(usize, usize)>.new()
+    let (mut textures, mut buffers): (usize, usize) = (0, 0)
+    for v in r.vars.iter() {
+        let line = r.line(v.first)
+        let kind = r.word(v.kind)
+        let place = if v.uniform {
+            if valued {
+                return at_line(line, "there can be one `var<uniform>`: put all values into it")
+            }
+            valued = true
+            let (numbers, size) = r.values(&v)?
+            out.numbers = numbers
+            out.size = size
+            format("@group(9) @binding(2) var<uniform> own_{}:own_{};", v.name, kind)
+        } else {
+            let binding = FIRST_SLOT + out.slots.len()
+            if v.storage {
+                buffers += 1
+                let element = r.size_of(v.kind)?
+                if element.bytes > MOST_ELEMENT {
+                    return at_line(line, format("one element may take {} bytes", MOST_ELEMENT).as_str())
+                }
+                out.slots.push(ShaderSlot { name: v.name.clone(), kind: SlotKind.Rows })
+                // The type stays, with its own names changed.
+                let mut kind = String.new()
+                for k in v.kind..v.last {
+                    let word = r.word(k)
+                    if r.names.iter().any(|n| n.as_str() == word) {
+                        kind.push_str(OWN)
+                    }
+                    kind.push_str(word)
+                }
+                format("@group(9) @binding({}) var<storage,read> own_{}:{};", binding, v.name, kind)
+            } else {
+                textures += 1
+                let inside = r.word(v.kind + 2)
+                if kind == "sampler" {
+                    return at_line(line, "use one of the samplers `linear`, `nearest` and `repeating`")
+                }
+                if kind != "texture_2d" || (inside != "f32" && inside != "u32") {
+                    return at_line(
+                        line,
+                        "a variable here is `texture_2d<f32>`, `texture_2d<u32>`, or has `<uniform>`, `<storage>` or `<private>`",
+                    )
+                }
+                let kind = if inside == "u32" { SlotKind.Whole } else { SlotKind.Picture }
+                out.slots.push(ShaderSlot { name: v.name.clone(), kind })
+                format("@group(9) @binding({}) var own_{}:texture_2d<f32>;", binding, v.name)
+            }
+        }
+        if textures > MOST_SHADER_TEXTURES || buffers > MOST_SHADER_BUFFERS {
+            return at_line(
+                line,
+                format(
+                    "a shader may have {} textures and {} buffers",
+                    MOST_SHADER_TEXTURES,
+                    MOST_SHADER_BUFFERS,
+                ).as_str(),
+            )
+        }
+        let end = if v.last < r.all.len() { r.all[v.last].end } else { text.len() }
+        let start = r.all[v.first].start
+        let mut line_ends = String.new()
+        for b in text.as_bytes()[start..end] {
+            if b == '\n' as u8 {
+                line_ends.push('\n')
+            }
+        }
+        changes.push(Change { start, end, text: format("{}{}", place, line_ends) })
+        covered.push((v.first, v.last))
+    }
+    if textures > 0 {
+        r.reads(&out.slots, &mut changes)?
+    }
+    for i in 0..r.all.len() {
+        let w = r.all[i]
+        if w.kind != WordKind.Name || covered.iter().any(|(a, b)| i >= a && i <= b) {
+            continue
+        }
+        let word = r.word(i)
+        if (i > 0 && r.word(i - 1) == ".") || !r.names.iter().any(|n| n.as_str() == word) {
+            continue
+        }
+        // A member of a struct where it is declared.
+        if r.word(i + 1) == ":" && r.shapes.iter().any(|s| s.members.iter().any(|m| m.kind == i + 2)) {
+            continue
+        }
+        changes.push(Change { start: w.start, end: w.start, text: OWN.to_string() })
+    }
+    changes.sort_by(|a: &Change, b: &Change|: Ordering { a.start.cmp(&b.start) })
+    let mut from: usize = 0
+    for c in changes.iter() {
+        out.text.push_str(text[from..c.start])
+        out.text.push_str(c.text.as_str())
+        from = c.end
+    }
+    out.text.push_str(text[from..text.len()])
+    Result.Ok(out)
+}
+
+Reader {
+    // A texture of data is four bytes a texel on the graphics card, so what
+    // `textureLoad` finds is put together again. Such a texture cannot be sampled.
+    priv fn reads(&self, slots: &List<ShaderSlot>, changes: &mut List<Change>): Result<(), ShaderMistake> {
+        for i in 0..self.all.len() {
+            let Option.Some(at) = slots.iter().position(|s| s.name.as_str() == self.word(i)) else {
+                continue
+            }
+            if slots[at].kind == SlotKind.Rows || i < 2 || self.word(i - 1) == "." {
+                continue
+            }
+            let asked = self.word(i - 2)
+            if self.word(i - 1) == "(" && asked == "textureLoad" {
+                let end = self.past(i - 1)?
+                let (start, stop) = (self.all[i - 2].start, self.all[end - 1].end)
+                let before = if slots[at].kind == SlotKind.Whole { "own_whole(" } else { "own_number(" }
+                let after = if slots[at].kind == SlotKind.Whole {
+                    ")".to_string()
+                } else {
+                    format(",own_kinds[{}][{}]>0.5)", at / 4, at % 4)
+                }
+                changes.push(Change { start, end: start, text: before.to_string() })
+                changes.push(Change { start: stop, end: stop, text: after })
+            } else if slots[at].kind == SlotKind.Whole
+                && self.word(i - 1) != ">"
+                && self.word(i - 1) != "var"
+                && !asked.starts_with("textureDimensions") {
+                return at_line(
+                    self.line(i),
+                    format(
+                        "`{}` holds whole numbers: read it with textureLoad({}, vec2i(x, y), 0).r",
+                        slots[at].name,
+                        slots[at].name,
+                    ).as_str(),
+                )
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+ShaderSource {
+    /// The whole text for a graphics card, whose bind group `group` holds what the
+    /// shader asked for. `before` and `after` are the engine's.
+    fn module(&self, before: str, after: str, group: usize): String {
+        let place = format("@group({})", group)
+        let mut out = before.to_string()
+        out.push_str(PRELUDE.replace("@group(9)", place.as_str()).as_str())
+        out.push_str(self.text.replace("@group(9)", place.as_str()).as_str())
+        out.push('\n')
+        out.push_str(after)
+        out
+    }
+    /// What a compiler said about `module(before, …)`, as a mistake in the file.
+    fn explain(&self, before: str, said: str): ShaderMistake {
+        let first = count_lines(before) + count_lines(PRELUDE)
+        let lines = count_lines(self.text.as_str()) + 1
+        let mut message = String.new()
+        let mut header: usize = 0
+        // The row of the source that was read last, and the one that is marked.
+        let mut row_line: usize = 0
+        let mut marked: usize = 0
+        let mut invalid = String.new()
+        for row in said.lines() {
+            let row = row.trim()
+            if row.is_empty() || (row.starts_with("(") && row.contains(".ct:")) {
+                continue
+            }
+            // `┌─ wgsl:12:5` or `┌─ :12:5`
+            if row.starts_with("┌") {
+                if let (Option.Some(at), true) = (row.find(':'), header == 0) {
+                    let digits = row[at + 1..row.len()]
+                    let end = digits.find(':') orelse digits.len()
+                    header = usize.parse(digits[0..end]) orelse 0
+                }
+                continue
+            }
+            // `12 │ text` is a row of the source; what is under it says more.
+            if let Option.Some(bar) = row.find_str("│") {
+                if let Result.Ok(n) = usize.parse(row[0..bar].trim()) {
+                    row_line = n
+                    continue
+                }
+                // `╰─^` ends something that began further up.
+                if let (Option.Some(mark), false) = (row.find('^'), row.contains("╰")) {
+                    // A value is marked where it was made and then where it is used.
+                    marked = row_line
+                    let note = row[mark..row.len()]
+                    if let Option.Some(space) = note.find(' ') {
+                        let more = note[space..note.len()].trim()
+                        if !more.contains("naga::") && !more.contains("^") && !message.contains(more) {
+                            message.push_str(": ")
+                            message.push_str(more)
+                        }
+                    }
+                }
+                continue
+            }
+            if row == "│" {
+                continue
+            }
+            let words = row
+            let words = (words.strip_prefix("error:") orelse words).trim()
+            let words = (words.strip_prefix("=") orelse words).trim()
+            let words = (words.strip_prefix("note:") orelse words).trim()
+            let words = (words.strip_prefix("Shader '' parsing error:") orelse words).trim()
+            if words.contains("Validation Error") || words.contains("Caused by") || words.contains("wgpuDevice") {
+                continue
+            }
+            if words.starts_with("Shader validation error:") {
+                invalid = words["Shader validation error:".len()..words.len()].trim().to_string()
+                continue
+            }
+            let words = unnumbered(words)
+            if !message.contains(words.as_str()) {
+                if !message.is_empty() {
+                    message.push_str("; ")
+                }
+                message.push_str(words.as_str())
+            }
+        }
+        let line = if marked != 0 { marked } else { header }
+        if message.is_empty() {
+            message = unnumbered(invalid.as_str())
+        }
+        if message.is_empty() {
+            message = "the graphics card does not take it".to_string()
+        }
+        let message = message.replace(OWN, "")
+        if line > first && line <= first + lines {
+            ShaderMistake { line: (line - first) as u32, message }
+        } else {
+            ShaderMistake { line: 0, message }
+        }
+    }
+    /// How many bytes its uniform buffer needs, at least one row.
+    fn uniform_bytes(&self): usize {
+        self.size.max(4) * 4
+    }
+    fn has_values(&self): bool {
+        self.size > 0
+    }
+    fn slot(&self, name: str): Option<usize> {
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.name.as_str() == name {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+    /// The numbers for the graphics card. What `values` leaves out is what the
+    /// file says it starts as.
+    fn pack(&self, values: [(str, str)]): Packed {
+        let mut out = Packed { words: .new(), problems: .new() }
+        out.words.resize(self.uniform_bytes() / 4, 0)
+        for number in self.numbers.iter() {
+            let mut now = number.start
+            for (name, text) in values {
+                if name == number.name.as_str() {
+                    match numbers_of(text, number.count) {
+                        Option.Some(found) => now = found,
+                        Option.None => out.problems.push(
+                            format("{} is {} numbers, not \"{}\"", name, number.count, text),
+                        ),
+                    }
+                }
+            }
+            for i in 0..number.count {
+                out.words[number.at + i] = match number.kind {
+                    NumberKind.Float => (now[i] as f32).to_bits(),
+                    NumberKind.Whole => now[i].round().clamp(-2147483648.0, 2147483647.0) as i32 as u32,
+                    NumberKind.Count => now[i].round().clamp(0.0, 4294967295.0) as u32,
+                }
+            }
+        }
+        for (name, _) in values {
+            if self.slot(name).is_none() && !self.numbers.iter().any(|n| n.name.as_str() == name) {
+                out.problems.push(format("the shader has no value called {}", name))
+            }
+        }
+        out
+    }
+}
+/// Without the numbers that a compiler gives to parts of a program, `[12]`.
+priv fn unnumbered(text: str): String {
+    let mut out = List<String>.new()
+    for word in text.split(" ") {
+        let numbered =
+            word.len() > 2
+            && word.starts_with("[")
+            && word.ends_with("]")
+            && usize.parse(word[1..word.len() - 1]).is_ok()
+        if !numbered {
+            out.push(word.to_string())
+        } else if let Option.Some(last) = out.last() {
+            // `the type of [3]` is the type.
+            if last.as_str() == "of" || last.as_str() == "in" {
+                let _ = out.pop()
+            }
+        }
+    }
+    out.join(" ")
+}
+priv fn count_lines(text: str): usize {
+    let mut n: usize = 0
+    for b in text.as_bytes() {
+        if b == '\n' as u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv const WATER: str = r#"// Water.
+struct Values {
+    speed: f32, // = 0.5
+    deep: vec4f, // = #102030ff
+    steps: vec2<i32>,
+    depth: f32
+}
+var<uniform> values: Values;
+var owners: texture_2d<u32>;
+var picture:
+    texture_2d<f32>;
+struct Row { color: vec3f, share: f32 }
+var<storage> rows: array<Row>;
+const deep = 3.0;
+
+fn color(owner: u32) -> vec4f { return vec4f(rows[owner].color, 1.0); }
+fn paint(at: Surface) -> Paint {
+    var out = painted(at);
+    let owner = textureLoad(owners, vec2i(at.uv * 4.0), 0).r;
+    out.color = color(owner) * values.deep + textureLoad(picture, vec2i(0), 0) * deep;
+    return out;
+}
+"#
+
+test "a shader is read, its values get their places and its lines stay" {
+    let shader = read_shader(WATER).unwrap()
+    let mut said = List<String>.new()
+    for n in shader.numbers.iter() {
+        said.push(format("{}:{}@{}={}", n.name, n.count, n.at, n.start_text()))
+    }
+    assert_eq(said[0].as_str(), "speed:1@0=0.5")?
+    assert(said[1].starts_with("deep:4@4=0.0627"))?
+    assert_eq(said[2].as_str(), "steps:2@8=0 0")?
+    assert_eq(said[3].as_str(), "depth:1@10=0")?
+    assert_eq(shader.uniform_bytes(), 48 as usize)?
+    assert_eq(shader.slots.len(), 3 as usize)?
+    assert(shader.slots[0].kind == SlotKind.Whole && shader.slots[2].kind == SlotKind.Rows)?
+    let text = shader.text.as_str()
+    assert_eq(count_lines(text), count_lines(WATER))?
+    assert(text.contains("var<storage,read> own_rows:array<own_Row>;"))?
+    assert(text.contains("own_whole(textureLoad(own_owners, vec2i(at.uv * 4.0), 0)).r"))?
+    assert(text.contains("own_color(owner) * own_values.deep + own_number(textureLoad(own_picture"))?
+    assert(text.contains("own_kinds[0][1]>0.5) * own_deep;"))?
+    assert(text.contains("    deep: vec4f"))?
+    assert(is_shader(WATER) && !is_shader("// fn paint\nfn other() {{}}"))?
+}
+
+test "values are packed, and what cannot be is told" {
+    let shader = read_shader(WATER).unwrap()
+    let given = [("speed", "2"), ("steps", "-3 4.4"), ("deep", "1 2"), ("wave", "1"), ("owners", "made:4")]
+    let packed = shader.pack(given[0..5])
+    assert_eq(packed.words[0], (2.0 as f32).to_bits())?
+    assert_eq((packed.words[8] as i32, packed.words[9]), (-3, 4 as u32))?
+    assert_eq(packed.words[7], (1.0 as f32).to_bits())?
+    assert_eq(
+        packed.problems.join("|").as_str(),
+        "deep is 4 numbers, not \"1 2\"|the shader has no value called wave",
+    )?
+}
+
+priv fn refused(text: str): String {
+    let Result.Err(e) = read_shader(text) else {
+        return "taken".to_string()
+    }
+    format("{}: {}", e.line, e.message)
+}
+
+test "what cannot be in a shader names its line" {
+    let end = "\nfn paint(at: Surface) -> Paint {{ return painted(at); }}"
+    let cases = [
+        ("@group(0) @binding(0) var x: texture_2d<f32>;", "1: leave out"),
+        ("\n@fragment fn main() {{}}", "2: a shader of a project has"),
+        ("var<storage, read_write> x: array<f32>;", "1: a shader of a project can only read"),
+        ("\n\nvar x: texture_3d<f32>;", "3: a variable here is"),
+        ("var s: sampler;", "1: use one of the samplers"),
+        ("struct V {{ a: f32 }}\nstruct W {{ v: V }}\nvar<uniform> w: W;", "2: a value is a number"),
+        ("struct V {{ a: vec2f // = 1 2 3\n}}\nvar<uniform> w: V;", "1: after `// =`"),
+        ("var<storage> x: array<atomic<u32>>;", "1: the type `atomic`"),
+        ("struct R {{ r: array<R, 2> }}\nvar<storage> x: array<R>;", "1: this type holds itself"),
+        ("fn a() {{", "1: this bracket is never closed"),
+        ("/* a", "1: this comment never ends"),
+        (
+            "var x: texture_2d<u32>;\nfn b() -> vec4f {{ return textureSample(x, linear, vec2f(0)); }}",
+            "2: `x` holds whole",
+        ),
+        ("const a = 1;\nfn a() {{}}", "0: `a` is declared twice"),
+        ("wat", "1: `wat` does not start"),
+    ]
+    for (text, why) in cases {
+        let said = refused(format("{}{}", text, end).as_str())
+        if !said.starts_with(why) {
+            panic(format("{} instead of {}", said, why))
+        }
+    }
+    assert_eq(refused("fn other() {{}}").as_str(), "0: it has no `fn paint(at: Surface) -> Paint`")?
+    assert_eq(refused(""), refused("// nothing"))?
+}
+
+test "what a compiler says is told with the line of the file" {
+    let shader = read_shader(
+        "fn paint(at: Surface) -> Paint {{\n    var out = painted(at);\n    out.glow = at.color;\n    return out;\n}}",
+    ).unwrap()
+    let first = count_lines("a\nb\n") + count_lines(PRELUDE)
+    let whole = format(
+        "\nShader validation error: Function [5] 'own_x' is invalid\n   ┌─ :{}:1\n   │  \n{} │ ╭ fn paint() -> Paint {{\n{} │ │   out.glow = at.color;\n   │ │   ^^^^^^^^   ^^^^^^^^ naga::ir::Expression [3]\n   │ │   naga::ir::Expression [1]\n{} │ │ }}\n   │ ╰─^ naga::ir::Function [0]\n   │  \n   = The type of [3] doesn't match the type stored in [1]\n\n (C:\\x\\main.ct:12:15)",
+        first + 1,
+        first + 1,
+        first + 3,
+        first + 5,
+    )
+    let told = shader.explain("a\nb\n", whole.as_str())
+    assert_eq(told, ShaderMistake { line: 3, message: "The type doesn't match the type stored".to_string() })?
+    let named = format(
+        "\nShader '' parsing error: no definition in scope for identifier: `own_nope`\n  ┌─ wgsl:{}:14\n  │\n{} │   out.glow = own_nope;\n  │              ^^^^ unknown identifier\n\n (C:\\x\\main.ct:12:15)",
+        first + 2,
+        first + 2,
+    )
+    let told = shader.explain("a\nb\n", named.as_str())
+    assert_eq(told.line, 2 as u32)?
+    assert_eq(told.message.as_str(), "no definition in scope for identifier: `nope`: unknown identifier")?
+}

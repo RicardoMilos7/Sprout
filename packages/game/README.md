@@ -745,6 +745,19 @@ fn purse(money: Res<Money>): Ui {
 `Screens` opens, closes and fills them, and an `EventReader<Give>` hears the button. See
 [the guide](../../docs/game-screens.md) and `games/screens-demo`.
 
+### Textures, meshes and shaders
+
+`Graphics` makes textures, data buffers and meshes, and changes parts of them:
+
+```carrot,ignore
+let owners = graphics.texture(256, 128, TextureKind.Whole)
+let _ = graphics.set(owners, 10, 20, 7)
+shading.set_texture("owners", owners)
+```
+
+They are freed with the last object that uses them. `ShaderMaterial` draws an object with a
+WGSL file of the project. See [the guide](../../docs/game-drawing.md) and `games/atlas-demo`.
+
 ### Groups and run conditions
 
 A condition is a normal boolean function with the same typed parameters as a

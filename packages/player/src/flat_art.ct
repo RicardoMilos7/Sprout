@@ -7,7 +7,8 @@ priv use sprout_math.Vec3f
 
 priv use art.Picture
 priv use fixtures.{Card, Cast, Fixture, turned}
-priv use shapes.turn_of
+priv use flat_drawn.FlatDrawn
+priv use shapes.{Body, turn_of}
 priv use tiles.{sheet_of, tile_uv, tiles_in}
 priv use world_view.{Lens, add}
 
@@ -17,22 +18,28 @@ priv const MAX_BOUND: usize = 128
 /// Tiles of one map in one picture. A level has no more cells than this.
 priv const MOST_TILES: usize = 262144
 
-/// One card or, without one, the tile map at `row`, and what it is drawn after.
+/// One card, one thing of `FlatDrawn` or, without either, the tile map at `row`,
+/// and what it is drawn after.
 priv struct Turn : Copy, Clone {
     layer: i32,
     z: f32,
     row: usize,
     card: Option<usize>,
+    drawn: Option<usize>,
 }
 
 priv struct Bound {
     stamp: u64,
+    /// The number of a texture that the game makes, or 0.
+    made: u64,
     group: BindGroup,
     // Keeps the pixels alive for as long as the group refers to them.
-    texture: Texture,
+    texture: Shared<Texture>,
 }
 
 struct FlatArt {
+    /// Made meshes and shapes with shaders.
+    drawn: FlatDrawn,
     priv pipeline: RenderPipeline,
     priv corners: Buffer,
     priv bound: Map<String, Bound>,
@@ -99,6 +106,7 @@ FlatArt {
         config.blend = BlendMode.Premultiplied
         Result.Ok(
             FlatArt {
+                drawn: FlatDrawn.new(device)?,
                 pipeline: device.render_pipeline(&shader, &config)?,
                 corners: device.buffer((QUADS * WORDS * 4) as u64, BufferUsage.storage())?,
                 bound: .new(),
@@ -107,7 +115,7 @@ FlatArt {
             },
         )
     }
-    priv fn bind(&mut self, device: &Device, picture: &Picture, sharp: bool): Result<String, GpuError> {
+    priv fn bind(&mut self, device: &Device, cast: &Cast, picture: &Picture, sharp: bool): Result<String, GpuError> {
         let key = format("{}{}", if sharp { "#" } else { "~" }, picture.key)
         if let Option.Some(old) = self.bound.get(&key) {
             if old.stamp == picture.stamp {
@@ -117,16 +125,37 @@ FlatArt {
         if self.bound.len() >= MAX_BOUND && self.runs.is_empty() {
             self.bound.clear()
         }
-        let pixels = &picture.pixels
-        let image = pixels.get()
-        let texture = device.rgba_texture(image.width(), image.height(), image.as_bytes())?
+        let own = if picture.made != 0 {
+            self.drawn.goods.sheet(device, &cast.art.made, picture.made)?
+        } else {
+            Option.None
+        }
+        let texture = match own {
+            Option.Some(texture) => texture,
+            Option.None => {
+                let pixels = &picture.pixels
+                let image = pixels.get()
+                Shared.new(device.rgba_texture(image.width(), image.height(), image.as_bytes())?)
+            }
+        }
         let mut bindings = self.pipeline.bind_group_layout(0)?.bindings()?
         bindings.buffer(0, &self.corners)?
-        bindings.texture(1, &texture.view()?)?
+        bindings.texture(1, &texture.get().view()?)?
         bindings.sampler(2, &device.sampler(!sharp)?)?
         let group = bindings.finish()?
-        let _ = self.bound.insert(key.clone(), Bound { stamp: picture.stamp, group, texture })
+        let _ = self.bound.insert(key.clone(), Bound { stamp: picture.stamp, made: picture.made, group, texture })
         Result.Ok(key)
+    }
+    /// Learn what a picture of this size shows, before its parts are painted.
+    fn gather(&mut self, device: &Device, bodies: [Body], cast: &Cast, lens: &Lens, w: f64, h: f64): Result<
+        (),
+        GpuError,
+    > {
+        self.drawn.gather(device, bodies, cast, lens, w, h)?
+        // Pictures that the game let go of.
+        self.bound.retain(|_, b: &Bound|
+            b.made == 0 || cast.art.made.sheet(b.made).map(|s| s.2) == Option.Some(b.stamp))
+        Result.Ok(())
     }
     // One more quad of a picture.
     priv fn count(&mut self, picture: str) {
@@ -195,16 +224,19 @@ FlatArt {
         let (w, h) = (target.width() as f64, target.height() as f64)
         let cards = cast.cards()
         let mut order = List<Turn>.new()
+        for (i, one) in self.drawn.all.iter().enumerate() {
+            order.push(Turn { layer: one.layer, z: one.z, row: i, card: Option.None, drawn: Option.Some(i) })
+        }
         for (i, c) in cards.iter().enumerate() {
-            order.push(Turn { layer: c.layer, z: c.at.z, row: c.row, card: Option.Some(i) })
+            order.push(Turn { layer: c.layer, z: c.at.z, row: c.row, card: Option.Some(i), drawn: Option.None })
         }
         for (row, f) in cast.all.iter().enumerate() {
             if f.tiles.is_some() {
-                order.push(Turn { layer: f.node.whole("layer"), z: f.at.z, row, card: Option.None })
+                order.push(Turn { layer: f.node.whole("layer"), z: f.at.z, row, card: Option.None, drawn: Option.None })
             }
         }
         order.retain(|t: &Turn| {
-            let behind = t.layer < 0 || (t.layer == 0 && t.card.is_none())
+            let behind = t.layer < 0 || (t.layer == 0 && t.card.is_none() && t.drawn.is_none())
             behind == (part == FlatPart.Behind)
         })
         // Equal layers and depths keep the order of the scene.
@@ -216,19 +248,39 @@ FlatArt {
                     Ordering.Less
                 } else if a.z > b.z {
                     Ordering.Greater
+                } else if a.drawn.is_some() != b.drawn.is_some() {
+                    if a.drawn.is_some() {
+                        Ordering.Less
+                    } else {
+                        Ordering.Greater
+                    }
                 } else {
                     a.row.cmp(&b.row)
                 }
             },
         )
+        let mut waiting = List<usize>.new()
         for turn in order.iter() {
+            if let Option.Some(i) = turn.drawn {
+                if !self.words.is_empty() {
+                    self.submit(device, target)?
+                    self.words.clear()
+                    self.runs.clear()
+                }
+                waiting.push(i)
+                continue
+            }
+            if !waiting.is_empty() {
+                self.drawn.draw(device, target, waiting.as_slice())?
+                waiting.clear()
+            }
             let Option.Some(i) = turn.card else {
                 self.tiles(device, target, cast, &cast.all[turn.row], lens, w, h)?
                 continue
             }
             let card = &cards[i]
             self.room(device, target)?
-            let key = self.bind(device, &card.picture, card.sharp)?
+            let key = self.bind(device, cast, &card.picture, card.sharp)?
             let mut at: [(f64, f64); 4] = [(0.0, 0.0); 4]
             let mut seen = true
             let corners = card_corners(card)
@@ -241,6 +293,9 @@ FlatArt {
             if seen {
                 self.quad(key.as_str(), at, frame_uv(card), card.color, 1.0, false, w, h)
             }
+        }
+        if !waiting.is_empty() {
+            self.drawn.draw(device, target, waiting.as_slice())?
         }
         if part == FlatPart.Front {
             self.lights(device, target, cast, lens, w, h)?
@@ -276,7 +331,7 @@ FlatArt {
             return Result.Ok(())
         }
         let picture = cast.art.picture(f.node.text("texture").as_str())
-        let key = self.bind(device, &picture, picture.missing || f.node.on("pixelated"))?
+        let key = self.bind(device, cast, &picture, picture.missing || f.node.on("pixelated"))?
         // Where pixels of the level come to lie is the same sum for all of them,
         // so neighbours share their edge to the last bit.
         let start = lens.project(sheet.at) orelse return Result.Ok(())
@@ -315,7 +370,7 @@ FlatArt {
         if sparks.is_empty() && !glows {
             return Result.Ok(())
         }
-        let white = self.bind(device, &cast.art.dot(), false)?
+        let white = self.bind(device, cast, &cast.art.dot(), false)?
         for s in sparks.iter() {
             if let Option.Some((x, y)) = lens.project(s.at) {
                 self.room(device, target)?

@@ -1,0 +1,318 @@
+//! Made textures and buffers on the graphics card. They keep their place there
+//! when they change, so nothing that uses them has to be put together again.
+priv use gpu.{
+    Buffer,
+    BufferUsage,
+    ComputePipeline,
+    Device,
+    GpuError,
+    Queue,
+    RenderConfig,
+    RenderPipeline,
+    Texture,
+    TextureAlpha,
+    TextureFormat,
+    TextureUsage,
+}
+priv use sprout_game.MadeKind
+
+priv use made.{Change, Made, Thing}
+
+/// Shorter buffers are padded with zeros up to this, so that a shader may ask for
+/// elements of any allowed size.
+const LEAST_BUFFER: u64 = 1024
+
+priv const SCATTER: str = r#"
+@group(0) @binding(0) var<storage, read> spots: array<vec2u>;
+@group(0) @binding(1) var<storage, read_write> rows: array<u32>;
+@group(0) @binding(2) var<uniform> count: vec4u;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.y * 4096u + id.x;
+  if i < count.x { rows[spots[i].x] = spots[i].y; }
+}
+"#
+
+priv enum Held {
+    Sheet(Shared<Texture>),
+    Rows(Shared<Buffer>),
+}
+priv struct Copy {
+    birth: u64,
+    /// The last change that is there.
+    seen: u64,
+    what: Held,
+}
+Copy {
+    priv fn sheet(&self): Option<Shared<Texture>> {
+        match self.what {
+            Held.Sheet(texture) => Option.Some(texture.clone()),
+            Held.Rows(_) => Option.None,
+        }
+    }
+    priv fn rows(&self): Option<Shared<Buffer>> {
+        match self.what {
+            Held.Rows(buffer) => Option.Some(buffer.clone()),
+            Held.Sheet(_) => Option.None,
+        }
+    }
+}
+/// What works them, once something changed bit by bit.
+priv struct Tools {
+    areas: RenderPipeline,
+    spots: Option<ComputePipeline>,
+    size: Buffer,
+    // Grow with what they carry.
+    first: Buffer,
+    second: Buffer,
+}
+struct MadeGpu {
+    priv all: Map<u64, Copy>,
+    priv tools: Option<Tools>,
+}
+
+priv fn at_least(d: &Device, old: &mut Buffer, bytes: usize): Result<(), GpuError> {
+    if old.size() < bytes as u64 {
+        *old = d.buffer((bytes as u64).max(old.size() * 2), BufferUsage.storage())?
+    }
+    Result.Ok(())
+}
+
+MadeGpu {
+    fn new(): MadeGpu {
+        MadeGpu { all: .new(), tools: Option.None }
+    }
+    priv fn ready(&mut self, d: &Device): Result<(), GpuError> {
+        if self.tools.is_none() {
+            let mut config = RenderConfig.new()
+            config.color = TextureFormat.Rgba8Unorm
+            self.tools = Option.Some(Tools {
+                areas: d.render_pipeline(&d.shader(embed("made_gpu.wgsl"))?, &config)?,
+                spots: Option.None,
+                size: d.buffer(16, BufferUsage.uniform())?,
+                first: d.buffer(65536, BufferUsage.storage())?,
+                second: d.buffer(65536, BufferUsage.storage())?,
+            })
+        }
+        Result.Ok(())
+    }
+    /// Copy every change of what is here, and let go of what the game let go of.
+    /// Returns the births of the latter.
+    fn follow(&mut self, d: &Device, made: &Made): Result<List<u64>, GpuError> {
+        let mut gone = List<u64>.new()
+        if self.all.is_empty() {
+            return Result.Ok(gone)
+        }
+        let mut ids = List<u64>.with_capacity(self.all.len())
+        for (id, copy) in self.all.iter() {
+            match made.look(*id, |t: &Thing| (t.birth, t.serial)) {
+                Option.Some((birth, serial)) if birth == copy.birth => {
+                    if serial != copy.seen {
+                        ids.push(*id)
+                    }
+                }
+                _ => {
+                    gone.push(copy.birth)
+                    ids.push(*id)
+                }
+            }
+        }
+        for id in ids.iter() {
+            if gone.contains(&self.all.get(&id).unwrap().birth) {
+                let _ = self.all.remove(&id)
+                continue
+            }
+            self.renew(d, made, id)?
+        }
+        Result.Ok(gone)
+    }
+    priv fn renew(&mut self, d: &Device, made: &Made, id: u64): Result<(), GpuError> {
+        self.ready(d)?
+        let mut copy = self.all.remove(&id).unwrap()
+        let seen = copy.seen
+        let work = made.look(id, |t: &Thing| work_of(t, seen)) orelse return Result.Ok(())
+        if let Option.Some(mut tools) = self.tools {
+            tools.carry(d, &copy, &work)?
+        }
+        copy.seen = work.serial
+        let _ = self.all.insert(id, copy)
+        Result.Ok(())
+    }
+    priv fn have(&mut self, d: &Device, made: &Made, id: u64): Result<bool, GpuError> {
+        if self.all.contains_key(&id) {
+            return Result.Ok(true)
+        }
+        let Option.Some((birth, kind, w, h)) = made.look(id, |t: &Thing| (t.birth, t.kind, t.w, t.h)) else {
+            return Result.Ok(false)
+        }
+        let what = match kind {
+            MadeKind.Mesh => return Result.Ok(false),
+            MadeKind.Buffer => Held.Rows(
+                Shared.new(d.buffer((w as u64 * 4).max(LEAST_BUFFER), BufferUsage.storage())?),
+            ),
+            _ => {
+                let usage = TextureUsage
+                    .render_attachment()
+                    .combine(TextureUsage.texture_binding())
+                    .combine(TextureUsage.copy_src())
+                Held.Sheet(
+                    Shared.new(d.texture_with_usage(w, h, TextureFormat.Rgba8Unorm, usage, TextureAlpha.Straight)?),
+                )
+            }
+        }
+        // Nothing is there yet, whatever changes are remembered.
+        let _ = self.all.insert(id, Copy { birth, seen: u64.MAX, what })
+        self.renew(d, made, id)?
+        Result.Ok(true)
+    }
+    /// The texture of this number, as it is now.
+    fn sheet(&mut self, d: &Device, made: &Made, id: u64): Result<Option<Shared<Texture>>, GpuError> {
+        if !self.have(d, made, id)? {
+            return Result.Ok(Option.None)
+        }
+        Result.Ok(self.all.get(&id).and_then(|c: &Copy| c.sheet()))
+    }
+    fn rows(&mut self, d: &Device, made: &Made, id: u64): Result<Option<Shared<Buffer>>, GpuError> {
+        if !self.have(d, made, id)? {
+            return Result.Ok(Option.None)
+        }
+        Result.Ok(self.all.get(&id).and_then(|c: &Copy| c.rows()))
+    }
+}
+
+/// What a copy lacks, as the graphics card is told of it.
+priv struct Work {
+    serial: u64,
+    /// Four numbers for each area: where, how large, and the first of its values.
+    areas: List<u32>,
+    values: List<u32>,
+    /// For each area, its first value in a row and how many there are.
+    places: List<u32>,
+    /// Single values, each with its place before it.
+    spots: List<u32>,
+}
+priv fn work_of(t: &Thing, seen: u64): Work {
+    let mut out = Work { serial: t.serial, areas: .new(), values: .new(), places: .new(), spots: .new() }
+    if seen == u64.MAX || seen < t.base {
+        for v in [0 as u32, t.w | t.h << 16, 0, 0] {
+            out.areas.push(v)
+        }
+        out.places.push(0)
+        out.places.push(t.w)
+        out.values = t.words.clone()
+        return out
+    }
+    for i in (seen - t.base) as usize..t.changes.len() {
+        match t.changes[i] {
+            Change.Area { x, y, w, h } => {
+                for v in [x | y << 16, w | h << 16, out.values.len() as u32, 0] {
+                    out.areas.push(v)
+                }
+                out.places.push(x)
+                out.places.push(w)
+                for row in y as usize..y as usize + h as usize {
+                    let at = row * t.w as usize + x as usize
+                    out.values.extend_from_slice(t.words.as_slice()[at..at + w as usize])
+                }
+            }
+            Change.Spots(at) => {
+                out.spots.reserve(at.len() * 2)
+                for one in at.iter() {
+                    if (one as usize) < t.words.len() {
+                        out.spots.push(one)
+                        out.spots.push(t.words[one as usize])
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+Tools {
+    priv fn carry(&mut self, d: &Device, copy: &Copy, work: &Work): Result<(), GpuError> {
+        let queue = d.queue()?
+        if let Option.Some(texture) = copy.sheet() {
+            let to = texture.get()
+            self.stamp(d, &queue, to, work.areas.as_slice(), work.values.as_slice())?
+            // One texel each.
+            let mut areas = List<u32>.with_capacity(work.spots.len() * 2)
+            let mut values = List<u32>.with_capacity(work.spots.len() / 2)
+            let wide = to.width()
+            let mut i: usize = 0
+            while i < work.spots.len() {
+                let at = work.spots[i]
+                areas.push(at % wide | (at / wide) << 16)
+                areas.push(65537)
+                areas.push(values.len() as u32)
+                areas.push(0)
+                values.push(work.spots[i + 1])
+                i += 2
+            }
+            return self.stamp(d, &queue, to, areas.as_slice(), values.as_slice())
+        }
+        let Option.Some(buffer) = copy.rows() else {
+            return Result.Ok(())
+        }
+        let to = buffer.get()
+        let mut i: usize = 0
+        while i < work.areas.len() {
+            let from = work.areas[i + 2] as usize
+            // A buffer is one row, longer than sixteen bits can say.
+            let (x, w) = (work.places[i / 4 * 2], work.places[i / 4 * 2 + 1])
+            queue.write_u32(to, x as u64 * 4, work.values.as_slice()[from..from + w as usize])?
+            i += 4
+        }
+        self.scatter(d, &queue, to, work.spots.as_slice())
+    }
+    priv fn stamp(&mut self, d: &Device, queue: &Queue, to: &Texture, areas: [u32], values: [u32]): Result<
+        (),
+        GpuError,
+    > {
+        if areas.is_empty() {
+            return Result.Ok(())
+        }
+        at_least(d, &mut self.first, areas.len() * 4)?
+        at_least(d, &mut self.second, values.len() * 4)?
+        queue.write_u32(&self.first, 0, areas)?
+        queue.write_u32(&self.second, 0, values)?
+        let size = [to.width() as f32, to.height() as f32, 0.0, 0.0]
+        queue.write_f32(&self.size, 0, size[0..4])?
+        let mut b = self.areas.bind_group_layout(0)?.bindings()?
+        b.buffer(0, &self.first)?
+        b.buffer(1, &self.second)?
+        b.buffer(2, &self.size)?
+        let group = b.finish()?
+        let mut pass = d.command_encoder()?.load_render(to)?
+        pass.set_pipeline(&self.areas)?
+        pass.set_bind_group(0, &group)?
+        pass.draw(6, (areas.len() / 4) as u32)?
+        queue.submit(pass.end()?.finish()?)
+    }
+    priv fn scatter(&mut self, d: &Device, queue: &Queue, to: &Buffer, spots: [u32]): Result<(), GpuError> {
+        if spots.is_empty() {
+            return Result.Ok(())
+        }
+        if self.spots.is_none() {
+            self.spots = Option.Some(d.compute_pipeline(&d.shader(SCATTER)?)?)
+        }
+        at_least(d, &mut self.first, spots.len() * 4)?
+        queue.write_u32(&self.first, 0, spots)?
+        let n = (spots.len() / 2) as u32
+        let count = [n, 0 as u32, 0, 0]
+        queue.write_u32(&self.size, 0, count[0..4])?
+        if let Option.Some(pipe) = self.spots {
+            let mut b = pipe.bind_group_layout(0)?.bindings()?
+            b.buffer(0, &self.first)?
+            b.buffer(1, to)?
+            b.buffer(2, &self.size)?
+            let group = b.finish()?
+            let mut pass = d.command_encoder()?.begin_compute()?
+            pass.set_pipeline(&pipe)?
+            pass.set_bind_group(0, &group)?
+            // Rows of 64 groups, 4096 values each.
+            pass.dispatch(if n > 4096 { 64 } else { (n + 63) / 64 }, (n + 4095) / 4096)?
+            return queue.submit(pass.end()?.finish()?)
+        }
+        Result.Ok(())
+    }
+}

@@ -182,6 +182,39 @@ def check_screens(exe, home, pictures):
     call.close()
 
 
+def check_drawing(exe, home, pictures):
+    """What systems made and drew stays when the code is swapped, and a shader can be edited."""
+    game = copy_game("atlas-demo", home)
+    source = game / "src/atlas.ct"
+    call = Remote(exe, game)
+    call("game.start", scene="scene.sprout.json", wait_ms=200000)
+    call("game.step", frames=20)
+
+    def lands(shot):
+        """How many pixels have a colour that only the buffer of the map holds."""
+        wide, tall, data = png_pixels(shot["png_base64"])
+        cells = zip(*[iter(data)] * 4)
+        return sum(1 for r, g, b, _ in cells if (r, g, b) in PALETTE)
+
+    def shot():
+        return call("game.picture", width=640, height=360)
+
+    PALETTE = {(0xB5, 0x53, 0x3C), (0xD9, 0xA4, 0x41), (0x5F, 0x8F, 0x4E), (0x4F, 0x7C, 0xA8), (0x8A, 0x5A, 0x9E),
+               (0xC9, 0xC2, 0xA5)}
+    before = shot()
+    assert lands(before) > 5000, lands(before)
+    after = call("game.status")["next_log"]
+    # The new code draws up nothing by itself: startup systems do not run again.
+    source.write_text(source.read_text().replace("pace: 0.5", "pace: 0.25"))
+    call.until("The new code is running", after)
+    kept = shot()
+    assert lands(kept) == lands(before), "the map was lost with the old code"
+    call("game.step", frames=120)
+    assert png_pixels(shot()["png_base64"]) != png_pixels(kept["png_base64"]), "the new code no longer reaches the map"
+    keep(pictures, "atlas", kept)
+    call.close()
+
+
 def keep(folder, name, shot):
     if folder:
         folder.mkdir(parents=True, exist_ok=True)
@@ -322,7 +355,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sprout-live-game-", ignore_cleanup_errors=True) as folder:
         try:
             with ThreadPoolExecutor(2) as both:
-                for part in [both.submit(f, exe, Path(folder), given.picture) for f in (check, check_buttons, check_screens)]:
+                for part in [both.submit(f, exe, Path(folder), given.picture) for f in (check, check_buttons, check_screens, check_drawing)]:
                     part.result()
         finally:
             for left in Remote.running:

@@ -1,0 +1,134 @@
+# Draw with your own meshes, textures and shaders
+
+Shapes, sprites and models cover what a scene shows. For what only the game can know, such as
+a map coloured by its owners, a graph, fog or terrain, systems make **textures**, **buffers**
+and **meshes**, and a **shader** of the project says how they look. The same works in 2D and 3D.
+
+Open `games/atlas-demo` in Studio and press **Play**: a texture holds the number of a land at
+each place, a buffer the colours by those numbers, and a mesh lifts the land out of the sea.
+
+![The map in 3D](images/atlas-relief.png)
+
+## Make and change them
+
+```carrot
+priv use sprout_game.{Graphics, Look, Phase, Query, Res, ResMut, ShaderMaterial, Texture, TextureKind, Time, resource, system}
+
+#[resource]
+struct Map {
+    owners: Texture,
+}
+Map : Default {
+    fn default(): Map {
+        Map { owners: Texture.default() }
+    }
+}
+
+#[system(Phase.Startup)]
+fn draw_up(graphics: Graphics, map: ResMut<Map>, maps: Query<(&Look, &mut ShaderMaterial)>) {
+    let owners = graphics.texture(256, 128, TextureKind.Whole)
+    let colors = graphics.buffer(16 * 4)
+    let _ = graphics.write(colors, 4, [0.8 as f32, 0.2, 0.2, 1.0].to_list().as_slice())
+    for (_, shading) in maps.iter() {
+        shading.set_texture("owners", owners)
+        shading.set_buffer("land_colors", colors)
+    }
+    map.value.owners = owners
+}
+
+#[system]
+fn grow(graphics: Graphics, map: Res<Map>, time: Res<Time>) {
+    let _ = graphics.set(map.value.owners, time.value.frame as u32 % 256, 20, 1)
+}
+```
+
+| Made with | Holds | Changed with |
+| --- | --- | --- |
+| `graphics.texture(w, h)` | Colours, `0xrrggbbaa` | `set`, `paint` (an area), `fill` |
+| `graphics.texture(w, h, TextureKind.Whole)` | Whole numbers, for a shader | the same |
+| `graphics.texture(w, h, TextureKind.Number)` | Numbers with a fraction, for a shader | `set_number`, `paint`, `fill` |
+| `graphics.buffer(count)` | A row of numbers, for a shader | `write`, `write_whole` |
+| `graphics.mesh(corners, triangles)` | `Corner`s: place, normal, `u` and `v`, colour | `set_corners` |
+
+- **Use a texture** in `Sprite2D.texture`, `Material.color_map` and other picture fields:
+  `sprite.texture = texture.name()`. **Use a mesh** with `look.mesh = mesh.name()`.
+- **They are freed with their last user.** What nothing has used yet stays. A handle in a
+  resource does not keep it; `graphics.keep(texture)` does.
+- **Only changes travel.** 10,000 changed values cost 0.1 to 0.8 ms on the reference PC, all
+  in all, and no object, material or pipeline is made again.
+- They stay through a live reload with everything in them.
+
+## Write a shader
+
+A shader is a WGSL file anywhere in the project, with a function `paint`. It gets what the
+surface is at one pixel and returns how it looks. Values, textures and buffers are declared by
+name, without groups or bindings:
+
+```wgsl
+struct Values {
+    sea: vec4f, // = #1c4a63ff
+    wave_speed: f32, // = 0.6
+}
+var<uniform> values: Values;
+var owners: texture_2d<u32>;
+var<storage> land_colors: array<vec4f>;
+
+fn paint(at: Surface) -> Paint {
+    var out = painted(at);
+    let place = vec2i(at.uv * vec2f(textureDimensions(owners)));
+    let land = textureLoad(owners, place, 0).r;
+    if land == 0u {
+        out.color = values.sea * (1.0 + 0.1 * sin(at.uv.x * 60.0 + at.time * values.wave_speed));
+        out.roughness = 0.25;
+    } else {
+        out.color = land_colors[land];
+    }
+    out.color.a = 1.0;
+    return out;
+}
+```
+
+- `Surface` has `place` (in the world), `normal`, `uv`, `color` (of the object), `pixel` and
+  `time` in seconds. `Paint` has `color`, `glow` (light of its own, in linear numbers),
+  `metallic`, `roughness` and `normal`. `painted(at)` is the plain surface to start from.
+- `// = 0.6` after a value is what it starts as. Colours can be written as `#rrggbbaa`.
+- `texture_2d<f32>` is a picture of the project, a colour texture or a `Number` texture, which
+  has to be read with `textureLoad` too;
+  `texture_2d<u32>` is a `Whole` texture, read with `textureLoad`, so nothing is mixed between
+  two numbers. The samplers `linear`, `nearest` and `repeating` are there.
+- In 3D the engine adds light, shadow and reflections to what `paint` returns. In 2D the
+  colour is shown as it is.
+
+Give an object the component **ShaderMaterial** and choose the file. The Inspector then has a
+field for each value the file declares, with a colour picker for colours and a list for
+pictures. Systems set them with `set_number`, `set_vector`, `set_color`, `set_texture` and
+`set_buffer`. While the game plays, the **World** panel lists what systems made.
+
+**Mistakes:** save the file and the picture changes. A mistake is told with its file and line,
+such as `shaders/map.wgsl:12: no definition in scope for identifier: \`land\``, and the last
+version without one stays. All shaders of a project are compiled before the first picture, so
+nothing stutters when one is first used.
+
+## Limits
+
+- A texture has up to 8192 values a side, a texture or buffer up to 16 million values, all of
+  them together 32 million, and a mesh up to 200,000 triangles. A game can have 4096 of them.
+- A shader has up to 8 textures and 4 buffers, a file up to 256 KB, a project 256 shaders.
+- A shader decides the surface and not its outline: shadows and contact shading are those of
+  the whole mesh, even where `paint` discards or is transparent.
+- Made meshes are not in ray traced light, and are picked by the box around them.
+- When a mesh changes, its corners are sent again as a whole.
+- Pictures of a [screen](game-screens.md) are files of the project.
+- `arrayLength` of a very small buffer can be larger than what was made; the rest is 0.
+- **Compile time:** a shader costs about 1 s for 3D and 0.05 s for 2D on DirectX 12, once
+  at the start.
+- **Web:** a game with a scene cannot be exported to the web yet. Shaders use nothing that
+  WebGPU does not have: at most 8 textures, 4 buffers and no whole-number texture formats.
+- The graphics library has no whole-number textures, so their numbers travel in four bytes of
+  colour and are put together in the shader ([carrot#2271](https://github.com/RicardoMilos7/carrot/issues/2271)).
+
+Check it on this machine, with pixels compared and times measured:
+
+```sh
+carrot run packages/player --example own_drawing --release
+```

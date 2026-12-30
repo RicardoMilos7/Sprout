@@ -34,7 +34,7 @@ priv use gpu.{
 priv use sprout_lighting_probes.{ProbeGrid, ShCoeffs}
 priv use sprout_math.{Transform3, Vec3f}
 
-priv use camera.Camera3d
+priv use camera.{Bounds3, Camera3d}
 priv use cascades.DirectionalCascades
 priv use clusters.{ClusterCensus, ClusterConfig, ClusterLayout, LightClusters, cluster_layout}
 priv use cut.{CutDraws, draw_batch}
@@ -46,6 +46,7 @@ priv use maps.{MapOptions, MaterialMap, MaterialMaps, map_layout}
 priv use material.{AlphaMode, PbrMaterial}
 priv use mesh.GpuMesh
 priv use occlusion.SsaoConfig
+priv use own.{OwnLook, OwnShader}
 priv use pipeline.{EdgeSamples, ExposureSettings, Render3dConfig, STAGE_A_WGSL, ToneMapMode}
 priv use post.{BloomConfig, HdrMemory, HdrPost, radiance_target}
 priv use scene.{INSTANCE_STRIDE_BYTES, OpaqueBatch, RenderQueue, RetainedCommands, TransparentDraw}
@@ -141,6 +142,19 @@ priv fn opaque_depth_pipeline(d: &Device, shader: &ShaderModule, layout: &Pipeli
     c.depth_write = true
     c.cull = if sided { .Off } else { .Back }
     d.render_depth_pipeline_with_layout(shader, &c, layout)
+}
+// The camera, the things, their materials and the lights.
+priv fn world_layout(device: &Device): Result<BindGroupLayout, GpuError> {
+    let slots = [
+        Binding.new(0, .Uniform, .Graphics),
+        Binding.new(1, .ReadOnlyStorage, .Vertex),
+        Binding.new(2, .ReadOnlyStorage, .Fragment),
+        Binding.new(3, .Uniform, .Fragment),
+        Binding.new(4, .ReadOnlyStorage, .Fragment),
+        Binding.new(5, .ReadOnlyStorage, .Fragment),
+        Binding.new(6, .ReadOnlyStorage, .Fragment),
+    ]
+    device.bind_group_layout(slots[0..7])
 }
 priv struct AmbientDepthPipes {
     cutout: RenderPipeline,
@@ -251,6 +265,8 @@ struct ForwardRenderer {
     priv mesh_edits: List<u32>,
     priv material_edits: List<u32>,
     priv maps: MaterialMaps,
+    // Materials with a shader of their own.
+    priv own: Map<u32, OwnLook>,
     priv sky: SkyBackground,
     priv clusters: LightClusters,
     priv point_count: usize,
@@ -304,16 +320,7 @@ ForwardRenderer {
         let sunlight = device.buffer(MAX_DIRECTIONAL_LIGHTS as u64 * 32, BufferUsage.storage())?
         let points = device.buffer(MAX_POINT_LIGHTS as u64 * 48, BufferUsage.storage())?
         let spots = device.buffer(MAX_SPOT_LIGHTS as u64 * 64, BufferUsage.storage())?
-        let slots = [
-            Binding.new(0, .Uniform, .Graphics),
-            Binding.new(1, .ReadOnlyStorage, .Vertex),
-            Binding.new(2, .ReadOnlyStorage, .Fragment),
-            Binding.new(3, .Uniform, .Fragment),
-            Binding.new(4, .ReadOnlyStorage, .Fragment),
-            Binding.new(5, .ReadOnlyStorage, .Fragment),
-            Binding.new(6, .ReadOnlyStorage, .Fragment),
-        ]
-        let bindings = device.bind_group_layout(slots[0..7])?
+        let bindings = world_layout(device)?
         let mut b = bindings.bindings()?
         b.buffer(0, &view)?
         b.buffer(1, &instances)?
@@ -386,6 +393,7 @@ ForwardRenderer {
             mesh_edits: .new(),
             material_edits: .new(),
             maps,
+            own: .new(),
             sky: SkyBackground.new(),
             clusters,
             point_count: 0,
@@ -801,6 +809,58 @@ ForwardRenderer {
     fn clear_material_map(&mut self, id: u32, kind: MaterialMap): Result<(), GpuError> {
         self.maps.clear(&self.queue, id, kind)?
         self.map_changed(id, kind)
+        Result.Ok(())
+    }
+    /// Whether the lit passes read the images of a tracer.
+    fn traced(&self): bool {
+        self.surface.is_some()
+    }
+    /// Build a shader that says itself what a surface is like: `own_shader_text`
+    /// followed by an `own_look`. `group` is what its bind group holds, number
+    /// `OWN_GROUP`. After `set_traced_light` it has to be built again. Shadows, the
+    /// motion of things and what darkens corners know nothing of it.
+    fn own_shader(&self, d: &Device, text: str, group: [Binding]): Result<OwnShader, GpuError> {
+        let shader = d.shader(text)?
+        // A layout like another one fits wherever that does.
+        let all = [world_layout(d)?, sample_layout(d)?, d.bind_group_layout(group)?, cluster_layout(d)?]
+        let layout = d.pipeline_layout(all[0..4])?
+        let color = scene_format(&self.settings)
+        let four = self.samples.is_some()
+        let entry = if self.traced() { "fs_own_traced" } else { "fs_own" }
+        Result.Ok(
+            OwnShader {
+                solid: build_pipe(d, &shader, &layout, color, entry, false, true, four)?,
+                blend: build_pipe(d, &shader, &layout, color, entry, true, true, four)?,
+            },
+        )
+    }
+    /// Draw a material with a shader of its own, or as before.
+    fn set_own_look(&mut self, id: u32, look: Option<OwnLook>): Result<(), GpuError> {
+        if id as usize >= self.modes.len() {
+            return Result.Err(reject("unknown material"))
+        }
+        match look {
+            Option.Some(look) => {
+                let _ = self.own.insert(id, look)
+            }
+            Option.None => {
+                let _ = self.own.remove(&id)
+            }
+        }
+        Result.Ok(())
+    }
+    /// Put other corners into a mesh, as many as it has: twelve numbers each, laid
+    /// out as `MeshData.vertices_le` says.
+    fn rewrite_mesh(&mut self, id: u32, corners: [f32], bounds: Bounds3): Result<(), GpuError> {
+        if id as usize >= self.meshes.len() {
+            return Result.Err(reject("unknown mesh"))
+        }
+        self.meshes[id as usize].reshape(corners.len(), bounds)?
+        self.queue.write_f32(self.meshes[id as usize].buffer(), 0, corners)?
+        self.resident = Option.None
+        self.gpu_scene = Option.None
+        self.sun.invalidate()
+        self.mesh_edits[id as usize] += 1
         Result.Ok(())
     }
     priv fn map_changed(&mut self, id: u32, kind: MaterialMap) {
@@ -1314,6 +1374,21 @@ ForwardRenderer {
             Option.None => Result.Err(reject("motion pipeline not enabled")),
         }
     }
+    // Set the pipeline and the third group of a material with its own shader.
+    priv fn use_own(&self, p: &mut RenderPass, id: u32, lit: bool, blend: bool): Result<bool, GpuError> {
+        if !lit || self.own.is_empty() {
+            return Result.Ok(false)
+        }
+        match self.own.get(&id) {
+            Option.Some(look) => {
+                let pipes = look.shader.get()
+                p.set_pipeline(if blend { &pipes.blend } else { &pipes.solid })?
+                p.set_bind_group(2, look.group.get())?
+                Result.Ok(true)
+            }
+            Option.None => Result.Ok(false),
+        }
+    }
     priv fn submit(
         &self,
         device: &Device,
@@ -1341,20 +1416,23 @@ ForwardRenderer {
                 Option.None => Option.None,
             }
             let mut holes = false
+            let mut owned = false
             for i in 0..batches.len() {
                 let batch = batches[i]
-                if let Option.Some(own) = cutout {
-                    let now = self.modes[batch.material_id as usize] == AlphaMode.Mask
-                    if now != holes {
+                if self.use_own(&mut p, batch.material_id, color.is_some(), false)? {
+                    owned = true
+                } else {
+                    let now = cutout.is_some() && self.modes[batch.material_id as usize] == AlphaMode.Mask
+                    if now != holes || owned {
                         holes = now
-                        if holes {
-                            p.set_pipeline(own)?
-                        } else {
-                            self.choose(&mut p, color, false)?
+                        owned = false
+                        match cutout {
+                            Option.Some(own) if holes => p.set_pipeline(own)?,
+                            _ => self.choose(&mut p, color, false)?,
                         }
                     }
+                    p.set_bind_group(2, self.maps.get(batch.material_id))?
                 }
-                p.set_bind_group(2, self.maps.get(batch.material_id))?
                 let mesh = &self.meshes[batch.mesh_id as usize]
                 if let Option.Some(scene) = gpu {
                     p.set_vertex_buffer(mesh.buffer())?
@@ -1374,8 +1452,17 @@ ForwardRenderer {
             p.set_bind_group(0, group)?
             p.set_bind_group(1, shadow_group)?
             p.set_bind_group(3, cluster_group)?
+            let mut owned = false
             for item in transparent {
-                p.set_bind_group(2, self.maps.get(item.material_id))?
+                if self.use_own(&mut p, item.material_id, color.is_some(), true)? {
+                    owned = true
+                } else {
+                    if owned {
+                        self.choose(&mut p, color, true)?
+                        owned = false
+                    }
+                    p.set_bind_group(2, self.maps.get(item.material_id))?
+                }
                 let mesh = &self.meshes[item.mesh_id as usize]
                 p.set_vertex_buffer(mesh.buffer())?
                 p.draw(mesh.vertices(), 1, 0, item.instance_index)?

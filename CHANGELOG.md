@@ -10,6 +10,12 @@ qualification.
 
 ### Added
 
+- Games can draw what the engine did not foresee. Systems make textures, buffers and meshes
+  with `Graphics`, change parts of them and use them on objects in 2D and 3D, and the component
+  `ShaderMaterial` draws an object with a WGSL file of the project. The Inspector shows the values
+  that the file declares. A mistake is told with its file and line and keeps the shader that worked,
+  and everything stays through a live reload and in exported games.
+  `games/atlas-demo` shows a map this way. See [the guide](docs/game-drawing.md).
 - Games can have whole screens: lists, tables, forms and menus with text, pictures, buttons,
   inputs, checks, sliders and scroll areas. A function marked `#[view]` makes one from the
   game's data, or a file `screens/NAME.screen.json` holds it, and systems open, close and fill
