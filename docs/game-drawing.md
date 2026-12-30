@@ -93,7 +93,7 @@ fn paint(at: Surface) -> Paint {
   `metallic`, `roughness` and `normal`. `painted(at)` is the plain surface to start from.
 - `// = 0.6` after a value is what it starts as. Colours can be written as `#rrggbbaa`.
 - `texture_2d<f32>` is a picture of the project, a colour texture or a `Number` texture, which
-  has to be read with `textureLoad` too;
+  has to be read with `textureLoad` too, directly and not in a function that gets the texture;
   `texture_2d<u32>` is a `Whole` texture, read with `textureLoad`, so nothing is mixed between
   two numbers. The samplers `linear`, `nearest` and `repeating` are there.
 - In 3D the engine adds light, shadow and reflections to what `paint` returns. In 2D the
@@ -123,9 +123,10 @@ nothing stutters when one is first used.
 - **Compile time:** a shader costs about 1 s for 3D and 0.05 s for 2D on DirectX 12, once
   at the start.
 - **Web:** a game with a scene cannot be exported to the web yet. Shaders use nothing that
-  WebGPU does not have: at most 8 textures, 4 buffers and no whole-number texture formats.
-- The graphics library has no whole-number textures, so their numbers travel in four bytes of
-  colour and are put together in the shader ([carrot#2271](https://github.com/RicardoMilos7/carrot/issues/2271)).
+  WebGPU does not have: at most 8 textures and 4 buffers.
+- A `Whole` or `Number` texture takes its size twice on the graphics card, because changes are
+  gathered in a buffer there. It cannot be shown as a picture: that is a checkerboard.
+- A texture of another kind than the shader declares is not read, and the reason is told.
 
 Check it on this machine, with pixels compared and times measured:
 

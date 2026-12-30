@@ -35,6 +35,9 @@ priv const SCATTER: str = r#"
 priv enum Held {
     Sheet(Shared<Texture>),
     Rows(Shared<Buffer>),
+    /// A texture of numbers, which cannot be drawn into. The buffer has the same
+    /// numbers, each row as long as the graphics card wants it for a copy.
+    Data(Shared<Texture>, Shared<Buffer>),
 }
 priv struct Copy {
     birth: u64,
@@ -45,13 +48,13 @@ priv struct Copy {
 Copy {
     priv fn sheet(&self): Option<Shared<Texture>> {
         match self.what {
-            Held.Sheet(texture) => Option.Some(texture.clone()),
+            Held.Sheet(texture) | Held.Data(texture, _) => Option.Some(texture.clone()),
             Held.Rows(_) => Option.None,
         }
     }
     priv fn rows(&self): Option<Shared<Buffer>> {
         match self.what {
-            Held.Rows(buffer) => Option.Some(buffer.clone()),
+            Held.Rows(buffer) | Held.Data(_, buffer) => Option.Some(buffer.clone()),
             Held.Sheet(_) => Option.None,
         }
     }
@@ -149,7 +152,15 @@ MadeGpu {
             MadeKind.Buffer => Held.Rows(
                 Shared.new(d.buffer((w as u64 * 4).max(LEAST_BUFFER), BufferUsage.storage())?),
             ),
-            _ => {
+            MadeKind.Whole | MadeKind.Number => {
+                let format: TextureFormat = if kind == MadeKind.Whole { .R32Uint } else { .R32Float }
+                let bytes = (row_words(w) * h) as u64 * 4
+                Held.Data(
+                    Shared.new(d.texture(w, h, format)?),
+                    Shared.new(d.buffer(bytes.max(LEAST_BUFFER), BufferUsage.storage())?),
+                )
+            }
+            MadeKind.Color => {
                 let usage = TextureUsage
                     .render_attachment()
                     .combine(TextureUsage.texture_binding())
@@ -179,25 +190,87 @@ MadeGpu {
     }
 }
 
+/// How long a row of numbers is in a buffer that is copied into a texture.
+priv fn row_words(wide: u32): u32 {
+    (wide + 63) / 64 * 64
+}
+
 /// What a copy lacks, as the graphics card is told of it.
 priv struct Work {
     serial: u64,
-    /// Four numbers for each area: where, how large, and the first of its values.
+    /// Of a colour texture, four numbers for each area: where, how large, and the
+    /// first of its values.
     areas: List<u32>,
     values: List<u32>,
-    /// For each area, its first value in a row and how many there are.
-    places: List<u32>,
+    /// Of the others: where in the buffer, the first of its values, and how many.
+    pieces: List<(usize, usize, usize)>,
     /// Single values, each with its place before it.
     spots: List<u32>,
 }
+Work {
+    // Rows of a texture of numbers, one below the other.
+    priv fn rows(&mut self, t: &Thing, y: usize, h: usize, row: usize) {
+        let (wide, from) = (t.w as usize, self.values.len())
+        for i in y..y + h {
+            self.values.extend_from_slice(t.words.as_slice()[i * wide..(i + 1) * wide])
+            let full = self.values.len() + row - wide
+            self.values.resize(full, 0)
+        }
+        self.pieces.push((y * row, from, h * row))
+    }
+}
+/// The same for what is a buffer there, with rows of `row` numbers.
+priv fn rows_of(t: &Thing, seen: u64, row: usize): Work {
+    let mut out = Work { serial: t.serial, areas: .new(), values: .new(), pieces: .new(), spots: .new() }
+    if seen == u64.MAX || seen < t.base {
+        out.rows(t, 0, t.h as usize, row)
+        return out
+    }
+    let wide = t.w as usize
+    for i in (seen - t.base) as usize..t.changes.len() {
+        match t.changes[i] {
+            Change.Area { x, y, w, h } => {
+                let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize)
+                if h == 1 {
+                    out.pieces.push((y * row + x, out.values.len(), w))
+                    out.values.extend_from_slice(t.words.as_slice()[y * wide + x..y * wide + x + w])
+                } else if w * 2 >= wide {
+                    out.rows(t, y, h, row)
+                } else {
+                    for line in y..y + h {
+                        for at in x..x + w {
+                            out.spots.push((line * row + at) as u32)
+                            out.spots.push(t.words[line * wide + at])
+                        }
+                    }
+                }
+            }
+            Change.Spots(at) => {
+                out.spots.reserve(at.len() * 2)
+                for one in at.iter() {
+                    let one = one as usize
+                    if one < t.words.len() {
+                        out.spots.push((one / wide * row + one % wide) as u32)
+                        out.spots.push(t.words[one])
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 priv fn work_of(t: &Thing, seen: u64): Work {
-    let mut out = Work { serial: t.serial, areas: .new(), values: .new(), places: .new(), spots: .new() }
+    if t.kind == MadeKind.Buffer {
+        return rows_of(t, seen, t.w as usize)
+    }
+    if t.kind != MadeKind.Color {
+        return rows_of(t, seen, row_words(t.w) as usize)
+    }
+    let mut out = Work { serial: t.serial, areas: .new(), values: .new(), pieces: .new(), spots: .new() }
     if seen == u64.MAX || seen < t.base {
         for v in [0 as u32, t.w | t.h << 16, 0, 0] {
             out.areas.push(v)
         }
-        out.places.push(0)
-        out.places.push(t.w)
         out.values = t.words.clone()
         return out
     }
@@ -207,8 +280,6 @@ priv fn work_of(t: &Thing, seen: u64): Work {
                 for v in [x | y << 16, w | h << 16, out.values.len() as u32, 0] {
                     out.areas.push(v)
                 }
-                out.places.push(x)
-                out.places.push(w)
                 for row in y as usize..y as usize + h as usize {
                     let at = row * t.w as usize + x as usize
                     out.values.extend_from_slice(t.words.as_slice()[at..at + w as usize])
@@ -231,7 +302,7 @@ priv fn work_of(t: &Thing, seen: u64): Work {
 Tools {
     priv fn carry(&mut self, d: &Device, copy: &Copy, work: &Work): Result<(), GpuError> {
         let queue = d.queue()?
-        if let Option.Some(texture) = copy.sheet() {
+        if let Held.Sheet(texture) = copy.what {
             let to = texture.get()
             self.stamp(d, &queue, to, work.areas.as_slice(), work.values.as_slice())?
             // One texel each.
@@ -254,15 +325,16 @@ Tools {
             return Result.Ok(())
         }
         let to = buffer.get()
-        let mut i: usize = 0
-        while i < work.areas.len() {
-            let from = work.areas[i + 2] as usize
-            // A buffer is one row, longer than sixteen bits can say.
-            let (x, w) = (work.places[i / 4 * 2], work.places[i / 4 * 2 + 1])
-            queue.write_u32(to, x as u64 * 4, work.values.as_slice()[from..from + w as usize])?
-            i += 4
+        for (at, from, n) in work.pieces.iter() {
+            queue.write_u32(to, at as u64 * 4, work.values.as_slice()[from..from + n])?
         }
-        self.scatter(d, &queue, to, work.spots.as_slice())
+        self.scatter(d, &queue, to, work.spots.as_slice())?
+        if let Held.Data(texture, _) = copy.what {
+            let mut encoder = d.command_encoder()?
+            encoder.copy_buffer_to_texture(to, texture.get())?
+            queue.submit(encoder.finish()?)?
+        }
+        Result.Ok(())
     }
     priv fn stamp(&mut self, d: &Device, queue: &Queue, to: &Texture, areas: [u32], values: [u32]): Result<
         (),

@@ -180,4 +180,4 @@ open Studio and edit a project. To opt in to setup:
 
 Carrot is under the MIT License too since
 [Carrot #2170](https://github.com/RicardoMilos7/carrot/issues/2170). Its notice is
-`packages/export/src/licenses/Carrot-MIT.txt` and goes into the installed `licenses/carrot`.
+`LICENSE` in the source of the pin and goes into the installed `licenses/carrot`.

@@ -25,9 +25,9 @@ Sprout asks for no fee, no credit on screen and no logo.
 
 | Work | Pinned source / notice | Distribution |
 | --- | --- | --- |
-| Carrot: standard library and official packages | [MIT notice](../packages/export/src/licenses/Carrot-MIT.txt), copied from the Carrot repository | Part of every game and of Studio |
+| Carrot: standard library and official packages | Carrot pin: `LICENSE`, which every toolchain has | Part of every game and of Studio |
 | Jolt Physics 5.3.0 | [Verified source pin](../cmake/SproutJolt.cmake), [MIT notice](../packages/physics/licenses/Jolt-MIT.txt) | Statically linked native physics builds |
-| wgpu 31.0.1, behind the interface of wgpu-native | Carrot pin: `packages/gpu/native/LICENSE.MIT` and `LICENSE.APACHE`; `crates/carrot_gpu_provider` builds it | The graphics library beside desktop games and in Studio. It is built from Rust crates whose notices have to be listed before a download is published |
+| wgpu 31.0.1, behind the interface of wgpu-native | Carrot pin: `packages/gpu/native/LICENSE.MIT` and `LICENSE.APACHE`; `crates/carrot_gpu_provider` builds it | The graphics library beside desktop games and in Studio. It is built from Rust crates. Studio's downloads list them with their notices in `licenses/README.md`; an exported game has only the first two texts so far. The notices of crates that were published without one come from their repositories: [block2](../packaging/studio/notices/crates/block2-0.6.2/LICENSE-MIT.txt), [objc2](../packaging/studio/notices/crates/objc2-0.6.5/LICENSE-MIT.txt), [objc2-core-foundation](../packaging/studio/notices/crates/objc2-core-foundation-0.3.2/LICENSE-MIT.txt), [objc2-core-graphics](../packaging/studio/notices/crates/objc2-core-graphics-0.3.2/LICENSE-MIT.txt), [objc2-encode](../packaging/studio/notices/crates/objc2-encode-4.1.0/LICENSE-MIT.txt), [objc2-foundation](../packaging/studio/notices/crates/objc2-foundation-0.3.2/LICENSE-MIT.txt), [objc2-metal](../packaging/studio/notices/crates/objc2-metal-0.3.2/LICENSE-MIT.txt), [objc2-quartz-core](../packaging/studio/notices/crates/objc2-quartz-core-0.3.2/LICENSE-MIT.txt), [profiling](../packaging/studio/notices/crates/profiling-1.0.18/LICENSE-MIT), [spirv](../packaging/studio/notices/crates/spirv-0.4.0+sdk-1.4.341.0/LICENSE) |
 | WebGPU C declarations | Carrot pin: `packages/gpu/native/LICENSE.webgpu` | BSD-3-Clause header notice |
 | DejaVu (Carrot Mono) | Carrot pin: `packages/fonts/LICENSE-DEJAVU.txt` | Embedded bitmap fallback |
 | Inter 4.1 (Carrot Sans) | Carrot pin: `packages/fonts/LICENSE-INTER.txt` | Embedded outlines, SIL OFL |
@@ -47,7 +47,7 @@ notice that exports do not copy.
 
 | Files | Origin | License |
 | --- | --- | --- |
-| `editor/studio*.png`, `games/*/docs/*.png`, `games/*/results/*.png` | Screenshots of Sprout | MIT |
+| `docs/images/*.png`, `editor/studio*.png`, `games/*/docs/*.png`, `games/*/results/*.png` | Screenshots of Sprout | MIT |
 | `editor/icon/sprout.*`, `packages/export/src/default_icon.png` | Drawn for Sprout | MIT |
 | `editor/demo/assets/botany/garden-plan.png` | Drawn for Sprout; see its sidecar | CC0-1.0 |
 | `editor/desktop/src/preview_fixtures/*`, `packages/asset_import/src/fixtures/*`, `games/mesh-demo/src/fixtures/*` | Test files made for Sprout; see the README beside them | CC0-1.0 |

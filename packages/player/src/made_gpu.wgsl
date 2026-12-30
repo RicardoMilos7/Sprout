@@ -1,4 +1,4 @@
-// Puts values that a game changed where they belong in a texture: a rectangle
+// Puts colours that a game changed where they belong in a texture: a rectangle
 // for each area, and one of a single texel for a value of its own.
 @group(0) @binding(0) var<storage, read> areas: array<vec4u>;
 @group(0) @binding(1) var<storage, read> values: array<u32>;

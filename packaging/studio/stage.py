@@ -128,7 +128,7 @@ def stage(args):
     with tempfile.TemporaryDirectory(dir=args.output.parent, prefix='.sprout-stage-') as scratch:
         out = Path(scratch) / 'payload'; out.mkdir()
         tracked(root, out, ENGINE, revision=engine_rev)
-        tracked(carrot, out / 'toolchain', ['std', 'packages'], revision=compiler_rev)
+        tracked(carrot, out / 'toolchain', ['LICENSE', 'std', 'packages'], revision=compiler_rev)
         ext = '.exe' if family == 'win32' else ''
         for name, src in [('programs/sprout-studio',args.studio),('programs/sprout-cli',args.cli),('bin/sprout',args.launcher),('bin/sprout-studio',args.launcher),('toolchain/bin/carrot',args.compiler)]:
             checked_copy(src, out / (name+ext), True)

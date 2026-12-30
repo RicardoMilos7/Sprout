@@ -11,7 +11,7 @@ import re
 import shutil
 import subprocess as sp
 
-NATIVE={'carrot':'packages/export/src/licenses/Carrot-MIT.txt',
+NATIVE={'carrot':'toolchain/LICENSE',
         'jolt-mit':'packages/physics/licenses/Jolt-MIT.txt',
         'wgpu-mit':'toolchain/packages/gpu/native/LICENSE.MIT',
         'wgpu-apache':'toolchain/packages/gpu/native/LICENSE.APACHE',
@@ -106,7 +106,8 @@ def rust_notices(root,carrot,platform):
     """Only direct/transitive normal runtime edges of the actual driver target;
     do not accidentally interpret a proc-macro's SPDX ID as an actual notice."""
     triple=TRIPLES[platform]
-    listing=sp.check_output(['cargo','tree','--locked','--offline','--target',triple,'-p','carrot_driver',
+    # The graphics library is built from the same workspace.
+    listing=sp.check_output(['cargo','tree','--locked','--offline','--target',triple,'-p','carrot_driver','-p','carrot_gpu_provider',
                              '--edges','normal','--prefix','none','--format','{p}'],cwd=carrot,text=True)
     selected={tuple(m.groups()) for line in listing.splitlines() if
               (m:=re.match(r'^([A-Za-z0-9_-]+) v([^ ]+)(?: |$)',line))}
@@ -192,7 +193,7 @@ def overview(root):
         for row in json.loads((base/'cargo.json').read_text(encoding='utf-8')):
             key=(row['crate'],row['version'],row['licenseExpression'] or 'See its text')
             crates.setdefault(key,[]).append(link(root/row['file']))
-        lines+=['','## Rust crates in the compiler','','| Crate | License | Text |','| --- | --- | --- |']
+        lines+=['','## Rust crates in the compiler and the graphics library','','| Crate | License | Text |','| --- | --- | --- |']
         lines+=[f'| {n} {v} | {terms} | {", ".join(found)} |' for (n,v,terms),found in sorted(crates.items())]
     lines+=['','Sample pictures, sounds and models are listed in [docs/third-party-notices.md](../docs/third-party-notices.md).','']
     (base/'README.md').write_text('\n'.join(lines),encoding='utf-8',newline='\n')

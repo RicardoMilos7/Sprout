@@ -23,6 +23,10 @@ NATIVE = {
 }
 
 
+def carrot_notice():
+    return (Path(os.environ["CARROT_PACKAGES"]).parent / "LICENSE").read_bytes()
+
+
 def run(argv, *, check=True):
     p = subprocess.run(list(map(str, argv)), cwd=ROOT, capture_output=True,
                        timeout=900, check=False)
@@ -110,7 +114,7 @@ def android(path, z, tmp):
     dex = z.read("classes.dex")
     assert dex[:4] == b"dex\n" and b"Lorg/sprout/engine/GameScreen;" in dex
     assert z.read("assets/licenses/Sprout-MIT.txt") == (ROOT / "LICENSE").read_bytes()
-    assert z.read("assets/licenses/Carrot-MIT.txt") == (ROOT / "packages/export/src/licenses/Carrot-MIT.txt").read_bytes()
+    assert z.read("assets/licenses/Carrot-MIT.txt") == carrot_notice()
     assert z.read("assets/README.md") == (GAME / "README.md").read_bytes()
     if META.get("jolt"):
         assert z.read("assets/licenses/Jolt-MIT.txt") == (ROOT / "packages/physics/licenses/Jolt-MIT.txt").read_bytes()
@@ -155,7 +159,7 @@ def apple(kind, z):
     macho(z.read(name), 7 if sim else 2, executable=True)
     assert all(not n.endswith("embedded.mobileprovision") and "/_CodeSignature/" not in n for n in z.namelist())
     assert z.read(base + "game/licenses/Sprout-MIT.txt") == (ROOT / "LICENSE").read_bytes()
-    assert z.read(base + "game/licenses/Carrot-MIT.txt") == (ROOT / "packages/export/src/licenses/Carrot-MIT.txt").read_bytes()
+    assert z.read(base + "game/licenses/Carrot-MIT.txt") == carrot_notice()
     assert z.read(base + "game/README.md") == (GAME / "README.md").read_bytes()
     if META.get("jolt"):
         assert z.read(base + "game/licenses/Jolt-MIT.txt") == (ROOT / "packages/physics/licenses/Jolt-MIT.txt").read_bytes()

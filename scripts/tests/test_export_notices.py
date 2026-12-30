@@ -16,6 +16,7 @@ class ExportNotices(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             sources = base / 'packages'
+            (base / 'LICENSE').write_text('Carrot')
             for name, path in CHECK.CARROT_NOTICES.items():
                 file = sources / path
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -28,7 +29,7 @@ class ExportNotices(unittest.TestCase):
                         with zipfile.ZipFile(package, 'w') as archive:
                             archive.writestr(prefix + 'Jolt-MIT.txt', jolt.read_bytes())
                             archive.writestr(prefix + 'Sprout-MIT.txt', (ROOT / 'LICENSE').read_bytes())
-                            archive.writestr(prefix + 'Carrot-MIT.txt', (ROOT / 'packages/export/src/licenses/Carrot-MIT.txt').read_bytes())
+                            archive.writestr(prefix + 'Carrot-MIT.txt', (base / 'LICENSE').read_bytes())
                             for name, path in CHECK.CARROT_NOTICES.items():
                                 if name == 'WebGPU-BSD.txt' and fault == 'missing':
                                     continue

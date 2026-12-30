@@ -132,8 +132,6 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 ## Limits
 
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
-- In Studio's game window the box of a check, the frame of an input and the scroll bar have
-  the colours of Studio ([carrot#2270](https://github.com/RicardoMilos7/carrot/issues/2270)).
 - A game cannot draw an element of its own or use other widgets of Radish.
 
 ## How screens cross to the host
