@@ -81,6 +81,8 @@ and use raw readback if inspecting the bytes.
 
 ### HDR, exposure and bloom
 
+Set `config.samples` to `EdgeSamples.Four` to look at the outline of everything four times a pixel, or to `.Cutouts` to do the same with the holes of `AlphaMode.Mask` materials. It costs four times the color and depth memory of the renderer. `depth()` then stays empty, and traced light is refused. On Vulkan `.Cutouts` is `.Four` ([carrot#2264](https://github.com/RicardoMilos7/carrot/issues/2264)). [Smooth edges, compared](../../games/aa-demo/README.md) has numbers for it.
+
 `Render3dConfig.hdr` stores linear radiance in an RGBA16F attachment. A separate pass then applies exposure, bloom and
 tone mapping, and writes the same display-ready sRGB RGBA8 `output()`:
 

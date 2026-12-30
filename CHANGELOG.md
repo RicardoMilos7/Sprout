@@ -12,7 +12,7 @@ qualification.
 
 - Exported 3D games and Studio's game window have smooth edges that stay steady while
   things move, for less time than before. Under **File → Project settings… → Picture** a project
-  can choose another way (`supersampled`, `smaa`, `fxaa`, `off`), draw 3D smaller than the
+  can choose another way (`supersampled`, `msaa`, `smaa`, `fxaa`, `off`), draw 3D smaller than the
   window, and draw smaller only while the graphics card is too slow for 60 frames a second.
 - 3D games can have soft shadows, bounced light and reflections that are followed by rays:
   **File → Project settings… → Picture → Traced light** with low, medium or high. No ray

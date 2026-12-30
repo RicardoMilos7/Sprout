@@ -1,15 +1,18 @@
 //! What must hold on every computer: how close each way comes to the reference,
 //! what happens without a usable history, and a drawn size that changes.
-priv use gpu.Device
+priv use gpu.{Backend, Device}
+priv use sprout_lighting_probes.{ProbeGrid, ShCoeffs}
+priv use sprout_math.Vec3f
 priv use sprout_player.finish.Finish
 priv use sprout_player.painter.Spatial
 priv use sprout_player.world_view.{Page, Shot, ViewState}
+priv use sprout_render3d.{ClusterConfig, EdgeSamples, ForwardRenderer, Render3dConfig, RenderQueue, SsaoConfig}
 priv use sprout_render_advanced.DynamicResController
 
 priv use flat.flat_results
 priv use judge.{Curves, Stopwatch, reference, score}
 priv use modes.{MODES, Mode, Painter}
-priv use world.{CUT_AT, Case}
+priv use world.{CUT_AT, Case, World}
 
 priv fn mode(name: str): Mode {
     for m in MODES {
@@ -77,6 +80,79 @@ priv fn one(d: &mut Device, plain: &mut Painter, case: Case, frame: usize, curve
     out.push(reference(&*d, plain, case, frame, curves)?)
     Result.Ok(out)
 }
+/// Four samples a pixel smooth edges and holes with every kind of light, with and
+/// without HDR, and the light itself stays the same.
+priv fn lights(d: &Device, w: u32, h: u32): Result<()> {
+    let shot = |hdr: bool, way: str, samples: EdgeSamples, larger: u32|: Result<List<u8>> {
+        let mut config = if hdr { Render3dConfig.hdr(w, h) } else { Render3dConfig.portable(w, h) }
+        config.samples = samples
+        let mut r = ForwardRenderer.new(d, config, 512, 16)?
+        let world = World.new(d, &mut r)?
+        if larger > 1 {
+            r.resize(d, w * larger, h * larger)?
+            r.set_detail_bias(1.0)?
+        }
+        let camera = world.camera(.Leaves, 1, w as f32 / h as f32)
+        if way == "probes" || way == "both" {
+            let mut grid = ProbeGrid.new(Vec3f.new(-10.0, -1.0, -16.0), Vec3f.new(20.0, 6.0, 20.0), 2, 2, 2).unwrap()
+            let mut glow = ShCoeffs.zero()
+            glow.add_ambient([0.5, 0.2, 0.1])
+            for i in 0..8 as usize {
+                let _ = grid.set_probe(i & 1, i >> 1 & 1, i >> 2, glow)
+            }
+            let _ = r.set_irradiance_probes(d, &grid)?
+        }
+        if way == "corners" {
+            r.set_ssao(d, SsaoConfig.default())?
+        }
+        if way == "bins" || way == "both" || way == "corners" {
+            let _ = r.update_light_clusters(d, &camera, ClusterConfig.default())?
+        }
+        if samples != EdgeSamples.One && r.set_traced_light(d, true).is_ok() {
+            panic("traced light with four samples")
+        }
+        let _ = r.draw(d, &camera, &RenderQueue.build(&camera, world.instances(.Leaves, 1).as_slice()), 0x202830ff)?
+        Result.Ok(d.read_rgba(r.output())?)
+    }
+    let holed = d.info().backend != Backend.Vulkan
+    for hdr in [false, true] {
+        for way in ["plain", "bins", "probes", "both", "corners"] {
+            // Four times the pixels, averaged, stands for the right picture.
+            let large = shot(hdr, way, .One, 2)?
+            let mut want: List<u8> = .new()
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    for c in 0..4 as usize {
+                        let at = |i: usize, k: usize|: u32 {
+                            large[((y * 2 + k) * w as usize * 2 + x * 2 + i) * 4 + c] as u32
+                        }
+                        want.push(((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8)
+                    }
+                }
+            }
+            let mut wanted: List<List<u8>> = .new()
+            wanted.push(want)
+            let mut dbs: [f64; 3] = [0.0; 3]
+            for (i, samples) in [
+                (0 as usize, EdgeSamples.One),
+                (1 as usize, EdgeSamples.Four),
+                (2 as usize, EdgeSamples.Cutouts),
+            ] {
+                let mut got: List<List<u8>> = .new()
+                got.push(shot(hdr, way, samples, 1)?)
+                dbs[i] = score(&got, &wanted).psnr
+            }
+            let what = if hdr { "HDR" } else { "no HDR" }
+            need(
+                dbs[1] > dbs[0] + 1.0 && (if holed { dbs[2] > dbs[1] + 1.0 } else { dbs[2] >= dbs[1] }),
+                format(
+                    "{way} light, {what}: {dbs[0]:.1} dB with one sample, {dbs[1]:.1} with four, {dbs[2]:.1} with cutouts",
+                ),
+            )
+        }
+    }
+    Result.Ok(())
+}
 fn check(d: &mut Device, w: u32, h: u32): Result<()> {
     let curves = Curves.new()
     let mut plain = Painter.new(&*d, mode("off"), w, h)?
@@ -87,6 +163,7 @@ fn check(d: &mut Device, w: u32, h: u32): Result<()> {
         for (name, still, moving) in [
             ("fxaa", 2.0, 2.0),
             ("smaa", 2.0, 2.0),
+            ("msaa4", 4.0, 4.0),
             ("ssaa4", 3.0, 3.0),
             ("taa", 6.0, 3.0),
             ("tsr67", 2.5, 1.0),
@@ -97,6 +174,19 @@ fn check(d: &mut Device, w: u32, h: u32): Result<()> {
             need(got > base + gain, format("{case.name()}: {name} {got:.1} dB, {base:.1} dB unsmoothed"))
         }
     }
+
+    // Four samples a pixel see the edge of a slab, but not the leaves in its picture.
+    let real = one(d, &mut plain, .Leaves, 40, &curves)?
+    let base = run(d, mode("off"), .Leaves, 40, .None, &real, w, h)?
+    let edges = run(d, mode("msaa4"), .Leaves, 40, .None, &real, w, h)?
+    let holes = run(d, mode("msaa4_cut"), .Leaves, 40, .None, &real, w, h)?
+    // Vulkan has no smooth holes yet, but must not be worse.
+    let holed = d.info().backend != Backend.Vulkan
+    need(
+        if holed { holes > edges + 1.5 } else { holes >= edges },
+        format("leaves: msaa4_cut {holes:.1} dB, msaa4 {edges:.1} dB, {base:.1} dB unsmoothed"),
+    )
+    lights(&*d, w, h)?
 
     // Six frames after a jump that nobody announced, the old place is gone.
     let real = one(d, &mut plain, .Cut, CUT_AT + 6, &curves)?

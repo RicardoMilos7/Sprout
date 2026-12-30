@@ -134,7 +134,7 @@ It also holds how the picture is made, in the same window under **Picture**:
 
 | Name | Value |
 | --- | --- |
-| `edges` | `temporal` (also when empty), `supersampled`, `smaa`, `fxaa` or `off`. In 2D, all but `off` draw at twice the size |
+| `edges` | `temporal` (also when empty), `supersampled`, `msaa`, `smaa`, `fxaa` or `off`. In 2D, all but `off` draw at twice the size |
 | `drawn` | 50 to 100: the drawn size of 3D in percent of the window's, with `temporal` only. 0 is 100 |
 | `hold_rate` | `true` draws 3D smaller while the graphics card is too slow for 60 frames a second |
 | `rays` | Bounced light in 3D, with `temporal` only. `probes`: from a grid of probes around the camera. `screen`: also from the last picture. `low`, `medium`, `high`: by following rays from each pixel, with soft sun shadows and (from `medium`) reflections. `off` and empty leave it out. A graphics card that cannot do one gets the next lower one |

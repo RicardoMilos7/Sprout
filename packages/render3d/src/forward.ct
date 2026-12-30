@@ -2,6 +2,7 @@
 //! culling, sorting and instancing; this type actually uploads/draws it.
 
 priv use gpu.{
+    Backend,
     BindGroup,
     BindGroupLayout,
     Binding,
@@ -13,6 +14,8 @@ priv use gpu.{
     Compare,
     Device,
     GpuError,
+    MultisampledColor,
+    MultisampledDepth,
     PipelineLayout,
     Queue,
     RenderConfig,
@@ -43,7 +46,7 @@ priv use maps.{MapOptions, MaterialMap, MaterialMaps, map_layout}
 priv use material.{AlphaMode, PbrMaterial}
 priv use mesh.GpuMesh
 priv use occlusion.SsaoConfig
-priv use pipeline.{ExposureSettings, Render3dConfig, STAGE_A_WGSL, ToneMapMode}
+priv use pipeline.{EdgeSamples, ExposureSettings, Render3dConfig, STAGE_A_WGSL, ToneMapMode}
 priv use post.{BloomConfig, HdrMemory, HdrPost, radiance_target}
 priv use scene.{INSTANCE_STRIDE_BYTES, OpaqueBatch, RenderQueue, RetainedCommands, TransparentDraw}
 priv use scene.DrawInstance
@@ -95,6 +98,7 @@ priv fn build_pipe(
     fragment: str,
     blend: bool,
     write_color: bool = true,
+    four: bool = false,
 ): Result<
     RenderPipeline,
     GpuError,
@@ -118,6 +122,9 @@ priv fn build_pipe(
             ColorTargetConfig { writes: ColorWrites.none(), blend: Option.None },
             layout,
         )
+    }
+    if four {
+        return device.render_pipeline_multisampled_with_layout(shader, &cfg, layout)
     }
     device.render_pipeline_with_layout(shader, &cfg, layout)
 }
@@ -164,8 +171,29 @@ priv struct ResidentScene {
     group: BindGroup,
     commands: RetainedCommands,
 }
+/// What the lit pass draws into when it looks at each pixel four times.
+priv struct SampleTargets {
+    color: MultisampledColor,
+    depth: MultisampledDepth,
+}
+priv fn sample_targets(device: &Device, settings: &Render3dConfig): Result<Option<SampleTargets>, GpuError> {
+    if settings.samples == EdgeSamples.One {
+        return Result.Ok(Option.None)
+    }
+    let (w, h) = (settings.width, settings.height)
+    Result.Ok(
+        Option.Some(
+            SampleTargets {
+                color: device.multisampled_color(w, h, scene_format(settings))?,
+                depth: device.multisampled_depth(w, h)?,
+            },
+        ),
+    )
+}
 priv struct ColorPipelines {
     solid: RenderPipeline,
+    // For cutout materials, if their holes have samples of their own.
+    cutout: Option<RenderPipeline>,
     blend: RenderPipeline,
 }
 priv struct HdrTargets {
@@ -190,6 +218,7 @@ struct ForwardRenderer {
     priv color: Texture,
     priv hdr: Option<HdrTargets>,
     priv z: Texture,
+    priv samples: Option<SampleTargets>,
     priv motion: Option<FlowImages>,
     // Shading without clusters, probes or occlusion, built by the first frame that
     // uses it. A renderer with SSAO never does, and it costs a second on Direct3D.
@@ -262,6 +291,7 @@ ForwardRenderer {
             Option.None
         }
         let z = attachment(device, settings.width, settings.height)?
+        let samples = sample_targets(device, &settings)?
         let motion = if settings.motion_vectors_enabled {
             Option.Some(flow_images(device, settings.width, settings.height)?)
         } else {
@@ -327,6 +357,7 @@ ForwardRenderer {
             color,
             hdr,
             z,
+            samples,
             motion,
             plain: Mutex.new(Option.None),
             layouts: Shared.new(layouts),
@@ -378,7 +409,7 @@ ForwardRenderer {
     /// No background draw is issued unless one of the sky APIs is called.
     fn set_procedural_sky(&mut self, device: &Device): Result<(), GpuError> {
         let kinds = self.layouts.clone()
-        self.sky.procedural(device, &self.shader, kinds.get(), scene_format(&self.settings))
+        self.sky.procedural(device, &self.shader, kinds.get(), scene_format(&self.settings), self.samples.is_some())
     }
     /// Draw an opaque equirectangular sRGB panorama. Latitude clamps at the
     /// poles; longitude repeats across the seam. Opacity is ignored.
@@ -387,7 +418,15 @@ ForwardRenderer {
         GpuError,
     > {
         let kinds = self.layouts.clone()
-        self.sky.image(device, &self.shader, kinds.get(), scene_format(&self.settings), image, filter)
+        self.sky.image(
+            device,
+            &self.shader,
+            kinds.get(),
+            scene_format(&self.settings),
+            self.samples.is_some(),
+            image,
+            filter,
+        )
     }
     fn clear_sky_background(&mut self) {
         self.sky.disable()
@@ -523,6 +562,11 @@ ForwardRenderer {
         if let Option.Some(m) = self.motion {
             targets += texels(&m.encoded, 4) + texels(&m.depth, 4)
         }
+        if self.samples.is_some() {
+            // Color and depth, four times each.
+            let color: u64 = if self.hdr.is_some() { 8 } else { 4 }
+            targets += texels(&self.color, 1) * 4 * (color + 4)
+        }
         let hdr = self.hdr_memory()
         let mut meshes: u64 = 0
         for m in self.meshes.iter() {
@@ -591,6 +635,8 @@ ForwardRenderer {
         self.specular_filter = strength
         Result.Ok(())
     }
+    /// Depth of the last draw, for a temporal pass. A renderer with more than one
+    /// sample a pixel keeps its depth to itself, and this stays empty.
     fn depth(&self): &Texture {
         &self.z
     }
@@ -615,6 +661,7 @@ ForwardRenderer {
         }
         let color = device.render_target(w, h)?
         let z = attachment(device, w, h)?
+        let samples = sample_targets(device, &cfg)?
         let motion = if cfg.motion_vectors_enabled { Option.Some(flow_images(device, w, h)?) } else { Option.None }
         let radiance = if cfg.hdr_enabled { Option.Some(radiance_target(device, w, h)?) } else { Option.None }
         if let Option.Some(mut t) = self.hdr {
@@ -636,6 +683,7 @@ ForwardRenderer {
             }
         }
         self.z = z
+        self.samples = samples
         self.motion = motion
         self.settings = cfg
         self.clusters.invalidate()
@@ -856,10 +904,19 @@ ForwardRenderer {
         let kinds = self.layouts.clone()
         let layout = d.pipeline_layout(kinds.get()[0..4])?
         let color = scene_format(&self.settings)
+        let four = self.samples.is_some()
+        // BLOCKED: carrot#2264, a driver for Vulkan crashes on a sample mask.
+        let cutout = if self.settings.samples == EdgeSamples.Cutouts && d.info().backend != Backend.Vulkan {
+            let own = format("{entry}_sampled")
+            Option.Some(build_pipe(d, &self.shader, &layout, color, own.as_str(), false, true, true)?)
+        } else {
+            Option.None
+        }
         Result.Ok(
             ColorPipelines {
-                solid: build_pipe(d, &self.shader, &layout, color, entry, false)?,
-                blend: build_pipe(d, &self.shader, &layout, color, entry, true)?,
+                solid: build_pipe(d, &self.shader, &layout, color, entry, false, true, four)?,
+                cutout,
+                blend: build_pipe(d, &self.shader, &layout, color, entry, true, true, four)?,
             },
         )
     }
@@ -908,6 +965,9 @@ ForwardRenderer {
         }
         if self.surface.is_some() {
             return Result.Ok(())
+        }
+        if self.samples.is_some() {
+            return Result.Err(reject("traced light has one ray for each pixel; use EdgeSamples.One"))
         }
         if self.hdr.is_none() || self.motion.is_none() {
             return Result.Err(reject("traced light needs Render3dConfig.hdr with motion vectors"))
@@ -1273,8 +1333,27 @@ ForwardRenderer {
             p.set_bind_group(0, group)?
             p.set_bind_group(1, shadow_group)?
             p.set_bind_group(3, cluster_group)?
+            let cutout = match color {
+                Option.Some(pipes) => match pipes.cutout {
+                    Option.Some(own) => Option.Some(&own),
+                    Option.None => Option.None,
+                }
+                Option.None => Option.None,
+            }
+            let mut holes = false
             for i in 0..batches.len() {
                 let batch = batches[i]
+                if let Option.Some(own) = cutout {
+                    let now = self.modes[batch.material_id as usize] == AlphaMode.Mask
+                    if now != holes {
+                        holes = now
+                        if holes {
+                            p.set_pipeline(own)?
+                        } else {
+                            self.choose(&mut p, color, false)?
+                        }
+                    }
+                }
                 p.set_bind_group(2, self.maps.get(batch.material_id))?
                 let mesh = &self.meshes[batch.mesh_id as usize]
                 if let Option.Some(scene) = gpu {
@@ -1624,11 +1703,14 @@ ForwardRenderer {
                 Option.None => return Result.Err(reject("lighting pipeline missing")),
             }
         }
+        let behind: u32 = if self.hdr.is_some() { 0 } else { clear }
+        let encoder = device.command_encoder()?
         self.submit(
             device,
-            device
-                .command_encoder()?
-                .begin_render_depth(self.scene_target(), &self.z, if self.hdr.is_some() { 0 } else { clear })?,
+            match self.samples {
+                Option.Some(s) => encoder.begin_render_resolve_depth(&s.color, &s.depth, self.scene_target(), behind)?,
+                Option.None => encoder.begin_render_depth(self.scene_target(), &self.z, behind)?,
+            },
             batches,
             transparent,
             group,
