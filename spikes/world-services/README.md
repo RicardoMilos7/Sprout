@@ -175,8 +175,12 @@ What this does not show:
 - The files are probably in the system's file cache, since they were just written.
   The last row is the one that shows a slow disk.
 - The slowest streaming frames are the graphics API making a new block of video
-  memory, about 9.5 ms each time the total grows
-  ([carrot#2182](https://github.com/RicardoMilos7/carrot/issues/2182)). They cause
-  the peaks of the desktop budget, which grows for longest.
+  memory, about 9.5 ms each time the total grows. They cause the peaks of the
+  desktop budget, which grows for longest. Since these numbers were taken, the
+  flight makes the memory of its budget ready before it starts
+  (`Device.prepare_memory`, 0.13–0.16 s for 3 GiB). Making 380 textures of
+  4 MiB one after another, twelve times each way on the same computer while
+  it was in use, the slowest 1 % took 3.7 ms with 2 GiB made ready and
+  12.2 ms without. The table has not been measured again.
 - The first picture takes 0.55 s, because the GPU programs are made then. It is
   drawn before the flight and not counted.

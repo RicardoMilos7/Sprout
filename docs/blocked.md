@@ -12,7 +12,6 @@ In the pin, still to be used here:
 
 | Issue | What it brings | Come back and do this |
 | --- | --- | --- |
-| [carrot#2182](https://github.com/RicardoMilos7/carrot/issues/2182) | Video memory can be made ready ahead (`prepare_memory`), and the size of its blocks chosen. Growing stopped a frame for about 9.5 ms on DirectX 12. | Make the memory ready while a world loads, then measure `spikes/world-services/check_content.py --only desktop-high` again. |
 | [carrot#2184](https://github.com/RicardoMilos7/carrot/issues/2184) | Hardware ray queries. On DirectX 12 they still need another shader compiler ([carrot#2254](https://github.com/RicardoMilos7/carrot/issues/2254)). | Add the hardware path beside the traced one ([#73](https://github.com/RicardoMilos7/Sprout/issues/73)). Only `packages/render_trace/src/rays.wgsl` and `TraceScene` know how a hit is found. |
 
 Still open in Carrot:
@@ -25,7 +24,8 @@ Still open in Carrot:
 | [carrot#2265](https://github.com/RicardoMilos7/carrot/issues/2265) | A borrow in one arm of a `match` conflicts with a move in another. | Nothing to undo: `backend_named` in `games/aa-demo/src/main.ct` reads well. |
 | [carrot#2176](https://github.com/RicardoMilos7/carrot/issues/2176) | A toolchain does not contain the license of Carrot, which programs made with it have to include. | Take the notice from the toolchain in `licences` of `packages/export/src/native.ct`, and remove the copy in `packages/export/src/licenses`. Mobile exports embed it, so give them the file too. |
 
-Done at this pin (December 30, 2026): MSAA in 3D ([#2183](https://github.com/RicardoMilos7/carrot/issues/2183)), Studio draws while its
+Done at this pin (December 30, 2026): a streamed world makes its video memory ready
+ahead ([#2182](https://github.com/RicardoMilos7/carrot/issues/2182)), MSAA in 3D ([#2183](https://github.com/RicardoMilos7/carrot/issues/2183)), Studio draws while its
 window is resized ([#2260](https://github.com/RicardoMilos7/carrot/issues/2260)), and the workarounds for [#2180](https://github.com/RicardoMilos7/carrot/issues/2180),
 [#2185](https://github.com/RicardoMilos7/carrot/issues/2185) and [#2259](https://github.com/RicardoMilos7/carrot/issues/2259) are gone. An edit of a game is seen in under 3 s on all three
 systems ([#2167](https://github.com/RicardoMilos7/carrot/issues/2167)). `debug_inspection.ct` still waits for the loaded game, on purpose
