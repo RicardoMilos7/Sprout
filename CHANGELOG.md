@@ -10,6 +10,13 @@ qualification.
 
 ### Added
 
+- Screens of a game can have tables, lists and trees with thousands of rows. The player sorts by
+  several columns, searches, makes columns wider or hides them, selects rows and folds branches,
+  with the pointer or the keyboard. Cells hold numbers, bars, pictures and buttons. Selection and
+  place stay when the data changes. `games/realm-demo` has 10,000 provinces in twelve columns.
+  See [the guide](docs/game-screens.md#tables-lists-and-trees).
+- A resource with thousands of values costs far less in each frame: what changed is found out
+  without writing it as text (130 ms became 1.5 ms for 10,000 provinces).
 - Games can keep items, units, prices and the like in data files. A struct marked `#[data]` has its
   entries in `data/**/*.data.json`, and systems get them with `Data<Item>` by a typed `DataId<Item>`.
   Every mistake is told at once with its file and line, and a changed file is taken over while the

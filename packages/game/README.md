@@ -743,7 +743,8 @@ fn purse(money: Res<Money>): Ui {
 ```
 
 `Screens` opens, closes and fills them, and an `EventReader<Give>` hears the button. See
-[the guide](../../docs/game-screens.md) and `games/screens-demo`.
+[the guide](../../docs/game-screens.md) and `games/screens-demo`. `Ui.table` shows lists, tables and
+trees with up to 100,000 rows that the player sorts, searches and folds: `games/realm-demo`.
 
 ### Textures, meshes and shaders
 

@@ -1,0 +1,827 @@
+//! Lists, tables and trees with thousands of rows, as plain data. The host sorts,
+//! filters and folds them and lays out only the rows that can be seen.
+priv use std.serialize.{DeError, Deserializer, Serializer, default}
+priv use std.sync.Shared
+
+priv use json
+
+priv use element.{MAX_TEXT, Note, Place}
+
+/// Most rows of one table.
+const MAX_ROWS: usize = 100_000
+const MAX_COLUMNS: usize = 64
+/// Most rows a row of a tree can be inside of.
+const MAX_BRANCH: usize = 32
+
+/// A column. The player can sort by it, make it wider and hide it.
+struct Column : Clone, Eq, Debug, Serialize, Deserialize {
+    title: String,
+    /// In logical pixels, before the player changed it.
+    width: f32,
+    #[default] side: Place,
+    /// The player cannot sort by it.
+    #[default] fixed: bool,
+}
+Column {
+    fn new(title: str, width: f32): Column {
+        Column { title: title.to_string(), width, side: Place.Start, fixed: false }
+    }
+    /// A column whose numbers stand under each other.
+    fn number(title: str, width: f32): Column {
+        Column { title: title.to_string(), width, side: Place.End, fixed: false }
+    }
+    fn fixed(self): Column {
+        let mut out = self
+        out.fixed = true
+        out
+    }
+}
+
+/// How a cell looks, beside its text.
+enum CellLook : Clone, Eq, Debug, Serialize, Deserialize {
+    /// 0xrrggbbaa.
+    Color(u32),
+    /// A picture file of the project, before the text.
+    Picture(String),
+    /// How much of something there is, 0 to 1.
+    Bar(f64),
+    /// The cell is a button that sends this.
+    Button(Note),
+    /// What a screen reader says instead of the text.
+    Spoken(String),
+    /// Only in screen files: the value with this name, a number.
+    NumberFrom(String),
+    /// Only in screen files: the value with this name, 0 to 1.
+    BarFrom(String),
+}
+
+/// One cell. Most of 100,000 cells are a short text or a number, so it is small.
+struct TableCell : Clone, Eq, Debug, Serialize, Deserialize {
+    #[default] text: String,
+    /// The column is sorted by it, and it is shown when there is no text.
+    #[default] number: Option<f64>,
+    /// Digits after the point of a number without text.
+    #[default] digits: u8,
+    #[default] looks: List<CellLook>,
+}
+TableCell {
+    fn text(text: str): TableCell {
+        TableCell { text: text.to_string(), number: Option.None, digits: 0, looks: .new() }
+    }
+    fn number(n: f64, digits: u8 = 0): TableCell {
+        TableCell { text: .new(), number: Option.Some(n), digits, looks: .new() }
+    }
+    /// A bar, sorted by how full it is.
+    fn bar(value: f64): TableCell {
+        TableCell { text: .new(), number: Option.Some(value), digits: 0, looks: .new() }.with(CellLook.Bar(value))
+    }
+    fn picture(file: str, text: str = ""): TableCell {
+        TableCell.text(text).with(CellLook.Picture(file.to_string()))
+    }
+    /// A button that sends this event.
+    fn button<E>(text: str, event: &E): TableCell {
+        TableCell.text(text).with(CellLook.Button(Note.of(event)))
+    }
+    fn with(self, look: CellLook): TableCell {
+        let mut out = self
+        out.looks.push(look)
+        out
+    }
+    fn color(self, c: u32): TableCell {
+        self.with(CellLook.Color(c))
+    }
+    /// Sort by this instead of the text.
+    fn sorted_by(self, n: f64): TableCell {
+        let mut out = self
+        out.number = Option.Some(n)
+        out
+    }
+    fn spoken(self, text: str): TableCell {
+        self.with(CellLook.Spoken(text.to_string()))
+    }
+    /// What it says.
+    fn words(&self): String {
+        if self.text.is_empty() {
+            if let Option.Some(n) = self.number {
+                return shown(n, self.digits)
+            }
+        }
+        self.text.clone()
+    }
+    fn note(&self): Option<Note> {
+        for one in self.looks.iter() {
+            if let CellLook.Button(note) = one {
+                return Option.Some(note.clone())
+            }
+        }
+        Option.None
+    }
+}
+/// A number with this many digits after the point.
+fn shown(n: f64, digits: u8): String {
+    if !n.is_finite() {
+        return String.new()
+    }
+    let digits = digits.min(9) as i32
+    let mut scale = 1.0
+    for _ in 0..digits {
+        scale *= 10.0
+    }
+    // No "-0".
+    let whole = (n * scale).round() / scale + 0.0
+    let mut out = format("{}", whole)
+    if out.contains("e") {
+        return out
+    }
+    let have = match out.find('.') {
+        Option.Some(i) => (out.len() - i - 1) as i32,
+        Option.None => 0,
+    }
+    if digits == 0 {
+        if let Option.Some(i) = out.find('.') {
+            out.truncate(i)
+        }
+        return out
+    }
+    if have == 0 && !out.contains(".") {
+        out.push('.')
+    }
+    for _ in have..digits {
+        out.push('0')
+    }
+    out
+}
+
+/// A row. Its key stays the same when the data changes: selection, scroll position and
+/// what is folded belong to it.
+struct TableRow : Clone, Eq, Debug, Serialize, Deserialize {
+    key: String,
+    /// The key of the row this one belongs under in a tree. Empty for none.
+    #[default] parent: String,
+    /// One for each column.
+    cells: List<TableCell>,
+    /// Most cells in short form while a row crosses to the host. See `pack`.
+    #[default] packed: String,
+}
+TableRow {
+    /// Write the cells short, all but those with a picture or a button. A table of 10,000 rows
+    /// and 12 columns takes a quarter of the bytes like that.
+    fn pack(&mut self) {
+        if !self.packed.is_empty() || self.cells.is_empty() {
+            return
+        }
+        let mut left = List<TableCell>.new()
+        let mut text = String.with_capacity(self.cells.len() * 12)
+        for cell in std.mem.replace(&mut self.cells, List<TableCell>.new()).into_iter() {
+            if !short(&cell, &mut text) {
+                text.push('@')
+                left.push(cell)
+            }
+            text.push('|')
+        }
+        self.cells = left
+        self.packed = text
+    }
+    /// The cells again. False when the short form is broken.
+    fn unpack(&mut self): bool {
+        if self.packed.is_empty() {
+            return true
+        }
+        let text = std.mem.replace(&mut self.packed, String.new())
+        let mut left = std.mem.replace(&mut self.cells, List<TableCell>.new()).into_iter()
+        let mut cell = TableCell.text("")
+        // What is being read, and its kind.
+        let mut kind = ' '
+        let mut part = String.new()
+        let mut quoted = false
+        for c in text.chars() {
+            if quoted {
+                part.push(c)
+                quoted = false
+                continue
+            }
+            if kind == ' ' && c != '|' {
+                kind = c
+                continue
+            }
+            if c == '\\' {
+                quoted = true
+                continue
+            }
+            if c != '|' && !(c == ';' && kind != 't') {
+                part.push(c)
+                continue
+            }
+            let fine = match kind {
+                ' ' => true,
+                't' => {
+                    cell.text = std.mem.replace(&mut part, String.new())
+                    true
+                }
+                'n' => {
+                    cell.number = f64.parse(part.as_str()).ok()
+                    cell.number.is_some()
+                }
+                'd' => {
+                    cell.digits = u8.parse(part.as_str()) orelse 0
+                    true
+                }
+                '#' => match u32.parse(part.as_str()) {
+                    Result.Ok(color) => {
+                        cell.looks.push(CellLook.Color(color))
+                        true
+                    }
+                    Result.Err(_) => false,
+                }
+                '%' => match f64.parse(part.as_str()) {
+                    Result.Ok(n) => {
+                        cell.looks.push(CellLook.Bar(n))
+                        true
+                    }
+                    Result.Err(_) => false,
+                }
+                '@' => match left.next() {
+                    Option.Some(whole) => {
+                        cell = whole
+                        true
+                    }
+                    Option.None => false,
+                }
+                _ => false,
+            }
+            if !fine {
+                return false
+            }
+            part.clear()
+            kind = ' '
+            if c == '|' {
+                self.cells.push(std.mem.replace(&mut cell, TableCell.text("")))
+            }
+        }
+        left.next().is_none()
+    }
+    fn new<const N: usize>(key: str, cells: [TableCell; N]): TableRow {
+        TableRow { key: key.to_string(), parent: .new(), cells: List<TableCell>.from(cells), packed: .new() }
+    }
+    fn under(self, parent: str): TableRow {
+        let mut out = self
+        out.parent = parent.to_string()
+        out
+    }
+}
+
+/// A row that several tables share: the one of the last frame and that of this one. Copying it
+/// costs nothing, and comparing it with itself neither.
+struct SharedRow : Clone {
+    priv of: Shared<TableRow>,
+}
+SharedRow {
+    fn new(row: TableRow): SharedRow {
+        SharedRow { of: Shared.new(row) }
+    }
+    fn get(&self): &TableRow {
+        self.of.get()
+    }
+    /// Whether it is the same one, not only an equal one.
+    fn same(&self, other: &SharedRow): bool {
+        Shared.ptr_eq(&self.of, &other.of)
+    }
+    /// Change it here and not in other tables.
+    fn change<F: Fn(&mut TableRow)>(&mut self, by: F) {
+        let mut own = (*self.of.get()).clone()
+        by(&mut own)
+        self.of = Shared.new(own)
+    }
+}
+SharedRow : Eq {
+    fn eq(&self, other: &SharedRow): bool {
+        self.same(other) || *self.get() == *other.get()
+    }
+}
+SharedRow : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        self.get().debug(f)
+    }
+}
+SharedRow : Serialize {
+    fn serialize<S: Serializer>(&self, s: &mut S): Result<(), DeError> {
+        self.get().serialize(s)
+    }
+}
+SharedRow : Deserialize {
+    fn deserialize<D: Deserializer>(d: &mut D): Result<SharedRow, DeError> {
+        Result.Ok(SharedRow.new(TableRow.deserialize(d)?))
+    }
+}
+
+/// Write a cell without a picture, a button or anything else long. False, and nothing
+/// written, when it has one.
+priv fn short(cell: &TableCell, out: &mut String): bool {
+    for look in cell.looks.iter() {
+        match look {
+            CellLook.Color(_) | CellLook.Bar(_) => {}
+            _ => return false,
+        }
+    }
+    for look in cell.looks.iter() {
+        match look {
+            CellLook.Color(c) => out.push_str(format("#{c};")),
+            CellLook.Bar(n) => {
+                out.push('%')
+                plain(n, out)
+                out.push(';')
+            }
+            _ => {}
+        }
+    }
+    if let Option.Some(n) = cell.number {
+        out.push('n')
+        plain(n, out)
+        out.push(';')
+    }
+    if cell.digits > 0 {
+        out.push_str(format("d{cell.digits};"))
+    }
+    if !cell.text.is_empty() {
+        out.push('t')
+        for c in cell.text.chars() {
+            if c == '|' || c == '\\' {
+                out.push('\\')
+            }
+            out.push(c)
+        }
+    }
+    true
+}
+priv fn plain(n: f64, out: &mut String) {
+    // Whole numbers are written much faster.
+    if n.abs() < 1.0e15 && n == n.trunc() {
+        out.push_str(format("{n as i64}"))
+    } else {
+        out.push_str(format("{n}"))
+    }
+}
+
+/// How many rows the player can select.
+enum Picks : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    None,
+    One,
+    /// With Ctrl and Shift, or Space on the keyboard.
+    Many,
+}
+
+Picks : Default {
+    fn default(): Picks {
+        Picks.One
+    }
+}
+
+/// What a table, list or tree shows.
+///
+/// ```
+/// use sprout_screens.{TableCell, Column, Table, TableRow}
+/// let mut lands = Table.new([Column.new("Province", 160.0), Column.number("Gold", 80.0)])
+/// lands.add(TableRow.new("p7", [TableCell.text("Ashford"), TableCell.number(120.0)]))
+/// assert_eq(lands.rows.len(), 1)
+/// ```
+struct Table : Clone, Eq, Debug, Serialize, Deserialize {
+    columns: List<Column>,
+    #[default] rows: List<SharedRow>,
+    #[default] picks: Picks,
+    /// The keys of the rows that are selected, until the player selects others.
+    #[default] picked: List<String>,
+    /// The columns it is sorted by at first, and whether from large to small.
+    #[default] sort: List<(u32, bool)>,
+    /// Rows of a tree are folded at first.
+    #[default] folded: bool,
+    /// A field to search in and a list of the columns stand above it.
+    #[default] tools: bool,
+    /// Sent when a row is opened with Enter or a double click. Its `into` gets the key.
+    #[default] opens: Option<Note>,
+    /// Only in screen files: the first row is there once for each row of this list.
+    #[default] each: String,
+}
+Table {
+    fn new<const N: usize>(columns: [Column; N]): Table {
+        Table.of(List<Column>.from(columns))
+    }
+    fn of(columns: List<Column>): Table {
+        Table {
+            columns,
+            rows: .new(),
+            picks: Picks.One,
+            picked: .new(),
+            sort: .new(),
+            folded: false,
+            tools: false,
+            opens: Option.None,
+            each: .new(),
+        }
+    }
+    /// One column without a title.
+    fn list(width: f32): Table {
+        let mut out = Table.of(.new())
+        out.columns.push(Column.new("", width))
+        out
+    }
+    fn add(&mut self, row: TableRow) {
+        self.rows.push(SharedRow.new(row))
+    }
+    /// A row that was made before, such as one of `KeptRows`.
+    fn put(&mut self, row: SharedRow) {
+        self.rows.push(row)
+    }
+    fn many(self): Table {
+        let mut out = self
+        out.picks = Picks.Many
+        out
+    }
+    fn sorted(self, column: u32, down: bool = false): Table {
+        let mut out = self
+        out.sort.push((column, down))
+        out
+    }
+    /// With a field to search in and a list of the columns above it.
+    fn tooled(self): Table {
+        let mut out = self
+        out.tools = true
+        out
+    }
+    /// The rows of a tree are folded at first.
+    fn closed(self): Table {
+        let mut out = self
+        out.folded = true
+        out
+    }
+    /// Send this event when a row is opened with Enter or a double click. `into` names
+    /// the field that gets its key.
+    fn opening<E>(self, event: &E, into: str): Table {
+        let mut out = self
+        let mut note = Note.of(event)
+        note.into = into.to_string()
+        out.opens = Option.Some(note)
+        out
+    }
+    /// Why it cannot be shown, if so.
+    fn flaw(&self): Option<String> {
+        if self.columns.is_empty() || self.columns.len() > MAX_COLUMNS {
+            return Option.Some(format("a table has 1 to {} columns", MAX_COLUMNS))
+        }
+        if self.rows.len() > MAX_ROWS {
+            return Option.Some(format("a table has at most {} rows", MAX_ROWS))
+        }
+        for one in self.columns.iter() {
+            if !(one.width >= 16.0 && one.width <= 4096.0) || one.title.len() > MAX_TEXT {
+                return Option.Some(format("the column {:?} is out of range", one.title))
+            }
+        }
+        for (column, _) in self.sort.iter() {
+            if column as usize >= self.columns.len() {
+                return Option.Some(
+                    format("a table is sorted by column {}, and there are {}", column, self.columns.len()),
+                )
+            }
+        }
+        let mut places = Map<str, usize>.with_capacity(self.rows.len())
+        let mut tree = false
+        for (i, one) in self.rows.iter().enumerate() {
+            let row = one.get()
+            if row.key.is_empty() {
+                return Option.Some(format("row {} of a table has no key", i))
+            }
+            if places.contains_key(&row.key.as_str()) {
+                return Option.Some(format("two rows of a table have the key {:?}", row.key))
+            }
+            let _ = places.insert(row.key.as_str(), i)
+            if row.cells.len() != self.columns.len() {
+                return Option.Some(
+                    format("the row {:?} has {} cells for {} columns", row.key, row.cells.len(), self.columns.len()),
+                )
+            }
+            for cell in row.cells.iter() {
+                if cell.text.len() > MAX_TEXT {
+                    return Option.Some(format("a text in the row {:?} is too long", row.key))
+                }
+            }
+            tree = tree || !row.parent.is_empty()
+        }
+        if tree {
+            for one in self.rows.iter() {
+                let row = one.get()
+                let mut at = row.parent.as_str()
+                let mut deep: usize = 0
+                while !at.is_empty() {
+                    deep += 1
+                    if deep > MAX_BRANCH {
+                        return Option.Some(
+                            format("the row {:?} is inside itself or more than {} others", row.key, MAX_BRANCH),
+                        )
+                    }
+                    // Without its parent it stands at the top.
+                    at = match places.get(&at) {
+                        Option.Some(i) => self.rows[*i].get().parent.as_str(),
+                        Option.None => "",
+                    }
+                }
+            }
+        }
+        Option.None
+    }
+}
+
+Table {
+    fn pack(&mut self) {
+        for row in self.rows.iter_mut() {
+            row.change(|r| r.pack())
+        }
+    }
+    fn unpack(&mut self): bool {
+        for row in self.rows.iter_mut() {
+            if row.get().packed.is_empty() {
+                continue
+            }
+            let mut own = (*row.get()).clone()
+            if !own.unpack() {
+                return false
+            }
+            *row = SharedRow.new(own)
+        }
+        true
+    }
+}
+/// One of the rows that a table has now.
+enum TableLine : Clone, Eq, Debug, Serialize, Deserialize {
+    /// The one that stood at this place.
+    Old(u32),
+    New(TableRow),
+}
+/// What is different in a table.
+struct TableNews : Clone, Eq, Debug, Serialize, Deserialize {
+    /// Everything but the rows, when it is different.
+    head: Option<Table>,
+    /// Rows came, went or moved.
+    lines: Option<List<TableLine>>,
+    /// Row, column and what is there now, counted after `lines`.
+    cells: List<(u32, u32, TableCell)>,
+}
+TableNews {
+    fn packed(self): TableNews {
+        let TableNews { head, lines, cells } = self
+        let mut out = TableNews { head, lines: Option.None, cells }
+        if let Option.Some(all) = lines {
+            let mut next = List<TableLine>.with_capacity(all.len())
+            for one in all.into_iter() {
+                next.push(
+                    match one {
+                        TableLine.New(row) => {
+                            let mut row = row
+                            row.pack()
+                            TableLine.New(row)
+                        }
+                        old => old,
+                    },
+                )
+            }
+            out.lines = Option.Some(next)
+        }
+        out
+    }
+    fn unpacked(self): Option<TableNews> {
+        let TableNews { head, lines, cells } = self
+        let mut out = TableNews { head, lines: Option.None, cells }
+        if let Option.Some(all) = lines {
+            let mut next = List<TableLine>.with_capacity(all.len())
+            for one in all.into_iter() {
+                next.push(
+                    match one {
+                        TableLine.New(row) => {
+                            let mut row = row
+                            if !row.unpack() {
+                                return Option.None
+                            }
+                            TableLine.New(row)
+                        }
+                        old => old,
+                    },
+                )
+            }
+            out.lines = Option.Some(next)
+        }
+        Option.Some(out)
+    }
+    fn is_empty(&self): bool {
+        self.head.is_none() && self.lines.is_none() && self.cells.is_empty()
+    }
+}
+Table {
+    /// The same without its rows.
+    fn bare(&self): Table {
+        Table {
+            columns: self.columns.clone(),
+            rows: .new(),
+            picks: self.picks,
+            picked: self.picked.clone(),
+            sort: self.sort.clone(),
+            folded: self.folded,
+            tools: self.tools,
+            opens: self.opens.clone(),
+            each: self.each.clone(),
+        }
+    }
+    priv fn same_head(&self, other: &Table): bool {
+        self.columns == other.columns
+            && self.picks == other.picks
+            && self.picked == other.picked
+            && self.sort == other.sort
+            && self.folded == other.folded
+            && self.tools == other.tools
+            && self.opens == other.opens
+            && self.each == other.each
+    }
+    /// What makes this one into `new`.
+    fn compare(&self, new: &Table): TableNews {
+        let mut out = TableNews { head: Option.None, lines: Option.None, cells: .new() }
+        if !self.same_head(new) {
+            out.head = Option.Some(new.bare())
+        }
+        let n = new.rows.len()
+        let steady =
+            self.rows.len() == n
+            && self.rows
+                .iter()
+                .zip(new.rows.iter())
+                .all(
+                    |p| p.0.same(p.1) || p.0.get().key == p.1.get().key && stays(p.0.get(), p.1.get()),
+                )
+        let mut from = List<Option<usize>>.new()
+        if !steady {
+            let mut named = Map<str, usize>.with_capacity(self.rows.len())
+            for (i, one) in self.rows.iter().enumerate() {
+                let _ = named.insert(one.get().key.as_str(), i)
+            }
+            let mut lines = List<TableLine>.with_capacity(n)
+            for row in new.rows.iter() {
+                let was = match named.get(&row.get().key.as_str()) {
+                    Option.Some(p) if stays(self.rows[*p].get(), row.get()) => Option.Some(*p),
+                    _ => Option.None,
+                }
+                lines.push(
+                    match was {
+                        Option.Some(p) => TableLine.Old(p as u32),
+                        Option.None => TableLine.New((*row.get()).clone()),
+                    },
+                )
+                from.push(was)
+            }
+            out.lines = Option.Some(lines)
+        }
+        for i in 0..n {
+            let p = (if steady { Option.Some(i) } else { from[i] }) orelse continue
+            if self.rows[p].same(&new.rows[i]) {
+                continue
+            }
+            let (old, now) = (self.rows[p].get(), new.rows[i].get())
+            for c in 0..now.cells.len() {
+                if old.cells[c] != now.cells[c] {
+                    out.cells.push((i as u32, c as u32, now.cells[c].clone()))
+                }
+            }
+        }
+        out
+    }
+    /// Carry it out. False when it does not fit, and then nothing changed.
+    fn apply(&mut self, news: TableNews): bool {
+        let (head, lines, cells) = (news.head, news.lines, news.cells)
+        let n = count(&lines, self.rows.len()) orelse return false
+        for one in cells.iter() {
+            if one.0 as usize >= n {
+                return false
+            }
+        }
+        if let Option.Some(all) = lines {
+            let mut before = List<Option<SharedRow>>.with_capacity(self.rows.len())
+            for one in std.mem.replace(&mut self.rows, List<SharedRow>.new()).into_iter() {
+                before.push(Option.Some(one))
+            }
+            for one in all.into_iter() {
+                self.rows.push(
+                    match one {
+                        TableLine.Old(i) => before[i as usize].take().unwrap(),
+                        TableLine.New(row) => SharedRow.new(row),
+                    },
+                )
+            }
+        }
+        for (row, column, cell) in cells.into_iter() {
+            let to = &mut self.rows[row as usize]
+            let at = column as usize
+            if at < to.get().cells.len() {
+                to.change(|r| r.cells[at] = cell.clone())
+            }
+        }
+        if let Option.Some(next) = head {
+            let rows = std.mem.replace(&mut self.rows, List<SharedRow>.new())
+            *self = next
+            self.rows = rows
+        }
+        true
+    }
+}
+/// How many rows there are afterwards. None when a row is missing or there twice.
+priv fn count(lines: &Option<List<TableLine>>, rows: usize): Option<usize> {
+    match *lines {
+        Option.Some(all) => {
+            let mut used = Set<u32>.new()
+            for one in all.iter() {
+                if let TableLine.Old(i) = one {
+                    if i as usize >= rows || !used.insert(i) {
+                        return Option.None
+                    }
+                }
+            }
+            Option.Some(all.len())
+        }
+        Option.None => Option.Some(rows),
+    }
+}
+/// Whether only cells can be different.
+priv fn stays(old: &TableRow, new: &TableRow): bool {
+    old.parent == new.parent && old.cells.len() == new.cells.len()
+}
+
+priv struct Visit : Clone {
+    to: String,
+}
+priv fn lands(names: str, gold: f64): Table {
+    let mut out = Table.new([Column.new("Land", 120.0), Column.number("Gold", 60.0)])
+    for name in names.split(" ") {
+        out.add(TableRow.new(name, [TableCell.text(name), TableCell.number(gold)]))
+    }
+    out
+}
+priv fn turns(old: &Table, new: &Table): TableNews {
+    let news = old.compare(new)
+    let mut out = (*old).clone()
+    assert(out.apply(news.clone()))
+    assert(out == *new)
+    news
+}
+
+test "a changed cell is all that is sent, and rows that move take nothing but their place along" {
+    let old = lands("ash elm fir oak", 5.0)
+    assert(turns(&old, &old).is_empty())?
+    let mut new = old.clone()
+    new.rows[2].change(|r| r.cells[1] = TableCell.number(7.0).color(0xff0000ff))
+    let one = turns(&old, &new)
+    assert(one.head.is_none() && one.lines.is_none() && one.cells.len() == 1)?
+    let _ = turns(&old, &lands("oak birch ash", 5.0))
+    let _ = turns(&old, &lands("oak ash", 6.0))
+    let _ = turns(&old, &old.clone().many().sorted(1, true))
+    let mut tree = old.clone()
+    tree.rows[1].change(|r| r.parent = "ash".to_string())
+    let _ = turns(&old, &tree)
+    let mut broken = old.clone()
+    let far = TableNews { head: Option.None, lines: Option.None, cells: .from([(9, 0, TableCell.text("x"))]) }
+    assert(!broken.apply(far) && broken == old)?
+}
+test "rows that cross to the host in short form come out as they were" {
+    let mut row = TableRow.new("a", [
+        TableCell.text("Two | bars \\ and; more"),
+        TableCell.number(-12.5, 2).color(0xff0000ff),
+        TableCell.bar(0.25).color(7),
+        TableCell.text(""),
+        TableCell.button("Go", &Visit { to: "ash".to_string() }),
+        TableCell.text("#t").sorted_by(1.0e300),
+        TableCell.number(0.1 + 0.2),
+    ])
+    let whole = row.clone()
+    row.pack()
+    assert_eq(row.cells.len(), 1)?
+    let text = json.to_string(&row).unwrap()
+    let mut back = json.from_str<TableRow>(text.as_str()).unwrap()
+    assert(back.unpack() && back == whole)?
+    for broken in ["x1;|", "nhello;|", "@|"] {
+        let mut bad = TableRow { key: "a".to_string(), parent: .new(), cells: .new(), packed: broken.to_string() }
+        assert(!bad.unpack())?
+    }
+}
+test "a table that cannot be shown says why" {
+    assert(lands("ash elm", 1.0).flaw().is_none())?
+    let told = |t: Table|: String { t.flaw() orelse String.new() }
+    assert(told(lands("ash ash", 1.0)).contains("two rows"))?
+    assert(told(lands("ash", 1.0).sorted(4)).contains("sorted by column 4"))?
+    let mut short = lands("ash elm", 1.0)
+    short.rows[1].change(|r| {
+            let _ = r.cells.pop()
+        })
+    assert(told(short).contains("has 1 cells for 2 columns"))?
+    let mut ring = lands("ash elm", 1.0)
+    ring.rows[0].change(|r| r.parent = "elm".to_string())
+    ring.rows[1].change(|r| r.parent = "ash".to_string())
+    assert(told(ring).contains("inside itself"))?
+}
+test "a number is written with its digits" {
+    let all = [shown(12.0, 0), shown(12.345, 2), shown(3.0, 1), shown(-0.2, 0), shown(0.5, 2), shown(1234567.0, 0)]
+    assert_eq(List<String>.from(all).join(" ").as_str(), "12 12.35 3.0 0 0.50 1234567")?
+    assert_eq(TableCell.button("Go", &Visit { to: "ash".to_string() }).note().unwrap().fields.len(), 1)?
+}

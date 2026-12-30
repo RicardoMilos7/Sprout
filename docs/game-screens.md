@@ -4,7 +4,8 @@ A menu, a shop, a ledger, a map legend: anything with lists, forms and text is a
 It lies over the 2D or 3D picture. For a few fixed controls, such as a health bar, the
 [`Screen…` nodes of a scene](game-hud.md) are simpler. Both can be open at the same time.
 
-Open `games/screens-demo` in Studio and press **Play** to see both kinds of screen below.
+Open `games/screens-demo` in Studio and press **Play** to see both kinds of screen below, and
+`games/realm-demo` for tables with thousands of rows.
 
 ## Made by a function
 
@@ -98,10 +99,87 @@ The files are written by hand for now. A designer for them in Studio is
 ## Elements
 
 `column`, `row`, `stack`, `grid`, `scroll`, `text`, `picture`, `button`, `input`, `check`,
-`slider`, `bar` and `space`. Each can have a width, height, share of the room (`grow`), gap,
+`slider`, `bar`, `space` and `table`. Each can have a width, height, share of the room (`grow`), gap,
 padding, alignment, letter size, colours, round corners, a text for screen readers (`spoken`)
-and a hint. Sizes are in logical pixels. A screen has at most 10,000 elements, 32 screens can
+and a hint. In a row, `Align(Fill)` makes all equally tall. Sizes are in logical pixels. A screen has at most 10,000 elements, 32 screens can
 be open, and one that was opened later is in front.
+
+## Tables, lists and trees
+
+```carrot,ignore
+#[view]
+fn ledger(realm: Res<Realm>, kept: KeptRows): Ui {
+    let mut table = Table.new([
+        Column.new("Province", 150.0),
+        Column.number("Gold", 80.0),
+        Column.new("Unrest", 110.0),
+        Column.new("Order", 100.0).fixed(),
+    ]).many().tooled()
+    for land in realm.value.lands.iter() {
+        table.put(kept.row(land.name.as_str(), &land, || TableRow.new(land.name.as_str(), [
+            TableCell.text(land.name.as_str()),
+            TableCell.number(land.gold).color(if land.gold < 0.0 { 0xff8a7aff } else { 0x8fd694ff }),
+            TableCell.bar(land.unrest),
+            TableCell.button("Recruit", &Recruit { land: land.id }),
+        ])))
+    }
+    Ui.table(table).key("lands").grow().sends(&Choose { lands: .new() }, into: "lands")
+}
+```
+
+The game says what is in the table. The rest belongs to the player and happens without the game:
+
+- **Sort** with a click on a title, and by more columns with Shift. `fixed()` columns cannot be
+  sorted by. `sorted(column, down)` is the order at first. Text that looks like a number sorts as
+  one with `sorted_by`.
+- **Search, hidden columns:** `tooled()` puts a search field and a list of the columns above it.
+  The edge of a title makes its column wider. The titles stay while the rows scroll.
+- **Select** one row, or with `many()` several with Shift, Ctrl or Space. `sends` tells the game
+  the key of the row, or a list of all keys. `opening(&event, "field")` is sent for a double click
+  or Enter.
+- **Trees:** `TableRow.new(…).under("key of the row above")`. `closed()` folds them at first. A
+  search opens what it finds.
+- `Table.list(width)` is one column without a title.
+
+A cell has text, a number, a `bar` from 0 to 1, a `picture` with words, or a `button` that sends
+an event, and can have a colour and other words for screen readers (`spoken`). `TableCell.number`
+sorts by its value and is written with as many digits as you say.
+
+Give every row a key that stays its own. Selection, focus, folded rows and the place in the table
+follow the keys when rows come, go or change. Give the table a height or `grow()`: only the rows
+that can be seen are laid out.
+
+**Keys:** the arrows, Home, End and Page Up and Down move a cell; Space selects, with Shift a
+range; Enter opens, presses a button in the cell, or sorts by the title. Left and Right fold and
+unfold a tree. Tab leaves the table.
+
+**In a file**, a list that a system gives with `screens.fill` fills the rows:
+
+```json
+{ "kind": "Table", "key": "lands", "set": [{ "Height": 300 }], "table": [{
+  "columns": [{ "title": "Province", "width": 150 }, { "title": "Gold", "width": 80, "side": "End" }],
+  "each": "lands",
+  "rows": [{ "key": "{id}", "cells": [{ "text": "{name}" }, { "looks": [{ "NumberFrom": "gold" }] }] }]
+}] }
+```
+
+**What it costs** with 10,000 rows and 12 columns (release build, Radeon RX 7800 XT, 1920×1080,
+[table_speed](../packages/player/examples/table_speed.ct) and
+[day_speed](../games/realm-demo/examples/day_speed.ct)):
+
+| | |
+| --- | --- |
+| A frame that scrolls | 1.0 ms with the picture, 99 % below 1.6 ms |
+| Sort, or a letter in the search | 3 to 5 ms |
+| A frame of the game in which nothing changes | 1.4 ms |
+| A day that changes 400 rows | 8 ms in the game |
+| To open it | about 0.15 s, once |
+
+`KeptRows` makes that day cheap: `kept.row(key, &value, || …)` only makes a row again when
+`value` is another one. Without it, the same day costs 58 ms. The function may use nothing else
+that changes, so put all of it into `value`: `&(land.gold, owner.clone())`. A view with two
+tables takes a `KeptRows` for each. Below some thousand rows, `table.add(TableRow.new(…))` is
+enough.
 
 ## Input
 
@@ -125,6 +203,9 @@ let _ = stage.tick(0.016, input).unwrap()
 assert_eq(stage.screen("market").unwrap().find("coins").unwrap().words(), "11 coins")?
 ```
 
+`"lands/p7"` selects the row `p7` of the table `lands`, and `"lands/p7/3"` presses the button in
+its column 3, counted from 0.
+
 Over [`sprout remote`](../packages/remote/README.md), `game.inspect` lists the open screens
 with their keyed elements, `game.step` presses one with `"press": ["market/Rake"]`, and
 `game.picture` shows it.
@@ -133,6 +214,9 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
 - A game cannot draw an element of its own or use other widgets of Radish.
+- A table has at most 100,000 rows and 64 columns, and all rows are equally tall.
+- Screen readers get the rows that are laid out, with their columns and what is selected, but not
+  how many there are in all ([carrot#2281](https://github.com/RicardoMilos7/carrot/issues/2281)).
 
 ## How screens cross to the host
 

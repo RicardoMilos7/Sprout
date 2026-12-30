@@ -53,7 +53,7 @@ notice that exports do not copy.
 | `editor/desktop/src/preview_fixtures/*`, `packages/asset_import/src/fixtures/*`, `games/mesh-demo/src/fixtures/*` | Test files made for Sprout; see the README beside them | CC0-1.0 |
 | `games/room-demo/art/*`, `packages/player/src/fixtures/crate.glb` | Written by [`make_sample_models.py`](../scripts/make_sample_models.py) | MIT |
 | `packages/player/src/fixtures/sapling.glb`, `games/room-demo/art/sapling.glb` | Copies of the test file written by [`sapling.py`](../packages/asset_import/src/fixtures/sapling.py) | CC0-1.0 |
-| `games/hop-demo/tiles.png` | Drawn for Sprout | MIT |
+| `games/hop-demo/tiles.png`, `games/data-demo/data/island.png`, `games/realm-demo/art/*` | Drawn for Sprout | MIT |
 | `editor/desktop/src/level_fixture/sheet.png` | Drawn for Sprout | MIT |
 | `games/hud-demo/art/sprout.png` | Drawn for Sprout; see [its notice](../games/hud-demo/art/LICENSE.txt) | CC0-1.0 |
 | `games/nodes-demo/art/walker.png` | Drawn for Sprout; see [its notice](../games/nodes-demo/art/LICENSE.txt) | CC0-1.0 |

@@ -1,7 +1,7 @@
 //! Durable per-system change windows. ECS taps report mutable *loans*. We compare
 //! the final value before publishing a modification, so simply taking &mut never
 //! wakes a Changed<T> query. No dense entity sweep is performed.
-priv use std.serialize.skip
+priv use std.serialize.{default, skip}
 
 priv use json
 priv use sprout_core.WorldId
@@ -9,6 +9,7 @@ priv use sprout_ecs.{ChangeKind, Edit, World}
 
 priv use core.{Access, Cell, SystemParam, WORLD}
 priv use local.Book
+priv use mark.{Mark, Marker}
 priv use observers.Bus
 priv use vector.Entity
 
@@ -59,6 +60,29 @@ priv fn image<T>(v: &T): String {
     }
 }
 
+// Only compares: much quicker than writing the value, which counts for a resource with
+// thousands of rows that some system can change in every frame.
+fn mark<T>(v: &T): Mark {
+    let mut m = Marker.new()
+    look_at(v, &mut m)
+    m.finish()
+}
+priv fn look_at<T>(v: &T, m: &mut Marker) {
+    if implements<T, ChangeKey>() {
+        m.words(v.change_key().as_bytes())
+    } else if implements<T, Serialize>() {
+        if v.serialize(m).is_err() {
+            m.words(image(v).as_bytes())
+        }
+    } else if T.kind == TypeKind.Struct || T.kind == TypeKind.Tuple {
+        for f in T.fields {
+            look_at(&v.{f.name}, m)
+        }
+    } else {
+        const assert(false, "derive Serialize or implement ChangeKey for a value tracked by Changed/Res.changed")
+    }
+}
+
 interface Probe {
     fn name(&self): String
     fn resource(&self): bool
@@ -73,7 +97,9 @@ interface Probe {
         false
     }
     fn arm(&self, world: &mut World, slot: usize)
+    /// The value as text, to look entities up by it.
     fn snapshot(&self, world: &World, id: u64): Option<String>
+    fn mark(&self, world: &World, id: u64): Option<Mark>
     fn duplicate(&self): any Probe
 }
 
@@ -109,6 +135,13 @@ Lens<T> : Probe {
         let h = world.find(WorldId.new(WORLD, id)?)?
         Option.Some(image(world.component_ref<T>(h)?))
     }
+    fn mark(&self, world: &World, id: u64): Option<Mark> {
+        if self.res {
+            return Option.Some(mark(world.resource_ref<T>()?))
+        }
+        let h = world.find(WorldId.new(WORLD, id)?)?
+        Option.Some(mark(world.component_ref<T>(h)?))
+    }
     fn duplicate(&self): any Probe {
         Lens<T> { res: self.res, values: self.values, removed: self.removed }
     }
@@ -136,6 +169,9 @@ Presence<T> : Probe {
         world.tap_component<T>(slot, false)
     }
     fn snapshot(&self, _world: &World, _id: u64): Option<String> {
+        Option.None
+    }
+    fn mark(&self, _world: &World, _id: u64): Option<Mark> {
         Option.None
     }
     fn duplicate(&self): any Probe {
@@ -174,6 +210,9 @@ Touch<T> : Probe {
     fn snapshot(&self, _world: &World, _id: u64): Option<String> {
         Option.None
     }
+    fn mark(&self, _world: &World, _id: u64): Option<Mark> {
+        Option.None
+    }
     fn duplicate(&self): any Probe {
         Touch<T> { res: self.res }
     }
@@ -204,6 +243,10 @@ ByValue<T> : Probe {
         let h = world.find(WorldId.new(WORLD, id)?)?
         Option.Some(image(world.component_ref<T>(h)?))
     }
+    fn mark(&self, world: &World, id: u64): Option<Mark> {
+        let h = world.find(WorldId.new(WORLD, id)?)?
+        Option.Some(mark(world.component_ref<T>(h)?))
+    }
     fn duplicate(&self): any Probe {
         ByValue<T> {}
     }
@@ -213,7 +256,10 @@ struct RowStamp : Clone, Serialize, Deserialize {
     entity: u64,
     added: u64,
     changed: u64,
-    image: String,
+    /// Of the value when it was last looked at.
+    #[default] mark: Mark,
+    /// Only for components that are looked up by value.
+    #[default] image: String,
     #[skip] sampled: u64,
 }
 struct Lost : Copy, Clone, Serialize, Deserialize {
@@ -403,13 +449,22 @@ Changes {
                     r.sampled = wave
                 }
             }
-            let img = if self.types[at].values {
+            let mark = if self.types[at].values {
                 self.stats.samples = self.stats.samples.saturating_add(1)
+                self.types[at].lens.mark(&*world, e.entity) orelse continue
+            } else {
+                Mark.default()
+            }
+            let known = e.kind != ChangeKind.Added && self.types[at].rows.contains_key(&e.entity)
+            if known && self.types[at].rows.get(&e.entity).unwrap().mark == mark {
+                continue
+            }
+            let img = if self.types[at].indexed {
                 self.types[at].lens.snapshot(&*world, e.entity) orelse continue
             } else {
                 String.new()
             }
-            if e.kind == ChangeKind.Added || !self.types[at].rows.contains_key(&e.entity) {
+            if !known {
                 let now = self.next()
                 self.types[at].newest = now
                 self.types[at].unfile(e.entity)
@@ -419,15 +474,16 @@ Changes {
                     .rows
                     .insert(
                         e.entity,
-                        RowStamp { entity: e.entity, added: now, changed: now, image: img, sampled: wave },
+                        RowStamp { entity: e.entity, added: now, changed: now, mark, image: img, sampled: wave },
                     )
-            } else if self.types[at].rows.get(&e.entity).unwrap().image != img {
+            } else {
                 let now = self.next()
                 self.types[at].newest = now
                 self.types[at].unfile(e.entity)
                 self.types[at].file(&img, e.entity)
                 let row = self.types[at].rows.get_mut(&e.entity).unwrap()
                 row.changed = now
+                row.mark = mark
                 row.image = img
             }
         }
@@ -557,7 +613,7 @@ Changes {
                 if let Option.Some(ix) = old.get(&id) {
                     let previous = &source.unwrap().rows[*ix]
                     row.added = previous.added
-                    if row.image == previous.image {
+                    if row.mark == previous.mark {
                         row.changed = previous.changed
                     }
                 }
