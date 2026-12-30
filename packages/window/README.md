@@ -35,7 +35,7 @@ fn main(): Result<()> {
 }
 ```
 
-Build device resources once with `windows.device()`. The draw callback receives a short-lived borrow of the shared device and that window's correct-sized color target. It submits its own GPU work; the host then presents without CPU readback. `poll()` returns original `window.TargetedEvent`s so input routing retains window ID, event order and signed coordinates.
+The device can time its work and follow rays with hardware where the card offers that; `usual_device()` opens the same one without a window. Build device resources once with `windows.device()`. The draw callback receives a short-lived borrow of the shared device and that window's correct-sized color target. It submits its own GPU work; the host then presents without CPU readback. `poll()` returns original `window.TargetedEvent`s so input routing retains window ID, event order and signed coordinates.
 
 **Size and state.** `resize` requests a physical pixel size; `metrics` reports what the OS actually granted. When the OS reports a window hidden/minimized or its drawable has zero size, the host suspends it once rather than allocating a 1×1 surface. Wayland cannot report every externally minimized state; honor the presenter’s occluded/timeout outcomes too. Wayland waits for its first configure/redraw. A timeout or occlusion is a frame outcome, not a spin loop. `wait(ms)` clamps to 0–250 ms; callers choose their own scheduler. `request_minimize` and `request_restore` ask the window manager; acceptance is not guaranteed (in particular, Wayland restore is normally a compositor action).
 

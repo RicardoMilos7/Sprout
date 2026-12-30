@@ -4,6 +4,13 @@
 // tune.x: paths for each pixel now. tune.y: those that `before` holds. tune.z:
 // the brightest path that counts. tune.w: 1 leaves out what is behind the scene;
 // alpha is the part of a pixel that something covers.
+// The mean is kept as half floats, and cards round those down. Over many calls that
+// made it darker and darker, so chance decides here: right on average.
+fn half_by_chance(v: vec4f) -> vec4f {
+  let up = vec4u(vec4f(random(), random(), random(), random()) * 8192.0);
+  return bitcast<vec4f>((bitcast<vec4u>(max(v, vec4f(0))) + up) & vec4u(0xffffe000u));
+}
+
 @fragment fn fs_path(@builtin(position) at: vec4f) -> @location(0) vec4f {
   begin_random(vec2u(at.xy), view.counts.z);
   var sum = vec4f(0);
@@ -22,5 +29,5 @@
     if (all(one < vec3f(1e6))) { sum += vec4f(one, select(1.0, 0.0, bare)); }
   }
   let old = textureLoad(before, vec2u(at.xy), 0);
-  return mix(sum / view.tune.x, old, view.tune.y / (view.tune.x + view.tune.y));
+  return half_by_chance(mix(sum / view.tune.x, old, view.tune.y / (view.tune.x + view.tune.y)));
 }

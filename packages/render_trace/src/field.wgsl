@@ -20,8 +20,10 @@ fn probes() -> i32 { return field.counts.x * field.counts.y * field.counts.z; }
   let slot = i32(u32(at.y) * field.turns.x + field.turns.y);
   if (slot >= probes()) { return vec4f(0); }
   begin_random(vec2u(at.xy), view.counts.z);
-  let o = probe_at(cell_of(slot));
   let d = ray_of(u32(at.x));
+  // Grids and walls both like round numbers. A millimetre earlier, a ray always
+  // meets the wall that its probe lies in, and not by chance of rounding.
+  let o = probe_at(cell_of(slot)) - d * 0.001;
   let h = trace(o, d, FAR, false);
   if (missed(h)) { return vec4f(sky_light(d, false), 1e4); }
   let s = surface_of(h, o, d);

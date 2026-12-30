@@ -1,8 +1,8 @@
-// Finding what a ray hits. This file and TraceScene are all that knows how: a
-// card's own ray queries could take their place, with `trace` as it is.
+// Finding what a ray hits, on any card. rays_card.wgsl does the same with hardware
+// for rays; TraceScene picks one of them.
 struct Node { lo: vec3f, first: u32, hi: vec3f, count: u32 }
 struct Tri { p: vec3f, n0: u32, u: vec3f, n1: u32, v: vec3f, n2: u32, uv: vec3u, tint: u32 }
-struct Place { x: vec4f, y: vec4f, z: vec4f, root: u32, paint: u32, spare: vec2u }
+struct Place { x: vec4f, y: vec4f, z: vec4f, root: u32, paint: u32, number: u32, spare: u32 }
 @group(0) @binding(1) var<storage, read> nodes: array<Node>;
 @group(0) @binding(2) var<storage, read> tris: array<Tri>;
 @group(0) @binding(3) var<storage, read> places: array<Place>;

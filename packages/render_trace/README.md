@@ -1,7 +1,8 @@
 # sprout_render_trace
 
 Shadows, reflections and bounced light, by following rays and from probes, for scenes that
-`sprout_render3d` draws. It needs storage buffers and no ray tracing hardware.
+`sprout_render3d` draws. It needs storage buffers. Ray tracing
+hardware makes it faster, and it works without.
 [What each tier looks like and costs](../../games/trace-demo/README.md).
 
 - `TraceScene`: meshes, pictures, paints, places and lights as rays see them. A mesh gets
@@ -69,7 +70,7 @@ instead of the light of the sky.
   all its rays says that the light has changed. Single directions do not count, as they change by
   chance.
 - **One probe grid for all.** Rays that end in the probes get the light of all bounces for the
-  price of one. `low` is 4 % too bright with them and was 8 % too dark, and 4 dB further from the
+  price of one. `low` is 1 % too bright with them and was about 10 % too dark, and 4 dB further from the
   reference.
 
 Not chosen: lightmaps (they need a second set of texture coordinates in every mesh, and give no
@@ -80,7 +81,11 @@ for nine numbers, and they hold no distances against leaks).
 
 ## How it works
 
-`rays.wgsl` finds hits, and is the only shader that knows how. `live.wgsl` starts rays from
+`rays.wgsl` finds hits by walking through a tree of boxes. On a device with `ray_query`,
+`rays_card.wgsl` asks the card's hardware instead: `TraceScene` then has the card build one tree for
+each shape and one over all places, which `place` rebuilds each frame. `way.ct` picks one of the
+two, and nothing else knows how a hit is found. `TraceScene.on_hardware()` says which it is. Ask
+for `Features.ray_query` when opening a device; `sprout_window.usual_device()` does. `live.wgsl` starts rays from
 the surfaces that were drawn: one towards the sky and what is around, one along the
 reflection, one towards the sun. `filter.wgsl` first adds up frames, following each surface
 by its motion and each sharp reflection by where the reflected thing seems to be, then

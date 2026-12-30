@@ -8,12 +8,6 @@ Sprout works around or waits for these at the current pin (`21d84931de7f`, a `ma
 Read this list at every new pin: run the case of the issue first, then undo the
 workaround, then remove the line.
 
-In the pin, still to be used here:
-
-| Issue | What it brings | Come back and do this |
-| --- | --- | --- |
-| [carrot#2184](https://github.com/RicardoMilos7/carrot/issues/2184) | Hardware ray queries. On DirectX 12 they still need another shader compiler ([carrot#2254](https://github.com/RicardoMilos7/carrot/issues/2254)). | Add the hardware path beside the traced one ([#73](https://github.com/RicardoMilos7/Sprout/issues/73)). Only `packages/render_trace/src/rays.wgsl` and `TraceScene` know how a hit is found. |
-
 Still open in Carrot:
 
 | Issue | What is wrong | Come back and do this |
@@ -25,7 +19,9 @@ library ([#2262](https://github.com/RicardoMilos7/carrot/issues/2262)), Studio's
 borrows and has no `unsafe` ([#2263](https://github.com/RicardoMilos7/carrot/issues/2263)), a game's
 controls have a theme of their own in Studio ([#2270](https://github.com/RicardoMilos7/carrot/issues/2270)),
 `Whole` and `Number` textures are `R32Uint` and `R32Float` ([#2271](https://github.com/RicardoMilos7/carrot/issues/2271)),
-and exports take Carrot's license from the toolchain ([#2176](https://github.com/RicardoMilos7/carrot/issues/2176)).
+exports take Carrot's license from the toolchain ([#2176](https://github.com/RicardoMilos7/carrot/issues/2176)),
+and traced light uses hardware for rays ([#2184](https://github.com/RicardoMilos7/carrot/issues/2184),
+[#2254](https://github.com/RicardoMilos7/carrot/issues/2254)).
 There was nothing to undo for [#2265](https://github.com/RicardoMilos7/carrot/issues/2265) and
 [#2267](https://github.com/RicardoMilos7/carrot/issues/2267).
 

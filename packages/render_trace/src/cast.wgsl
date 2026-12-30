@@ -6,5 +6,5 @@ struct Ask { o: vec3f, most: f32, d: vec3f, any: u32 }
   if (id.x >= arrayLength(&asks)) { return; }
   let a = asks[id.x];
   let h = trace(a.o, a.d, a.most, a.any != 0u);
-  found[id.x] = select(vec4f(h.t, f32(h.place), h.at), vec4f(-1), missed(h));
+  found[id.x] = select(vec4f(h.t, f32(places[min(h.place, arrayLength(&places) - 1u)].number), h.at), vec4f(-1), missed(h));
 }
