@@ -13,7 +13,7 @@ carrot build . --release -o viewport
 ./viewport
 ```
 
-A desktop session, compatible display driver, and the Carrot GPU package’s **wgpu-native v29.0.1.1** provider are required to run the window. To obtain the checksum-pinned library using a matching Carrot checkout on Linux/macOS, run `export CARROT_WGPU_LIBRARY="$(python3 "$CARROT_SRC/packages/gpu/tools/provider.py" "$HOME/.cache/sprout-wgpu")"`. On Windows PowerShell, set `$env:CARROT_WGPU_LIBRARY` to the DLL path printed by that script. No provider is downloaded by the build. Startup prints the adapter, backend and whether it is software. Display/device errors fail visibly; this spike never switches to a CPU scene renderer.
+A desktop session, compatible display driver, and the graphics library of Carrot’s GPU package are required to run the window. To build it from a matching Carrot checkout (this needs Cargo) on Linux/macOS, run `export CARROT_WGPU_LIBRARY="$(python3 "$CARROT_SRC/packages/gpu/tools/provider.py" "$HOME/.cache/sprout-wgpu")"`. On Windows PowerShell, set `$env:CARROT_WGPU_LIBRARY` to the DLL path printed by that script. No library is downloaded by the build. Startup prints the adapter, backend and whether it is software. Display/device errors fail visibly; this spike never switches to a CPU scene renderer.
 
 ## Render graph
 

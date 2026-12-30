@@ -27,7 +27,7 @@ Sprout asks for no fee, no credit on screen and no logo.
 | --- | --- | --- |
 | Carrot: standard library and official packages | [MIT notice](../packages/export/src/licenses/Carrot-MIT.txt), copied from the Carrot repository | Part of every game and of Studio |
 | Jolt Physics 5.3.0 | [Verified source pin](../cmake/SproutJolt.cmake), [MIT notice](../packages/physics/licenses/Jolt-MIT.txt) | Statically linked native physics builds |
-| wgpu-native 29.0.1.1 | Carrot pin: `packages/gpu/native/LICENSE.MIT` and `LICENSE.APACHE` | Native graphics provider |
+| wgpu 31.0.1, behind the interface of wgpu-native | Carrot pin: `packages/gpu/native/LICENSE.MIT` and `LICENSE.APACHE`; `crates/carrot_gpu_provider` builds it | The graphics library beside desktop games and in Studio. It is built from Rust crates whose notices have to be listed before a download is published |
 | WebGPU C declarations | Carrot pin: `packages/gpu/native/LICENSE.webgpu` | BSD-3-Clause header notice |
 | DejaVu (Carrot Mono) | Carrot pin: `packages/fonts/LICENSE-DEJAVU.txt` | Embedded bitmap fallback |
 | Inter 4.1 (Carrot Sans) | Carrot pin: `packages/fonts/LICENSE-INTER.txt` | Embedded outlines, SIL OFL |

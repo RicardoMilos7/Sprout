@@ -4,39 +4,31 @@ A confirmed compiler/library gap belongs in RicardoMilos7/carrot as an issue wit
 
 ## Come back when Carrot has them
 
-Sprout works around or waits for these at the current pin (`b3790790df51`, a `main` build after 0.13.2).
+Sprout works around or waits for these at the current pin (`57cbb9ceb349`, a `main` build after 0.13.2).
 Read this list at every new pin: run the case of the issue first, then undo the
 workaround, then remove the line.
 
 In the pin, still to be used here:
 
-| Issue | What is wrong | Come back and do this |
+| Issue | What it brings | Come back and do this |
 | --- | --- | --- |
-| [carrot#2167](https://github.com/RicardoMilos7/carrot/issues/2167) | Shared-library and `-g` builds compile every dependency again | An edit of `games/hop-demo` compiles in 1.6 s (4.2 s before), with `-g` in 4.8 s (9 s before). The goal is 1 s and the limit 3 s, so Studio only builds with `-g` for a debugger or after a crash. Measure on the hosted systems, and close [#36](https://github.com/RicardoMilos7/Sprout/issues/36) if the three desktop systems stay under 3 s. |
+| [carrot#2182](https://github.com/RicardoMilos7/carrot/issues/2182) | Video memory can be made ready ahead (`prepare_memory`), and the size of its blocks chosen. Growing stopped a frame for about 9.5 ms on DirectX 12. | Make the memory ready while a world loads, then measure `spikes/world-services/check_content.py --only desktop-high` again. |
+| [carrot#2184](https://github.com/RicardoMilos7/carrot/issues/2184) | Hardware ray queries. On DirectX 12 they still need another shader compiler ([carrot#2254](https://github.com/RicardoMilos7/carrot/issues/2254)). | Add the hardware path beside the traced one ([#73](https://github.com/RicardoMilos7/Sprout/issues/73)). Only `packages/render_trace/src/rays.wgsl` and `TraceScene` know how a hit is found. |
 
 Still open in Carrot:
 
 | Issue | What is wrong | Come back and do this |
 | --- | --- | --- |
-| [carrot#2180](https://github.com/RicardoMilos7/carrot/issues/2180) | `find` and `filter` do not compile for an iterator that owns its elements. | Write `find_reader` in `packages/export/src/native.ct` with `find`. |
+| [carrot#2262](https://github.com/RicardoMilos7/carrot/issues/2262) | **Nothing opens a window on Windows** with the graphics library of this pin: `Device.surface` fails, because the display handle is missing. | Move the pin to the fix before this goes to `main`. A library with the two-line fix from the issue works. Also in that move: `mobile.yml` needs the Rust targets and linkers for phones, because the library is built by Cargo now, and `packaging/studio/notices.py` has to list its crates. |
+| [carrot#2263](https://github.com/RicardoMilos7/carrot/issues/2263) | `radish.next_event_live` takes a callback that cannot borrow, so Studio passes pointers. | Take the references directly in `next_event` of `editor/desktop/src/host.ct`, and remove its `unsafe`. |
+| [carrot#2264](https://github.com/RicardoMilos7/carrot/issues/2264) | A shader that writes `sample_mask` crashes AMD's Vulkan driver. | Remove the test for Vulkan in `color_pipes` of `packages/render3d/src/forward.ct` and both in `games/aa-demo/src/check.ct`, then run `games/aa-demo --check --backend vulkan`. |
+| [carrot#2265](https://github.com/RicardoMilos7/carrot/issues/2265) | A borrow in one arm of a `match` conflicts with a move in another. | Nothing to undo: `backend_named` in `games/aa-demo/src/main.ct` reads well. |
 | [carrot#2176](https://github.com/RicardoMilos7/carrot/issues/2176) | A toolchain does not contain the license of Carrot, which programs made with it have to include. | Take the notice from the toolchain in `licences` of `packages/export/src/native.ct`, and remove the copy in `packages/export/src/licenses`. Mobile exports embed it, so give them the file too. |
-| [carrot#2182](https://github.com/RicardoMilos7/carrot/issues/2182) | Growing video memory stops a frame for about 9.5 ms on DirectX 12, and the block size cannot be chosen. | Choose a smaller block or make the memory ready while loading, then measure `spikes/world-services/check_content.py --only desktop-high` again. |
-| [carrot#2183](https://github.com/RicardoMilos7/carrot/issues/2183) | Multisampled drawing has no depth and no RGBA16F, so 3D cannot use it. | Add MSAA and alpha-to-coverage to `packages/render3d` and to the comparison of all kinds of anti-aliasing ([#78](https://github.com/RicardoMilos7/Sprout/issues/78)). |
-| [carrot#2257](https://github.com/RicardoMilos7/carrot/issues/2257) | On Linux and macOS a signal, such as from a debugger that attaches, makes `Command.output()` fail. | Remove `wait_for` and `SPROUT_DEBUG_READY` from `packages/editor_play/examples/debug_inspection.ct`, `packages/script_host/examples/live_world.ct` and `scripts/check-debugger.py`, or keep them if attaching to a loaded game is still what Studio does. |
-| [carrot#2259](https://github.com/RicardoMilos7/carrot/issues/2259) | Starting a process while another thread writes to standard output can send a line twice or lose it. | Remove `once` from `check_platformer` in `cli/tests/check_script.py`, so that a repeated line fails again. |
-| [carrot#2260](https://github.com/RicardoMilos7/carrot/issues/2260) | Studio is stretched while its window is resized, because only Radish's own runners can draw during the drag ([#2155](https://github.com/RicardoMilos7/carrot/issues/2155)). | Give `next_event` in `editor/desktop/src/host.ct` a callback that lays out and presents Studio, and one for `code_window.ct`. Drag every edge, with a 2D and a 3D scene and a running game. |
-| [carrot#2184](https://github.com/RicardoMilos7/carrot/issues/2184) | No hardware ray queries; wgpu-native does not expose them in C either. | Add the hardware path beside the traced one ([#73](https://github.com/RicardoMilos7/Sprout/issues/73)). Only `packages/render_trace/src/rays.wgsl` and `TraceScene` know how a hit is found. If `gpu` then links wgpu itself, exported games no longer carry `wgpu_native` and its license: look at `packages/export`, `scripts/check_game_export.py`, `CARROT_WGPU_LIBRARY`, the pinned wgpu-native of the hosted checks, and the phone and browser builds. |
-| [carrot#2185](https://github.com/RicardoMilos7/carrot/issues/2185) | Closures of iterator adapters read garbage when the elements are references, without an error. | Use `fold` again in `TraceScene.memory` of `packages/render_trace`. Until then use a `for` loop over `[&T]` and `List<&T>`. |
 
-Done at this pin (December 29, 2026): the workarounds for
-[#2154](https://github.com/RicardoMilos7/carrot/issues/2154),
-[#2157](https://github.com/RicardoMilos7/carrot/issues/2157),
-[#2158](https://github.com/RicardoMilos7/carrot/issues/2158),
-[#2159](https://github.com/RicardoMilos7/carrot/issues/2159),
-[#2164](https://github.com/RicardoMilos7/carrot/issues/2164),
-[#2165](https://github.com/RicardoMilos7/carrot/issues/2165) and
-[#2166](https://github.com/RicardoMilos7/carrot/issues/2166) are gone. Studio
-compiles again ([#2173](https://github.com/RicardoMilos7/carrot/issues/2173)),
-and animated glTF files load ([#2169](https://github.com/RicardoMilos7/carrot/issues/2169)).
+Done at this pin (December 30, 2026): MSAA in 3D ([#2183](https://github.com/RicardoMilos7/carrot/issues/2183)), Studio draws while its
+window is resized ([#2260](https://github.com/RicardoMilos7/carrot/issues/2260)), and the workarounds for [#2180](https://github.com/RicardoMilos7/carrot/issues/2180),
+[#2185](https://github.com/RicardoMilos7/carrot/issues/2185) and [#2259](https://github.com/RicardoMilos7/carrot/issues/2259) are gone. An edit of a game is seen in under 3 s on all three
+systems ([#2167](https://github.com/RicardoMilos7/carrot/issues/2167)). `debug_inspection.ct` still waits for the loaded game, on purpose
+([#2257](https://github.com/RicardoMilos7/carrot/issues/2257)).
 
 Unknown hardware/SDK availability is not by itself a compiler defect.

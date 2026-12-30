@@ -13,7 +13,7 @@ while the window is unfocused; the camera fits the court as you resize.
 ## Run from a clean checkout
 
 1. Install the [pinned Carrot compiler and Sprout CLI](../../docs/development.md).
-2. Install the checksum-pinned **wgpu-native v29.0.1.1** provider for your OS
+2. Build the graphics library of the pinned Carrot for your OS
    as described in the [viewport setup](../../spikes/viewport/README.md). Set
    `CARROT_WGPU_LIBRARY` to the actual library file, not just its directory.
    Use a desktop session with a working graphics driver, on Windows,

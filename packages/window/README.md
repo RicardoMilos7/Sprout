@@ -47,7 +47,7 @@ Build device resources once with `windows.device()`. The draw callback receives 
 
 The [two-window verifier](../../games/window-demo/src/main.ct) physically creates and presents two windows, asks for a real resize, hides/restores one while the other presents, explicitly recreates its surface, closes it and presents the survivor again. Each event wait has an eight-second deadline; the process prints `PASS` only after all steps. Explicit recovery exercises the actual recreation path, not physical GPU removal.
 
-1. Use the repository’s pinned Carrot checkout/toolchain. Install or locate its matching **wgpu-native v29.0.1.1** provider:
+1. Use the repository’s pinned Carrot checkout/toolchain. Build its graphics library, which needs Cargo:
    ```sh
    export CARROT_WGPU_LIBRARY="$(python3 "$CARROT_SRC/packages/gpu/tools/provider.py" "$HOME/.cache/sprout-wgpu")"
    ```

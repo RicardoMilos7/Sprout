@@ -117,9 +117,8 @@ are not enough in a closed room.
 ## What it runs on
 
 Rays are followed by ordinary shaders through a tree of boxes, so every card that draws 3D in
-Sprout can do it. No tier uses ray tracing hardware: Carrot's `gpu` has no acceleration
-structures or ray queries, and the C interface of wgpu-native 29 does not offer them either
-([carrot#2184](https://github.com/RicardoMilos7/carrot/issues/2184)). Only
+Sprout can do it. No tier uses ray tracing hardware yet, which Carrot's `gpu` has offered since
+[carrot#2184](https://github.com/RicardoMilos7/carrot/issues/2184). Only
 `packages/render_trace/src/rays.wgsl` and `TraceScene` know how a hit is found, so hardware
 can take their place later.
 

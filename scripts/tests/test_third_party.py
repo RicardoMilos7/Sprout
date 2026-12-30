@@ -90,6 +90,9 @@ class ThirdParty(unittest.TestCase):
             self.skipTest("CARROT_PACKAGES names no toolchain")
         found = {p.relative_to(home).as_posix() for p in Path(home).rglob("*")
                  if NOTICE.match(p.name) and p.suffix != ".ct" and p.is_file()}
+        # A text that is copied from another package is there already.
+        copied = {(Path(home) / f).read_bytes() for f in self.carrot_notices()}
+        found = {f for f in found if (Path(home) / f).read_bytes() not in copied}
         self.assertEqual(found - self.carrot_notices(), set(), "copy these into exports and list them")
 
 

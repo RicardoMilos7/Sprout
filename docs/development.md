@@ -102,7 +102,7 @@ all three supported systems. Its macOS and Windows debug jobs build Studio once,
 then run the four modes of `python scripts/check_studio.py --suite all`: crash
 recovery, Play controls, presentation of the editor's 2D/3D/code windows, and
 an independently opened, presented and closed game window. The runner must
-have a native display and the checksum-pinned wgpu provider. The harness
+have a native display and the graphics library of the pinned Carrot. The harness
 requires each mode's own completion line as well as a successful exit; an
 early quit is not a pass. These are configured gates, not a claim that the
 present revision already passed them. Linux runs the headless crash smoke in

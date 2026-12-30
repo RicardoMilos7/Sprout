@@ -17,7 +17,7 @@ palette and pixel lettering.*
    build/stage the exact Jolt archives using [the physics verification
    command](../../packages/physics/README.md#native-setup); set `LIBRARY_PATH`
    (Unix) or `LIB` (MSVC) to the staged directory.
-2. Install the checksum-pinned wgpu-native provider and set
+2. Build the graphics library of the pinned Carrot and set
    `CARROT_WGPU_LIBRARY` as described in the
    [viewport setup](../../spikes/viewport/README.md). Run in a desktop
    session on a supported OS with a working graphics driver.
