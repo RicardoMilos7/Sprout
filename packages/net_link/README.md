@@ -76,3 +76,21 @@ The native Tag demo uses this lane for both join and web. The headless TLS
 test deliberately holds admission behind a gate while polling more frames,
 then sends real UDP and checks that an untrusted certificate is reported.
 This is native loopback, not a physical-world multiplayer playtest.
+
+### Lockstep transport
+
+Keep a LockstepLane for each authenticated GameLink or server link ID.
+Put client LockstepOrder frames and authoritative LockstepTurn frames in its
+bounded reliable window, and carry send_due packets over that same link.
+Use receive on authenticated incoming packets, then decode the expected
+application message for that direction. Never share a reliable lane across
+two server link IDs. For a joining player, send checkpoint pieces only when
+room reports availability; validate and restore the checkpoint before using
+its following turns.
+
+The native linked lockstep regression sends 64 turns via the actual
+TLS-authenticated UDP socket path with a seeded 150 ms, 5% loss and reorder
+model between endpoints. It compares all authoritative and client inputs and
+requires both dropped packets and real reliable retransmission. Local
+loopback does not establish physical-device Internet latency or full game
+state parity.

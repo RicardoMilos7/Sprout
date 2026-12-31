@@ -1,0 +1,124 @@
+//! Actual sealed UDP over a TLS-issued seat, then reliable input-only turns.
+//! The impairments are seeded in-process; loopback is not a two-computer test.
+priv use std.time.{Duration, Instant}
+
+priv use sprout_net.{
+    LockstepHost,
+    LockstepMessage,
+    LockstepOrder,
+    LockstepRules,
+    LockstepTurn,
+    NetSimConfig,
+    NetworkSimulator,
+    StallAction,
+    TurnCursor,
+    TurnPoll,
+}
+priv use tls.{ServerConfig, TrustStore}
+priv use x509
+
+priv use client.GameLink
+priv use lockstep.LockstepLane
+priv use server.{LinkRules, LinkServer}
+
+priv struct Grain : Copy, Clone {
+    count: u8,
+}
+Grain : LockstepMessage {
+    fn encode(&self): List<u8> {
+        [self.count].to_list()
+    }
+    fn decode(bytes: [u8]): Option<Grain> {
+        if bytes.len() == 1 && bytes[0] <= 20 {
+            Option.Some(Grain { count: bytes[0] })
+        } else {
+            Option.None
+        }
+    }
+}
+
+test "linked lockstep keeps the same ordered turns across authenticated loopback and modeled bad WAN" {
+    let (cert, key) = x509.generate_self_signed(["localhost", "127.0.0.1"], 2).unwrap()
+    let pem = cert.to_pem()
+    let config = ServerConfig.from_pem(pem.as_str(), key.to_pem().as_str()).unwrap()
+    let mut trust = TrustStore.empty()
+    trust.add_pem(pem.as_str()).unwrap()
+    let mut server = LinkServer
+        .open("127.0.0.1:0", config, LinkRules.standard(), |p: str|: bool { p == "crops" })
+        .unwrap()
+    let mut client = GameLink.connect("127.0.0.1", server.port(), &trust, "crops").unwrap()
+    let rules = LockstepRules { seats: 2, warn_ms: 100, expire_ms: 8_000, expiry: StallAction.Stop }
+    let mut host = LockstepHost.new(rules, 1, 0).unwrap()
+    let mut a = LockstepLane.new()
+    let mut b = LockstepLane.new()
+    let mut up = NetworkSimulator.new(NetSimConfig.typical_wan(91))
+    let mut down = NetworkSimulator.new(NetSimConfig.typical_wan(73))
+    let mut cursor = TurnCursor.new(1, 2).unwrap()
+    let mut next: u64 = 1
+    let mut completed: u64 = 0
+    let mut seat: Option<u64> = Option.None
+    let mut each = List<u64>.new()
+    let mut replayed = List<u64>.new()
+    let wall = Instant.now()
+    for i in 0..9000 as u64 {
+        if wall.elapsed() >= Duration.from_secs(15) {
+            break
+        }
+        let now = i * 10
+        if next <= 64 && next == completed + 1 {
+            let mine = (next % 17) as u8
+            let theirs = ((next * 3) % 19) as u8
+            a.order(&LockstepOrder.typed(next, &Grain { count: mine }).unwrap()).unwrap()
+            host.submit<Grain>(1, LockstepOrder.typed(next, &Grain { count: theirs }).unwrap(), |_, _| true).unwrap()
+            next += 1
+        }
+        for packet in a.send_due(now).into_iter() {
+            up.send(now, packet.as_slice())
+        }
+        for packet in b.send_due(now).into_iter() {
+            down.send(now, packet.as_slice())
+        }
+        for p in up.poll_ready(now).into_iter() {
+            client.send(p)
+        }
+        for p in down.poll_ready(now).into_iter() {
+            server.send(seat.unwrap(), p)
+        }
+        for (authenticated, packet) in server.receive().into_iter() {
+            if seat.is_none() {
+                seat = Option.Some(authenticated)
+            }
+            assert_eq(seat, Option.Some(authenticated))?
+            for frame in b.receive(now, packet.as_slice()).unwrap().into_iter() {
+                host.submit<Grain>(0, LockstepOrder.decode(frame.as_slice()).unwrap(), |_, _| true).unwrap()
+            }
+        }
+        if host.next_tick() <= 64 {
+            match host.poll(now) {
+                TurnPoll.Ready(turn) => {
+                    let kinds = turn.inputs<Grain>().unwrap()
+                    each.push(kinds[0].unwrap().count as u64 * 32 + kinds[1].unwrap().count as u64)
+                    b.turn(&turn).unwrap()
+                }
+                TurnPoll.Waiting(_) => {}
+                TurnPoll.Stopped(_) => panic("the simulated lockstep match ran out of wait budget"),
+            }
+        }
+        for packet in client.receive().into_iter() {
+            for frame in a.receive(now, packet.as_slice()).unwrap().into_iter() {
+                let turn = LockstepTurn.decode(frame.as_slice()).unwrap()
+                assert_eq(turn.tick, completed + 1)?
+                let kinds = cursor.accept<Grain>(&turn).unwrap()
+                replayed.push(kinds[0].unwrap().count as u64 * 32 + kinds[1].unwrap().count as u64)
+                completed += 1
+            }
+        }
+        if completed == 64 {
+            break
+        }
+        time.sleep(Duration.from_millis(1))
+    }
+    assert_eq(completed, 64 as u64)?
+    assert_eq(replayed, each)?
+    assert(up.dropped_count() + down.dropped_count() > 0 && a.retransmits() + b.retransmits() > 0)?
+}
