@@ -6,6 +6,7 @@
 import {browserFunctions, textFunction} from "./sprout-interop.mjs";
 import {gameSaveFunctions} from "./sprout-save-slots.mjs";
 import {bulkFunctions} from "./sprout-bulk.mjs";
+import {World2d} from "./sprout-world2d.mjs";
 
 const supported = new Set(["Column", "Row", "Grid", "Stack", "Scroll", "Text", "Button", "Input", "Check", "Slider", "Bar", "Space"]);
 const settingNames = new Set(["Text", "Value", "Range", "On", "Width", "Height", "Grow", "Gap", "Pad", "Columns",
@@ -234,11 +235,13 @@ function render(root, model, emit) {
  * Explicit step mode is shared by the browser and the Node/Wasm oracle.
  * No global state, dynamic JavaScript evaluation or arbitrary URL import.
  */
-export async function screenScene({instantiate, source, startup, game, storage, root, onError = () => {}, onFrame = () => {}}) {
+export async function screenScene({instantiate, source, startup, game, storage, root, canvas, headlessWorld = false, onError = () => {}, onFrame = () => {}}) {
   if (typeof startup !== "string" || startup.length > MAX_SCENE_START_BYTES) fail("Invalid browser scene startup");
   let startupBytes = new TextEncoder().encode(startup);
   if (!startupBytes.length || startupBytes.length > MAX_SCENE_START_BYTES) fail("Invalid browser scene startup");
   const model = new ScreenSceneModel();
+  const world = canvas || headlessWorld ? new World2d(canvas) : null;
+  let axes = [0,0];
   let events = [], held = [], disposed = false, fault = "", lastFrame = 0;
   let frameTimes = [];
   // Dedicated surface: give all screens the same grid cell, matching their
@@ -250,6 +253,7 @@ export async function screenScene({instantiate, source, startup, game, storage, 
     root.style.alignContent = "stretch";
   }
   const restoreSurface = () => {
+    world?.dispose();
     if (!root) return;
     root.replaceChildren();
     if (savedStyle === null) root.removeAttribute("style");
@@ -264,7 +268,7 @@ export async function screenScene({instantiate, source, startup, game, storage, 
     ["sprout.scene.start", textFunction(input => { if (input !== "") fail("Unexpected startup argument"); return startup; })],
     ["sprout.scene.input", textFunction(input => {
       if (input !== "") fail("Unexpected input argument");
-      const next = {x:0, y:0, held, screen_events:events};
+      const next = {x:axes[0], y:axes[1], held, screen_events:events};
       events = [];
       return JSON.stringify(next);
     })],
@@ -274,6 +278,11 @@ export async function screenScene({instantiate, source, startup, game, storage, 
       lastFrame = frame.frame;
       try {
         if (model.apply(frame.screens) && root) render(root, model, emit);
+        if (frame.world != null) {
+          if (!world) fail("This scene needs a 2D canvas host");
+          world.apply(frame.world);
+          world.paint();
+        } else if (world) fail("A screen-only game cannot populate a world canvas");
         onFrame(frame);
       } catch (error) { problem(error.message); throw error; }
       return "ok";
@@ -302,6 +311,11 @@ export async function screenScene({instantiate, source, startup, game, storage, 
   }
   return {
     model,
+    world,
+    axes: (x,y) => {
+      if (![x,y].every(Number.isFinite)) fail("Invalid world input");
+      axes = [Math.max(-1,Math.min(1,x)),Math.max(-1,Math.min(1,y))];
+    },
     event: emit,
     hold: actions => { held = [...actions]; },
     step: (seconds = 1 / 60) => {

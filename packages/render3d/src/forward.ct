@@ -50,7 +50,7 @@ priv use material.{AlphaMode, PbrMaterial}
 priv use mesh.{GpuMesh, MeshWrite}
 priv use occlusion.SsaoConfig
 priv use own.{OwnLook, OwnShader}
-priv use pipeline.{EdgeSamples, ExposureSettings, Render3dConfig, STAGE_A_WGSL, ToneMapMode}
+priv use pipeline.{EdgeSamples, ExposureSettings, Render3dConfig, STAGE_A_WGSL, ToneMapMode, packed_ao_shader}
 priv use post.{BloomConfig, HdrMemory, HdrPost, radiance_target}
 priv use scene.{INSTANCE_STRIDE_BYTES, OpaqueBatch, RenderQueue, RetainedCommands, TransparentDraw}
 priv use scene.DrawInstance
@@ -164,7 +164,13 @@ priv fn skin_motion_pipe(
     d.render_pipeline_with_layout_streams(shader, &cfg, layout, streams[0..2])
 }
 
-priv fn opaque_depth_pipeline(d: &Device, shader: &ShaderModule, layout: &PipelineLayout, sided: bool): Result<
+priv fn opaque_depth_pipeline(
+    d: &Device,
+    shader: &ShaderModule,
+    layout: &PipelineLayout,
+    sided: bool,
+    packed: bool,
+): Result<
     RenderPipeline,
     GpuError,
 > {
@@ -176,6 +182,11 @@ priv fn opaque_depth_pipeline(d: &Device, shader: &ShaderModule, layout: &Pipeli
     c.compare = .Less
     c.depth_write = true
     c.cull = if sided { .Off } else { .Back }
+    if packed {
+        c.color = .Rgba8Unorm
+        c.fragment_entry = "fs_ao_position_packed".to_string()
+        return d.render_pipeline_with_layout(shader, &c, layout)
+    }
     d.render_depth_pipeline_with_layout(shader, &c, layout)
 }
 // The camera, the things, their materials and the lights.
@@ -262,6 +273,7 @@ struct PipelineStartup : Copy, Clone {
 struct ForwardRenderer {
     priv startup: PipelineStartup,
     priv driver_cache: DriverCache,
+    priv packed_ao: bool,
     priv settings: Render3dConfig,
     priv max_instances: usize,
     priv max_materials: usize,
@@ -316,7 +328,13 @@ struct ForwardRenderer {
     priv specular_filter: f32,
 }
 ForwardRenderer {
-    fn new(device: &Device, settings: Render3dConfig, max_instances: usize, max_materials: usize): Result<
+    fn new(
+        device: &Device,
+        settings: Render3dConfig,
+        max_instances: usize,
+        max_materials: usize,
+        packed_depth: bool = false,
+    ): Result<
         ForwardRenderer,
         GpuError,
     > {
@@ -367,22 +385,25 @@ ForwardRenderer {
         b.buffer(5, &points)?
         b.buffer(6, &spots)?
         let group = b.finish()?
-        let sl = sample_layout(device)?
+        let packed_ao = packed_depth || !device.supports_depth_texture_load()
+        let sl = sample_layout(device, packed_ao)?
         let images = map_layout(device)?
         let caster = [bindings, sl, images, tile_layout(device)?]
         let caster_layout = device.pipeline_layout(caster[0..4])?
         let local_layout = device.pipeline_layout(caster[0..4])?
         let [bindings, sl, images, tile] = caster
-        let local = LocalShadows.new(device, &sl, local_layout, tile)?
-        let sun = SunShadows.new(device, &sl, caster_layout, &local)?
+        let local = LocalShadows.new(device, &sl, local_layout, tile, packed_ao)?
+        let sun = SunShadows.new(device, &sl, caster_layout, &local, packed_ao)?
         let maps = MaterialMaps.new(device, &images, max_materials)?
-        let cl = cluster_layout(device)?
-        let clusters = LightClusters.new(device, &cl)?
+        let cl = cluster_layout(device, packed_ao)?
+        let clusters = LightClusters.new(device, &cl, packed_ao)?
         let layouts = [bindings, sl, images, cl]
         let layout = device.pipeline_layout(layouts[0..4])?
         let resources_us = clock.elapsed().as_micros()
-        let driver_cache = DriverCache.new(device, STAGE_A_WGSL)
-        let shader = device.shader(STAGE_A_WGSL)?
+        let packed_shader = if packed_ao { packed_ao_shader(STAGE_A_WGSL) } else { String.new() }
+        let text = if packed_ao { packed_shader.as_str() } else { STAGE_A_WGSL }
+        let driver_cache = DriverCache.new(device, text)
+        let shader = device.shader(text)?
         let module_end = clock.elapsed().as_micros()
         let flow = if settings.motion_vectors_enabled {
             Option.Some(
@@ -402,6 +423,7 @@ ForwardRenderer {
         let mut out = ForwardRenderer {
             startup,
             driver_cache,
+            packed_ao,
             settings,
             max_instances,
             max_materials,
@@ -456,6 +478,12 @@ ForwardRenderer {
     /// Initial pipeline creation timings, confined to construction, never the frame loop.
     fn startup_cost(&self): PipelineStartup {
         self.startup
+    }
+
+    /// True when screen-space ambient depth is read from the RGBA8 fallback.
+    /// Automatic for providers without depth texture load support.
+    fn uses_packed_ao_depth(&self): bool {
+        self.packed_ao
     }
 
     /// Driver cache state, not a claim that the driver hit any pipeline.
@@ -663,7 +691,7 @@ ForwardRenderer {
             local_shadows: self.local.bytes(),
             light_bins: self.clusters.bytes(),
             ambient_occlusion: match self.clusters.ambient_depth() {
-                Option.Some(o) => texels(&o.image, 4),
+                Option.Some(o) => texels(&o.image, if self.packed_ao { 8 } else { 4 }),
                 Option.None => 0,
             },
             traced: match self.surface {
@@ -921,9 +949,16 @@ ForwardRenderer {
     /// `OWN_GROUP`. After `set_traced_light` it has to be built again. Compile
     /// the coverage passes only when the project shader opts into cutouts.
     fn own_shader(&self, d: &Device, text: str, group: [Binding], cutout: bool = false): Result<OwnShader, GpuError> {
-        let shader = d.shader(text)?
+        let packed = if self.packed_ao { packed_ao_shader(text) } else { String.new() }
+        let source = if self.packed_ao { packed.as_str() } else { text }
+        let shader = d.shader(source)?
         // A layout like another one fits wherever that does.
-        let all = [world_layout(d)?, sample_layout(d)?, d.bind_group_layout(group)?, cluster_layout(d)?]
+        let all = [
+            world_layout(d)?,
+            sample_layout(d, self.packed_ao)?,
+            d.bind_group_layout(group)?,
+            cluster_layout(d, self.packed_ao)?,
+        ]
         let layout = d.pipeline_layout(all[0..4])?
         let color = scene_format(&self.settings)
         let four = self.samples.is_some()
@@ -934,10 +969,21 @@ ForwardRenderer {
         let mut motion: Option<RenderPipeline> = Option.None
         let mut skin_motion: Option<RenderPipeline> = Option.None
         if cutout {
-            let caster = [world_layout(d)?, sample_layout(d)?, d.bind_group_layout(group)?, tile_layout(d)?]
+            let caster = [
+                world_layout(d)?,
+                sample_layout(d, self.packed_ao)?,
+                d.bind_group_layout(group)?,
+                tile_layout(d)?,
+            ]
             shadow = Option.Some(caster_pipeline(d, &shader, &d.pipeline_layout(caster[0..4])?, custom: true)?)
             let camera = d.pipeline_layout(all[0..3])?
-            depth = Option.Some(build_pipe(d, &shader, &camera, color, "fs_own_depth", false, false)?)
+            depth = Option.Some(
+                if self.packed_ao {
+                    build_pipe(d, &shader, &camera, .Rgba8Unorm, "fs_own_packed", false)?
+                } else {
+                    build_pipe(d, &shader, &camera, color, "fs_own_depth", false, false)?
+                },
+            )
             if self.traced() {
                 surface = Option.Some(build_pipe(d, &shader, &layout, .Rgba16Float, "fs_own_surface", false)?)
             }
@@ -1167,9 +1213,13 @@ ForwardRenderer {
             let l = d.pipeline_layout(kinds.get()[0..3])?
             let only = d.pipeline_layout(kinds.get()[0..1])?
             self.ao_prepass = Option.Some(AmbientDepthPipes {
-                cutout: build_pipe(d, &self.shader, &l, scene_format(&self.settings), "fs_ao_depth", false, false)?,
-                one_sided: opaque_depth_pipeline(d, &self.shader, &only, false)?,
-                two_sided: opaque_depth_pipeline(d, &self.shader, &only, true)?,
+                cutout: if self.packed_ao {
+                    build_pipe(d, &self.shader, &l, .Rgba8Unorm, "fs_ao_packed", false)?
+                } else {
+                    build_pipe(d, &self.shader, &l, scene_format(&self.settings), "fs_ao_depth", false, false)?
+                },
+                one_sided: opaque_depth_pipeline(d, &self.shader, &only, false, self.packed_ao)?,
+                two_sided: opaque_depth_pipeline(d, &self.shader, &only, true, self.packed_ao)?,
             })
         }
         self.clusters.enable_ao(d, &kinds.get()[3], self.settings.width, self.settings.height, cfg)
@@ -1578,7 +1628,9 @@ ForwardRenderer {
             }
         }
         let cmd = d.command_encoder()?
-        let mut p = if cutout {
+        let mut p = if let Option.Some(encoded) = occ.packed {
+            cmd.begin_render_depth(&encoded, &occ.image, 0xffffffff)?
+        } else if cutout {
             cmd.begin_render_depth(self.scene_target(), &occ.image, 0)?
         } else {
             cmd.begin_depth_only(&occ.image)?

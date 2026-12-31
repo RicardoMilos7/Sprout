@@ -99,9 +99,56 @@ mounted Player widgets for selection and drag targets, and **Interact with
 preview** restores the ordinary runtime widgets without starting game code.
 Palette insertion, nested relocation and snapped resizing use the same
 transaction and undo history as headless commands. The document remains
-unchanged until **Save**. Remaining designer acceptance work (including reusable
-parameterized pieces and live authoring updates into a running game) is tracked
-in [#169](https://github.com/RicardoMilos7/Sprout/issues/169).
+unchanged until **Save**. Live authoring updates into a running native game are
+still tracked in [#169](https://github.com/RicardoMilos7/Sprout/issues/169).
+
+### Reusable widget pieces
+
+Select a group or widget in Studio and use **Save selection as piece** under
+**Reusable widgets**. Enter a unique name first. The definition is saved as
+`screens/pieces/<name>.piece.json` separately from the screen, without replacing
+an existing definition. Insert a named piece into another screen; it stays a
+reference, not a copied subtree. The inspector exposes its declared parameters,
+accepts typed overrides on Enter, and can reset an override to the default.
+The ordinary layout properties apply to the instance root. Screen Undo/Redo
+changes the instance, not the shared file. Refresh files reloads definitions and
+rebinds the draft preview; save the screen to ship changes. Invalid definitions
+show a diagnostic rather than leaving an interactive stale preview.
+
+For nested parameters, author a piece document such as `screens/pieces/stat.piece.json`:
+
+```json
+{
+  "version": 1,
+  "root": {
+    "kind": "Column",
+    "set": [{ "Pad": 8 }],
+    "items": [{ "kind": "Text", "set": [{ "Text": "Balance" }] }]
+  },
+  "parameters": [{ "name": "caption", "at": [0], "setting": { "Text": "Balance" } }]
+}
+```
+
+A screen can now refer to it in a child's slot, with a stable caller-owned key:
+
+```json
+{
+  "kind": "Column", "key": "treasury",
+  "set": [{ "Part": { "name": "stat", "values": [{ "name": "caption", "value": "{Purse.coins} coins" }] } }]
+}
+```
+
+A parameter's setting declares its type/default and `at` is a zero-based child
+address (`[]` means the root). String overrides preserve resource links and
+localization keys; numbers are decimal (colors are `0xrrggbbaa` represented as
+an unsigned decimal integer), and booleans accept only `true`/`false`. Studio
+exposes existing root settings when it creates a piece; nested parameters can
+be declared directly in the definition. Piece files are not openable screens.
+Desktop and browser exports use the guest's same bounded resolver; expanded
+picture assets are included automatically. Missing, duplicate, cyclic, oversized
+or invalid overrides are rejected rather than evaluated as code. The library is
+limited to 128 definitions, each up to 1 MiB (8 MiB library budget); expansions
+retain the ordinary 10,000-element, 32-level, 4 MiB limits.
 
 ## Elements
 

@@ -122,3 +122,15 @@ body and the catalog reported a damaged index. Two actual native moves racing
 for one empty destination produced exactly one winner, retaining the losing
 source and winning contents. These are native filesystem and Stage receipts,
 not reference-PC latency, Android/iOS device, or power-loss certification.
+
+At Carrot `46770beb526b`, a complete linked native test dispatcher was
+built with `carrot test packages/save_io --list -j1`; all **11/11** test
+blocks then passed individually on Linux x86-64 in empty temporary working
+directories, without skipped or soft-failed tests. In addition to the earlier
+campaign/menu cases, this includes a descriptor preview surviving an atomic
+pathname move, bounded malformed legacy prefixes, a real mod folder's legacy
+progress catalog, and actual `Commands.save_slot` / `load_slot` campaign
+roundtrips with mounted content. Missing and changed mod contents left the
+target Stage unchanged; restoring the exact physical mod bytes restored its
+saved resource. The native tests do not establish device or power-loss
+certification.

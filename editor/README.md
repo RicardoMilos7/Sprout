@@ -796,5 +796,14 @@ retained-driver tests.
 
 Use the existing settings syntax for richer details, including bindings and
 payload fields. The headless `sprout game edit-screen` command uses the same
-document and undoable edit model. Parameterized reusable pieces and live editing
-into an already running game remain tracked in #169.
+document and undoable edit model.
+
+**Reusable widgets** saves a selection to a named `screens/pieces/*.piece.json`
+file without overwriting an existing definition. Insert a piece by name, then
+use the instance's typed parameter fields (Enter applies, Reset to default
+removes an override). A piece is a reference in the screen, not an editable
+copy of all its children; the property inspector controls its root. **Refresh
+files** reloads shared definitions into the preview. Screen Undo/Redo and Save
+remain independent of definition files. See [the piece format and nested
+parameters](../docs/game-screens.md#reusable-widget-pieces). Live editing into an
+already running native game remains tracked in #169.

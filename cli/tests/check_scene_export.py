@@ -31,6 +31,44 @@ def export(sprout, project, name, success=True):
     return value
 
 
+def world_game(sprout, args, tmp, name):
+    game = ROOT / "games/world-web-demo"
+    package = game / name
+    site = tmp / "world"
+    site.mkdir()
+    try:
+        receipt = export(sprout, game, name)
+        raw = package.read_bytes()
+        assert len(raw) == receipt["bytes"] and hashlib.sha256(raw).hexdigest() == receipt["sha256"]
+        with zipfile.ZipFile(package) as archive:
+            startup = json.loads(archive.read("sprout-scene.json"))
+            assert startup["world_2d"] is True
+            objects = startup["start"]["scene"]
+            assert len(objects) == 7 and any(row["mesh"] == "sphere" for row in objects)
+            manifest = json.loads(archive.read("sprout-export.json"))
+            names = archive.namelist()
+            assert len(names) == len(set(names)) == receipt["files"]
+            assert set(names) == {row["path"] for row in manifest["files"]} | {"sprout-export.json"}
+            assert all(not Path(n).is_absolute() and ".." not in Path(n).parts and "\\" not in n for n in names)
+            assert archive.testzip() is None
+            for row in manifest["files"]:
+                body = archive.read(row["path"])
+                assert len(body) == row["bytes"] and hashlib.sha256(body).hexdigest() == row["sha256"]
+            archive.extractall(site)
+        print(f"Garden archive {len(raw)} bytes; Wasm {(site/'sprout.wasm').stat().st_size} bytes", flush=True)
+        shutil.copyfile(game / "web/verify.mjs", site / "verify-node.mjs")
+        subprocess.run(["node", str(site / "verify-node.mjs")], check=True, timeout=90)
+        if args.chromium:
+            browser_check = runpy.run_path(str(ROOT / "spikes/platforms/web/check.py"))["browser_check"]
+            browser_work = tmp / "world-browser"
+            browser_work.mkdir()
+            browser_check(site, args.chromium, args.isolated_container, browser_work,
+                          verifier=game / "web/browser-verify.mjs", need_gpu=False)
+        assert not list(game.glob(".sprout-export-*")) and not list(game.glob(".sprout-staging-*"))
+    finally:
+        package.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sprout", type=Path)
@@ -69,7 +107,7 @@ def main():
                 assert manifest["entry"] == "index.html" and manifest["target"] == "wasm32-browser"
                 assert set(names) == {row["path"] for row in manifest["files"]} | {"sprout-export.json"}
                 required = {"index.html", "sprout.wasm", "sprout.mjs", "sprout-screen-scene.mjs", "sprout-save-slots.mjs",
-                            "sprout-interop.mjs", "sprout-bulk.mjs", "sprout-scene.json", "licenses/Sprout-MIT.txt"}
+                            "sprout-interop.mjs", "sprout-bulk.mjs", "sprout-world2d.mjs", "sprout-scene.json", "licenses/Sprout-MIT.txt"}
                 assert required <= set(names), names
                 assert all(not Path(n).is_absolute() and ".." not in Path(n).parts and "\\" not in n for n in names)
                 assert archive.testzip() is None
@@ -97,6 +135,7 @@ def main():
             else:
                 print("No real browser requested; DOM behavior not verified")
             assert not list(GAME.glob(".sprout-export-*")) and not list(GAME.glob(".sprout-staging-*"))
+            world_game(sprout, a, tmp, name)
         finally:
             package.unlink(missing_ok=True)
             extra.unlink(missing_ok=True)

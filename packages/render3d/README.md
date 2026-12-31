@@ -315,6 +315,36 @@ does not invalidate the cached shadow draw. Use `GpuMesh.deform_if_changed`
 if you need to know whether a submit occurred. If your own pass overwrites the
 raw buffer, call `mesh.invalidate_deformation()` before sampling the same
 pose. Invalid input never changes the last successfully submitted sample.
+**OpenGL and other backends without direct depth texel loads:** the forward
+renderer detects this capability once. It preserves the same real depth
+attachment for depth testing and writes its exact normalized 24-bit depth
+into a linear opaque RGBA8 auxiliary image. The ordinary opaque prepass
+still submits positions only, now through a tiny depth encoding fragment;
+alpha-tested and custom shader cutouts use the same material coverage as
+the main pass. The SSAO shader unpacks RGB bytes without interpolation, and
+the sun/point/spot shadow filters compare the same tile-clamped texels
+through a nearest LessEqual comparison sampler instead of loading depth.
+There is no CPU readback. The auxiliary AO image costs another four bytes per
+pixel and is counted in renderer memory. Native depth-capable backends retain
+their depth-only fast path. `ForwardRenderer.uses_packed_ao_depth()` exposes
+the selected path; `ForwardRenderer.new(..., packed_depth: true)` explicitly
+forces it for qualification.
+
+The independent SSAO fixture can be run on real native OpenGL, default Vulkan,
+or Vulkan with the packed path forced:
+
+```sh
+SPROUT_SSAO_ONLY=1 SPROUT_TEST_GL=1 carrot run games/mesh-demo --locked -O0
+SPROUT_SSAO_ONLY=1 SPROUT_TEST_PACKED_DEPTH=1 carrot run games/mesh-demo --locked -O0
+SPROUT_SHADER_CUTOUT_ONLY=1 SPROUT_TEST_GL=1 carrot run games/mesh-demo --locked -O0
+```
+
+With Mesa llvmpipe this exercises 101,376 GPU-versus-analytic pixels,
+8,256 contact probes, 3,072 exact direct/emissive preservation pixels,
+resize, and exact custom cutout shadow/SSAO images (sun, lamp, contact).
+This is an actual native software driver receipt, not a physical GPU budget.
+
+
 ### Draw the right mesh for the view
 
 Build a `sprout_streaming.LodChain` once. Each `LodLevel.mesh_id` must be a **renderer mesh handle** returned by
