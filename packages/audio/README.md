@@ -248,3 +248,11 @@ operations: 30 allocations / 15,240 bytes for mixer blocks and 30 /
 Two native game-package tests also passed: audio metadata round-trips both
 compressed and readable campaign formats, checks duplicate/invalid/stale
 receipt rejection, and attaches only matching immutable COW rows.
+
+The separate ABI 15 native integration gate also passed on Linux x86-64:
+the actual built shared game and native ScriptLibrary host preserved both
+the integer and fractional cursor through the campaign disk writer and
+load; a deliberately corrupted slot returned no audio-restore receipt.
+A real older ABI 14 shared image, exporting only its version, was refused
+at negotiation before another export was used. This is a DSO boundary
+and persistence test, not a physical Studio audio-device test.
