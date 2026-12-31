@@ -68,7 +68,7 @@ python3 scripts/frame_allocations.py
 
 The [contact-click demo](../../games/audio-demo) generates original nonmusical PCM; no recordings or third-party assets are distributed. The reference render is 1,024 stereo frames at 48 kHz: impulse L/R = 0.25/0.5, rebound at frame 96 = -0.125/-0.25, then silence from frame 192. The browser example in that directory uses the same prepared Carrot mixer.
 
-On the pinned Linux x64 build, Release one-block and 1,000-block probes both took **31 heap allocations / 14,729 bytes including identical setup**: zero additional heap events or bytes for 16,000 frames. The gate submits controls, writes the stream, and mixes four filtered/routed clip voices and one stream. These are allocation metrics, not all-platform timing guarantees. Three tests explicitly require native threads (refill/cancel, concurrent FIFO, paced Null/simulated removal); browser Wasm passes the portable PCM tests and does not claim to run those three.
+On the pinned Linux x64 build, Release one-block and 1,000-block probes both took **30 heap allocations / 15,176 bytes including identical setup**: zero additional heap events or bytes for 16,000 frames. The gate submits controls, writes the stream, and mixes four filtered/routed clip voices and one 2×-pitch stream, now using a double-capacity ring and bounded interpolation state. These are allocation metrics, not all-platform timing guarantees. Three tests explicitly require native threads (refill/cancel, concurrent FIFO, paced Null/simulated removal); browser Wasm passes the portable PCM tests and does not claim to run those three.
 
 The test suite does not prove a physical speaker worked or a real device was unplugged. The pinned Carrot now has AAudio and iOS backends, so `GameAudioDevice.open` can select them, but Sprout has **not run them on a device**. Until it has, keep the explicit OS sinks and the physical-device checklist in the [platform spike](../../spikes/platforms).
 
@@ -115,8 +115,12 @@ fn open_music() {
 }
 ```
 
-Holding a stream voice keeps its consumer position. Seeking/restoring a
-stopped decoder uses a fresh stream lane; a saved decoder position is not the
+Streams now use the same live pitch setting as clips (0.05–8×), interpolating
+with two cached stereo samples. A hold or refill shortage preserves the
+fractional consumer position; the bounded callback advances at most eight
+source frames per output sample. Two additional native PCM regressions check
+hold, live pitch change, starvation, EOF and interpolation. The pinned full
+Release audio suite passed 24/24. Seeking/restoring a stopped decoder uses a fresh stream lane; a saved decoder position is not the
 playback cursor because the worker buffers ahead. Compressed Ogg/MP3/FLAC
 streaming, automatic scene-player selection, and seamless seek on an active
 voice are not yet provided by this reader.
