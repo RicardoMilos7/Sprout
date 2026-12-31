@@ -195,12 +195,18 @@ def media_selection(sprout, pack=False):
                             encoding="utf-8")
         for file in ("sprout-test-dynamic.png", "sprout-test-unused.png"):
             shutil.copyfile(game / "art/bricks.png", game / "art" / file)
+        model = "art/sprout-test-runtime.gltf"
+        buffer = "art/sprout-test-runtime.bin"
+        (game / model).write_text(json.dumps({"asset": {"version": "2.0"},
+                                               "buffers": [{"uri": Path(buffer).name, "byteLength": 4}]}),
+                                  encoding="utf-8")
+        (game / buffer).write_bytes(b"buf!")
         (game / "data").mkdir(exist_ok=True)
         (game / "data/sprout-test-runtime.txt").write_text("Kept even without an authored reference.", encoding="utf-8")
         cmd = [str(sprout), "export", "desktop", "--project-root", str(game), "--json"]
         keep = "art/sprout-test-dynamic.png"
         unused = "art/sprout-test-unused.png"
-        required = {keep, "art/bricks.png", "art/crate.glb", "data/sprout-test-runtime.txt"}
+        required = {keep, model, buffer, "art/bricks.png", "art/crate.glb", "data/sprout-test-runtime.txt"}
 
         def call(*args, expected=0, timeout=30):
             result = subprocess.run([*cmd, *args], capture_output=True, timeout=timeout)
@@ -209,8 +215,10 @@ def media_selection(sprout, pack=False):
 
         default = call("--list-media")
         assert {keep, unused} <= set(default["unreferenced_media"]), default
-        assert {keep, unused} <= set(default["files"]) and not default["omitted_media"], default
-        options = ["--omit-unreferenced-media", "--file", keep]
+        assert {keep, unused, model, buffer} <= set(default["files"]) and not default["omitted_media"], default
+        pruned_model = call("--list-media", "--omit-unreferenced-media")
+        assert model in pruned_model["omitted_media"] and buffer not in pruned_model["files"], pruned_model
+        options = ["--omit-unreferenced-media", "--file", keep, "--file", model]
         slim = call("--list-media", *options)
         assert required <= set(slim["files"]), slim
         assert unused in slim["unreferenced_media"] and unused in slim["omitted_media"], slim
