@@ -236,8 +236,12 @@ the displacement through the object's world basis without adding its
 position. `Character.in_place` holds just the root's authored translation
 at the first key, so the visual pose does not repeat the controller's motion.
 
-These APIs do not automatically move an entity or attach another entity;
-a caller chooses when and how to consume displacement. The focused native
-test covers a translated Sapling limb and the attached hat, and the clip
-test covers reverse, one-shot and million-cycle displacement. Nothing in
-these functions requires a graphics provider.
+These low-level APIs do not themselves mutate an entity. For scene games,
+the Model3D in-place root and RootMotion component described in
+[the game guide](../game/README.md#root-motion-that-belongs-to-the-game)
+consume authored translation on the fixed solver clock. The authoring
+helper can extract exact step/linear/cubic keys from a Character; the
+resulting plain component data is portable and independent of the import
+and graphics pipelines. The low-level clip test covers reverse, one-shot
+and million-cycle displacement. Nothing in these functions requires a
+graphics provider.

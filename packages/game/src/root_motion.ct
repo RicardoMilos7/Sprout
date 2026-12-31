@@ -1,0 +1,376 @@
+//! Opt-in root translation follows simulation time, never a renderer's
+//! predicted pose. An authored/baked curve belongs to the portable game;
+//! loading a character's pictures or native solver is not required.
+priv use std.serialize.default
+
+priv use json
+
+priv use core.Core
+priv use dynamics.{CharacterController, RigidBody}
+priv use nodes.Model3D
+priv use parts.Transform
+priv use physics_step.holds
+priv use poses.under
+priv use value.Component
+priv use vector.{Entity, Vec3}
+priv use wire.{StageError, refuse}
+
+/// One key of a model-local translation curve. Keys store positions, not
+/// per-frame deltas, so loops, reverse play and seeking remain unambiguous.
+struct RootMotionKey : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    seconds: f32,
+    position: Vec3,
+    /// Units per second for cubic Hermite interpolation.
+    #[default] incoming: Vec3,
+    #[default] outgoing: Vec3,
+}
+
+RootMotionKey {
+    fn new(seconds: f32, position: Vec3): RootMotionKey {
+        RootMotionKey { seconds, position, incoming: Vec3.zero(), outgoing: Vec3.zero() }
+    }
+}
+
+/// Interpolation of authored local position keys.
+enum RootInterpolation : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    Step,
+    Linear,
+    CubicHermite,
+}
+
+RootInterpolation : Default {
+    fn default(): RootInterpolation {
+        .Linear
+    }
+}
+
+/// A portable translation curve for a named base animation.
+struct RootMotionClip : Clone, Eq, Debug, Serialize, Deserialize {
+    animation: String,
+    /// A named top-level bone, matching Model3D.root_bone.
+    bone: String,
+    duration: f32,
+    #[default] interpolation: RootInterpolation,
+    keys: List<RootMotionKey>,
+}
+
+RootMotionClip {
+    fn linear(animation: str, bone: str, duration: f32, distance: Vec3): RootMotionClip {
+        RootMotionClip {
+            animation: animation.to_string(),
+            bone: bone.to_string(),
+            duration,
+            interpolation: .Linear,
+            keys: List.from([RootMotionKey.new(0.0, Vec3.zero()), RootMotionKey.new(duration, distance)]),
+        }
+    }
+
+    /// Data supplied by an editor or serialized scene is untrusted. Strict
+    /// timestamps and finite bounded-size samples are checked before use.
+    fn valid(&self): bool {
+        if self.animation.is_empty()
+            || self.bone.is_empty()
+            || !self.duration.is_finite()
+            || self.duration < 0.0
+            || self.keys.is_empty()
+            || self.keys.len() > 4096 {
+            return false
+        }
+        let mut previous: f32 = -1.0
+        for key in self.keys.iter() {
+            if !key.seconds.is_finite()
+                || key.seconds < 0.0
+                || key.seconds <= previous
+                || key.seconds > self.duration
+                || !key.position.is_finite()
+                || !key.incoming.is_finite()
+                || !key.outgoing.is_finite() {
+                return false
+            }
+            previous = key.seconds
+        }
+        true
+    }
+
+    priv fn sample(&self, at: f32): Vec3 {
+        if at <= self.keys[0].seconds {
+            return self.keys[0].position
+        }
+        let last = self.keys.len() - 1
+        if at >= self.keys[last].seconds {
+            return self.keys[last].position
+        }
+        let mut left: usize = 0
+        let mut right = last
+        while right - left > 1 {
+            let mid = left + (right - left) / 2
+            if self.keys[mid].seconds <= at {
+                left = mid
+            } else {
+                right = mid
+            }
+        }
+        let a = self.keys[left]
+        let b = self.keys[right]
+        let dt = b.seconds as f64 - a.seconds as f64
+        let u = (at as f64 - a.seconds as f64) / dt
+        if self.interpolation == RootInterpolation.Step {
+            return a.position
+        }
+        // Use f64 intermediates to avoid overflowing between finite keys.
+        let sample = |x: f32, y: f32, outgoing: f32, incoming: f32|: f32 {
+            if self.interpolation == RootInterpolation.Linear {
+                return (x as f64 + (y as f64 - x as f64) * u) as f32
+            }
+            let u2 = u * u
+            let u3 = u2 * u
+            (
+                (2.0 * u3 - 3.0 * u2 + 1.0) * x as f64 +
+                    (u3 - 2.0 * u2 + u) * outgoing as f64 * dt +
+                    (-2.0 * u3 + 3.0 * u2) * y as f64 +
+                    (u3 - u2) * incoming as f64 * dt
+            ) as f32
+        }
+        Vec3.new(
+            sample(a.position.x, b.position.x, a.outgoing.x, b.incoming.x),
+            sample(a.position.y, b.position.y, a.outgoing.y, b.incoming.y),
+            sample(a.position.z, b.position.z, a.outgoing.z, b.incoming.z),
+        )
+    }
+
+    /// Signed translation over an actual interval, including arbitrarily
+    /// many exactly countable loops. One-shot clips hold their terminal key.
+    fn displacement(&self, before: f64, after: f64, looping: bool): Option<Vec3> {
+        if !self.valid() || !before.is_finite() || !after.is_finite() {
+            return Option.None
+        }
+        if self.duration == 0.0 {
+            return Option.Some(Vec3.zero())
+        }
+        let duration = self.duration as f64
+        let turn = |v: f64|: f64 {
+            if looping {
+                (v / duration).floor()
+            } else {
+                0.0
+            }
+        }
+        let a = turn(before)
+        let b = turn(after)
+        if a.abs() >= 4503599627370496.0 || b.abs() >= 4503599627370496.0 {
+            return Option.None
+        }
+        let phase = |v: f64|: f32 {
+            if !looping {
+                return v.clamp(0.0, duration) as f32
+            }
+            let t = v % duration
+            (if t < 0.0 { t + duration } else { t }) as f32
+        }
+        let first = self.sample(0.0)
+        let last = self.sample(self.duration)
+        let start = self.sample(phase(before))
+        let end = self.sample(phase(after))
+        let diff = |f: f32, t: f32, l: f32, h: f32|: f32 {
+            ((t as f64 - f as f64) + (b - a) * (h as f64 - l as f64)) as f32
+        }
+        let out = Vec3.new(
+            diff(start.x, end.x, first.x, last.x),
+            diff(start.y, end.y, first.y, last.y),
+            diff(start.z, end.z, first.z, last.z),
+        )
+        if out.is_finite() {
+            Option.Some(out)
+        } else {
+            Option.None
+        }
+    }
+}
+
+/// Attach alongside a Model3D with a nonempty root_bone. Unlike the
+/// visual model news, these baked data need not be sent to a renderer.
+struct RootMotion : Clone, Eq, Debug, Default {
+    clips: List<RootMotionClip>,
+}
+
+RootMotion : Component {}
+
+RootMotion {
+    fn new(clips: List<RootMotionClip>): RootMotion {
+        RootMotion { clips }
+    }
+
+    /// A base animation without a curve does not translate its owner.
+    fn displacement(&self, animation: str, bone: str, before: f64, after: f64, looping: bool): Option<Vec3> {
+        if self.clips.len() > 64 {
+            return Option.None
+        }
+        let mut out = Option.Some(Vec3.zero())
+        let mut found = false
+        for clip in self.clips.iter() {
+            if clip.animation.as_str() != animation {
+                continue
+            }
+            if found || clip.bone.as_str() != bone {
+                return Option.None
+            }
+            found = true
+            out = clip.displacement(before, after, looping)
+        }
+        out
+    }
+}
+
+/// Apply just a model's rotated and scaled basis, never its position.
+fn motion_basis(pose: Transform, motion: Vec3): Option<Vec3> {
+    let mut basis = pose
+    basis.position = Vec3.zero()
+    Option.Some(under(basis, Transform.at(motion))?.position)
+}
+
+/// Fixed-step clock for opted-in models. Translation is local for an
+/// ordinary entity, or returned in model coordinates to the solver for
+/// a character. No motion is ever inferred from rendering or disk I/O.
+fn advance(core: &mut Core, delta: f32): Result<Map<u64, Vec3>> {
+    let ids = holds<RootMotion>(&*core)
+    let mut wishes = Map<u64, Vec3>.new()
+    // Validate before writing any clocks or ordinary transforms.
+    let mut moves = List<(Entity, Option<Transform>)>.new()
+    for id in ids.iter() {
+        let entity = Entity { id }
+        let h = core.handle(entity).unwrap()
+        let model = core.world.component_ref<Model3D>(h) orelse continue
+        if model.root_bone.is_empty() || !model.moves() {
+            continue
+        }
+        let tracks = core.world.component_ref<RootMotion>(h).unwrap()
+        let distance = model.root_step(tracks, delta).ok_or(StageError.Field(format("invalid root motion for {}", id)))?
+        if core.world.has<RigidBody>(h) {
+            return refuse(StageError.Field(format("root motion {} requires a CharacterController or no body", id)))
+        }
+        let pose: Option<Transform> = if distance == Vec3.zero() {
+            Option.None
+        } else if core.world.has<CharacterController>(h) {
+            wishes.insert(id, distance)
+            Option.None
+        } else {
+            let mut local = core.world.snapshot<Transform>(h) orelse Transform.default()
+            let step = motion_basis(local, distance).ok_or(
+                StageError.Field(format("invalid root motion basis for {}", id)),
+            )?
+            local.position = local.position + step
+            if !local.position.is_finite() {
+                return refuse(StageError.Field(format("root motion position overflow for {}", id)))
+            }
+            Option.Some(local)
+        }
+        moves.push((entity, pose))
+    }
+    for (entity, pose) in moves.into_iter() {
+        let h = core.handle(entity).unwrap()
+        core.world.component_mut<Model3D>(h).unwrap().advance(delta)
+        if let Option.Some(local) = pose {
+            if core.world.has<Transform>(h) {
+                if core.world.snapshot<Transform>(h) != Option.Some(local) {
+                    let _ = core.world.replace(h, local)
+                }
+            } else {
+                let _ = core.world.add(h, local)
+            }
+        }
+    }
+    Result.Ok(wishes)
+}
+
+test "root curves handle repeated, reverse and one-shot intervals without rebase jumps" {
+    let curve = RootMotionClip {
+        animation: "Walk".to_string(),
+        bone: "Root".to_string(),
+        duration: 1.0,
+        interpolation: .Linear,
+        keys: List.from([
+            RootMotionKey.new(0.0, Vec3.new(10.0, 0.0)),
+            RootMotionKey.new(0.25, Vec3.new(11.0, 0.0)),
+            RootMotionKey.new(1.0, Vec3.new(12.0, 0.0)),
+        ]),
+    }
+    assert((curve.displacement(-0.25, 2.25, true).unwrap().x - 5.333333).abs() < 0.00001)?
+    assert((curve.displacement(2.25, -0.25, true).unwrap().x + 5.333333).abs() < 0.00001)?
+    assert_eq(curve.displacement(-1.0, 5.0, false).unwrap(), Vec3.new(2.0, 0.0))?
+    assert_eq(curve.displacement(2.0, 3.0, false).unwrap(), Vec3.zero())?
+    assert(curve.displacement(f64.NAN, 1.0, true).is_none())?
+    assert(curve.displacement(1.0, 1.0e30, true).is_none())?
+    let mut step = curve.clone()
+    step.interpolation = .Step
+    assert_eq(step.displacement(0.0, 0.125, false).unwrap(), Vec3.zero())?
+    assert_eq(step.displacement(0.125, 0.25, false).unwrap(), Vec3.new(1.0, 0.0))?
+    let mismatch = RootMotion.new(List.from([curve.clone()]))
+    assert(mismatch.displacement("Walk", "Different", 0.0, 1.0, true).is_none())?
+    let mut broken = curve.clone()
+    broken.keys[1].seconds = 0.0
+    assert(broken.displacement(0.0, 0.5, false).is_none())?
+    let duplicates = RootMotion.new(List.from([curve.clone(), curve]))
+    assert(duplicates.displacement("Walk", "Root", 0.0, 1.0, true).is_none())?
+    assert_eq(duplicates.displacement("Idle", "Root", 0.0, 1.0, true).unwrap(), Vec3.zero())?
+}
+
+priv fn root_fixture(): wire.Placement {
+    let clip = RootMotionClip.linear("Walk", "Root", 1.0, Vec3.new(2.0, 0.0))
+    let mut entity = wire.Placement.new("Walker", Vec3.new(10.0, 2.0))
+    entity.id = 1
+    entity.rotation = Vec3.new(0.0, 0.0, 90.0)
+    entity.scale = Vec3.new(2.0, 1.0, 1.0)
+    entity.components.push(
+        wire.Part.new("Model3D").with("model", "walker.glb").with("animation", "Walk").with("root_bone", "Root"),
+    )
+    let clips = List.from([clip])
+    entity.components.push(wire.Part.new("RootMotion").with("clips", json.to_string(&clips).unwrap().as_str()))
+    entity
+}
+
+priv fn model_clock(stage: &mut stage.Stage): f32 {
+    for part in stage.inspect(1).components.iter() {
+        if part.name.as_str() == "Model3D" {
+            for field in part.fields.iter() {
+                if field.name.as_str() == "time" {
+                    return f32.parse(field.value.as_str()).unwrap()
+                }
+            }
+        }
+    }
+    -1.0
+}
+
+test "root motion advances the real Stage on fixed ticks and survives save and pause" {
+    let mut game = stage.Stage.new(app.App.new(), List.from([root_fixture()]), wire.Setup.new()).unwrap()
+    game.configure_fixed(10_000_000, 8).unwrap()
+    let _ = game.tick(0.005, vector.Controls.none())?
+    assert_eq(model_clock(&mut game), 0.0)?
+    assert_eq(game.view().bodies[0].now.position, Vec3.new(10.0, 2.0))?
+    let _ = game.tick(0.005, vector.Controls.none())?
+    assert((model_clock(&mut game) - 0.01).abs() < 0.00001)?
+    assert((game.view().bodies[0].now.position.y - 2.04).abs() < 0.00001)?
+    // Ordinary variable-frame animation must not re-integrate the motion.
+    let bytes = game.save()?
+    let mut again = stage.Stage.restore(app.App.new(), bytes.as_str())?
+    let _ = again.tick(0.025, vector.Controls.none())?
+    assert((model_clock(&mut again) - 0.03).abs() < 0.00001)?
+    assert((again.view().bodies[0].now.position.y - 2.12).abs() < 0.00001)?
+    let mut edit = wire.Poke {
+        entity: 1,
+        part: "Model3D".to_string(),
+        field: "playing".to_string(),
+        value: "false".to_string(),
+    }
+    again.poke(&edit)?
+    let _ = again.tick(0.1, vector.Controls.none())?
+    assert((model_clock(&mut again) - 0.03).abs() < 0.00001)?
+    assert((again.view().bodies[0].now.position.y - 2.12).abs() < 0.00001)?
+    edit.value = "true".to_string()
+    again.poke(&edit)?
+    edit.field = "speed".to_string()
+    edit.value = "-1".to_string()
+    again.poke(&edit)?
+    let _ = again.tick(0.02, vector.Controls.none())?
+    assert((again.view().bodies[0].now.position.y - 2.04).abs() < 0.00001)?
+}

@@ -1294,5 +1294,61 @@ Missing or non-unique bone names never apply a layer to an arbitrary joint.
 
 For custom rendering/attachments, the imported `Character` also exposes
 `bone_transform(&pose, "Hand")`, a model-space transform that can be composed
-with the owner entity's world transform. This does not yet automatically move
-a child scene entity or drive a character controller from root motion.
+with the owner entity's world transform. Model3D.attach adds an optional
+rigid prop to a named bone; its final visual pose respects masking, aiming,
+and the in-place root. The root-motion integration below can move the
+owner or its CharacterController.
+
+### Root motion that belongs to the game
+
+Use `Model3D.in_place("Root")` to hold a unique top-level bone's translation
+in the visual pose. A separate `RootMotion` component supplies the actual
+model-space translation data. It is saved with the game, not inferred from
+GPU frames or read from a model file by the simulation.
+
+```carrot
+// Two metres of model-local forward movement per one-second Walk loop.
+let motion = RootMotion.new(List.from([
+    RootMotionClip.linear("Walk", "Root", 1.0, Vec3.new(0.0, 0.0, -2.0)),
+]))
+let _ = commands.spawn("Walker")
+    .with(Model3D.new("art/walker.glb").playing("Walk").in_place("Root"))
+    .with(motion)
+    .with(CharacterController.default())
+```
+
+The example assumes this displacement matches the model's actual Walk
+translation. For real imported files, use the authoring helper
+`sprout_game_physics.root_motion_clip(&character, "Walk", "Root")` once
+when generating scene data. It preserves the authored root keys, duration,
+step/linear/cubic interpolation, and tangents; it does not sample a
+rendering library or need a solver to extract motion. Store the resulting
+`RootMotionClip` values in the `RootMotion.clips` component. Rebuild that
+data when replacing the animation asset. A mismatched root name, duplicate
+clip, or invalid active curve is an error. A clip with no configured motion
+does not move the entity.
+
+The base and outgoing fade translation velocities blend on the fixed clock.
+Layer overlays and limb aiming cannot re-add root translation. Reverse
+playback and one-shot end poses use signed intervals, including loop wraps.
+The opted-in model clocks follow the **physics** time domain, not the
+independent visual animation clock. Ordinary visual-only models continue
+to follow the latter. Native physics is not authoritative lockstep, so
+this automatically consumed root-motion path is not a lockstep gameplay
+mechanic.
+
+Without a physics body, all three translation axes move the owner's local
+Transform, including its rotated and scaled basis. With a
+CharacterController, the horizontal world displacement divided by the
+fixed step is added to the controller's authored velocity wish for this
+solver step only. Collision, gravity and jumps remain the solver's job;
+blocked movement is not accumulated as debt. The stored wish is never
+overwritten. A rigid body cannot also consume this automatic root motion.
+
+Studio exposes **In-place root** on the model node and proposes unique
+top-level bone names. The portable RootMotion component's typed clip/key
+data can be authored with ordinary reflected component fields or generated
+in code. The scene preview samples the same in-place pose. A malformed
+or missing visual bone leaves the existing animated pose visible rather
+than guessing a different bone. Keep authored clip data and visual asset
+names in sync.
