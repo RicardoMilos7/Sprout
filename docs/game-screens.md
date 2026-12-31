@@ -227,6 +227,14 @@ GPU completion, physical display or the reference PC.
 The Player keeps lowercase text and numeric sort keys for stable rows. It
 refreshes keys only for changed and newly appended rows, then merges those
 into the existing sorted order, preserving selection and scroll anchors.
+Moving row geometry and alternating backgrounds use an ordinary outer row
+around its lazily retained cell content. Plain top-of-table cell deltas can
+retain unchanged cell revisions; structural, focused, wrapped, filtered,
+scrolled or asset changes conservatively invalidate the whole table. The
+child-only memo API gap is tracked in Carrot #2309; Radish's existing whole-
+span memo contract is respected. Eleven native focused Board and actual
+Radish Driver tests passed, including two-position sorted moves, overlapping
+even-row scrolling, changed accessible text and correct keyboard/focus.
 
 `table_speed` opens a mounted 10,000 × 12 ledger in 20 bounded slices and
 checks that only visible rows are laid out. Every slice includes validation,
@@ -246,7 +254,8 @@ carrot run packages/player --example table_speed --locked --release -j1
 carrot run games/realm-demo --example day_speed --locked --release -j1
 ```
 
-An actual 1920 × 1080 native run on the cloud's **llvmpipe software GPU**
+An earlier actual 1920 × 1080 native run, before the final moving-row wrapper,
+on the cloud's **llvmpipe software GPU**
 (Release, same exact compiler, `-- --measure --quick`) transferred
 4,754,725 bytes across all 20 opening frames and mounted at most 1,363
 retained elements. Its opening CPU median/worst was 14.17/18.27 ms;
