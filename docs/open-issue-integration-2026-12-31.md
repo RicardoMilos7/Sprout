@@ -231,3 +231,9 @@ Observed native O0 server peak RSS 16,824/17,864 KiB and 15 threads; loopback
 join p50/p99 20.9/41.1ms and 24.8/45.0ms; echo 5.0/9.1ms and 5.3/8.0ms.
 Not a physical network or reference-hardware claim. The provider caps at 64
 and upstream #2342 tracks the 200-seat requirement.
+
+Follow-up distinct UV gate: actual Vulkan and GL mixed ordinary/secondary
+pipeline orders, shared material across differently mapped meshes, and live
+image replacement all matched the independent reference under one/four samples.
+Vulkan-only indirect and normal/roughness surface paths also matched exactly;
+GL deliberately does not claim unsupported indirect/surface execution.

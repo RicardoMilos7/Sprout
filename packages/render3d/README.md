@@ -494,5 +494,13 @@ SPROUT_TEST_GL=1 carrot run packages/render3d --example uv_channels --locked -O0
 Actual native Mesa llvmpipe Vulkan and OpenGL, both single sample and 4x
 MSAA, each matched all 16,384 RGBA channels exactly against the independent
 reference. Shared-UV rendering changed 9,993 / 9,989 channels respectively;
-the repeated real draw matched byte-for-byte. These are software-rendered
-correctness checks, not physical GPU timing claims.
+the repeated real draw matched byte-for-byte. The expanded fixture also
+matched after splitting the charts into two meshes sharing one material,
+switching between ordinary and secondary pipelines in both orders, and
+replacing the emission image after the groups were cached. Vulkan's
+single-sample indirect path matched the direct frame byte for byte; the
+world-normal/roughness surface pass matched independently read-back
+reference pixels, including both mixed orders. OpenGL runs the raster
+comparisons; it intentionally skips the direct-depth traced surface and
+Vulkan-only indirect checks. These are software-rendered correctness
+checks, not physical GPU timing claims.
