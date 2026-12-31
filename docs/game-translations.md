@@ -54,6 +54,27 @@ fn start_screen(): Ui {
 }
 ```
 
+## Translate in Studio
+
+Open **View → Open Translation Workspace** (or the **Translations** dock tab).
+Add a language with a BCP 47 tag, then add a text key in the default language.
+Choose the target language and select a key to edit both values side by side.
+The key list is paged; search matches names or either language's text. **Missing**
+shows absent default or target values, **Placeholders** reveals mismatched
+template names, and **Unused hints** uses bounded project source scanning.
+Dynamically computed keys can look unused; these hints are never a proof that
+a key can be deleted.
+
+Try the rendered value with a JSON object of sample placeholder strings,
+such as `{"name":"Ari"}`. Preview uses the game's template interpolation and
+default-language fallback. **Save language** commits only the chosen language
+file. Studio refuses to overwrite an externally modified file or index.
+**Reload** asks before discarding draft edits; closing Studio, returning to the
+project hub, and exporting also protect drafts. After saving, **Preview in
+Screens** selects that language in the actual screen preview without changing
+authored widget identifiers or typed input. Export checks static authored
+scene, screen, and data JSON caption references as well as catalog consistency.
+
 ## Translate from code
 
 Use the catalog independently of the host for data fields, dynamic captions
