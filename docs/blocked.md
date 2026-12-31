@@ -87,3 +87,5 @@ Filed against the pinned Carrot compiler and official packages during Sprout imp
 - [carrot#2313](https://github.com/RicardoMilos7/carrot/issues/2313): a capturing iterator predicate allocates even when it cannot escape the lookup. Stage's reload schema comparison uses a direct loop instead.
 - [carrot#2314](https://github.com/RicardoMilos7/carrot/issues/2314): a safe `Option.as_ref` is unavailable at the pin. Keep lifetime-safe owned storage for the uncommon filtered migration input.
 - [carrot#2315](https://github.com/RicardoMilos7/carrot/issues/2315): decision on opt-in compatible C++ Wasm exception linkage. Freestanding exception-free C objects work; Sprout still needs a production browser physics bridge, not the native archive.
+
+- [carrot#2324](https://github.com/RicardoMilos7/carrot/issues/2324): the interpreter cannot resize an initially empty List; minimal native test passes. Use native test evidence for affected Stage/codec paths.

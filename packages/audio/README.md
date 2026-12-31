@@ -132,6 +132,13 @@ the refill worker alone opens and reads the audio. Pause holds the consumer,
 and restarting an authored track opens a new decoder. The native player also
 retains buffered decoding for unsupported WAV encodings within the ordinary
 clip-size guard. The normal control path reports unreadable files and keeps
-a cap on concurrent retiring workers. Compressed Ogg/MP3/FLAC streaming,
-automatic campaign-save cursor persistence, and seamless seek on an active
-voice are still outstanding.
+a cap on concurrent retiring workers. For an authored `AudioPlayer`, `seek(seconds)` requests a new start at the
+nearest output-rate frame while preserving paused/stopped state. The same
+offset reaches the worker using `RefillWorker.start_wav_at`, which converts it
+to exact source-rate phase off-thread, or a prepared clip through
+`MixerControl.play_clip_at`. Looping files wrap; a non-looping start at or beyond
+the end is refused. The old voice fades out and a fresh lane does not receive
+its buffered samples. The requested start survives scene/component serialization;
+it is **not** an exact save of the sample the listener last heard.
+Compressed Ogg/MP3/FLAC streaming, automatic campaign-save live cursor
+persistence, and gapless active seek remain outstanding.

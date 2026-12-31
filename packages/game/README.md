@@ -382,6 +382,7 @@ fn calm(players: Query<&mut AudioPlayer>, game: Res<Game>) {
 | --- | --- |
 | `play()`, `stop()` | From the beginning; to the end |
 | `pause()`, `resume()` | Keep the place |
+| `seek(seconds)` | Request a new start, preserving pause/stop. Returns false for negative, nonfinite or over-seven-day offsets |
 | `fade_to(volume, seconds)`, `fade_out(seconds)` | Change evenly; `fade_out` stops there |
 | `sound`, `volume`, `pitch`, `looping` | Can change while it plays. Another `sound` takes over |
 | `fade` | Seconds that every start, stop and change of volume takes |
@@ -396,13 +397,16 @@ When a clip should change pitch with the game clock, use
 pitch by the effective game speed, clamped to the mixer range 0.05–8. At speed
 zero the chosen voice holds its sample cursor, including music/UI; ordinary
 music and UI keep playing. The `GameTime.sounds` switch disables this behavior.
-Changing speed while a cue is already playing does not restart it. Long-file
-streaming, gapless seek and save/restore of decoder state remain separate work.
+Changing speed while a cue is already playing does not restart it. Long native
+PCM16 WAVs use a bounded streaming decoder. For example, `music.seek(1800.0)`
+requests playback from the half-hour mark; `music.play()` resets the offset.
+The requested start is saved with the component, not the live audio-device
+cursor. Compressed streaming and gapless seek remain separate work.
 
 Every sound belongs to a bus: `effects` (a cue), `music` (a player), `dialogue` or `ui`.
 The resource `SoundLevels` holds the volume of each and of `all`.
 
-Sprout plays WAV, Ogg Vorbis, MP3 and FLAC files of up to about 170 seconds. It loads files
+Sprout plays short WAV, Ogg Vorbis, MP3 and FLAC files through buffered decoding (with a bounded clip-size limit), and long native mono/stereo PCM16 WAV through streaming. It loads files
 up to 512 KB before they are needed; a larger one starts when it is loaded. Up to 64
 sounds are heard at once, and up to 64 cues can start in a frame. Without a sound device
 the game goes on and the console says that it is silent. If the device is unplugged,
