@@ -305,3 +305,17 @@ curve cache; a rejected label has a visible checker and diagnostic. This is a
 circular-arc raster path (not an arbitrary spline, vector/SDF renderer, or a
 reference-PC throughput claim). System-font shaping is used where available;
 provider-free script limitations follow Carrot's fonts package.
+
+Native regression commands (at the pinned Carrot toolchain):
+
+```sh
+carrot test packages/player/src/world_text.ct -O0 -j1
+carrot run packages/player --example curved_world --locked -O0 -j1
+```
+
+The raster tests passed 2/2 on Linux x86-64. The real Stage-to-camera example
+runs a game system that changes the authored label from flat to an arc with
+tracking; software Vulkan (Mesa llvmpipe/WGPU) captured 860 changed pixels in
+the 200×150 2D image and 233 in the 3D image, then reused both unchanged image
+objects. These are native rendering correctness results, not physical-GPU or
+full-frame speed measurements.
