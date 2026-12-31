@@ -1,0 +1,307 @@
+//! Translation authoring state. Safe single-file atomic saves, exact on-disk
+//! conflict detection, editable per-language values and literal-reference hints.
+priv use std.io.IoErrorKind
+priv use std.path.Path
+
+priv use filelock.{FileLock, LockMode}
+priv use tempfile.TempFile
+
+priv use catalog.{extract_placeholders, interpolate_template}
+priv use locale.LocaleInfo
+priv use project.GameTexts
+priv use references.{TextReferences, project_text_references, text_key}
+
+priv const LIMIT: usize = 16 * 1024 * 1024
+priv const MAX_TABLES: usize = 64
+priv const MAX_KEYS: usize = 100000
+
+struct TextManifest : Clone, Serialize, Deserialize {
+    default: String,
+    languages: List<String>,
+}
+struct TextTable {
+    tag: String,
+    original: String,
+    values: Map<String, String>,
+    dirty: bool,
+}
+struct TextAuthor {
+    root: String,
+    manifest: TextManifest,
+    source: Option<String>,
+    tables: List<TextTable>,
+    refs: TextReferences,
+    keys: List<String>,
+}
+TextAuthor {
+    fn load(project: str): Result<TextAuthor, String> {
+        let root = fs.canonicalize(project).map_err(|why| format("Open translations: {}", why))?
+        let folder = safe_folder(root.as_str(), false)?
+        let source: Option<String> = if folder.is_empty() {
+            Option.None
+        } else {
+            read(folder.as_str(), "index.json", 8192)?
+        }
+        let refs = project_text_references(root.as_str())?
+        let mut book = TextAuthor {
+            root,
+            manifest: TextManifest { default: String.new(), languages: .new() },
+            source,
+            tables: .new(),
+            refs,
+            keys: .new(),
+        }
+        if book.source.is_some() {
+            // Apply the same strict index, UTF-8, key and decoded-size rules as the shipped game.
+            let _ = GameTexts.load_project(book.root.as_str())?
+            book.manifest = json
+                .from_str<TextManifest>(book.source.clone().unwrap().as_str())
+                .map_err(|why| format("{}", why))?
+            for tag in book.manifest.languages.iter() {
+                let file = format("{}.json", tag)
+                let text = read(folder.as_str(), file.as_str(), LIMIT)?.ok_or(format("Missing {}", file))?
+                let values = json.from_str<Map<String, String>>(text.as_str()).map_err(|why| format("{}", why))?
+                book.tables.push(TextTable { tag: tag.clone(), original: text, values, dirty: false })
+            }
+        }
+        book.collect_keys()
+        Result.Ok(book)
+    }
+    fn dirty(&self): bool {
+        self.tables.iter().any(|table| table.dirty)
+    }
+    fn collect_keys(&mut self) {
+        let mut keys = Set<String>.new()
+        for table in self.tables.iter() {
+            for key in table.values.keys() {
+                let _ = keys.insert((*key).clone())
+            }
+        }
+        for key in self.refs.required.keys() {
+            let _ = keys.insert((*key).clone())
+        }
+        self.keys = keys.iter().map(|name: &String| (*name).clone()).collect<List<String>>()
+        self.keys.sort()
+    }
+    fn table(&self, tag: str): Option<&TextTable> {
+        self.tables.iter().find(|table| table.tag.as_str() == tag)
+    }
+    fn value(&self, tag: str, key: str): Option<&String> {
+        self.table(tag)?.values.get(&key.to_string())
+    }
+    fn unused(&self, key: str): bool {
+        !self.refs.used.contains(&key.to_string())
+    }
+    fn placeholder_problem(&self, tag: str, key: str): bool {
+        let base = self.value(self.manifest.default.as_str(), key) orelse return false
+        let actual = self.value(tag, key) orelse return false
+        extract_placeholders(base.as_str()) != extract_placeholders(actual.as_str())
+    }
+    fn set(&mut self, tag: str, key: str, value: Option<String>): Result<(), String> {
+        if !text_key(key) || value.is_some_and(|text| text.len() > 8192) {
+            return Result.Err("Use a valid text key and at most 8 KiB per translation.".to_string())
+        }
+        let n = self.tables
+            .iter()
+            .position(|table| table.tag.as_str() == tag)
+            .ok_or("Select a language first.".to_string())?
+        let table = &mut self.tables[n]
+        if value.is_some() && table.values.len() >= MAX_KEYS && !table.values.contains_key(&key.to_string()) {
+            return Result.Err("The language already has 100,000 texts.".to_string())
+        }
+        let membership_changed = table.values.contains_key(&key.to_string()) != value.is_some()
+        match value {
+            Option.Some(text) => {
+                let _ = table.values.insert(key.to_string(), text)
+            }
+            Option.None => {
+                let _ = table.values.remove(&key.to_string())
+            }
+        }
+        table.dirty = true
+        if membership_changed {
+            self.collect_keys()
+        }
+        Result.Ok(())
+    }
+    /// A preview of the same interpolation and default-language fallback used by the game.
+    fn preview(&self, tag: str, key: str, args: &Map<String, String>): (String, bool) {
+        if let Option.Some(text) = self.value(tag, key) {
+            return (interpolate_template(text.as_str(), Option.None, args), false)
+        }
+        if let Option.Some(text) = self.value(self.manifest.default.as_str(), key) {
+            return (interpolate_template(text.as_str(), Option.None, args), true)
+        }
+        (format("[[missing:{}]]", key), true)
+    }
+    fn add_language(&mut self, typed: str): Result<String, String> {
+        if self.dirty() {
+            return Result.Err("Save or discard edited languages before changing the language list.".to_string())
+        }
+        let info = LocaleInfo.from_tag(typed.trim()).map_err(|why| format("{}", why))?
+        let tag = info.tag
+        if self.manifest.languages.contains(&tag) || self.tables.len() >= MAX_TABLES {
+            return Result.Err("That language already exists, or the project has 64 languages.".to_string())
+        }
+        let folder = safe_folder(self.root.as_str(), true)?
+        let _lock = locked(folder.as_str())?
+        if read(folder.as_str(), "index.json", 8192)? != self.source {
+            return Result.Err("The locale index changed elsewhere. Reload before editing.".to_string())
+        }
+        let file = format("{}.json", tag)
+        if read(folder.as_str(), file.as_str(), LIMIT)?.is_some() {
+            return Result.Err(
+                "A file for that language already exists outside the index; it was not overwritten.".to_string(),
+            )
+        }
+        let mut manifest = self.manifest.clone()
+        if manifest.languages.is_empty() {
+            manifest.default = tag.clone()
+        }
+        manifest.languages.push(tag.clone())
+        let header = json.to_string(&manifest).map_err(|why| format("{}", why))?
+        publish(folder.as_str(), file.as_str(), "{{}}\n")?
+        publish(folder.as_str(), "index.json", header.as_str())?
+        self.source = Option.Some(header)
+        self.manifest = manifest
+        self.tables.push(TextTable { tag: tag.clone(), original: "{{}}\n".to_string(), values: .new(), dirty: false })
+        Result.Ok(tag)
+    }
+    fn save(&mut self, tag: str): Result<(), String> {
+        let n = self.tables
+            .iter()
+            .position(|table| table.tag.as_str() == tag)
+            .ok_or("Select a language first.".to_string())?
+        let folder = safe_folder(self.root.as_str(), false)?
+        let _lock = locked(folder.as_str())?
+        if read(folder.as_str(), "index.json", 8192)? != self.source {
+            return Result.Err("The locale index changed elsewhere. Nothing was written.".to_string())
+        }
+        let file = format("{}.json", tag)
+        let table = &mut self.tables[n]
+        if read(folder.as_str(), file.as_str(), LIMIT)? != Option.Some(table.original.clone()) {
+            return Result.Err("The saved translation changed elsewhere. Nothing was written.".to_string())
+        }
+        let text = canonical(&table.values)?
+        publish(folder.as_str(), file.as_str(), text.as_str())?
+        table.original = text
+        table.dirty = false
+        Result.Ok(())
+    }
+}
+priv fn safe_folder(root: str, create: bool): Result<String, String> {
+    let mut at = Path.new(root)
+    for name in ["data", "locales"] {
+        at = at.join(name)
+        if !fs.exists(at.as_str()) {
+            if !create {
+                return Result.Ok(String.new())
+            }
+            fs.create_dir(at.as_str()).map_err(|why| format("{}", why))?
+        }
+        let info = fs.metadata(at.as_str()).map_err(|why| format("{}", why))?
+        let real = fs.canonicalize(at.as_str()).map_err(|why| format("{}", why))?
+        if !info.is_dir() || info.is_symlink() || real.replace("\\", "/") != at.as_str().replace("\\", "/") {
+            return Result.Err("Locale directory is not an ordinary project directory.".to_string())
+        }
+    }
+    Result.Ok(at.as_str().to_string())
+}
+priv fn read(folder: str, name: str, limit: usize): Result<Option<String>, String> {
+    if folder.is_empty() {
+        return Result.Ok(Option.None)
+    }
+    let path = Path.new(folder).join(name)
+    let about = match fs.metadata(path.as_str()) {
+        Result.Ok(info) => info,
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => return Result.Ok(Option.None),
+        Result.Err(why) => return Result.Err(format("{}", why)),
+    }
+    let real = fs.canonicalize(path.as_str()).map_err(|why| format("{}", why))?
+    if !about.is_file()
+        || about.is_symlink()
+        || about.size > limit as u64
+        || real.replace("\\", "/") != path.as_str().replace("\\", "/") {
+        return Result.Err(format("{} is not an ordinary bounded locale file.", name))
+    }
+    let mut source = fs.File.open(path.as_str()).map_err(|why| format("{}", why))?
+    let mut bytes = List<u8>.new()
+    loop {
+        let room = (limit + 1 - bytes.len()).min(65536)
+        let next = source.read(&mut bytes, room).map_err(|why| format("{}", why))?
+        if bytes.len() > limit {
+            return Result.Err("Translation file exceeds its byte limit.".to_string())
+        }
+        if next == 0 {
+            break
+        }
+    }
+    encoding
+        .from_utf8(bytes.as_slice())
+        .map(|text| Option.Some(text))
+        .map_err(|_| "Translation file is not UTF-8.".to_string())
+}
+priv fn locked(folder: str): Result<FileLock, String> {
+    let path = Path.new(folder).join(".sprout-text-edit.lock")
+    if fs.exists(path.as_str()) && !fs.metadata(path.as_str()).is_ok_and(|info| info.is_file() && !info.is_symlink()) {
+        return Result.Err("The locale edit lock is not an ordinary file.".to_string())
+    }
+    FileLock
+        .try_lock(path.as_str(), LockMode.Exclusive)
+        .map_err(|why| format("{}", why))?
+        .ok_or("Another translation is being saved.".to_string())
+}
+priv fn publish(folder: str, name: str, source: str): Result<(), String> {
+    let mut next = TempFile.new_in(folder).map_err(|why| format("{}", why))?
+    next.write_all(source.as_bytes()).map_err(|why| format("{}", why))?
+    next.persist_closed(Path.new(folder).join(name).as_str()).map_err(|why| format("{}", why))
+}
+priv fn canonical(values: &Map<String, String>): Result<String, String> {
+    let mut names = values.keys().map(|key| (*key).clone()).collect<List<String>>()
+    names.sort()
+    let mut result = "{{\n".to_string()
+    for (i, key) in names.iter().enumerate() {
+        if i > 0 {
+            result.push_str(",\n")
+        }
+        let value = values.get(key).unwrap()
+        let name = json.to_string(key).map_err(|why| format("{}", why))?
+        let text = json.to_string(value).map_err(|why| format("{}", why))?
+        result.push_str(format("  {}: {}", name, text).as_str())
+        if result.len() > LIMIT - 3 {
+            return Result.Err("The language's encoded file exceeds 16 MiB.".to_string())
+        }
+    }
+    result.push_str("\n}}\n")
+    Result.Ok(result)
+}
+
+test "translation authoring edits two languages and previews placeholders, missing and unused keys, protects outside edits" {
+    let dir = tempfile.TempDir.new().unwrap()
+    fs.create_dir(dir.join("screens").as_str()).unwrap()
+    fs.write(dir.join("screens/menu.screen.json").as_str(), r#"{"text":"@text:menu.play"}"#.as_bytes()).unwrap()
+    let mut desk = TextAuthor.load(dir.path()).unwrap()
+    assert_eq(desk.add_language("en").unwrap().as_str(), "en")?
+    assert_eq(desk.add_language("es").unwrap().as_str(), "es")?
+    desk.set("en", "menu.play", Option.Some(r#"Play {name}"#.to_string())).unwrap()
+    desk.set("es", "menu.play", Option.Some(r#"Jugar {nombres}"#.to_string())).unwrap()
+    assert(desk.placeholder_problem("es", "menu.play"))?
+    desk.set("es", "menu.play", Option.Some(r#"Jugar {name}"#.to_string())).unwrap()
+    assert(!desk.placeholder_problem("es", "menu.play"))?
+    let args = Map.from([("name".to_string(), "Nora".to_string())])
+    assert_eq(desk.preview("es", "menu.play", &args).0.as_str(), "Jugar Nora")?
+    assert(!desk.unused("menu.play"))?
+    desk.set("en", "archive.old", Option.Some("Old".to_string())).unwrap()
+    assert(desk.unused("archive.old"))?
+    assert(desk.preview("es", "archive.old", &args).1)?
+    desk.save("en").unwrap()
+    desk.save("es").unwrap()
+    assert(!desk.dirty())?
+    let loaded = GameTexts.load_project(dir.path()).unwrap().unwrap()
+    assert(loaded.has_key("menu.play"))?
+    desk.set("es", "menu.play", Option.Some("Cambiar".to_string())).unwrap()
+    let path = dir.join("data/locales/es.json")
+    fs.write(path.as_str(), r#"{"external":"edit"}"#.as_bytes()).unwrap()
+    assert(desk.save("es").is_err())?
+    assert(desk.dirty())?
+}
