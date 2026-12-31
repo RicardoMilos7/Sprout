@@ -7,6 +7,7 @@ priv use sprout_asset_import.ModelSource
 priv use sprout_game.{
     BodyMode,
     CharacterObject,
+    Collider,
     ColliderShape,
     ContactEnded,
     ContactStarted,
@@ -22,6 +23,9 @@ priv use sprout_game.{
     PhysicsStep,
     PhysicsSweep,
     SweepShape,
+    TileBody,
+    TilePiece,
+    Transform,
     Vec3,
 }
 priv use sprout_physics.{
@@ -49,6 +53,11 @@ priv struct BodyRow : Copy, Clone {
     handle: BodyHandle3D,
     last: PhysicsObject,
 }
+priv struct TileRow3D : Copy, Clone {
+    handle: BodyHandle3D,
+    pose: Transform,
+    collider: Collider,
+}
 priv struct CharacterRow : Copy, Clone {
     handle: CharacterHandle3D,
     last: CharacterObject,
@@ -71,6 +80,8 @@ struct Space {
     priv actors: Map<u64, CharacterRow>,
     priv rows: Map<u64, BodyRow>,
     priv models: Map<u64, ModelRef>,
+    priv tiles: Map<u64, TileRow3D>,
+    priv retired_tiles: List<u64>,
     priv next_model: u64,
     priv joints: Map<u64, JointRow>,
     owners: Map<u64, Entity>,
@@ -91,6 +102,8 @@ Space {
                 resting: .new(),
                 rows: .new(),
                 models: .new(),
+                tiles: .new(),
+                retired_tiles: .new(),
                 next_model: 0,
                 joints: .new(),
                 owners: .new(),
@@ -100,6 +113,60 @@ Space {
                 read_contacts: .new(),
             },
         )
+    }
+    priv fn filter_tile(&mut self, handle: BodyHandle3D, collider: Collider, layers: u32): Result<(), String> {
+        self.world.set_filter(handle, ((1 as u32) << collider.layer) & layers, collider.mask & layers).map_err(fault)
+    }
+    fn remove_tiles(&mut self, id: u64): Result<(), String> {
+        if let Option.Some(row) = self.tiles.get(&id).map(|row| *row) {
+            self.world.remove(row.handle).map_err(fault)?
+            self.retired_tiles.push(row.handle.key())
+            let _ = self.tiles.remove(&id)
+        }
+        Result.Ok(())
+    }
+    priv fn body_of(&self, id: u64): Option<BodyHandle3D> {
+        self.rows.get(&id).map(|row| row.handle).or(self.tiles.get(&id).map(|row| row.handle))
+    }
+    /// Rebuild only after edits to the pieces/depth. A failed geometry or
+    /// allocation check never throws away the last usable collider.
+    fn lay(&mut self, settings: Physics, body: TileBody): Result<(), String> {
+        let id = body.entity.id
+        if let Option.Some(pieces) = body.pieces {
+            if pieces.is_empty() {
+                return self.remove_tiles(id)
+            }
+            let (points, faces) = tile_prisms(pieces.as_slice(), body.depth_3d)?
+            let mut mesh = MeshDesc3D.at(common.p(body.pose.position))
+            mesh.rotation = common.orientation(body.pose.rotation)
+            mesh.friction = 0.3
+            mesh.sensor = body.collider.sensor
+            let made = self.world.spawn_static_mesh(mesh, points.as_slice(), faces.as_slice()).map_err(fault)?
+            if let Result.Err(why) = self.filter_tile(made, body.collider, settings.enabled_layers) {
+                let _ = self.world.remove(made)
+                return Result.Err(why)
+            }
+            if let Result.Err(why) = self.remove_tiles(id) {
+                let _ = self.world.remove(made)
+                return Result.Err(why)
+            }
+            self.owners.insert(made.key(), body.entity)
+            self.tiles.insert(id, TileRow3D { handle: made, pose: body.pose, collider: body.collider })
+        } else if let Option.Some(old) = self.tiles.get(&id).map(|row| *row) {
+            if old.pose != body.pose {
+                self.world
+                    .teleport(old.handle, common.p(body.pose.position), common.orientation(body.pose.rotation), false)
+                    .map_err(fault)?
+            }
+            if old.collider.sensor != body.collider.sensor {
+                self.world.set_trigger(old.handle, body.collider.sensor).map_err(fault)?
+            }
+            if old.collider.layer != body.collider.layer || old.collider.mask != body.collider.mask {
+                self.filter_tile(old.handle, body.collider, settings.enabled_layers)?
+            }
+            self.tiles.insert(id, TileRow3D { handle: old.handle, pose: body.pose, collider: body.collider })
+        }
+        Result.Ok(())
     }
     fn model_source(&mut self, entity: Entity, root: str, file: str, revision: u64): Result<u64, String> {
         if let Option.Some(old) = self.models.get(&entity.id) {
@@ -370,9 +437,9 @@ Space {
         Result.Ok(())
     }
     priv fn still_touching(&self, a: Entity, b: Entity): Result<bool, String> {
-        let row_a = self.rows.get(&a.id) orelse return Result.Ok(false)
-        let row_b = self.rows.get(&b.id) orelse return Result.Ok(false)
-        self.world.touching(row_a.handle, row_b.handle).map_err(fault)
+        let handle_a = self.body_of(a.id) orelse return Result.Ok(false)
+        let handle_b = self.body_of(b.id) orelse return Result.Ok(false)
+        self.world.touching(handle_a, handle_b).map_err(fault)
     }
     fn hold(&mut self, a: Entity, b: Entity, sensor: bool): Result<bool, String> {
         if !self.still_touching(a, b)? {
@@ -392,6 +459,17 @@ Space {
     ): Result<(), String> {
         if settings.gravity != self.last_settings.gravity {
             self.world.set_gravity(common.p(settings.gravity)).map_err(fault)?
+        }
+        if settings.enabled_layers != self.last_settings.enabled_layers {
+            for (_, row) in self.tiles.iter() {
+                self.world
+                    .set_filter(
+                        row.handle,
+                        ((1 as u32) << row.collider.layer) & settings.enabled_layers,
+                        row.collider.mask & settings.enabled_layers,
+                    )
+                    .map_err(fault)?
+            }
         }
         let mut wanted = Map<u64, PhysicsObject>.new()
         for o in objects {
@@ -517,12 +595,16 @@ Space {
         for (_, key) in retired.into_iter() {
             let _ = self.owners.remove(&key)
         }
+        for key in self.retired_tiles.iter() {
+            let _ = self.owners.remove(&key)
+        }
+        self.retired_tiles.clear()
         self.last_settings = settings
         Result.Ok(())
     }
     fn sweep(&self, q: PhysicsSweep): Result<Option<PhysicsHit>, String> {
         let c = q.cast
-        let skip = self.rows.get(&c.exclude.id).map(|who| who.handle)
+        let skip = self.body_of(c.exclude.id)
         let rot = common.orientation(q.rotation)
         let hit = match q.shape {
             SweepShape.Box(half) => self.world.cast_box_filtered(
@@ -566,7 +648,7 @@ Space {
         }
     }
     fn cast(&self, q: PhysicsCast): Result<Option<PhysicsHit>, String> {
-        let skip = self.rows.get(&q.exclude.id).map(|who| who.handle)
+        let skip = self.body_of(q.exclude.id)
         let hit = self.world
             .cast_sphere_filtered(common.p(q.origin), common.p(q.delta), q.radius, u32.MAX, q.layers, q.sensors, skip)
             .map_err(fault)?
@@ -588,4 +670,53 @@ Space {
             Option.None => Result.Ok(Option.None),
         }
     }
+}
+
+// Each decomposed convex outline becomes a closed prism, with outward
+// winding even if the authored XY scale is mirrored. Holes stay empty.
+priv fn tile_prisms(pieces: [TilePiece], depth: f32): Result<(List<PhysicsVec3>, List<MeshTriangle3D>), String> {
+    if !depth.is_finite() || depth < 0.001 {
+        return Result.Err("invalid 3D tile thickness".to_string())
+    }
+    let half = depth * 0.5
+    let mut points = List<PhysicsVec3>.new()
+    let mut faces = List<MeshTriangle3D>.new()
+    for piece in pieces {
+        let n = piece.corners.len()
+        if piece.one_way {
+            return Result.Err("one-way tile collision is planar only; use a solid outline for 3D".to_string())
+        }
+        if n < 3 || n > 262144 / 4 || points.len() + 2 * n > 262144 || faces.len() + 4 * n - 4 > 262144 {
+            return Result.Err("3D tile collider exceeds the 262144 vertex/triangle mesh budget".to_string())
+        }
+        let mut area = 0.0 as f64
+        for i in 0..n {
+            let (x, y) = piece.corners[i]
+            let (xx, yy) = piece.corners[(i + 1) % n]
+            area += (x as f64) * (yy as f64) - (y as f64) * (xx as f64)
+        }
+        if !area.is_finite() || area == 0.0 {
+            return Result.Err("degenerate 3D tile outline".to_string())
+        }
+        let base = points.len() as u32
+        let up = base + n as u32
+        for z in [-half, half] {
+            for i in 0..n {
+                let (x, y) = piece.corners[if area > 0.0 { i } else { n - 1 - i }]
+                points.push(PhysicsVec3.new(x, y, z))
+            }
+        }
+        for i in 1..n - 1 {
+            let k = i as u32
+            faces.push(MeshTriangle3D { a: base, b: base + k + 1, c: base + k })
+            faces.push(MeshTriangle3D { a: up, b: up + k, c: up + k + 1 })
+        }
+        for i in 0..n {
+            let a = i as u32
+            let b = ((i + 1) % n) as u32
+            faces.push(MeshTriangle3D { a: base + a, b: base + b, c: up + b })
+            faces.push(MeshTriangle3D { a: base + a, b: up + b, c: up + a })
+        }
+    }
+    Result.Ok((points, faces))
 }
