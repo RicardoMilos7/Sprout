@@ -181,6 +181,64 @@ that changes, so put all of it into `value`: `&(land.gold, owner.clone())`. A vi
 tables takes a `KeptRows` for each. Below some thousand rows, `table.add(TableRow.new(…))` is
 enough.
 
+## Text with colours, icons and links
+
+```carrot,ignore
+let marks = Markup.new()
+    .icon("gold", "art/gold.png")
+    .style("good", Piece.text("").color(0x8fd694ff))
+Ui.rich(marks.read_with("[good]+{{n}}[/] [gold] from [link=land/7]**{{who}}**[/]", |name| {
+    match name {
+        "n" => language.value.short(12400.0),
+        _ => player.name.clone(),
+    }
+}))
+```
+
+| Markup | |
+| --- | --- |
+| `[gold]` | an icon with this name, as tall as the line |
+| `[good]…[/]` | a style with this name |
+| `**…**`, `[b]`, `[u]`, `[s]`, `[big]`, `[small]`, `[#ff8a7a]` | bold, underlined, struck, larger, smaller, a colour |
+| `[link=NAME]…[/]` | a link |
+| `\[`, `\*` | the sign itself |
+
+- **Icons and styles** of the project are in `screens/text.markup.json`. A game has them as the
+  resource `Markup`, so take `marks: Res<Markup>` and `marks.value.read_with(…)`. In a screen file,
+  `{ "Markup": "[good]+{Purse.coins}[/]" }` takes the place of `Text`.
+- **Names of players are safe.** What fills a `{name}` is never read as markup. `Ui.text` and
+  `Rich.words` read none at all.
+- **A mistake** stays in the text as it was written, and the log says once what is wrong and in
+  which screen.
+- **From code** without markup: `Rich.new().add(Piece.text("Trade").bold().link("trade")).words(" …")`.
+- **A link** is heard by every system with `EventReader<LinkPressed>`, and `Piece.sends(&event)`
+  sends an event of your own. The player presses it, or reaches it with Tab and presses Enter.
+- **Lines** wrap by the rules of Unicode. `.lines(2)` shows two at most and ends with `…`, and
+  `.side(Place.End)` moves the text to the other side. Hebrew starts at the right by itself.
+- **In a table:** `TableCell.rich(…)`, or `{ "Markup": "…" }` among the `looks` in a file.
+  `wrapping()` makes each row as tall as its text, and `following()` keeps a log at its end until
+  the player scrolls up. Enter in a cell follows its first link.
+
+```json
+{
+  "icons": { "gold": "art/gold.png" },
+  "styles": { "good": [{ "Color": 2413204735 }], "bad": [{ "Color": 4287265535 }, "Bold"] }
+}
+```
+
+A colour in a file is the number `0xrrggbbaa` written in decimal.
+
+**Numbers, money and dates** are written for the language of the player with the resource
+`Language`, which starts as that of the computer (on macOS and Linux that of `LANG`):
+`number(1234.5, 1)`, `short(12400.0)` (12.4K), `percent`, `money(12.5, "EUR")` and
+`date(1444, 11, 11)`. Set `language.value.tag = "de"` for another one. For thousands of values,
+take `let writer = language.value.writer()` once.
+
+[games/realm-demo](../games/realm-demo/README.md) has a chronicle of 5,000 such lines. In a release
+build at 1920×1080 on a Radeon RX 7800 XT, a frame that scrolls through it takes 1.0 to 1.2 ms with
+the picture, 99 % below 2.3 ms ([text_speed](../packages/player/examples/text_speed.ct)). A line
+more takes 26 ms if the view makes all of them again. `KeptRows` avoids that.
+
 ## Input
 
 - **Pointer and touch:** a screen takes what is on it. Between its elements, and where it has
@@ -204,7 +262,8 @@ assert_eq(stage.screen("market").unwrap().find("coins").unwrap().words(), "11 co
 ```
 
 `"lands/p7"` selects the row `p7` of the table `lands`, and `"lands/p7/3"` presses the button in
-its column 3, counted from 0.
+its column 3, counted from 0. `"news/link:trade"` and `"log/n1/0/link:trade"` follow a link in a text and
+in a cell.
 
 Over [`sprout remote`](../packages/remote/README.md), `game.inspect` lists the open screens
 with their keyed elements, `game.step` presses one with `"press": ["market/Rake"]`, and
@@ -214,7 +273,12 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
 - A game cannot draw an element of its own or use other widgets of Radish.
-- A table has at most 100,000 rows and 64 columns, and all rows are equally tall.
+- A table has at most 100,000 rows and 64 columns. A text has at most 2,000 pieces.
+- **Chinese, Japanese, Korean, Arabic, Hindi and Thai** wrap and are put in order, but most of
+  their letters are drawn as boxes on Windows
+  ([carrot#2283](https://github.com/RicardoMilos7/carrot/issues/2283)). Latin, Greek, Cyrillic
+  and Hebrew letters are there.
+- Screen files and `screens/text.markup.json` are read when the game starts.
 - Screen readers get the rows that are laid out, with their columns and what is selected, but not
   how many there are in all ([carrot#2281](https://github.com/RicardoMilos7/carrot/issues/2281)).
 

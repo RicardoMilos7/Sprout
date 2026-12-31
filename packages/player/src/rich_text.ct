@@ -1,0 +1,714 @@
+//! Lays out and draws text whose pieces look different: wrapped, aligned, with icons, links and
+//! right-to-left words.
+priv use std.sync.Mutex
+priv use unicode
+
+priv use fonts.{Font, SansWeight}
+priv use images.Image
+priv use radish.{Align, DisplayList, Element, Kind, Limits, Rect, Style, TextAtlas, TextFace}
+priv use sprout_game.{PieceLook, Place, Rich}
+
+/// The part of a rich text whose width says how it wraps. See `GameScreens.fit`.
+const RICH_SHEET: str = "rich-text"
+priv const LINK_COLOR: u32 = 0x8ab8ffff
+priv const MOST_WIDTHS: usize = 20_000
+priv const MOST_FACES: usize = 24
+priv const FIRST_HASH: u64 = 0xcbf29ce484222325
+/// An icon stands in the text for one letter. The first one makes lines break around it as
+/// around a letter, the second one lets it stand where it is among right-to-left words.
+priv const ICON_BREAK: str = "\u{2190}"
+priv const ICON_MARK: str = "\u{fffc}"
+
+/// The letters of rich texts and how wide words are, for all of a window.
+struct RichShop {
+    scale: f64,
+    face: TextFace,
+    priv faces: List<(u64, Shared<Font>)>,
+    priv widths: Map<u64, f64>,
+    priv own: TextAtlas,
+    /// For letters that the usual face does not have. BLOCKED(carrot#2283)
+    priv other: TextAtlas,
+    priv has_other: Option<bool>,
+}
+RichShop {
+    fn new(): RichShop {
+        let mut other = TextAtlas.new()
+        other.use_text_face(TextFace.System)
+        RichShop {
+            scale: 1.0,
+            face: TextFace.Embedded,
+            faces: .new(),
+            widths: .new(),
+            own: TextAtlas.new(),
+            other,
+            has_other: Option.None,
+        }
+    }
+    /// What the window draws its text with. True when that is new.
+    fn suit(&mut self, scale: f64, face: TextFace): bool {
+        if self.scale == scale && self.face == face {
+            return false
+        }
+        self.scale = scale
+        self.face = face
+        self.faces.clear()
+        self.widths.clear()
+        self.own.use_text_face(face)
+        true
+    }
+    priv fn pixels(&self, size: f64): f64 {
+        (size * self.scale).max(1.0).min(512.0)
+    }
+    priv fn style(&self, size: f64, bold: bool, other: bool): u64 {
+        (self.pixels(size) * 64.0) as u64 * 4 + (if bold { 2 } else { 0 }) + (if other { 1 } else { 0 })
+    }
+    priv fn font(&mut self, size: f64, bold: bool, other: bool): Shared<Font> {
+        let style = self.style(size, bold, other)
+        for one in self.faces.iter() {
+            if one.0 == style {
+                return one.1.clone()
+            }
+        }
+        let face = if other { TextFace.System } else { self.face }
+        let font = Shared.new(face.font(self.pixels(size), weight(bold)))
+        if self.faces.len() >= MOST_FACES {
+            let _ = self.faces.remove(0)
+        }
+        self.faces.push((style, font.clone()))
+        font
+    }
+    priv fn width(&mut self, text: str, size: f64, bold: bool, other: bool): f64 {
+        if text.is_empty() {
+            return 0.0
+        }
+        let mut key = self.style(size, bold, other) ^ FIRST_HASH
+        for b in text.bytes() {
+            key = (key ^ b as u64).wrapping_mul(0x100000001b3)
+        }
+        if let Option.Some(n) = self.widths.get(&key) {
+            return *n
+        }
+        let n = self.font(size, bold, other).get().measure(text) / self.scale
+        if self.widths.len() >= MOST_WIDTHS {
+            self.widths.clear()
+        }
+        let _ = self.widths.insert(key, n)
+        n
+    }
+    /// The parts of a text and whether the usual face lacks their letters.
+    priv fn parts(&mut self, text: str, look: &Look): List<(usize, usize, bool)> {
+        let mut out = List<(usize, usize, bool)>.new()
+        if text.is_ascii() || !self.can_help() {
+            out.push((0, text.len(), false))
+            return out
+        }
+        let font = self.font(look.size, look.bold, false)
+        let mut at: usize = 0
+        while at < text.len() {
+            let end = unicode.next_grapheme(text, at)
+            let part = text[at..end]
+            let mut lacks = part.chars().any(|c| !c.is_whitespace() && !font.get().has_glyph(c))
+            let n = out.len()
+            // A space goes with the word before it.
+            if n > 0 && part.trim().is_empty() {
+                lacks = out[n - 1].2
+            }
+            if n > 0 && out[n - 1].2 == lacks {
+                out[n - 1].1 = end
+            } else {
+                out.push((at, end, lacks))
+            }
+            at = end
+        }
+        out
+    }
+    priv fn can_help(&mut self): bool {
+        if let Option.Some(it) = self.has_other {
+            return it
+        }
+        let it = Font.system_checked(16.0).is_ok()
+        self.has_other = Option.Some(it)
+        it
+    }
+}
+priv fn weight(bold: bool): SansWeight {
+    if bold {
+        SansWeight.SemiBold
+    } else {
+        SansWeight.Regular
+    }
+}
+
+/// How the whole text looks where a piece says nothing else.
+struct RichBase : Copy, Clone {
+    size: f64,
+    color: u32,
+}
+priv struct Look {
+    size: f64,
+    color: u32,
+    back: u32,
+    bold: bool,
+    under: bool,
+    struck: bool,
+    link: bool,
+    icon: Option<Shared<Image>>,
+}
+Look {
+    priv fn of(looks: &List<PieceLook>, base: RichBase, pictures: &Map<String, Shared<Image>>): Look {
+        let mut out = Look {
+            size: base.size,
+            color: 0,
+            back: 0,
+            bold: false,
+            under: false,
+            struck: false,
+            link: false,
+            icon: Option.None,
+        }
+        for one in looks.iter() {
+            match one {
+                PieceLook.Color(c) => out.color = c,
+                PieceLook.Back(c) => out.back = c,
+                PieceLook.Bold => out.bold = true,
+                PieceLook.Under => out.under = true,
+                PieceLook.Struck => out.struck = true,
+                PieceLook.Size(n) => out.size = base.size * n as f64,
+                PieceLook.Icon(file) => out.icon = pictures.get(&file).map(|p| (*p).clone()),
+                PieceLook.Link(_) | PieceLook.Sends(_) => out.link = true,
+            }
+        }
+        if out.link {
+            out.under = true
+        }
+        if out.color == 0 {
+            out.color = if out.link { LINK_COLOR } else { base.color }
+        }
+        out
+    }
+    /// Width and height of its icon.
+    priv fn icon_size(&self): (f64, f64) {
+        match self.icon {
+            Option.Some(image) => {
+                let (w, h) = (image.get().width() as f64, image.get().height() as f64)
+                let tall = (self.size * 1.25).round()
+                ((tall * w / h.max(1.0)).min(tall * 4.0), tall)
+            }
+            Option.None => (0.0, 0.0),
+        }
+    }
+}
+
+priv struct Stroke {
+    text: String,
+    x: f64,
+    base: f64,
+    size: f64,
+    color: u32,
+    bold: bool,
+    other: bool,
+}
+priv struct Block : Copy, Clone {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: u32,
+}
+/// Where a link can be pressed. One that goes on in the next line has two.
+struct Touch : Copy, Clone, Debug {
+    piece: usize,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+/// A text with a place for each of its parts.
+struct Laid {
+    /// Of its longest line, were nothing wrapped.
+    natural: f64,
+    height: f64,
+    lines: usize,
+    touches: List<Touch>,
+    priv strokes: List<Stroke>,
+    priv behind: List<Block>,
+    priv over: List<Block>,
+    priv icons: List<(Shared<Image>, Rect)>,
+}
+
+/// The letters of a text, and which piece each belongs to.
+priv struct Whole {
+    text: String,
+    breaks: String,
+    /// Start, end and piece.
+    spans: List<(usize, usize, usize)>,
+    looks: List<Look>,
+}
+Whole {
+    priv fn new(rich: &Rich, base: RichBase, pictures: &Map<String, Shared<Image>>): Whole {
+        let mut out = Whole { text: .new(), breaks: .new(), spans: .new(), looks: .new() }
+        for (i, piece) in rich.pieces.iter().enumerate() {
+            let look = Look.of(&piece.looks, base, pictures)
+            let from = out.text.len()
+            if look.icon.is_some() {
+                out.text.push_str(ICON_MARK)
+                out.breaks.push_str(ICON_BREAK)
+            } else {
+                for c in piece.text.chars() {
+                    let c = if c == '\t' { ' ' } else { c }
+                    if c != '\r' {
+                        out.text.push(c)
+                        out.breaks.push(c)
+                    }
+                }
+            }
+            out.looks.push(look)
+            if out.text.len() > from {
+                out.spans.push((from, out.text.len(), i))
+            }
+        }
+        out
+    }
+    /// The parts of the pieces between two places.
+    priv fn between(&self, from: usize, to: usize): List<(usize, usize, usize)> {
+        let mut out = List<(usize, usize, usize)>.new()
+        let (mut low, mut high) = (0 as usize, self.spans.len())
+        while low < high {
+            let mid = (low + high) / 2
+            if self.spans[mid].1 <= from {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        for one in self.spans[low..self.spans.len()].iter() {
+            if one.0 >= to {
+                break
+            }
+            out.push((one.0.max(from), one.1.min(to), one.2))
+        }
+        out
+    }
+    priv fn wide(&self, shop: &mut RichShop, from: usize, to: usize): f64 {
+        let mut out = 0.0
+        for (a, b, piece) in self.between(from, to).iter() {
+            let look = &self.looks[piece]
+            if look.icon.is_some() {
+                out += look.icon_size().0
+                continue
+            }
+            let text = self.text[a..b]
+            for (i, j, other) in shop.parts(text, look).iter() {
+                out += shop.width(text[i..j], look.size, look.bold, other)
+            }
+        }
+        out
+    }
+    /// The end of a line without the spaces there.
+    priv fn trimmed(&self, from: usize, to: usize): usize {
+        from + self.text[from..to].trim_end().len()
+    }
+}
+priv struct Line : Copy, Clone {
+    from: usize,
+    to: usize,
+    /// Its text goes on, and what does not fit is "…".
+    cut: bool,
+}
+
+/// Lay out a text in lines that are at most this wide.
+fn lay(
+    shop: &mut RichShop,
+    rich: &Rich,
+    base: RichBase,
+    pictures: &Map<String, Shared<Image>>,
+    width: f64,
+    most: u32,
+): Laid {
+    let whole = Whole.new(rich, base, pictures)
+    let (mut lines, natural) = wrap(shop, &whole, width)
+    if most > 0 && lines.len() > most as usize {
+        lines.truncate(most as usize)
+        let last = lines.len() - 1
+        lines[last] = shorten(shop, &whole, lines[last], width)
+    }
+    let mut out = Laid {
+        natural: (natural * shop.scale).ceil() / shop.scale + 1.0,
+        height: 0.0,
+        lines: lines.len(),
+        touches: .new(),
+        strokes: .new(),
+        behind: .new(),
+        over: .new(),
+        icons: .new(),
+    }
+    let turned = whole.text.chars().any(|c| right_to_left(c))
+    let mut order = Order { from: 0, to: 0, base: 0, offsets: .new(), levels: .new() }
+    for line in lines.iter() {
+        if turned && line.from >= order.to {
+            order = Order.of(whole.text.as_str(), line.from)
+        }
+        place_line(
+            shop,
+            &whole,
+            line,
+            if turned { Option.Some(&order) } else { Option.None },
+            rich.side,
+            base,
+            width,
+            &mut out,
+        )
+    }
+    out
+}
+priv fn wrap(shop: &mut RichShop, whole: &Whole, width: f64): (List<Line>, f64) {
+    let (mut natural, mut paragraph) = (0.0, 0.0)
+    let mut out = List<Line>.new()
+    let text = whole.text.as_str()
+    // Half a pixel more: the room is rounded to whole ones.
+    let room = width + 0.5
+    let mut start: usize = 0
+    let mut used = 0.0
+    let mut from: usize = 0
+    for to in unicode.line_breaks(whole.breaks.as_str()).iter() {
+        if to == 0 {
+            continue
+        }
+        let end = whole.trimmed(from, to)
+        let mut wide = whole.wide(shop, from, end)
+        let space = whole.wide(shop, end, to)
+        natural = natural.max(paragraph + wide)
+        paragraph += wide + space
+        if used + wide > room && from > start {
+            out.push(Line { from: start, to: from, cut: false })
+            start = from
+            used = 0.0
+        }
+        if wide > room {
+            // A word longer than a line.
+            let mut at = from
+            while at < end {
+                let next = unicode.next_grapheme(text, at)
+                let one = whole.wide(shop, at, next)
+                if used + one > room && at > start {
+                    out.push(Line { from: start, to: at, cut: false })
+                    start = at
+                    used = 0.0
+                }
+                used += one
+                at = next
+            }
+            wide = 0.0
+        }
+        used += wide + space
+        if to < text.len() && unicode.is_mandatory_break(text, to) {
+            out.push(Line { from: start, to, cut: false })
+            start = to
+            used = 0.0
+            paragraph = 0.0
+        }
+        from = to
+    }
+    if start < text.len() || out.is_empty() {
+        out.push(Line { from: start, to: text.len(), cut: false })
+    }
+    (out, natural)
+}
+/// As much of a line as leaves room for "…".
+priv fn shorten(shop: &mut RichShop, whole: &Whole, line: Line, width: f64): Line {
+    let text = whole.text.as_str()
+    let mut to = whole.trimmed(line.from, line.to)
+    loop {
+        let piece = whole.between(line.from, to.max(line.from + 1)).last().map(|s| s.2) orelse 0
+        let look = &whole.looks[piece]
+        let dots = shop.width("…", look.size, look.bold, false)
+        if to <= line.from || whole.wide(shop, line.from, to) + dots <= width + 0.5 {
+            return Line { from: line.from, to, cut: true }
+        }
+        to = whole.trimmed(line.from, unicode.previous_grapheme(text, to))
+    }
+}
+
+/// Which way the letters of a paragraph go.
+priv struct Order {
+    from: usize,
+    to: usize,
+    base: u8,
+    offsets: List<usize>,
+    levels: List<u8>,
+}
+Order {
+    priv fn of(text: str, from: usize): Order {
+        let to = text[from..text.len()].find('\n').map(|i| from + i + 1) orelse text.len()
+        let found = unicode.bidi_line(text[from..to], unicode.Direction.Auto)
+        Order { from, to, base: found.base_level, offsets: found.offsets, levels: found.levels }
+    }
+    /// Parts of a line from left to right, and whether each is read from right to left.
+    priv fn runs(&self, from: usize, to: usize): List<(usize, usize, bool)> {
+        let mut runs = List<(usize, usize, u8)>.new()
+        let mut last = self.base
+        for i in 0..self.levels.len() {
+            let (a, b) = (self.from + self.offsets[i], self.from + self.offsets[i + 1])
+            if a < from || b > to {
+                continue
+            }
+            // Signs that are not shown go with what is before them.
+            let level = if self.levels[i] == 255 { last } else { self.levels[i] }
+            last = level
+            let n = runs.len()
+            if n > 0 && runs[n - 1].2 == level {
+                runs[n - 1].1 = b
+            } else {
+                runs.push((a, b, level))
+            }
+        }
+        let mut high = runs.iter().map(|r| r.2).max() orelse 0
+        while high > 0 {
+            let mut i: usize = 0
+            while i < runs.len() {
+                let mut j = i
+                while j < runs.len() && runs[j].2 >= high {
+                    j += 1
+                }
+                let (mut a, mut b) = (i, j)
+                while a + 1 < b {
+                    b -= 1
+                    runs.swap(a, b)
+                    a += 1
+                }
+                i = j + 1
+            }
+            high -= 1
+        }
+        runs.iter().map(|r| (r.0, r.1, r.2 % 2 == 1)).collect()
+    }
+}
+priv fn right_to_left(c: char): bool {
+    let n = c as u32
+    n >= 0x590 && n <= 0x8ff
+        || n == 0x200f
+        || n == 0x202b
+        || n == 0x202e
+        || n == 0x2067
+        || n >= 0xfb1d && n <= 0xfdff
+        || n >= 0xfe70 && n <= 0xfeff
+        || n >= 0x10800 && n <= 0x10fff
+        || n >= 0x1e800 && n <= 0x1efff
+}
+
+priv fn place_line(
+    shop: &mut RichShop,
+    whole: &Whole,
+    line: Line,
+    order: Option<&Order>,
+    side: Place,
+    base: RichBase,
+    width: f64,
+    out: &mut Laid,
+) {
+    let scale = shop.scale
+    let to = whole.trimmed(line.from, line.to)
+    // How far the letters go up and down from their line.
+    let own = shop.font(base.size, false, false)
+    let (mut up, mut down) = (own.get().ascent() / scale, own.get().descent() / scale)
+    let mut tall = own.get().line_height() / scale
+    for (_, _, piece) in whole.between(line.from, to).iter() {
+        let look = &whole.looks[piece]
+        if look.icon.is_some() {
+            let half = look.icon_size().1 * 0.5
+            up = up.max(half + look.size * 0.36)
+            down = down.max(half - look.size * 0.36)
+        } else {
+            let font = shop.font(look.size, look.bold, false)
+            up = up.max(font.get().ascent() / scale)
+            down = down.max(font.get().descent() / scale)
+            tall = tall.max(font.get().line_height() / scale)
+        }
+    }
+    let top = out.height
+    let height = ((up + down).max(tall) * scale).ceil() / scale
+    let line_y = ((top + (height - up - down) * 0.5 + up) * scale).round() / scale
+
+    // The parts from left to right.
+    let mut parts = List<(usize, usize, usize, bool)>.new()
+    let mut back = false
+    match order {
+        Option.Some(order) => {
+            back = order.base % 2 == 1
+            for (a, b, turned) in order.runs(line.from, to).iter() {
+                let mut inside = whole.between(a, b)
+                if turned {
+                    inside.reverse()
+                }
+                for one in inside.iter() {
+                    parts.push((one.0, one.1, one.2, turned))
+                }
+            }
+        }
+        Option.None => {
+            for one in whole.between(line.from, to).iter() {
+                parts.push((one.0, one.1, one.2, false))
+            }
+        }
+    }
+    let mut x = 0.0
+    let first = (out.strokes.len(), out.behind.len(), out.over.len(), out.icons.len(), out.touches.len())
+    let last = whole.between(line.from, to.max(line.from + 1)).last().map(|s| s.2) orelse 0
+    if line.cut && back {
+        x += dots(shop, &whole.looks, last, x, line_y, out)
+    }
+    for (a, b, piece, turned) in parts.iter() {
+        let look = &whole.looks[piece]
+        let from = x
+        if let Option.Some(image) = look.icon.clone() {
+            let (w, h) = look.icon_size()
+            out.icons.push((image, Rect { x, y: line_y - look.size * 0.36 - h * 0.5, width: w, height: h }))
+            x += w
+        } else {
+            let text = whole.text[a..b]
+            let mut faces = shop.parts(text, look)
+            if turned {
+                faces.reverse()
+            }
+            for (i, j, other) in faces.iter() {
+                let part = text[i..j]
+                let words = if turned && !unicode.is_rtl(part) { mirrored(part) } else { part.to_string() }
+                let w = shop.width(words.as_str(), look.size, look.bold, other)
+                out.strokes.push(
+                    Stroke { text: words, x, base: line_y, size: look.size, color: look.color, bold: look.bold, other },
+                )
+                x += w
+            }
+        }
+        let thick = (look.size / 14.0 * scale).round().max(1.0) / scale
+        if look.back & 0xff != 0 {
+            out.behind.push(Block { x: from, y: top, w: x - from, h: height, color: look.back })
+        }
+        if look.under && look.icon.is_none() {
+            let y = ((line_y + look.size * 0.12) * scale).round() / scale
+            out.over.push(Block { x: from, y, w: x - from, h: thick, color: look.color })
+        }
+        if look.struck {
+            let y = ((line_y - look.size * 0.3) * scale).round() / scale
+            out.over.push(Block { x: from, y, w: x - from, h: thick, color: look.color })
+        }
+        if look.link {
+            let n = out.touches.len()
+            if n > first.4 && out.touches[n - 1].piece == piece {
+                out.touches[n - 1].w = x - out.touches[n - 1].x
+            } else {
+                out.touches.push(Touch { piece, x: from, y: top, w: x - from, h: height })
+            }
+        }
+    }
+    if line.cut && !back {
+        x += dots(shop, &whole.looks, last, x, line_y, out)
+    }
+    out.height = top + height
+    // Move the line to its side.
+    let right = match side {
+        Place.Start | Place.Fill => back,
+        Place.End => !back,
+        Place.Center => false,
+    }
+    let free = if width < 1.0e6 { (width - x).max(0.0) } else { 0.0 }
+    let by = if side == Place.Center { free * 0.5 } else if right { free } else { 0.0 }
+    if by > 0.0 {
+        let by = (by * scale).round() / scale
+        for i in first.0..out.strokes.len() {
+            out.strokes[i].x += by
+        }
+        for i in first.1..out.behind.len() {
+            out.behind[i].x += by
+        }
+        for i in first.2..out.over.len() {
+            out.over[i].x += by
+        }
+        for i in first.3..out.icons.len() {
+            out.icons[i].1.x += by
+        }
+        for i in first.4..out.touches.len() {
+            out.touches[i].x += by
+        }
+    }
+}
+/// Signs alone do not show that they are read from right to left, so they are turned here.
+priv fn mirrored(signs: str): String {
+    signs.chars().rev().map(|c| unicode.mirrored(c)).collect()
+}
+priv fn dots(shop: &mut RichShop, looks: &List<Look>, piece: usize, x: f64, base: f64, out: &mut Laid): f64 {
+    let look = &looks[piece]
+    out.strokes.push(
+        Stroke {
+            text: "…".to_string(),
+            x,
+            base,
+            size: look.size,
+            color: look.color,
+            bold: look.bold,
+            other: false,
+        },
+    )
+    shop.width("…", look.size, look.bold, false)
+}
+
+Laid {
+    fn draw(&self, frame: &mut DisplayList, shop: &mut RichShop) {
+        for b in self.behind.iter() {
+            frame.rect(b.x, b.y, b.w, b.h, 2.0, b.color)
+        }
+        for (image, at) in self.icons.iter() {
+            frame.image(image.clone(), at.x, at.y, at.width, at.height)
+        }
+        for s in self.strokes.iter() {
+            let atlas = if s.other { &mut shop.other } else { &mut shop.own }
+            let _ = atlas.line(frame, s.text.as_str(), s.x, s.base, 0.0, 0.0, 0.0, s.size, s.color, weight(s.bold))
+        }
+        shop.own.finish(frame)
+        shop.other.finish(frame)
+        for b in self.over.iter() {
+            frame.rect(b.x, b.y, b.w, b.h, 0.0, b.color)
+        }
+    }
+}
+
+/// The element of a laid out text. `sheet` when its place decides how it wraps, and `stops` when
+/// Tab goes to its links.
+fn rich_view<M: Clone, F: Fn(usize): M>(
+    laid: &Shared<Laid>,
+    shop: &Shared<Mutex<RichShop>>,
+    rich: &Rich,
+    version: u64,
+    sheet: bool,
+    stops: bool,
+    pressed: F,
+): Element<M> {
+    let (mine, letters) = ((*laid).clone(), (*shop).clone())
+    let (w, h) = (laid.get().natural, laid.get().height)
+    let mut canvas = radish
+        .canvas<M>(w, h, |frame: &mut DisplayList, _b: Rect| {
+            let (own, all) = (mine.get(), letters.get())
+            all.lock(|shop| own.draw(frame, shop))
+        })
+        .memo(version)
+    if sheet {
+        canvas = canvas.key(RICH_SHEET)
+    }
+    let mut items = List<Element<M>>.new()
+    items.push(canvas)
+    let mut seen = Set<usize>.new()
+    for (i, at) in laid.get().touches.iter().enumerate() {
+        let first = seen.insert(at.piece)
+        let link = Element<M>
+            .new(Kind.Stack)
+            .on_press(pressed(at.piece))
+            .tab_stop(stops && first)
+            .role(radish.Role.Button)
+            .named(rich.pieces[at.piece].text.as_str())
+            .styled(Style.new().hovered(0xffffff26).pressed(0xffffff40).rounded(3.0))
+            .cursor(radish.CursorIcon.Pointer)
+            .key(format("link:{}:{}", at.piece, i).as_str())
+        items.push(link.at(at.x, at.y).width(at.w).height(at.h))
+    }
+    Element<M>.group(Kind.Stack, items).align_children(Align.Stretch).constrain(Limits.new(0.0, h, 1.0e12, 1.0e12))
+}

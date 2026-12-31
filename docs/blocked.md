@@ -18,6 +18,7 @@ Still open in Carrot:
 | [carrot#2275](https://github.com/RicardoMilos7/carrot/issues/2275) | `u128` says it implements `Deserialize`, but reading one does not compile. | In `problems` of `packages/game/src/entries.ct`, reach the items of a list through an interface implemented for `List<T>` instead of `T.params`. |
 | [carrot#2278](https://github.com/RicardoMilos7/carrot/issues/2278) | `ellipsize()` cuts text that fits, at some scales. | In `inside` of `packages/player/src/table_view.ct`, use `text(…).ellipsize()` for all sides, without the paragraph. |
 | [carrot#2281](https://github.com/RicardoMilos7/carrot/issues/2281) | A table that only has its visible rows cannot tell screen readers how many there are. | Say row and number of rows in `packages/player/src/table_view.ct`, and remove the limit from `docs/game-screens.md`. |
+| [carrot#2283](https://github.com/RicardoMilos7/carrot/issues/2283) | On a plain Windows PC no face has Arabic, Chinese, Japanese, Korean, Hindi or Thai letters. | Remove the choice of a face in `packages/player/src/rich_text.ct`, take pictures of the chronicle of `games/realm-demo` in these scripts, and close #144. |
 
 Done at this pin (December 30, 2026): windows open on Windows with Carrot's own graphics
 library ([#2262](https://github.com/RicardoMilos7/carrot/issues/2262)), Studio's event loop

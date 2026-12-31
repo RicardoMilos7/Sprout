@@ -10,6 +10,13 @@ qualification.
 
 ### Added
 
+- Texts of a game can have colours, bold and larger words, icons and links, from markup or from
+  code. They wrap, end with "…", and run from right to left where the language does. Names of
+  players are never read as markup, and a mistake is told in the log. Rows of a table can be as tall
+  as their text, and a log stays at its end. `Language` writes numbers, money and dates as the
+  player's language does. `games/realm-demo` has a chronicle of 5,000 such lines. Letters of
+  Chinese, Japanese and Arabic are still missing on Windows.
+  See [the guide](docs/game-screens.md#text-with-colours-icons-and-links).
 - Screens of a game can have tables, lists and trees with thousands of rows. The player sorts by
   several columns, searches, makes columns wider or hides them, selects rows and folds branches,
   with the pointer or the keyboard. Cells hold numbers, bars, pictures and buttons. Selection and
