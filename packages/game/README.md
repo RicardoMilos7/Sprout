@@ -1220,3 +1220,31 @@ match logic in deterministic fixed systems and compare only explicitly shared
 game state, not local UI, audio or graphics output. Player data and simulation
 code still have to match across peers. Save/restore retains the fixed clock;
 loading replay data is not a substitute for negotiating compatible versions.
+
+### Layered model animation
+
+A model can blend a second animation independently over a named bone and
+its descendants. This example keeps the base walk going while changing only
+the upper body:
+
+```carrot
+#[system]
+fn wave(models: Query<&mut Model3D>) {
+    for model in models.iter() {
+        model.play("Walk")
+        let _ = model.play_layer("Wave", "Arm", 0.8)
+    }
+}
+```
+
+The layer has its own `layer_time`, `layer_speed` and `layer_looping`.
+`play_layer` with the same clip does not restart its clock; `clear_layer`
+removes it without restarting the base. Pausing the model holds both.
+Studio exposes the same fields for preview. An empty mask blends the whole
+pose, including morph weights; a named subtree preserves base morphs.
+Missing or non-unique bone names never apply a layer to an arbitrary joint.
+
+For custom rendering/attachments, the imported `Character` also exposes
+`bone_transform(&pose, "Hand")`, a model-space transform that can be composed
+with the owner entity's world transform. This does not yet automatically move
+a child scene entity or drive a character controller from root motion.
