@@ -766,7 +766,8 @@ their destinations. Fields on unrelated components are never guessed to be links
 
 Open **View → Open Screen Workspace** (or find it in the command palette) to work on files in
 `screens/`. Create a screen, select an element in the outline, then add a control, move it among
-its siblings, or edit its settings. Screen Undo and Redo only change the open draft. Save writes
+its siblings, or edit its label, size, spacing and alignment. Pick a resource value or a declared
+game event without typing its name. Screen Undo and Redo only change the open draft. Save writes
 the ordinary `*.screen.json` file atomically and refuses to overwrite a file another editor changed.
 
 The preview uses the same native Radish controls as the running game. Switch its dimensions or
