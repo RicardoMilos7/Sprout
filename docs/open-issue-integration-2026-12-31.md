@@ -11,7 +11,7 @@ This is a working branch, not a release or a claim that every open issue is clos
 | [#196 Draw an element of a screen in game code, and show made textures in it](https://github.com/RicardoMilos7/Sprout/issues/196) | Implemented, native pixel tests | Made texture generations, typed drawing events, real 2D and 3D camera captures, stable untouched textures; physical assistive tech not tested. |
 | [#195 See a change of a script in the game within one second](https://github.com/RicardoMilos7/Sprout/issues/195) | Partial | Measured compiler/link/swap and optimized fingerprints, save codec and temporary allocation; real Realm warm reload ~6s, misses 1s. |
 | [#194 Network games: join without waiting, carry more players, and play between real computers](https://github.com/RicardoMilos7/Sprout/issues/194) | Implemented, real local sockets and Wasm | Actual 200 WSS peers, 1600 echoes, thread/RSS/CPU reductions; real UDP+WSS native and compiled Wasm Node sessions; actual Chromium WebTransport + native UDP pairing passed later; physical separate computers and 200 H3 peers pending. |
-| [#193 Export games with scenes to the web](https://github.com/RicardoMilos7/Sprout/issues/193) | Partial / capability refusal | Portable browser Pong; browser-target NetClient sample passed real WSS under Node; explicit nonphysics screen-scene-v1 Stage/scene/data/local storage browser profile and CLI source-check passed; actual authored Market Release Wasm ran in Node and real Chromium with staged startup; final CLI ZIP, native Jolt browser scenes remain unverified. |
+| [#193 Export games with scenes to the web](https://github.com/RicardoMilos7/Sprout/issues/193) | Partial / capability refusal | Portable browser Pong; browser-target NetClient sample passed real WSS under Node; explicit nonphysics screen-scene-v1 Stage/scene/data/local storage browser profile and CLI source-check passed; actual authored Market CLI ZIP tested in Node and sandboxed Chromium; native Jolt Hop/Room explicitly refused, not playable browser exports. |
 | [#192 Export for another system, and leave out files that are not used](https://github.com/RicardoMilos7/Sprout/issues/192) | Partial | Opt-in unused-file pruning, sidecar handling, real extracted Pong on glibc2.36 older loader; actual cross-compiled Linux ARM64 ZIP ran the same 487-tick Pong replay in QEMU; other host outputs and native cross-OS play pending. |
 | [#191 Add plugins from git in Studio, and clean up after a removed one](https://github.com/RicardoMilos7/Sprout/issues/191) | Implemented engine/tool paths | Pinned Git install/update reviews, compatibility and known catalog, removal preview/undo; local tagged Git fixture verified. Project-wide saved scene/prefab removal preview and exact undo implemented, strict Studio lint; native project GUI execution and public remote install pending. |
 | [#190 Paint any level file of the project in Studio](https://github.com/RicardoMilos7/Sprout/issues/190) | Implemented, native service tests | Named level operations, tabs, per-file undo and save gate, headless paths; interactive crash/recovery qualification remains. |
@@ -97,8 +97,14 @@ pushed to this branch while their remaining hosted/native gates run.
   passed actual Chromium via the production Commands.save_slot/load_slot
   path: fresh instance, readable/legacy campaign, >2 MiB UTF-8 transfer,
   partial/cancelled, quota, cross-game and checksum refusal. Actual authored
-  scene Market ran in Node and real HeadlessChrome with a temporary projected
-  startup; final CLI ZIP gate remains pending. Full native save_io attempt
+  scene Market exported via actual native CLI ZIP (4,938,430 bytes, ten entries,
+  Wasm 4,798,998 bytes, startup 3,948 bytes), extracted manifest/receipt bytes
+  verified; sandboxed Chromium 156 first 90.3ms/remount 29ms, 120 callbacks
+  p50/p99 0.3/1.9ms, real name/caret/data/purchase/save/quota/fresh load.
+  Separate 1,875,864-byte startup with unchanged extracted Wasm+hosts and
+  524,288-byte ordinary file passed Chromium (first 166.3ms p50/p99 0.4/6ms).
+  Updated CLI emitting the larger payload and playable browser physics scenes
+  remain unverified; Hop/Room explicitly refused. Full native save_io attempt
   was host-killed; later focused native save_io **3/3** passed descriptor-bound
   replacement/oversize/link, synced predecessor/config separation, and catalog
   lifecycle. No full-suite claim.
@@ -138,4 +144,4 @@ See [Blocked work](blocked.md#december-31-open-issue-integration-additional-upst
 
 ## Upstream-first handoff
 
-Upstream repairs are open in [Carrot PR #2335](https://github.com/RicardoMilos7/carrot/pull/2335). This development branch temporarily pins its public, exact head `46770beb526bb20bfa7976a1c317b33d1c7c1755` (0.14.0, LLVM 23.1.9); the locally built compiler reports that revision, and all 29 tracked lockfiles were refreshed offline. This is not a released or merged Carrot revision. Replace the pin with the corresponding accepted revision after upstream CI and merge, and rerun the gates. The PR contains 43 issue closure references; #2306 normally trusted public-CA browser evidence and #2331 WASI GPU capability remain open. The browser screen-scene export has real staged Wasm runner evidence, but final CLI archive verification remains in progress. Resume using an exact tested revision of the upstream fix branch; keep physical-device and hosted-CI receipts explicit.
+Upstream repairs are open in [Carrot PR #2335](https://github.com/RicardoMilos7/carrot/pull/2335). This development branch temporarily pins its public, exact head `46770beb526bb20bfa7976a1c317b33d1c7c1755` (0.14.0, LLVM 23.1.9); the locally built compiler reports that revision, and all 29 tracked lockfiles were refreshed offline. This is not a released or merged Carrot revision. Replace the pin with the corresponding accepted revision after upstream CI and merge, and rerun the gates. The PR contains 43 issue closure references; #2306 normally trusted public-CA browser evidence and #2331 WASI GPU capability remain open. The browser screen-scene export has actual extracted CLI ZIP evidence; a separate larger startup stress passed, but direct updated CLI large-archive and playable Jolt scene verification remain pending. Resume using an exact tested revision of the upstream fix branch; keep physical-device and hosted-CI receipts explicit.

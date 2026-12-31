@@ -251,3 +251,19 @@ This example alternates 31 same-process samples of two expensive ordinary
 list-resource systems with 0 and 2 workers, verifies exact saved-world
 parity and reports the worker mask, actual wait duration, median and p99.
 It is an engine Stage measurement, not a physical reference-PC gate.
+
+Native acceptance receipt, Linux x86-64, Carrot dev `46770beb526b` /
+LLVM 23.1.9:
+
+```sh
+CARROT_NO_VERDICT_CACHE=1 carrot test packages/game --offline -j1 --filter "ordinary resource systems"
+```
+
+All three focused tests passed: 24 byte-identical complete Stage snapshots
+over list-valued resource systems with 0 and 2 workers (including saved
+change-reader cutoffs), an actual two-worker rendezvous and a serial dependent
+read, and refusal of a conflicting mutable/shared resource before starting the
+stage. The same game package source-checks for `wasm32-browser`; the new
+annotation's pure interpreter test was skipped because the interpreter does
+not execute a mutable iterator. Native generated-glue, runtime browser and
+thread-sanitizer receipts for this expanded resource path remain pending.
