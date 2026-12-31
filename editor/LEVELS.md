@@ -8,35 +8,43 @@ project persistence; it does not keep a second tile simulation or undo data.
 
 ## Open and save a project level
 
-`LevelProject.open(root)` opens the canonical project directory. `load()`
-returns `None` when `level.sprout.json` is absent, or a validated document
-with clean history when present. A malformed file or an invalid path is an
-error; it is never replaced with an empty level. Use `new_default()` explicitly
-to create a dirty in-memory 24×16 rectangular grid with four actual palette
-entries referencing a 4×1 32-pixel atlas, or `create(data)` with your own
-validated level. A document knows only the size of its picture, not the pixels.
+`LevelProject.open(root)` opens the canonical project directory and uses the
+original `level.sprout.json`. Pass `file: "levels/highland.sprout.json"` to an
+existing directory in that project to work on another level. `load()` returns
+`None` when the selected file is absent, or a validated document with clean
+history when present. A malformed file or an invalid path is an error, never
+replaced with an empty level. Use `new_default()` explicitly to create a dirty
+in-memory 24×16 rectangular grid with four actual palette entries referencing
+a 4×1 32-pixel atlas, or `create(data)` with your own validated level.
 
-`prepare_save()` captures only owned durable `LevelData` and the current
-revision; the worker's `publish()` validates and serializes that snapshot,
-compares the exact expected on-disk bytes, then atomically syncs and replaces
-`level.sprout.json` in the same project directory. A successful receipt
-passed to `mark_saved(&receipt)` marks only the submitted revision clean,
-not edits made after submission. If a newer write arrives first, an older
-queued save cannot overwrite it (even when the newer save wrote identical
-bytes); external file changes are rejected as conflicts. On conflict, inspect
-and explicitly reopen the existing file rather than discarding changes.
-The client should serialize/coalesce Save Level requests rather than queue
-many simultaneous publications. `Busy` means another cooperative writer
-holds the advisory lock; retry off the UI thread.
+`prepare_save()` captures the exact file name, owned durable `LevelData` and
+the current revision. The worker's `publish()` validates and serializes that
+snapshot, compares the expected on-disk bytes, then atomically syncs and
+publishes in the file's own directory. A receipt passed to
+`mark_saved(&receipt)` can only acknowledge that document and only the
+submitted revision. If a newer write arrives first, an older queued save
+cannot overwrite it even when the newer save wrote identical bytes.
+`Busy` means a cooperative writer holds the advisory lock.
 
-`scene.sprout.json` is a separate document and never modified by these saves.
-The local empty `.sprout-level.lock` is ignored in Git; the actual authored
-`level.sprout.json` is not ignored. The same-path temporary file is content
-synced and atomically replaced through `tempfile.persist_closed` (process
-crash protection, not an extra power-loss guarantee from parent-directory
-fsync). Fixed-path regular-file and canonical-path checks refuse links
-resolved outside the project. As with other portable project IO, a hostile
-concurrent OS process is outside this cooperative lock protocol.
+`files()` lists bounded visible level candidates without following links.
+`duplicate()`, `rename()`, and `delete()` require the exact saved digest
+of a valid level. Copy and rename never overwrite the destination. Rename
+publishes the new name before removing the old one; if removal fails both
+complete copies remain. None of these calls edit or unlink a scene or follow
+a link out of the project. As with other portable project IO, a hostile
+concurrent OS process is outside the cooperative lock protocol.
+
+Recovery is also keyed by the project-relative name. A recovery draft is
+durable separately from the level and is available only when its saved base
+still matches. It recovers the last idle snapshot, not the undo journal from
+a dead process. An external save never gets overwritten by recovery. A
+successful explicit level save supersedes its matching draft. The local
+`.sprout-level.lock` and `.sprout-level-drafts/` are ignored in Git.
+
+For headless command use, `level.load` takes either `snapshot` text or
+`{"path":"levels/highland.sprout.json"}`. Path loading returns the exact
+`sha256` for `level.save` with the same `path` and a matching `replaces`
+value. Reads and writes go through the project's contained path checks.
 
 ## Viewport coordinate contract
 

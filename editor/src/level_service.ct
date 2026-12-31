@@ -5,6 +5,7 @@ priv use std.fs
 priv use std.fs.File
 priv use std.io.IoErrorKind
 priv use std.path.Path
+priv use std.serialize.deny_unknown_fields
 priv use std.sync.Mutex
 
 priv use filelock.{FileLock, LockMode}
@@ -51,21 +52,46 @@ fn map_level_error(e: LevelError): LevelServiceError {
     }
 }
 
-/// Canonical project directory only; the fixed level filename is not a user
-/// supplied path. No directory creation or project writes on open/load.
+/// A real project directory and one validated project-relative level name.
+/// Open/load do not create files or directories.
 struct LevelProject : Clone {
     priv root: String,
+    priv file: String,
 }
 LevelProject {
-    fn open(root: str): Result<LevelProject, LevelServiceError> {
+    /// The original single-level name remains the default. A named document
+    /// keeps its own location, including in its asynchronous save receipt.
+    fn open(root: str, file: str = LEVEL_FILENAME): Result<LevelProject, LevelServiceError> {
+        if !valid_level_path(file) {
+            return Result.Err(LevelServiceError.Invalid("expected a project-relative .sprout.json file".to_string()))
+        }
         let canonical = fs.canonicalize(root).map_err(|e| LevelServiceError.Io(format("{e}")))?
         if !fs.metadata(canonical.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?.is_dir() {
             return Result.Err(LevelServiceError.Invalid("project root must be a directory".to_string()))
         }
-        Result.Ok(LevelProject { root: canonical })
+        let out = LevelProject { root: canonical, file: file.to_string() }
+        let _ = out.checked_file()?
+        Result.Ok(out)
     }
     fn root(&self): str {
         self.root.as_str()
+    }
+    fn file(&self): str {
+        self.file.as_str()
+    }
+    priv fn checked_file(&self): Result<String, LevelServiceError> {
+        let path = self.path(self.file.as_str())
+        let folder = Path
+            .new(path.as_str())
+            .parent()
+            .ok_or(LevelServiceError.Invalid("level file has no parent".to_string()))?
+        let real = fs.canonicalize(folder.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        if canonical_spelling(real.as_str()) != canonical_spelling(folder.as_str())
+            || !fs.metadata(folder.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?.is_dir() {
+            return Result.Err(LevelServiceError.Invalid("level folder is not an ordinary project folder".to_string()))
+        }
+        let _ = regular(path.as_str())?
+        Result.Ok(path)
     }
     priv fn path(&self, name: str): String {
         Path.new(self.root.as_str()).join(name).as_str().to_string()
@@ -74,7 +100,8 @@ LevelProject {
     /// None means absent. Malformed/oversized existing levels are errors,
     /// never replaced with an empty demo or fallback document.
     fn load(&self): Result<Option<LevelDocument>, LevelServiceError> {
-        let Option.Some(text) = read_level(self.path(LEVEL_FILENAME).as_str())? else {
+        let path = self.checked_file()?
+        let Option.Some(text) = read_level(path.as_str())? else {
             return Result.Ok(Option.None)
         }
         let session = LevelSession.from_snapshot(text.as_str()).map_err(map_level_error)?
@@ -86,7 +113,7 @@ LevelProject {
     }
     /// Explicit new level, kept dirty in memory until a successful Save.
     fn create(&self, data: LevelData): Result<LevelDocument, LevelServiceError> {
-        if regular(self.path(LEVEL_FILENAME).as_str())? {
+        if regular(self.checked_file()?.as_str())? {
             return Result.Err(LevelServiceError.Exists)
         }
         Result.Ok(
@@ -105,6 +132,154 @@ LevelProject {
         }
         self.create(data)
     }
+    /// List level candidates without following links or walking build output.
+    /// Load still validates the actual contents before the file can be edited.
+    fn files(&self): Result<List<String>, LevelServiceError> {
+        let mut found = List<String>.new()
+        let mut todo = [(self.root.clone(), String.new(), 0 as usize)].to_list()
+        let mut visited = 0 as usize
+        while let Option.Some((folder, relative, depth)) = todo.pop() {
+            let names = fs.read_dir(folder.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+            for name in names.iter() {
+                if !valid_level_part(name.as_str()) || name.to_lowercase().as_str() == "target" {
+                    continue
+                }
+                visited += 1
+                if visited > 8192 {
+                    return Result.Err(LevelServiceError.Limit)
+                }
+                let path = Path.new(folder.as_str()).join(name.as_str()).as_str().to_string()
+                let next = if relative.is_empty() { name.clone() } else { format("{}/{}", relative, name) }
+                let Result.Ok(meta) = fs.metadata(path.as_str()) else {
+                    continue
+                }
+                if meta.is_symlink() {
+                    continue
+                }
+                let Result.Ok(real) = fs.canonicalize(path.as_str()) else {
+                    continue
+                }
+                if canonical_spelling(real.as_str()) != canonical_spelling(path.as_str()) {
+                    continue
+                }
+                if meta.is_dir() && depth < 8 {
+                    todo.push((path, next, depth + 1))
+                } else if meta.is_file() && valid_level_path(next.as_str()) {
+                    // Scene files share the suffix. Parse only on open, but
+                    // omit Sprout's reserved scene/manifest names here.
+                    found.push(next)
+                }
+            }
+        }
+        found.sort_by(|a: &String, b: &String|: Ordering { a.as_str().cmp(&b.as_str()) })
+        Result.Ok(found)
+    }
+    /// Copy one known saved revision, refusing an existing destination.
+    fn duplicate(&self, file: str, expected: str): Result<(), LevelServiceError> {
+        self.publish_copy(file, expected, false)
+    }
+    /// Publish the new name before removing the old one. A failed removal
+    /// leaves both complete copies and reports the error, never lost data.
+    fn rename(&self, file: str, expected: str): Result<(), LevelServiceError> {
+        self.publish_copy(file, expected, true)
+    }
+    priv fn publish_copy(&self, file: str, expected: str, remove: bool): Result<(), LevelServiceError> {
+        let to = LevelProject.open(self.root(), file)?
+        let _guard = self.exclusive()?
+        let (from, text) = self.known_file(expected)?
+        let path = to.checked_file()?
+        if regular(path.as_str())? {
+            return Result.Err(LevelServiceError.Exists)
+        }
+        write_level(path.as_str(), text.as_str(), false)?
+        if remove {
+            fs.remove_file(from.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        }
+        Result.Ok(())
+    }
+    /// Refuse to delete a missing, invalid or externally edited document.
+    fn delete(&self, expected: str): Result<(), LevelServiceError> {
+        let _guard = self.exclusive()?
+        let (path, _) = self.known_file(expected)?
+        fs.remove_file(path.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))
+    }
+    priv fn known_file(&self, expected: str): Result<(String, String), LevelServiceError> {
+        let path = self.checked_file()?
+        let text = read_level(path.as_str())?.ok_or(LevelServiceError.Missing)?
+        if recovery_digest(text.as_str()).as_str() != expected {
+            return Result.Err(LevelServiceError.Changed)
+        }
+        let _ = LevelSession.from_snapshot(text.as_str()).map_err(map_level_error)?
+        Result.Ok((path, text))
+    }
+    /// Return a complete last idle-edited level only if its saved base is
+    /// still the current file. A decision to recover belongs to the editor.
+    fn recovery(&self): Result<Option<(LevelDocument, String)>, LevelServiceError> {
+        let path = self.draft_path(false)?
+        let text = read_text(path.as_str(), MAX_LEVEL_BYTES + 2048)? orelse return Result.Ok(Option.None)
+        let draft = decode_draft(text.as_str(), self.file())?
+        let base = self.disk_base()?
+        if draft.base != base {
+            // A successful explicit save or external replacement supersedes
+            // this draft. Leave its bytes alone for manual inspection.
+            return Result.Ok(Option.None)
+        }
+        let session = LevelSession.new(draft.data).map_err(map_level_error)?
+        let mut out = LevelDocument.from_session((*self).clone(), session, base)
+        out.saved = 0
+        Result.Ok(Option.Some((out, recovery_digest(text.as_str()))))
+    }
+    /// Dismiss the candidate the editor inspected, not a newer external one.
+    fn discard_recovery(&self, stamp: str): Result<(), LevelServiceError> {
+        let _guard = self.exclusive()?
+        let path = self.draft_path(false)?
+        if let Option.Some(text) = read_text(path.as_str(), MAX_LEVEL_BYTES + 2048)? {
+            if recovery_digest(text.as_str()).as_str() != stamp {
+                return Result.Err(LevelServiceError.Changed)
+            }
+            fs.remove_file(path.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        }
+        Result.Ok(())
+    }
+    priv fn retire_draft(&self, base: &Option<String>) {
+        let path = self.draft_path(false) orelse return
+        let text = (read_text(path.as_str(), MAX_LEVEL_BYTES + 2048) orelse Option.None) orelse return
+        let draft = decode_draft(text.as_str(), self.file()) orelse return
+        if draft.base == *base {
+            let _ = fs.remove_file(path.as_str())
+        }
+    }
+    priv fn disk_base(&self): Result<Option<String>, LevelServiceError> {
+        let path = self.checked_file()?
+        Result.Ok(read_level(path.as_str())?.map(|s| recovery_digest(s.as_str())))
+    }
+    priv fn draft_path(&self, make: bool): Result<String, LevelServiceError> {
+        let dir = self.path(".sprout-level-drafts")
+        // Validate an existing path before writing. A missing parent allows
+        // read-only inspection (read_text yields None), with no writes.
+        if make && !fs.exists(dir.as_str()) {
+            fs.create_dir(dir.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        }
+        match fs.metadata(dir.as_str()) {
+            Result.Ok(m) => {
+                let found = fs.canonicalize(dir.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+                if m.is_symlink()
+                    || !m.is_dir()
+                    || canonical_spelling(found.as_str()) != canonical_spelling(dir.as_str()) {
+                    return Result.Err(
+                        LevelServiceError.Invalid(
+                            "level recovery folder is not an ordinary project folder".to_string(),
+                        ),
+                    )
+                }
+            }
+            Result.Err(e) if e.kind() == IoErrorKind.NotFound && !make => {}
+            Result.Err(e) => return Result.Err(LevelServiceError.Io(format("{e}"))),
+        }
+        Result.Ok(
+            Path.new(dir.as_str()).join(format("{}.json", recovery_digest(self.file())).as_str()).as_str().to_string(),
+        )
+    }
     priv fn exclusive(&self): Result<FileLock, LevelServiceError> {
         let path = self.path(LEVEL_LOCK)
         let _ = regular(path.as_str())?
@@ -113,6 +288,63 @@ LevelProject {
             .map_err(|e| LevelServiceError.Io(format("{e}")))?
             .ok_or(LevelServiceError.Busy)
     }
+}
+
+/// A visible portable path component. Allow ordinary spaces and Unicode,
+/// but never separators, drive syntax, NTFS streams, or trailing dot/space.
+priv fn valid_level_part(part: str): bool {
+    if part.is_empty()
+        || part.starts_with(".")
+        || part.ends_with(".")
+        || part.ends_with(" ")
+        || part
+            .as_bytes()
+            .iter()
+            .any(|b| b < 32 || b == 127 || [58, 92, 63, 42, 34, 60, 62, 124].contains(&(b as i32))) {
+        return false
+    }
+    let base = part.split(".").next() orelse ""
+    let upper = base.to_uppercase()
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&upper.as_str()) {
+        return false
+    }
+    !(
+        upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3] >= 49
+            && upper.as_bytes()[3] <= 57
+    )
+}
+fn valid_level_path(file: str): bool {
+    if file.len() > 512 || !file.ends_with(".sprout.json") {
+        return false
+    }
+    let mut count = 0
+    for part in file.split("/") {
+        if !valid_level_part(part) || part.to_lowercase().as_str() == "target" {
+            return false
+        }
+        count += 1
+        if count > 9 {
+            return false
+        }
+    }
+    let name = file.split("/").last() orelse ""
+    name != "scene.sprout.json" && name != "prefab.sprout.json" && name != "mods.sprout.json"
+}
+priv fn canonical_spelling(path: str): String {
+    if target.os == target.Os.Windows {
+        path.replace("\\", "/")
+    } else {
+        path.to_string()
+    }
+}
+priv fn write_level(path: str, text: str, replace: bool): Result<(), LevelServiceError> {
+    let parent = Path.new(path).parent().ok_or(LevelServiceError.Invalid("level file has no parent".to_string()))?
+    let mut pending = TempFile.new_in(parent.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+    pending.write_all(text.as_bytes()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+    let answer = if replace { pending.persist_closed(path) } else { pending.persist_noclobber_closed(path) }
+    answer.map_err(|e| LevelServiceError.Io(format("{e}")))
 }
 
 priv fn regular(path: str): Result<bool, LevelServiceError> {
@@ -125,28 +357,31 @@ priv fn regular(path: str): Result<bool, LevelServiceError> {
         }
     }
     if !meta.is_file() || meta.is_symlink() {
-        return Result.Err(LevelServiceError.Invalid("fixed level path is not a regular file".to_string()))
+        return Result.Err(LevelServiceError.Invalid("level path is not an ordinary file".to_string()))
     }
     let resolved = fs.canonicalize(path).map_err(|e| LevelServiceError.Io(format("{e}")))?
-    if resolved.as_str() != path {
-        return Result.Err(LevelServiceError.Invalid("fixed level path resolves elsewhere".to_string()))
+    if canonical_spelling(resolved.as_str()) != canonical_spelling(path) {
+        return Result.Err(LevelServiceError.Invalid("level path resolves elsewhere".to_string()))
     }
     Result.Ok(true)
 }
 priv fn read_level(path: str): Result<Option<String>, LevelServiceError> {
+    read_text(path, MAX_LEVEL_BYTES)
+}
+priv fn read_text(path: str, max_bytes: usize): Result<Option<String>, LevelServiceError> {
     if !regular(path)? {
         return Result.Ok(Option.None)
     }
     let meta = fs.metadata(path).map_err(|e| LevelServiceError.Io(format("{e}")))?
-    if meta.size > MAX_LEVEL_BYTES as u64 {
+    if meta.size > max_bytes as u64 {
         return Result.Err(LevelServiceError.Bounds)
     }
     let mut file = File.open(path).map_err(|e| LevelServiceError.Io(format("{e}")))?
     let mut bytes = List<u8>.new()
     loop {
-        let count = (MAX_LEVEL_BYTES + 1 - bytes.len()).min(65536)
+        let count = (max_bytes + 1 - bytes.len()).min(65536)
         let n = file.read(&mut bytes, count).map_err(|e| LevelServiceError.Io(format("{e}")))?
-        if bytes.len() > MAX_LEVEL_BYTES {
+        if bytes.len() > max_bytes {
             return Result.Err(LevelServiceError.Bounds)
         }
         if n == 0 {
@@ -164,6 +399,47 @@ priv struct Revision : Copy, Clone {
     after: u64,
 }
 
+#[deny_unknown_fields]
+priv struct LevelDraft : Serialize, Deserialize {
+    version: u32,
+    file: String,
+    base: Option<String>,
+    data: LevelData,
+}
+priv fn decode_draft(text: str, file: str): Result<LevelDraft, LevelServiceError> {
+    let draft = json.from_str<LevelDraft>(text).map_err(|e| LevelServiceError.Invalid(format("{e}")))?
+    if draft.version != 1 || draft.file.as_str() != file {
+        return Result.Err(LevelServiceError.Invalid("invalid level recovery identity".to_string()))
+    }
+    Result.Ok(draft)
+}
+
+/// A worker can save one draft without modifying the authored level.
+struct LevelRecovery {
+    priv project: LevelProject,
+    priv draft: LevelDraft,
+    priv published: Shared<Mutex<u64>>,
+    priv sequence: u64,
+}
+LevelRecovery {
+    fn publish(self): Result<(), LevelServiceError> {
+        let _guard = self.project.exclusive()?
+        if self.sequence < self.published.get().lock(|v| *v) || self.project.disk_base()? != self.draft.base {
+            return Result.Err(LevelServiceError.Changed)
+        }
+        let text = json.to_string(&self.draft).map_err(|e| LevelServiceError.Invalid(format("{e}")))?
+        if text.len() > MAX_LEVEL_BYTES + 2048 {
+            return Result.Err(LevelServiceError.Bounds)
+        }
+        let path = self.project.draft_path(true)?
+        let present = regular(path.as_str())?
+        write_level(path.as_str(), text.as_str(), present)?
+        let sequence = self.sequence
+        self.published.get().lock(|v| { *v = sequence })
+        Result.Ok(())
+    }
+}
+
 /// UI revision metadata wraps the authoritative LevelSession. Only actual
 /// commands add revision markers. There is no second tile buffer or command
 /// history, and undo revisits the saved revision without claiming a new save.
@@ -178,6 +454,8 @@ struct LevelDocument {
     priv base: Option<String>,
     priv save_sequence: u64,
     priv acknowledged: u64,
+    priv draft_sequence: u64,
+    priv drafted: Shared<Mutex<u64>>,
     priv published: Shared<Mutex<u64>>,
     priv backward: List<Revision>,
     priv forward: List<Revision>,
@@ -196,10 +474,46 @@ LevelDocument {
             base,
             save_sequence: 0,
             acknowledged: 0,
+            draft_sequence: 0,
+            drafted: Shared.new(Mutex.new(0 as u64)),
             published: Shared.new(Mutex.new(0 as u64)),
             backward: .new(),
             forward: .new(),
         }
+    }
+    fn file(&self): str {
+        self.project.file()
+    }
+    fn disk_fingerprint(&self): Option<String> {
+        self.base.clone()
+    }
+    fn prepare_recovery(&mut self): Result<LevelRecovery, LevelServiceError> {
+        if self.draft_sequence == u64.MAX {
+            return Result.Err(LevelServiceError.Limit)
+        }
+        self.draft_sequence += 1
+        Result.Ok(
+            LevelRecovery {
+                project: self.project.clone(),
+                draft: LevelDraft {
+                    version: 1,
+                    file: self.file().to_string(),
+                    base: self.base.clone(),
+                    data: (*self.session.level()).clone(),
+                },
+                published: self.drafted.clone(),
+                sequence: self.draft_sequence,
+            },
+        )
+    }
+    /// Retarget a clean document after the file service publishes its rename.
+    /// The identity and history don't change.
+    fn mark_renamed(&mut self, to: str, expected: str): Result<(), LevelServiceError> {
+        if self.dirty() || !valid_level_path(to) || !self.base.clone().is_some_and(|s| s.as_str() == expected) {
+            return Result.Err(LevelServiceError.Changed)
+        }
+        self.project.file = to.to_string()
+        Result.Ok(())
     }
     fn level(&self): &LevelData {
         self.session.level()
@@ -391,7 +705,7 @@ LevelSave {
         if self.sequence <= self.published.get().lock(|v| *v) {
             return Result.Err(LevelServiceError.Changed)
         }
-        let path = self.project.path(LEVEL_FILENAME)
+        let path = self.project.checked_file()?
         let observed: Option<String> = match read_level(path.as_str())? {
             Option.None => Option.None,
             Option.Some(s) => Option.Some(recovery_digest(s.as_str())),
@@ -399,9 +713,8 @@ LevelSave {
         if observed != self.expected {
             return Result.Err(LevelServiceError.Changed)
         }
-        let mut pending = TempFile.new_in(self.project.root()).map_err(|e| LevelServiceError.Io(format("{e}")))?
-        pending.write_all(text.as_bytes()).map_err(|e| LevelServiceError.Io(format("{e}")))?
-        pending.persist_closed(path.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        write_level(path.as_str(), text.as_str(), self.expected.is_some())?
+        self.project.retire_draft(&self.expected)
         let sequence = self.sequence
         self.published.get().lock(|v| { *v = sequence })
         drop(guard)

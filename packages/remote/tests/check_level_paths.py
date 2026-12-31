@@ -259,6 +259,14 @@ def check(exe, home, played):
     made, wanted = ((folder / name).read_bytes() for folder, name in
                     ((other, "level.sprout.json"), (FIXTURE, "tools.sprout.json")))
     assert made == wanted, f"tools.sprout.json is not what Studio saves:\n{made.decode(errors='replace')}"
+    nested = "maps/highland.sprout.json"
+    written = tools("level.save", path=nested)
+    opened = tools("level.load", path=nested)
+    assert opened["sha256"] == written["sha256"] == hashlib.sha256(wanted).hexdigest()
+    assert opened["undo_count"] == 0 and tools("level.snapshot")["snapshot"].encode() == wanted
+    tools.refused("invalid_param_range", "level.load", path=nested, snapshot="x")
+    assert tools("level.save", path=nested, replaces=opened["sha256"])["sha256"] == opened["sha256"]
+    assert (other / nested).read_bytes() == wanted
     tools.close()
 
     # A file is replaced only by who knows what is in it.
