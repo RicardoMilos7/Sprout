@@ -241,6 +241,11 @@ reference-machine budgets. The mounted test's `--measure --quick` also
 shortens the unrelated scrolling demonstration without reducing the 20
 opening frames or the 35 warm-day iterations in either sort mode.
 
+```sh
+carrot run packages/player --example table_speed --locked --release -j1
+carrot run games/realm-demo --example day_speed --locked --release -j1
+```
+
 An actual 1920 × 1080 native run on the cloud's **llvmpipe software GPU**
 (Release, same exact compiler, `-- --measure --quick`) transferred
 4,754,725 bytes across all 20 opening frames and mounted at most 1,363
