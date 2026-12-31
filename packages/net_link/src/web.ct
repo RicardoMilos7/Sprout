@@ -1,13 +1,14 @@
-//! A WebSocket with a thread for each direction, so that a slow network never
-//! holds up a frame. Both queues are short: what does not fit is lost, as on UDP,
-//! and the session repeats what matters.
+//! Bounded per-peer queues. Process-owned servers park established sockets on
+//! Carrot's shared reactor; dynamic-library clients can use joined OS threads
+//! so no process-lifetime scheduler is started from unloadable code.
 priv use std.atomic.AtomicBool
 priv use std.channel.{Channel, TryRecv}
+priv use std.task
 priv use std.thread
 priv use std.time.{Duration}
 
 priv use sprout_net.MAX_PACKET_BYTES
-priv use websocket.{Message, WebSocket, WsConfig}
+priv use websocket.{Message, WebSocket, WsConfig, WsReceiver, WsSender}
 
 priv const QUEUE: usize = 256
 priv const LOOK_MS: u64 = 100
@@ -21,47 +22,69 @@ fn web_config(): WsConfig {
     c
 }
 
+priv fn read_wire(
+    receiver: WsReceiver,
+    to: Channel<List<u8>>,
+    pending: Channel<List<u8>>,
+    open: Shared<AtomicBool>,
+) {
+    let mut receiver = receiver
+    while open.get().load() {
+        match receiver.try_recv() {
+            Result.Ok(Option.Some(Message.Binary(b))) => {
+                let _ = to.try_send(b)
+            }
+            Result.Ok(Option.Some(Message.Close(_))) | Result.Err(_) => { break }
+            Result.Ok(_) => {}
+        }
+    }
+    open.get().store(false)
+    pending.close()
+}
+priv fn write_wire(sender: WsSender, from: Channel<List<u8>>, open: Shared<AtomicBool>) {
+    let mut sender = sender
+    while let Option.Some(b) = from.recv() {
+        if sender.send_binary(b.as_slice()).is_err() {
+            open.get().store(false)
+            return
+        }
+    }
+    let _ = sender.close(.Normal, "")
+    open.get().store(false)
+}
+
 struct WebPath {
     priv arrived: Channel<List<u8>>,
     priv leaving: Channel<List<u8>>,
     priv open: Shared<AtomicBool>,
     priv threads: List<thread.Thread<()>>,
+    priv tasks: List<task.JoinHandle<()>>,
 }
 WebPath {
     fn new(socket: WebSocket): WebPath {
+        WebPath.start(socket, false)
+    }
+    fn parked(socket: WebSocket): WebPath {
+        WebPath.start(socket, true)
+    }
+    priv fn start(socket: WebSocket, reactor: bool): WebPath {
         let arrived = Channel<List<u8>>.bounded(QUEUE)
         let leaving = Channel<List<u8>>.bounded(QUEUE)
         let open = Shared.new(AtomicBool.new(true))
-        let (mut receiver, mut sender) = socket.split()
+        let (mut receiver, sender) = socket.split()
         receiver.set_read_timeout(Option.Some(Duration.from_millis(LOOK_MS)))
-        let mut threads: List<thread.Thread<()>> = .new()
-        let (to, reading) = (arrived.clone(), open.clone())
-        threads.push(
-            thread.spawn(|| {
-                while reading.get().load() {
-                    match receiver.try_recv() {
-                        Result.Ok(Option.Some(Message.Binary(b))) => {
-                            let _ = to.try_send(b)
-                        }
-                        Result.Ok(Option.Some(Message.Close(_))) | Result.Err(_) => { reading.get().store(false) }
-                        Result.Ok(_) => {}
-                    }
-                }
-            }),
-        )
+        let (to, pending, reading) = (arrived.clone(), leaving.clone(), open.clone())
         let (from, writing) = (leaving.clone(), open.clone())
-        threads.push(
-            thread.spawn(|| {
-                while let Option.Some(b) = from.recv() {
-                    if sender.send_binary(b.as_slice()).is_err() {
-                        writing.get().store(false)
-                        return
-                    }
-                }
-                let _ = sender.close(.Normal, "")
-            }),
-        )
-        WebPath { arrived, leaving, open, threads }
+        let mut threads: List<thread.Thread<()>> = .new()
+        let mut tasks: List<task.JoinHandle<()>> = .new()
+        if reactor {
+            tasks.push(task.spawn(|| read_wire(receiver, to, pending, reading)))
+            tasks.push(task.spawn(|| write_wire(sender, from, writing)))
+        } else {
+            threads.push(thread.spawn(|| read_wire(receiver, to, pending, reading)))
+            threads.push(thread.spawn(|| write_wire(sender, from, writing)))
+        }
+        WebPath { arrived, leaving, open, threads, tasks }
     }
     fn is_open(&self): bool {
         self.open.get().load()
@@ -84,13 +107,16 @@ WebPath {
         self.open.get().store(false)
     }
     fn is_finished(&self): bool {
-        self.threads.iter().all(|t| t.is_finished())
+        self.threads.iter().all(|t| t.is_finished()) && self.tasks.iter().all(|t| t.is_finished())
     }
 }
 WebPath : Drop {
     fn drop(&mut self) {
         self.finish()
         while let Option.Some(t) = self.threads.pop() {
+            t.join()
+        }
+        while let Option.Some(t) = self.tasks.pop() {
             t.join()
         }
     }

@@ -94,3 +94,32 @@ model between endpoints. It compares all authoritative and client inputs and
 requires both dropped packets and real reliable retransmission. Local
 loopback does not establish physical-device Internet latency or full game
 state parity.
+
+### 200 connected browser peers
+
+A standalone `LinkServer.open` runs established WSS reads and writes as parked
+Carrot reactor tasks. It does not reserve a native thread per peer. Authentication
+may still run a bounded number of short-lived native calls (64 globally, four
+per source); a trusted `admit` callback should set its own service timeout. UDP
+keeps the existing path. Each peer's incoming and outgoing queues are bounded;
+`receive` takes at most 32 WSS packets per peer per call, even under sustained
+traffic. Engine libraries that can unload use `open_embedded`, whose joined
+socket threads do not start a process-owned task scheduler from the library.
+
+The example uses a temporary self-signed certificate that its local client
+explicitly trusts. Keep real deployment trust checks enabled. To reproduce the
+Linux measurement, with no external network or accounts:
+
+```sh
+carrot build packages/net_link --example ws_fleet --release --locked --offline -j1 -o /tmp/ws_fleet
+python3 packages/net_link/examples/bench_ws.py /tmp/ws_fleet --pairs 3
+```
+
+Separate server and client processes opened 200 concurrent TLS WebSockets and
+verified 1,600 exact echo payloads per run. On Linux x86-64 with Carrot
+`21d84931de7f`, three alternating runs per path recorded server peak threads
+**412 → 14**, median server peak RSS **36,068 → 28,432 KiB**, and median server
+CPU time **12.24 → 6.94 seconds** (process CPU, not wall time). The reactor
+CPU range was 2.86–7.58 seconds on the shared runner. This is a loopback fleet
+measurement, not a physical two-computer session or a WAN capacity claim.
+`--reactor-only` skips the thread-per-peer comparison on small hosts.

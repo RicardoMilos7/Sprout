@@ -20,6 +20,7 @@ priv const JOINING_FROM_ONE: usize = 4
 priv const IDLE_SECONDS: u64 = 30
 /// Packets read in one step, so that a flood cannot stop the game.
 priv const READ_AT_ONCE: usize = 4096
+priv const READ_PER_WEB_PEER: usize = 32
 priv const MAX_PASS_BYTES: usize = 1024
 
 error enum LinkError : Clone, Eq, Debug {
@@ -59,6 +60,7 @@ priv struct Door {
     admit: Fn(str): bool + Send + Sync,
     links: AtomicUsize,
     max_links: usize,
+    reactor: bool,
     closing: AtomicBool,
     joining: Mutex<Map<u32, usize>>,
     arrived: Channel<Arrived>,
@@ -170,16 +172,19 @@ priv fn let_in(tcp: TcpStream, door: &Door): Option<()> {
         return Option.None
     }
     let id = SealedPath.create().0.id()
-    let _ = door.arrived.send(Arrived { id, way: .Web(WebPath.new(socket)) })
+    let path = if door.reactor { WebPath.parked(socket) } else { WebPath.new(socket) }
+    let _ = door.arrived.send(Arrived { id, way: .Web(path) })
     Option.Some(())
 }
 
 priv fn accept_all(listener: TcpListener, door: Shared<Door>) {
+    let mut joins: List<thread.Thread<()>> = .new()
     loop {
         let next = listener.accept()
         if door.get().closing.load() {
-            return
+            break
         }
+        joins.retain(|t| !t.is_finished())
         // One caller that hangs up at once must not end the server.
         let (tcp, from) = match next {
             Result.Ok(pair) => pair,
@@ -206,29 +211,54 @@ priv fn accept_all(listener: TcpListener, door: Shared<Door>) {
             continue
         }
         let own = door.clone()
-        let _ = thread.spawn(|| {
-            let _ = let_in(tcp, own.get())
-            own.get().joining.lock(|j: &mut Map<u32, usize>| {
-                    let left = (j.get(&who).map(|n|: usize { *n }) orelse 1) - 1
-                    if left == 0 {
-                        let _ = j.remove(&who)
-                    } else {
-                        j.insert(who, left)
-                    }
-                })
-        })
+        joins.push(thread.spawn(|| {
+                let _ = let_in(tcp, own.get())
+                own.get().joining.lock(|j: &mut Map<u32, usize>| {
+                        let left = (j.get(&who).map(|n|: usize { *n }) orelse 1) - 1
+                        if left == 0 {
+                            let _ = j.remove(&who)
+                        } else {
+                            j.insert(who, left)
+                        }
+                    })
+            }))
+    }
+    while let Option.Some(join) = joins.pop() {
+        join.join()
     }
 }
 
 LinkServer {
     /// Listen at `address`, such as `0.0.0.0:7777`. `admit` gets the text a player
     /// joins with, such as a ticket from an account service; it runs on another
-    /// thread and may take its time.
+    /// thread and may take its time. Established WebSockets use the process
+    /// reactor with no per-peer threads. Use `open_embedded` from an unloadable
+    /// library rather than starting the process scheduler from it.
     fn open(
         address: str,
         config: ServerConfig,
         rules: LinkRules,
         admit: Fn(str): bool + Send + Sync,
+    ): Result<LinkServer, LinkError> {
+        LinkServer.start(address, config, rules, admit, true)
+    }
+    /// A small server embedded in an unloadable game library. Its socket
+    /// threads join at shutdown and never use a process-owned scheduler.
+    /// Use `open` from a dedicated server executable for larger player counts.
+    fn open_embedded(
+        address: str,
+        config: ServerConfig,
+        rules: LinkRules,
+        admit: Fn(str): bool + Send + Sync,
+    ): Result<LinkServer, LinkError> {
+        LinkServer.start(address, config, rules, admit, false)
+    }
+    priv fn start(
+        address: str,
+        config: ServerConfig,
+        rules: LinkRules,
+        admit: Fn(str): bool + Send + Sync,
+        reactor: bool,
     ): Result<LinkServer, LinkError> {
         let protocols = List.from([GAME_PROTOCOL.to_string(), "http/1.1".to_string()])
         let mut config = config
@@ -243,6 +273,7 @@ LinkServer {
                 admit,
                 links: AtomicUsize.new(0),
                 max_links: rules.max_links,
+                reactor,
                 closing: AtomicBool.new(false),
                 joining: Mutex.new(Map<u32, usize>.new()),
                 arrived: Channel<Arrived>.unbounded(),
@@ -297,7 +328,8 @@ LinkServer {
         let mut gone: List<u64> = .new()
         for (id, link) in self.links.iter_mut() {
             if let Way.Web(mut w) = link.way {
-                while let Option.Some(p) = w.receive() {
+                for _ in 0..READ_PER_WEB_PEER {
+                    let p = w.receive() orelse break
                     link.heard = Instant.now()
                     out.push((*id, p))
                 }
