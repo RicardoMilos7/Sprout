@@ -70,3 +70,10 @@ two departures. The actual Wasm packet-batch test also passed (1/1). This is
 network and Wasm runtime evidence, not a physical browser-rendering or WAN
 benchmark. The real Chromium test is in hosted CI; local execution was blocked
 by the missing Chromium binary and unavailable browser download.
+
+The complete gate was rerun after switching to the disposable CA/IP-SAN leaf:
+native UDP and WSS Stages advanced 61/60 frames (40/37 waiting), and in a
+separate test the native UDP Stage and actual Wasm client advanced 60/46
+frames (40/35 waiting). Both tests recorded two server responses, two graceful
+departures and x=600. NSS certificate validation and independent OpenSSL
+IP-address verification also passed on the actual Carrot-created CA/leaf.
