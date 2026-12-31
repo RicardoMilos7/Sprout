@@ -1,7 +1,7 @@
 // Finding what a ray hits, on any card. rays_card.wgsl does the same with hardware
 // for rays; TraceScene picks one of them.
 struct Node { lo: vec3f, first: u32, hi: vec3f, count: u32 }
-struct Tri { p: vec3f, n0: u32, u: vec3f, n1: u32, v: vec3f, n2: u32, uv: vec3u, tint: u32 }
+struct Tri { p: vec3f, n0: u32, u: vec3f, n1: u32, v: vec3f, n2: u32, uv: vec3u, tint: u32, alpha: vec4f }
 struct Place { x: vec4f, y: vec4f, z: vec4f, root: u32, paint: u32, number: u32, spare: u32 }
 @group(0) @binding(1) var<storage, read> nodes: array<Node>;
 @group(0) @binding(2) var<storage, read> tris: array<Tri>;
@@ -46,6 +46,7 @@ fn hit_shape(place: u32, o0: vec3f, d0: vec3f, any: bool, best: ptr<function, Hi
         let y = dot(d, r) / det;
         let t = dot(v, r) / det;
         if (x >= 0.0 && y >= 0.0 && x + y <= 1.0 && t > 0.0 && t < (*best).t) {
+          if view.sky[2].w>0.5 && !covered(place,i,vec2f(x,y)){continue;}
           *best = Hit(t, place, i, vec2f(x, y));
           if (any) { return; }
         }

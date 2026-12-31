@@ -1,11 +1,8 @@
 // Materials and lamps of a TraceScene, and the light that things send back. The
 // sums are those of the forward renderer.
-struct Coat { base: vec4f, glow: vec3f, metallic: f32, roughness: f32, texel: u32, size: vec2u }
 // at.w: 0 sun, 1 point, 2 spot. toward.w: range. power.w and more.x: cosines of the cone.
 struct Lamp { at: vec4f, toward: vec4f, power: vec4f, more: vec4f }
-@group(0) @binding(4) var<storage, read> coats: array<Coat>;
 @group(0) @binding(5) var<storage, read> lamps: array<Lamp>;
-@group(0) @binding(6) var<storage, read> texels: array<u32>;
 
 struct Surface {
   at: vec3f,
@@ -17,21 +14,6 @@ struct Surface {
   glow: vec3f,
   // The ray came from inside.
   back: bool,
-}
-fn light_of(c: vec3f) -> vec3f {
-  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
-}
-fn texel_of(c: Coat, x: i32, y: i32) -> vec3f {
-  let s = vec2i(c.size);
-  let q = vec2u(((vec2i(x, y) % s) + s) % s);
-  return light_of(unpack4x8unorm(texels[c.texel + q.y * c.size.x + q.x]).rgb);
-}
-fn picture_of(c: Coat, uv: vec2f) -> vec3f {
-  let p = uv * vec2f(c.size) - 0.5;
-  let i = vec2i(floor(p));
-  let f = fract(p);
-  return mix(mix(texel_of(c, i.x, i.y), texel_of(c, i.x + 1, i.y), f.x),
-             mix(texel_of(c, i.x, i.y + 1), texel_of(c, i.x + 1, i.y + 1), f.x), f.y);
 }
 fn surface_of(h: Hit, o: vec3f, d: vec3f) -> Surface {
   let t = tris[h.tri];
@@ -51,7 +33,7 @@ fn surface_of(h: Hit, o: vec3f, d: vec3f) -> Surface {
   s.albedo = c.base.rgb * unpack4x8unorm(t.tint).rgb;
   if (c.size.x > 0u) {
     let uv = unpack2x16float(t.uv.x) * w + unpack2x16float(t.uv.y) * h.at.x + unpack2x16float(t.uv.z) * h.at.y;
-    s.albedo *= picture_of(c, uv);
+    s.albedo *= ray_picture(c, uv).rgb;
   }
   s.metallic = c.metallic;
   s.roughness = c.roughness;

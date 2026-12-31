@@ -8,6 +8,7 @@ priv use sprout_render3d.{
     DrawInstance,
     ForwardRenderer,
     LightRig,
+    MapOptions,
     MeshData,
     MipChain,
     PbrMaterial,
@@ -66,6 +67,8 @@ priv enum Form {
 priv struct Look {
     paint: PbrMaterial,
     picture: Option<(String, Shared<MipChain>)>,
+    options: MapOptions,
+    coverage_known: bool,
 }
 /// What the renderer's numbers of meshes and materials stand for. A mesh that
 /// is not here has no fixed shape.
@@ -91,7 +94,19 @@ Ledger {
     }
     fn plain(&mut self, material: u32, paint: PbrMaterial) {
         self.entries += 1
-        let _ = self.looks.insert(material, (self.entries, Look { paint, picture: Option.None }))
+        let _ = self.looks.insert(
+            material,
+            (self.entries, Look { paint, picture: Option.None, options: MapOptions.linear(), coverage_known: true }),
+        )
+    }
+    /// Project shaders may decide their own cutout dynamically; the ray
+    /// scene cannot infer those holes from a constant PBR material.
+    fn own(&mut self, material: u32, paint: PbrMaterial) {
+        self.entries += 1
+        let _ = self.looks.insert(
+            material,
+            (self.entries, Look { paint, picture: Option.None, options: MapOptions.linear(), coverage_known: false }),
+        )
     }
     /// Rays see the colours of a picture, and the mean of the other maps.
     fn coat(&mut self, material: u32, coat: &Coat) {
@@ -109,12 +124,23 @@ Ledger {
                 }
             }
         }
+        let options = match coat.maps[0] {
+            Option.Some(m) => m.options,
+            Option.None => MapOptions.linear(),
+        }
+        let coverage_known = match coat.maps[0] {
+            Option.Some(m) => m.made == 0,
+            Option.None => true,
+        }
         let picture = match coat.maps[0] {
             Option.Some(m) => Option.Some((m.key.clone(), m.chain.clone())),
             Option.None => Option.None,
         }
         self.entries += 1
-        let _ = self.looks.insert(material, (self.entries, Look { paint, picture }))
+        let _ = self.looks.insert(material, (self.entries, Look { paint, picture, options, coverage_known }))
+    }
+    priv fn covers(&self, material: u32): bool {
+        self.looks.get(&material).is_some_and(|e| e.1.coverage_known)
     }
     priv fn triangles(&self, mesh: u32): usize {
         match self.forms.get(&mesh) {
@@ -133,7 +159,7 @@ Form {
 }
 
 /// Pictures are read by rays at no more than this size.
-priv const PICTURE_SIDE: u32 = 256
+priv const PICTURE_SIDE: u32 = 1024
 /// Things that rays can meet at once; the ones after these are left out.
 priv const MOST_PLACES: usize = 32768
 
@@ -181,13 +207,31 @@ RayWorld {
                     need += book.triangles(i.mesh_id)
                 }
             }
+            let mut textures = Set<String>.new()
+            let mut needed_texels: usize = 0
+            let mut materials = Set<u32>.new()
+            for item in all {
+                if materials.insert(item.material_id) {
+                    if let Option.Some(entry) = book.looks.get(&item.material_id) {
+                        if let Option.Some(p) = entry.1.picture {
+                            if !textures.contains(&p.0) {
+                                let _ = textures.insert(p.0.clone())
+                                let (w, h, _) = p.1.get().at_most(PICTURE_SIDE)
+                                needed_texels = needed_texels.saturating_add(w as usize * h as usize)
+                            }
+                        }
+                    }
+                }
+            }
             let more = |now: usize, want: usize|: usize { now.max((want + want / 2).next_power_of_two()) }
             let limits = TraceLimits {
                 triangles: more(self.limits.triangles, need),
                 places: more(self.limits.places, all.len()).min(MOST_PLACES),
                 paints: more(self.limits.paints, book.looks.len()),
                 lights: self.limits.lights,
-                texels: self.limits.texels * 2,
+                texels: more(self.limits.texels, needed_texels)
+                    .min((device.limits().max_storage_buffer_binding_size / 4) as usize)
+                    .min(16 * 1024 * 1024),
             }
             let mut grown = RayWorld.sized(device, limits)?
             if let Option.Some(rig) = self.rig {
@@ -210,16 +254,21 @@ RayWorld {
                 whole
                 && (
                     i.alpha_mode.is_transparent()
-                        || (i.alpha_mode == AlphaMode.Opaque && book.forms.contains_key(&i.mesh_id))
+                        || (
+                            book.forms.contains_key(&i.mesh_id)
+                                && (i.alpha_mode == AlphaMode.Opaque || book.covers(i.material_id))
+                                && self.paints.contains_key(&i.material_id)
+                        )
                 )
         }
-        Result.Ok(whole)
+        let expected = all.iter().filter(|i| i.alpha_mode != AlphaMode.Blend).count()
+        Result.Ok(whole && expected == self.places.len())
     }
     // False when there is no room.
     priv fn fill(&mut self, device: &Device, book: &Ledger, all: [DrawInstance]): Result<bool, GpuError> {
         self.places.clear()
         for i in all {
-            if i.alpha_mode != AlphaMode.Opaque {
+            if i.alpha_mode == AlphaMode.Blend || (i.alpha_mode == AlphaMode.Mask && !book.covers(i.material_id)) {
                 continue
             }
             let (stamp, form) = match book.forms.get(&i.mesh_id) {
@@ -266,10 +315,12 @@ RayWorld {
         let mut stamp: u64 = 0
         let mut look = blank
         let mut picture: Option<u32> = Option.None
+        let mut options = MapOptions.linear()
         if let Option.Some(entry) = book.looks.get(&material) {
             let l = &entry.1
             stamp = entry.0
             look = l.paint
+            options = l.options
             if known.is_none_or(|k| k.0 != stamp) {
                 if let Option.Some(p) = l.picture {
                     let (key, chain) = (&p.0, &p.1)
@@ -277,10 +328,15 @@ RayWorld {
                         picture = Option.Some(*id)
                     } else {
                         let (w, h, pixels) = chain.get().at_most(PICTURE_SIDE)
-                        // Without room for its picture a thing has one colour.
-                        if let Result.Ok(id) = self.scene.add_picture(device, w, h, pixels) {
-                            let _ = self.pictures.insert((*key).clone(), id)
-                            picture = Option.Some(id)
+                        // An opaque object may fall back to color, but a mask
+                        // without its image must not cast a false solid shadow.
+                        match self.scene.add_picture(device, w, h, pixels) {
+                            Result.Ok(id) => {
+                                let _ = self.pictures.insert((*key).clone(), id)
+                                picture = Option.Some(id)
+                            }
+                            Result.Err(_) if look.alpha_mode == AlphaMode.Mask => return Result.Ok(Option.None),
+                            Result.Err(_) => {}
                         }
                     }
                 }
@@ -288,7 +344,7 @@ RayWorld {
         }
         if let Option.Some((s, id)) = known {
             if s != stamp {
-                self.scene.set_paint(device, id, &look, picture)?
+                self.scene.set_paint(device, id, &look, picture, options)?
                 let _ = self.paints.insert(material, (stamp, id))
             }
             return Result.Ok(Option.Some(id))
@@ -296,7 +352,7 @@ RayWorld {
         if self.paints.len() == self.limits.paints {
             return Result.Ok(Option.None)
         }
-        let id = self.scene.add_paint(device, &look, picture)?
+        let id = self.scene.add_paint(device, &look, picture, options)?
         let _ = self.paints.insert(material, (stamp, id))
         Result.Ok(Option.Some(id))
     }

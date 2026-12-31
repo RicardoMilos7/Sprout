@@ -3,15 +3,26 @@
 //! It lies in ordinary storage buffers, so any card that WebGPU runs on can
 //! trace it in a shader. On a device with `ray_query` the card has trees of its
 //! own instead, and hardware that searches them.
-priv use gpu.{BindGroupBuilder, Blas, Buffer, BufferUsage, Device, GpuError, Tlas, TriangleGeometry}
+priv use gpu.{
+    BindGroupBuilder,
+    Blas,
+    Buffer,
+    BufferUsage,
+    Device,
+    GpuError,
+    SamplerAddress,
+    SamplerFilter,
+    Tlas,
+    TriangleGeometry,
+}
 priv use sprout_math.{Transform3, Vec3f}
-priv use sprout_render3d.{LightRig, MeshData, PbrMaterial}
+priv use sprout_render3d.{AlphaMode, LightRig, MapOptions, MeshData, PbrMaterial}
 priv use sprout_render_advanced.{Aabb, Bvh, Triangle}
 
 priv const NODE_WORDS: usize = 8
-priv const TRI_WORDS: usize = 16
+priv const TRI_WORDS: usize = 20
 priv const PLACE_WORDS: usize = 16
-priv const PAINT_WORDS: usize = 12
+priv const PAINT_WORDS: usize = 16
 priv const LIGHT_WORDS: usize = 16
 
 fn trace_problem(message: str): GpuError {
@@ -62,6 +73,8 @@ struct TraceScene {
     // Where a picture lies: first texel, width, height.
     priv pictures: List<(u32, u32, u32)>,
     priv paints: usize,
+    priv modes: List<AlphaMode>,
+    priv masks: usize,
     priv places: usize,
     priv lights: usize,
     priv suns: usize,
@@ -142,6 +155,8 @@ TraceScene {
                 texels_used: 0,
                 pictures: .new(),
                 paints: 0,
+                modes: .new(),
+                masks: 0,
                 places: 0,
                 lights: 0,
                 suns: 0,
@@ -170,8 +185,13 @@ TraceScene {
     fn has_sun(&self): bool {
         self.suns > 0
     }
+    fn has_masks(&self): bool {
+        self.masks > 0
+    }
     fn sky(&self): [f32; 16] {
-        self.sky
+        let mut sky = self.sky
+        sky[11] = if self.has_masks() { 1.0 } else { 0.0 }
+        sky
     }
     /// Whether hardware for rays searches it.
     fn on_hardware(&self): bool {
@@ -272,8 +292,12 @@ TraceScene {
     }
     /// Add a picture for base colours: sRGB with straight alpha, from the top.
     fn add_picture(&mut self, device: &Device, width: u32, height: u32, pixels: [u8]): Result<u32, GpuError> {
-        let count = width as usize * height as usize
-        if count == 0 || pixels.len() != count * 4 {
+        let wide = width as u64 * height as u64
+        if wide == 0 || wide > self.limits.texels as u64 || wide > usize.MAX as u64 / 4 {
+            return Result.Err(trace_problem("no room for this picture"))
+        }
+        let count = wide as usize
+        if pixels.len() != count * 4 {
             return Result.Err(trace_problem("a picture needs four bytes for each texel"))
         }
         if self.texels_used + count > self.limits.texels {
@@ -284,19 +308,38 @@ TraceScene {
         self.texels_used += count
         Result.Ok(self.pictures.len() as u32 - 1)
     }
-    fn add_paint(&mut self, device: &Device, m: &PbrMaterial, picture: Option<u32>): Result<u32, GpuError> {
+    fn add_paint(
+        &mut self,
+        device: &Device,
+        m: &PbrMaterial,
+        picture: Option<u32>,
+        maps: MapOptions = MapOptions.linear(),
+    ): Result<u32, GpuError> {
         if self.paints == self.limits.paints {
             return Result.Err(trace_problem("no room for this material"))
         }
         self.paints += 1
+        self.modes.push(.Opaque)
         let id = self.paints as u32 - 1
-        self.set_paint(device, id, m, picture)?
+        if let Result.Err(e) = self.set_paint(device, id, m, picture, maps) {
+            self.paints -= 1
+            let _ = self.modes.pop()
+            return Result.Err(e)
+        }
         Result.Ok(id)
     }
-    fn set_paint(&mut self, device: &Device, id: u32, m: &PbrMaterial, picture: Option<u32>): Result<(), GpuError> {
+    fn set_paint(
+        &mut self,
+        device: &Device,
+        id: u32,
+        m: &PbrMaterial,
+        picture: Option<u32>,
+        maps: MapOptions = MapOptions.linear(),
+    ): Result<(), GpuError> {
         if id as usize >= self.paints {
             return Result.Err(trace_problem("unknown material"))
         }
+        let _ = m.validate().map_err(|why| trace_problem(format("invalid ray material: {}", why).as_str()))?
         let mut image: (u32, u32, u32) = (0, 0, 0)
         if let Option.Some(p) = picture {
             if p as usize >= self.pictures.len() {
@@ -316,7 +359,26 @@ TraceScene {
         words[9] = image.0
         words[10] = image.1
         words[11] = image.2
-        device.queue()?.write_u32(&self.coats, id as u64 * PAINT_WORDS as u64 * 4, words[0..PAINT_WORDS])
+        let addr = |a: SamplerAddress|: u32 {
+            match a {
+                .ClampToEdge => 0,
+                .Repeat => 1,
+                .MirrorRepeat => 2,
+            }
+        }
+        words[12] = m.alpha_mode.as_u32()
+        words[13] = m.alpha_cutoff.to_bits()
+        words[14] = addr(maps.u) | (addr(maps.v) << 2)
+        words[15] = if maps.filter == SamplerFilter.Linear { 1 } else { 0 }
+        device.queue()?.write_u32(&self.coats, id as u64 * PAINT_WORDS as u64 * 4, words[0..PAINT_WORDS])?
+        if self.modes[id as usize] != AlphaMode.Opaque {
+            self.masks -= 1
+        }
+        if m.alpha_mode != AlphaMode.Opaque {
+            self.masks += 1
+        }
+        self.modes[id as usize] = m.alpha_mode
+        Result.Ok(())
     }
     /// The lights and the sky, as the forward renderer has them.
     fn set_lights(&mut self, device: &Device, rig: &LightRig): Result<(), GpuError> {
@@ -542,6 +604,12 @@ priv fn push_triangle(out: &mut List<u32>, from: [f32], number: usize, t: &Trian
         out.push(packed_pair(from[at + k * 12 + 3], from[at + k * 12 + 7]))
     }
     out.push(packed_color(from, at))
+    // Per-corner alpha is not averaged: the mask uses the same barycentric
+    // interpolation as the raster path. Keep stride aligned to a vec4.
+    for k in 0..3 as usize {
+        out.push(from[at + k * 12 + 11].to_bits())
+    }
+    out.push(0)
 }
 /// Two numbers as half floats.
 priv fn packed_pair(x: f32, y: f32): u32 {
