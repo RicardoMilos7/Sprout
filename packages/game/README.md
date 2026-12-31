@@ -565,6 +565,11 @@ packages that it fetched. Limits:
 - No file of a plugin can have the name of its package.
 - Only the game itself can have a `#[save_schema]`.
 
+When removing a plugin in Studio, review its components, resource settings and disabled
+systems in the current scene. You can keep them for later, or choose **Remove and clean scene**.
+Undo restores the scene settings but does not restore the manifest dependency. Other scenes
+and prefabs are not changed by this action.
+
 [`packages/plugins`](../plugins) has two to use or to start from, and
 [Thorn Path](../../games/plugin-demo/README.md) is a game with both.
 
