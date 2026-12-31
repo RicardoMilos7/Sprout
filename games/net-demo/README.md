@@ -45,3 +45,25 @@ Measured on December 29, 2026, on Windows 11 (Ryzen 7 5800X3D), 24 s:
 to 27 of 27 good tags. A tag that is lost twice comes too late, and one on its way when
 the network is cut gets no answer. Bytes are those of the session: sealing adds 32 to
 each UDP packet, and IP and UDP 28 more.
+
+## Two-computer acceptance
+
+On the first computer, start `net-demo host 192.168.1.20` using its actual LAN
+address, then copy `net-demo-cert.pem` (the public certificate, not a private
+key) to the second computer. Connect the second with
+`net-demo join 192.168.1.20 net-demo-cert.pem`. Both TCP and UDP use port 7777.
+Use `net-demo web 192.168.1.20 net-demo-cert.pem` instead to test secure
+WebSocket. Reject an incorrect certificate before accepting the correct one.
+This example accepts everyone who trusts its test host; it is not an account
+service for a public game.
+
+Record the two OSes, transport, whether the join window continued drawing,
+whether both players saw the same position and score after a tag, and whether
+leaving/rejoining produced a clean return. Repeat once with `--bad`. This is a
+manual qualification recipe. The loopback test above does not certify it on
+physical computers or an actual lossy internet link.
+
+At Carrot pin `21d84931de7f`, QUIC and HTTP/3 server primitives are available,
+but the public package does not provide a WebTransport session server. Keep
+WSS as the browser route until a server implementation can be tested end to
+end in a browser; plain QUIC or HTTP/3 support alone does not provide that API.
