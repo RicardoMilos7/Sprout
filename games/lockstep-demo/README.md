@@ -31,3 +31,10 @@ loopback test, not a physical two-computer session or a WAN capacity benchmark.
 For the smallest offline example, see [a typed local turn](../../packages/game/examples/lockstep_local.ct).
 The example source also checks for wasm32-browser, Android arm64, Windows x64
 and macOS arm64 without importing a native transport.
+
+On Linux x86-64 at Carrot `21d84931de7f`, the authority, remote process and
+replay agreed at tick 24 with digest `4320371132915387250`. The independent
+arithmetic oracle found 387 grain and ledger `7439663107937884838`. The peer
+loaded an 882-byte SPS2 checkpoint, the server detected a late seat, and the
+forced checkpoint loss produced six reliable retransmits in this run. The
+injected mismatch was reported as `tick 24 entity 42 County.grain`.
