@@ -99,7 +99,7 @@ integrity checking, not an authenticity signature for untrusted publishers.
 | `text`, `wgsl` | UTF-8, no NUL, normalized LF; WGSL validation still belongs to the GPU backend |
 | `rgba8` | `texture()`: SRG1 + LE width/height + tightly packed row-major RGBA8 |
 | `mesh` | `static_mesh()`: SMH1 + LE triangle count + 13 LE f32/triangle (3 positions and linear RGBA); nonfinite values rejected |
-| `mesh` (authored) | `model()`: SMH2 + indexed vertices with normals, tangents and UVs, parts, materials and RGBA8 images; every count, index and byte length is checked. `static_mesh()` also reads it as positions and base colors |
+| `mesh` (authored) | `model()`: SMH2–SMH5 indexed vertices with normals, tangents, UVs and optional linear RGBA, parts, material maps with independent UV charts/transforms, and RGBA8 images; every count, index and byte length is checked. SMH5 `secondary_uvs(vertex)` returns metal/roughness, normal, occlusion and emission pairs; older layouts return their shared primary UV. `static_mesh()` also reads it as positions and base colors |
 | `pcm16` | `audio()`: SAU1 + LE rate/channels/frames + interleaved little-endian i16 samples |
 | `scene`, `prefab` | Versioned text below, with checked entity parentage and declared asset IDs |
 
