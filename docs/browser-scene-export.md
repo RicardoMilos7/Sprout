@@ -185,3 +185,26 @@ orientation, fully transparent and half-transparent layering, horizontal
 mirror and removal. This test renders the actual host, but supplies synthetic
 Stage deltas; the separate Garden Wasm/archive gate is needed for full
 gameplay qualification.
+
+### Actual portable garden runtime receipt
+
+The integrated Garden guest built with Carrot `46770beb526b` / LLVM 23.1.9
+as a 4,985,352-byte release Wasm (SHA-256
+`2a1f470e265d3674ec509d7d43d2f5d9d9596efa37858984da9bb88fb91026aa`).
+The first mount's full presentation snapshot and subsequent Sprite2D deltas
+are both now exercised. The actual original Garden HTML and real compiled
+guest passed the Node and sandboxed Chromium checks using a 2,704-byte
+startup fixture projected from the authored scene and exact original sprite
+pixels. This fixture was not yet emitted by the complete native export CLI.
+
+| Actual guest run | First working frame | Frames measured | Callback p50 / p99 | Gameplay evidence |
+| --- | ---: | ---: | ---: | --- |
+| Node | 69.62 ms | 107 | 0.1194 / 1.522 ms | x=-3 to 1.9999976, three seeds hidden, sprite flips and movement stops |
+| Chromium 156.0.8078.159 | 57.8 ms | 91 | 0.5 / 12.2 ms | original HTML keyboard event route, visible seed/gardener pixels, Seeds:3, released movement stops |
+
+These are single shared-cloud localhost measurements of the synchronous
+callback (including host updates), not traversal of a GPU renderer or physical
+presentation latency. The Chromium gate also verifies the independent
+actual Canvas2D tint, alpha, layer, mirror and removal pixel oracle.
+The complete fresh CLI ZIP, larger startup archive, and native-physics
+Hop/Room are separate acceptance boundaries.

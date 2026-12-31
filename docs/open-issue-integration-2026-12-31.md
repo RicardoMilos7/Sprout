@@ -237,3 +237,23 @@ pipeline orders, shared material across differently mapped meshes, and live
 image replacement all matched the independent reference under one/four samples.
 Vulkan-only indirect and normal/roughness surface paths also matched exactly;
 GL deliberately does not claim unsupported indirect/surface execution.
+
+Further integrated checkpoints:
+- #154: native Linux headless tool-panel integration passed **8/8** (actual trusted
+  child, five v2 and three v1 cases, including timeout/crash and stale revision).
+  The mounted Studio fixture now checks each typed control's exact child request;
+  actual mounted verification is queued.
+- #169: transactional ABI16 saved-screen refresh and all-book preflight,
+  keyed state preservation, paused zero-fixed-tick refresh, invalid mixed-edit
+  rollback, and close of removed views are source-checked. A shared-library
+  GameRun gate remains necessary; ABI15 audio receipts are historical.
+- #178: integrated native SMH5 raw-UV row roundtrip and real five-channel
+  authored GLB import passed **1/1 each**, with verdict cache disabled.
+- #182: authored probe lattice guides and conservative thin-wall leak-risk
+  hints pass source and strict lint checks; native pure guide test queued.
+- #193: exact authored Garden startup projected into the actual compiled
+  WebAssembly and original browser host passed Node and Chromium gameplay,
+  including all three seeds, key release, flip and independent Canvas2D
+  pixel checks. See the [Garden receipt](browser-scene-export.md)
+  for scope; this initial test used a manually projected startup, not the
+  full CLI-produced ZIP.
