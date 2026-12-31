@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import tempfile
 
-from archives import qualify, verify
+from archives import PORTABLE_ENGINE, qualify, verify
 
 
 def run(cmd,cwd,env):
@@ -60,6 +60,11 @@ def check(root,windows=False,allow_dev_llvm=False,gpu=False,require_notices=Fals
         raise ValueError('release installer did not include checked engine libraries')
     if marker.get('engineLibraryArchives'):
         verify(root, marker)
+        # The same SDK root is used by new games and by export's notice
+        # validator. A portable root without its pin/license breaks export.
+        for what in ('toolchain/carrot.json', 'LICENSE'):
+            if (root / PORTABLE_ENGINE / what).read_bytes() != (root / what).read_bytes():
+                raise ValueError(f'portable engine is missing its original {what}')
     if marker.get('schema')!=1 or marker.get('installed') is not True: raise ValueError('not an installed SDK')
     ext='.exe' if os.name=='nt' else ''
     cli=root/'bin'/('sprout'+ext);studio=root/'bin'/('sprout-studio'+ext)

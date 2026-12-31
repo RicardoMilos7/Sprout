@@ -150,8 +150,9 @@ def stage(args, native_env=None):
             # Keep source SDK paths working for old projects. The launcher
             # selects this copy for new games so Carrot's checked source keys
             # are identical after installing the SDK anywhere.
-            tracked(root, out / PORTABLE_ENGINE, ["packages", "games", "carrot.toml", "carrot.lock", "LICENSE"],
-                    revision=engine_rev)
+            tracked(root, out / PORTABLE_ENGINE,
+                    ["packages", "games", "carrot.toml", "carrot.lock", "LICENSE", "NOTICE", "LICENSES",
+                     "toolchain/carrot.json", "toolchain/accesskit.json"], revision=engine_rev)
             info["seedEngineLibraryArchives"] = True
         first_party(out, strict=True)
         (out/'sprout-install.json').write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')
