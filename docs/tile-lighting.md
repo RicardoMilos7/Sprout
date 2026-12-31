@@ -72,3 +72,31 @@ On exact-pin Linux Vulkan (llvmpipe), the ambient oracle matched all
 lighting left RGB unchanged, and the multiplication pass preserved transparent
 coverage. This is pixel-level GPU evidence; the standalone check does not
 exercise a physical window or measure full-game frame pacing.
+
+## Put a tile map between ordinary 2D shapes
+
+`TileMap.layer` below zero stays behind ordinary shapes; above zero it stays
+in the foreground. At layer zero a map now follows its authored Z: a map at
+Z=0 covers a shape at Z=-2 but is covered by one at Z=2. At equal Z maps
+precede ordinary shapes, preserving the default ground appearance. Within
+that tie, canonical scene order is stable. Sprites and custom shader layers
+retain their established negative/foreground behavior.
+
+The native shared 2D painter and Studio's diagnostic CPU canvas now traverse
+this same map order. In the native renderer adjacent shape and tile runs
+batch together, with the original single ordinary-shape batch retained for
+scenes without zero-layer maps. Geometry limits, tile atlas semantics and
+selection logic are otherwise unchanged. The CPU canvas remains an
+approximate art preview for rotated sprites and shader materials.
+
+```sh
+carrot test packages/level2d --locked --release 'maps straddle ordinary shapes'
+carrot run packages/player --example tile_depth --locked --release -j1
+```
+
+The exact-pin native Level2D suite passed 14/14, including the independent
+negative/zero/positive layer and depth order assertions; its strict lint and
+Player/Studio test source checks passed. The tracked GPU oracle checks six
+exact colored interior pixels through the real Flat painter on three layers.
+Its source check passed; no native full Player executable or physical display
+run was obtained on this constrained build host.
