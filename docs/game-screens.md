@@ -217,7 +217,9 @@ workload measured a **3.30 ms** first frame, 19 further opening frames
 with median **2.27 ms** and longest **3.65 ms**, and 400-row daily updates
 with median **1.80 ms** and longest **2.18 ms**. The pre-change run on the
 same host reported first frame **30.59 ms** and daily median/worst
-**5.97 / 8.69 ms**. This measures the game Stage, not host layout,
+**5.97 / 8.69 ms**; that earlier workload made 400 random picks which could
+repeat a record, so the new 400-distinct-row run is a stricter workload.
+This measures the game Stage, not host layout,
 GPU completion, physical display or the reference PC.
 
 The Player keeps lowercase text and numeric sort keys for stable rows. It
