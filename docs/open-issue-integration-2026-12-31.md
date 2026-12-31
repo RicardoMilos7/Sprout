@@ -1,6 +1,6 @@
 # Open-issue integration status — 2026-12-31
 
-This is a working branch, not a release or a claim that every open issue is closed. Source checks use the repository's exact Carrot pin `21d84931de7f` / LLVM 23.1.9. Native here means Linux x64 unless otherwise stated. GPU figures from the local Vulkan software implementation are not physical reference-PC results. Wasm executing under Node is not a real browser. Hosted, physical-device, accessibility, and upstream-blocked evidence remain distinct. See individual package docs and [progress](progress.md) for reproduction commands and full measurements.
+This is a working branch, not a release or a claim that every open issue is closed. Earlier receipts used Carrot `21d84931de7f` / LLVM 23.1.9. New migration work uses the exact compiler pin below; earlier results are not silently attributed to the new revision. Native here means Linux x64 unless otherwise stated. GPU figures from the local Vulkan software implementation are not physical reference-PC results. Wasm executing under Node is not a real browser. Hosted, physical-device, accessibility, and upstream-blocked evidence remain distinct. See individual package docs and [progress](progress.md) for reproduction commands and full measurements.
 
 | Issue | Status | Evidence / remaining work |
 |---|---|---|
@@ -61,4 +61,4 @@ See [Blocked work](blocked.md#december-31-open-issue-integration-additional-upst
 
 ## Upstream-first handoff
 
-Work is paused on this branch while the upstream Carrot regression fixes and API gaps are repaired; all current coherent checkpoints are preserved. The browser screen-scene export is a source-checked work in progress, not a fully validated browser runner. Resume using an exact tested revision of the upstream fix branch; keep physical-device and hosted-CI receipts explicit.
+Upstream repairs are open in [Carrot PR #2335](https://github.com/RicardoMilos7/carrot/pull/2335). This development branch temporarily pins its public, exact head `46770beb526bb20bfa7976a1c317b33d1c7c1755` (0.14.0, LLVM 23.1.9); the locally built compiler reports that revision, and all 29 tracked lockfiles were refreshed offline. This is not a released or merged Carrot revision. Replace the pin with the corresponding accepted revision after upstream CI and merge, and rerun the gates. The PR contains 43 issue closure references; #2306 normally trusted public-CA browser evidence and #2331 WASI GPU capability remain open. The browser screen-scene export is a source-checked work in progress, not a fully validated browser runner. Resume using an exact tested revision of the upstream fix branch; keep physical-device and hosted-CI receipts explicit.
