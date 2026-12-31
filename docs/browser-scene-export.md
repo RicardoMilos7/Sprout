@@ -101,8 +101,38 @@ This also verifies every archive file's SHA-256, adds a disposable 512 KiB
 ordinary binary fixture to force a startup packet larger than 1 MiB, and checks
 that its exact bytes travel in the startup package. It reports archive/Wasm
 sizes and first-frame and callback-time measurements, not GPU presentation
-latency. With the new Carrot pin, the real release Wasm and Chromium156.0.8078.159
-passed the initial Market runtime rehearsal using a separately projected small
-startup packet. The full actual CLI archive and larger multipart qualification
-are the hosted/local acceptance gate above; do not close #193 until those
-receipts and the remaining native-world browser gaps are resolved.
+latency. Actual Linux x86-64 CLI export with Carrot `46770beb526b` (LLVM 23.1.9):
+
+- `sprout export web --project-root games/screens-demo --output market-real.zip --json`
+  emitted a **4,938,430-byte** ZIP, SHA-256
+  `cc7c5a82fb99db2dc0c7ed2ae620d1b8eeaf973898e6507312b67cff97a40466`,
+  10 entries, **4,798,998-byte** Wasm and 3,948-byte startup.
+  Every manifest entry and ZIP receipt size/hash matched. Startup had eight
+  authored entities, typed and ordinary data files, and no native root.
+- The extracted original page ran in sandboxed HeadlessChrome **156.0.8078.159**
+  on a fresh isolated HTTP origin: actual named input focus/caret, purchase,
+  saved 1,399 bytes, rejected quota preserving the previous save, and restored
+  name and coins from a fresh page. Node executed the same original module.
+- A separate 1,875,864-byte startup stress fixture retained the **unchanged
+  extracted Wasm and JavaScript hosts** and added exactly 524,288 bytes of
+  ordinary binary data. Both actual Node and Chromium ran the same UI/save
+  workflow across the new bounded multipart transport. This added payload
+  was not emitted by the earlier CLI binary (whose original limit was 1 MiB);
+  the hosted gate above builds the updated CLI and verifies full large-packet
+  archive generation directly.
+
+| Actual run | First working frame | Fresh-page remount | Frames measured | Callback p50 / p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Original ZIP, Node | 51.87 ms | — | 123 | 0.0368 / 0.910 ms |
+| Original ZIP, Chromium | 90.3 ms | 29 ms | 120 | 0.3 / 1.9 ms |
+| Multipart stress, Node | 107.63 ms | — | 123 | 0.0793 / 1.845 ms |
+| Multipart stress, Chromium | 166.3 ms | 126.9 ms | 120 | 0.4 / 6.0 ms |
+
+These are one-run shared-cloud localhost timings of the synchronous game
+callback, including screen application when changed; not navigation-to-pixel
+or a dedicated physical reference-PC benchmark. The actual CLI still refused
+Hop and Room with `web_scene_runtime`, explaining unavailable native Jolt and
+world rendering before publishing any ZIP. **#193 remains open:** the screen
+scene runtime, actual browser interaction and the separate real WSS game are
+qualified, but Hop/Room playable world exports and full fresh large ZIP
+qualification are not.
