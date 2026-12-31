@@ -219,7 +219,9 @@ with median **1.80 ms** and longest **2.18 ms**. The pre-change run on the
 same host reported first frame **30.59 ms** and daily median/worst
 **5.97 / 8.69 ms**; that earlier workload made 400 random picks which could
 repeat a record, so the new 400-distinct-row run is a stricter workload.
-This measures the game Stage, not host layout,
+The current exact-pin command also passed in strict mode with a **2.82 ms**
+first frame, **2.63 / 6.83 ms** follow-up median/worst and **1.73 / 2.04 ms**
+day median/worst (20 days). This measures the game Stage, not host layout,
 GPU completion, physical display or the reference PC.
 
 The Player keeps lowercase text and numeric sort keys for stable rows. It
