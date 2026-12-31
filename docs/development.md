@@ -226,3 +226,17 @@ measured **61.860 ms → 4.423 ms** per byte-identical request on this Linux run
 This excludes both libraries' work. The native trace now labels `snapshot`
 and `restore` separately inside `swap`, so stage save/restore and later
 compiler work can be measured without conflating them with host encoding.
+
+Realm's field migration also compares directly against borrowed default values
+and validates the original part if the new build still has every field. The
+[restore-only paired receipt](../benches/baselines/reload-realm-restore-linux-x64-2026-12-31.json)
+contains a real 6,725,567-byte Realm snapshot that re-saves byte-for-byte after
+restoration. Median latency was **154.55 ms vs 155.59 ms** in this run:
+no speedup established. The matching native `carrot test --metrics` case
+requested **2,814,706 fewer heap bytes** across its save, restore and
+re-save. Requested bytes are not peak memory. Re-run the two measurements:
+
+```sh
+carrot run games/realm-demo --example reload_restore --locked --offline -O1
+carrot test games/realm-demo --test reload_restore --metrics --locked --offline
+```
