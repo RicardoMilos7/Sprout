@@ -24,7 +24,9 @@ current directory. Android/iOS applications must use `DiskSlots.in_folders(data,
 config)` with absolute private paths supplied by their native host. A browser
 doesn't have a native data folder; install a host-backed `SlotStore`.
 
-Ordinary JSON slot and settings reads are bounded to 8 MiB, require a regular file, and never write. On writes
+Ordinary JSON slot and settings reads are bounded to 8 MiB, require a regular file, and never write.
+The reader refuses final-component links and checks the size on the opened file, not just
+a pathname that can be replaced during a read. On writes
 the official `appdirs.save_atomic` exclusively creates a sibling temporary file,
 syncs its contents, closes it and replaces the final file in one operation. An
 interrupted writer before replacement cannot truncate the last complete slot;
@@ -57,7 +59,9 @@ date; their complete payload is checked only when loading. A corrupted index
 is listed with an error so a menu can distinguish damage from a missing save.
 A valid index is not proof of an intact entire campaign. Transport checkpoints
 with an unspecified publication date use the native file's date; if an atomic
-replacement races a listing, the adapter retries its metadata read once.
+replacement races a listing, the index, size and date are read from the same
+opened predecessor or replacement. In-place changes detected during catalog
+reading are flagged for refresh.
 
 `commands.save_readable("debug")` explicitly requests human-readable JSON;
 `commands.save_readable_with_notes("winter-debug", notes)` keeps the same
@@ -67,6 +71,14 @@ Readable JSON can be substantially larger than its compressed equivalent,
 so it is opt-in. The original compact readable and legacy JSON formats also
 load. Checksums cover the canonical campaign and menu index, not whitespace;
 do not change saved values manually without recomputing the checksums.
+
+Modded ordinary progress retains its existing `sprout-mods-v1` wrapper:
+the catalog checks the bounded receipt line (maximum 32 KiB) and a bounded
+legacy JSON prefix, without allocating or decoding the saved world. A catalog
+row is not proof that the save's payload or mod contents are valid. The
+running host checks the active mod identities, versions and content before
+applying it. Native campaign archives retain the same receipts inside their
+checksum-covered payload.
 
 Renaming never replaces an existing slot. Windows, Linux/Android, and
 macOS/iOS use their atomic no-replace operations; if a filesystem does not

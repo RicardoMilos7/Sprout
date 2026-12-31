@@ -163,7 +163,13 @@ and authored starts remain compatible. Missing/unavailable receipts omit
 the cursor, rather than invent a device position. One-shot cues are not
 persistent. The receipt is the last fully published mixer block, not
 physical DAC position or a synchronized simulation/audio hardware clock.
-Unlinked/dynamic Studio hosts do not yet retain these callback receipts.
+Studio's dynamic game window uses the same receipt and save-worker semantics
+through the versioned Stage ABI. Host audio metadata crosses the dynamic
+library only on a save or load; the guest reads/validates its own large
+campaign and returns only a bounded audio receipt after a successful load.
+Old library versions are rejected before other exports are used. The
+disposable native host/guest integration test is
+`python scripts/check_dynamic_audio.py --carrot /absolute/pinned/carrot`.
 Gapless active seek remains outstanding. Logical seeks can replay codec
 history on the worker; a slow source must keep the producer ring ahead of
 the consumer. Physical device and slow-disk latency need separate

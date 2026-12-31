@@ -18,6 +18,7 @@ priv use sprout_game.{
     STAGE_ABI,
     SaveArea,
     Setup,
+    SlotAudio,
     SlotImport,
     SlotInfo,
     SlotLimit,
@@ -94,20 +95,43 @@ ScriptLibrary {
         Result.Ok(())
     }
     fn tick(&mut self, seconds: f32, input: Controls): Result<Frame, HostError> {
+        self.tick_with_audio(seconds, input, .new()).map(|result| result.0)
+    }
+    /// Same normal one-call frame path. Audio metadata crosses the ABI only
+    /// for a campaign save/load, not on all game-library ticks. A host may
+    /// explicitly supply dedicated app-private save folders.
+    fn tick_with_audio(
+        &mut self,
+        seconds: f32,
+        input: Controls,
+        audio: List<SlotAudio>,
+        slots: Option<DiskSlots> = Option.None,
+    ): Result<
+        (Frame, Option<List<SlotAudio>>),
+        HostError,
+    > {
+        if audio.len() > 128 {
+            return Result.Err(HostError.Reply("too many callback audio receipts".to_string()))
+        }
         let started = self.ask(&StageRequest.HostTick(TickFrame { seconds, input }))?
-        self.finish_host_step(started.as_str())
+        self.finish_host_step(started.as_str(), audio, slots)
     }
     /// Advance the loaded game's own typed fixed systems while the host owns
     /// authentication, waits, replay, and the connection.
     fn tick_lockstep(&mut self, turn: LockstepTurn): Result<Frame, HostError> {
         let started = self.ask(&StageRequest.HostTurn(turn))?
-        self.finish_host_step(started.as_str())
+        self.finish_host_step(started.as_str(), .new(), Option.None).map(|result| result.0)
     }
-    priv fn finish_host_step(&mut self, started: str): Result<Frame, HostError> {
+    priv fn finish_host_step(&mut self, started: str, audio: List<SlotAudio>, slots: Option<DiskSlots>): Result<
+        (Frame, Option<List<SlotAudio>>),
+        HostError,
+    > {
+        let mut audio = audio
+        let mut restored: Option<List<SlotAudio>> = Option.None
         match decode<HostStep>(started)? {
-            HostStep.Done(frame) => whole(frame),
+            HostStep.Done(frame) => Result.Ok((whole(frame)?, restored)),
             HostStep.Slots(game, requests, campaign) => {
-                let mut disk = DiskSlots.new(game.as_str())
+                let mut disk = slots orelse DiskSlots.new(game.as_str())
                 for req in requests.into_iter() {
                     let limit = if req.area == SaveArea.Progress { campaign } else { Option.None }
                     let mut catalog = List<SlotInfo>.new()
@@ -120,14 +144,23 @@ ScriptLibrary {
                     } else {
                         match req.op {
                             SlotOp.Save if limit.is_some() => {
-                                let result = self.queue_campaign(&disk, &req)
+                                let result = self.queue_campaign(&disk, &req, audio.clone())
                                 if result.is_ok() {
                                     continue
                                 }
                                 result
                             }
                             SlotOp.Save => self.write_legacy_slot(&mut disk, &req),
-                            SlotOp.Load => self.read_slot(&mut disk, &req, limit),
+                            SlotOp.Load => match self.read_slot(&mut disk, &req, limit) {
+                                Result.Ok(saved) => {
+                                    if let Option.Some(cursors) = saved {
+                                        audio = cursors.clone()
+                                        restored = Option.Some(cursors)
+                                    }
+                                    Result.Ok(())
+                                }
+                                Result.Err(why) => Result.Err(why),
+                            }
                             _ => match disk.menu(&req) {
                                 Result.Ok(rows) => {
                                     catalog = rows
@@ -146,18 +179,25 @@ ScriptLibrary {
                     reply.catalog = catalog
                     let _ = self.ask(&StageRequest.SlotResult(reply))?
                 }
-                whole(decode<Frame>(self.ask(&StageRequest.FinishFrame)?.as_str())?)
+                Result.Ok((whole(decode<Frame>(self.ask(&StageRequest.FinishFrame)?.as_str())?)?, restored))
             }
         }
     }
     priv fn slot_busy(&mut self, name: str): Result<bool, HostError> {
         decode<bool>(self.ask(&StageRequest.SlotBusy(name.to_string()))?.as_str())
     }
-    priv fn queue_campaign(&mut self, disk: &DiskSlots, req: &SlotRequest): Result<(), HostError> {
+    priv fn queue_campaign(&mut self, disk: &DiskSlots, req: &SlotRequest, audio: List<SlotAudio>): Result<
+        (),
+        HostError,
+    > {
         let path = disk.save_target(req.area, req.name.as_str()).map_err(|why| HostError.Script(why))?
         // The guest owns the immutable pages and writer until it closes.
         // No owning object or borrowed world memory crosses the DSO boundary.
-        let _ = self.ask(&StageRequest.PublishSlot((*req).clone(), path))?
+        let _ = if audio.is_empty() {
+            self.ask(&StageRequest.PublishSlot((*req).clone(), path))?
+        } else {
+            self.ask(&StageRequest.PublishAudioSlot((*req).clone(), path, audio))?
+        }
         Result.Ok(())
     }
     priv fn write_legacy_slot(&mut self, disk: &mut DiskSlots, req: &SlotRequest): Result<(), HostError> {
@@ -166,19 +206,20 @@ ScriptLibrary {
         disk.write(req.area, req.name.as_str(), text.as_str()).map_err(|why| HostError.Script(why))
     }
     priv fn read_slot(&mut self, disk: &mut DiskSlots, req: &SlotRequest, limit: Option<SlotLimit>): Result<
-        (),
+        Option<List<SlotAudio>>,
         HostError,
     > {
         if limit.is_some() {
             // Pass only the host-resolved name. The guest verifies and loads
             // the bounded file; there is no large JSON copy across the ABI.
             let path = disk.load_target(req.name.as_str()).map_err(|why| HostError.Script(why))?
-            let _ = self.ask(&StageRequest.ReadCampaign(path))?
+            let audio = decode<List<SlotAudio>>(self.ask(&StageRequest.ReadCampaignAudio(path))?.as_str())?
+            return Result.Ok(Option.Some(audio))
         } else {
             let text = disk.read(req.area, req.name.as_str()).map_err(|why| HostError.Script(why))?
             let _ = self.ask(&StageRequest.ApplySlot(SlotImport { area: req.area, text }))?
         }
-        Result.Ok(())
+        Result.Ok(if req.area == SaveArea.Progress { Option.Some(.new()) } else { Option.None })
     }
     fn view(&mut self): Result<View, HostError> {
         let mut view = decode<View>(self.ask(&StageRequest.Look)?.as_str())?

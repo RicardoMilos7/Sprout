@@ -201,6 +201,8 @@ with those entries. The manifest declares its name, exact version, requirements 
 
 Dependencies mount before their dependents. For the same path the last valid provider wins.
 Mod data is read from memory without writing the project or extracting ZIP files to disk.
+The engine binds ordinary-file reads and ZIP size limits to the opened descriptor; a ZIP
+reader cannot consume bytes appended beyond the originally admitted file size.
 Use regular image assets, self-contained GLB models, and bounded mono/stereo PCM16 WAV clips.
 The allowlist does not include scripts, executables, shaders, symlinks or paths outside the project.
 Malformed plans are reported; the original project can still start. The native `Playing` host
@@ -209,3 +211,6 @@ play only if the new scene and typed data validate; it does not rewrite `sprout.
 
 Ordinary progress and campaign saves remember the exact mod versions and content in mount order.
 A missing or changed mod is reported before loading makes any changes to the game.
+The native save menu understands the original mod-wrapped progress files as well as campaign
+archives. It checks the bounded receipt line without parsing the saved world; actually loading
+still verifies the installed mod identities/content, the saved checksum and game schema.

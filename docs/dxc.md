@@ -95,13 +95,71 @@ this change.
    proof that the game used traced hardware light. Repeat each lane at least
    five times with paired starts and preserve exact driver/build/settings.
 
-Native pipeline persistence is **not** claimed. The exact Carrot pin has
-only a `WGPUNativeFeature_PipelineCache` binding (Vulkan support, DX12/Metal
-unimplemented), no safe cache import/export/descriptor API or provider cache
-implementation. Cached shader source is not equivalent to compiled native
-pipelines. The missing API, actual DX12 cache backend and compatibility
-invalidation/benchmark requirements are tracked in
-[Carrot #2289](https://github.com/RicardoMilos7/carrot/issues/2289).
+## Native pipeline persistence on Vulkan
+
+Carrot's new device-local pipeline-cache API (#2289) is opt-in via
+`SPROUT_PIPELINE_CACHE=1` when the adapter advertises it. If a driver refuses the optional feature, Sprout still
+opens an ordinary device without giving up other usable features. Native
+**Vulkan** is the supported provider backend; Direct3D 12 and Metal still do
+not export persistent driver caches through this API. The browser does not
+use native cache files. The existing Windows DXC packaging option is separate.
+
+The built-in forward renderer feeds the same native cache into its
+single-sampled motion, ordinary/feature color and traced surface pipelines.
+It writes only after a pipeline is created successfully, not on every draw.
+Project-authored shaders and other pipeline APIs (including multisample,
+depth-only, shadows and postprocessing) stay on their ordinary creation
+paths. Cache import or export errors fall back to ordinary compilation.
+
+On Linux, Sprout may reuse a previous local export from its dedicated
+`org.sprout.engine.pipeline-cache` directory under the user's cache root
+(`XDG_CACHE_HOME` or `~/.cache`). It never loads a cache from scene assets,
+mods, a game path or a downloaded bundle. The entire directory chain must be
+owned by the current user or root and not writable by group/others, no
+symlink components; the final directory must be owned by this user with
+mode 0700. File and descriptor checks require regular, owner-only,
+single-link files within a strict size bound. A randomly generated local
+32-byte secret in a separate private configuration directory
+(`org.sprout.engine.pipeline-key` under `XDG_CONFIG_HOME` or `~/.config`) authenticates the previous provider export and the
+shader/device compatibility identity with HMAC-SHA-256. A foreign key,
+corrupt record, unsafe directory, unavailable OS primitives, or missing
+secret is an optimization miss. Authentication is not a defense against
+malicious code already running as this same OS user, which can read the
+secret and control the process. One fixed-size record limits accumulation
+across devices and shader revisions; publisher data never contains it.
+
+Unset `SPROUT_PIPELINE_CACHE` (or set it to 0) to skip this cache, or
+remove the generated cache file while no app is using it. The status
+`ForwardRenderer.driver_cache_status()` reports availability, private
+storage, and trusted import acceptance. **An accepted record is not proof of
+an actual driver hit.** Unavailable persistence does not stop a game.
+
+Build and run the real renderer qualification:
+
+```sh
+carrot build packages/render3d --example driver_cache --locked -O0 -o target/driver-cache-smoke
+python scripts/check_driver_cache.py target/driver-cache-smoke --rounds 5
+```
+
+The check starts independent processes, compares the full RGBA image SHA-256,
+verifies cold/warm status, corrupt record refusal, symlink refusal, directory
+permissions, and records fenced first-frame time. It switches off Mesa's own
+independent shader disk cache to avoid conflating the two caches. Use an
+actual Vulkan driver selected through the normal environment; report its
+adapter and software/hardware status. On unsupported providers the normal
+renderer works, but this particular qualification is intentionally not a
+pass.
+
+Linux x86-64, llvmpipe Vulkan (LLVM 19.1.7), 64×64 actual forward pixels:
+five independent cold/accepted-warm/disabled starts per session. In two
+sessions, fenced medians disabled/cold/warm were 1.708/1.641/1.436 s and
+1.402/1.574/1.545 s. All frames shared SHA-256
+`b639967599650e5b206b44e286640ee4009d38fc67f02f901f95394617b33559`.
+The second run used separate configuration key storage and also refused
+foreign-secret, tamper, symlink, and unsafe-directory records while drawing
+identical pixels. The cache's startup improvement is **not repeatable** on
+this software driver; therefore the feature remains opt-in pending measured
+wins on real hardware. No Windows DX12 or Metal cache capability is claimed.
 
 ## Validation obtained so far
 
@@ -116,5 +174,5 @@ wrong architecture, missing notices, export ZIP member checks and notice
 inventory; Carrot native tests cover pin parsing, modified or missing
 files, and snapshot bytes surviving changes after validation. Windows
 runtime/installer, clean PC hardware DX12, comparative first-picture
-numbers and native disk cache remain unqualified. Source checks are not a
-claim about Windows execution.
+numbers and native **Windows** disk caching remain unqualified. Source checks
+are not a claim about Windows execution.

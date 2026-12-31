@@ -1,0 +1,338 @@
+//! Optional native driver cache, never a project/asset/mod input. The provider
+//! treats imported driver bytes as unsafe. Only our private, authenticated
+//! local exports may cross that boundary.
+priv use std.cstring.CString
+priv use std.dylib.Library
+priv use std.path.Path
+priv use std.target.{Os, os}
+
+priv use appdirs.{StorageKind, save_atomic, storage_dir}
+priv use crypto.{HashAlg, hmac, hmac_verify, sha256}
+priv use gpu.{Device, PipelineCache}
+priv use tempfile.TempFile
+
+priv const MAX_PROVIDER: usize = 16 * 1024 * 1024 + 80
+priv const MAC: usize = 32
+priv const RECORD_MAX: usize = MAX_PROVIDER + 32 + MAC
+
+// Linux statx has the same 256-byte UAPI layout on both supported CPU widths.
+// We only read the fields needed for filesystem ownership/provenance checks.
+priv struct OwnerStat : C, Copy {
+    mask: u32,
+    block_size: u32,
+    attributes: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    pad: u16,
+    inode: u64,
+    size: u64,
+    rest: [u64; 26],
+}
+// Resolve libc already loaded by this native process. The compile-time OS
+// branch discards the native service completely for web and other targets.
+priv unsafe fn linux_stat(fd: i32, path: CPtr<CChar>, flags: i32, mask: u32, out: CPtr<OwnerStat>): bool {
+    if os == Os.Linux {
+        let lib = Library.open_system("libc.so.6").ok() orelse return false
+        unsafe {
+            let call = lib.symbol("statx").ok() orelse return false
+            (call as c fn(i32, CPtr<CChar>, i32, u32, CPtr<OwnerStat>): i32)(fd, path, flags, mask, out) == 0
+        }
+    } else {
+        false
+    }
+}
+priv fn linux_uid(): Option<u32> {
+    if os == Os.Linux {
+        let lib = Library.open_system("libc.so.6").ok() orelse return Option.None
+        unsafe {
+            let call = lib.symbol("geteuid").ok() orelse return Option.None
+            Option.Some((call as c fn(): u32)())
+        }
+    } else {
+        Option.None
+    }
+}
+priv unsafe fn linux_mkdir(path: CPtr<CChar>) {
+    if os == Os.Linux {
+        let lib = Library.open_system("libc.so.6").ok() orelse return
+        unsafe {
+            let call = lib.symbol("mkdir").ok() orelse return
+            let _ = (call as c fn(CPtr<CChar>, u32): i32)(path, 0o700)
+        }
+    }
+}
+priv unsafe fn linux_entropy(buf: CPtr<u8>, size: usize): bool {
+    if os == Os.Linux {
+        let lib = Library.open_system("libc.so.6").ok() orelse return false
+        unsafe {
+            let call = lib.symbol("getentropy").ok() orelse return false
+            (call as c fn(CPtr<u8>, usize): i32)(buf, size) == 0
+        }
+    } else {
+        false
+    }
+}
+priv const CHECK: u32 = 0x20f
+priv fn ownership(path: str, fd: i32 = -100): Option<OwnerStat> {
+    if os != Os.Linux || path.contains("\0") {
+        return Option.None
+    }
+    let text = CString.from(path)
+    let mut out = OwnerStat {
+        mask: 0,
+        block_size: 0,
+        attributes: 0,
+        nlink: 0,
+        uid: 0,
+        gid: 0,
+        mode: 0,
+        pad: 0,
+        inode: 0,
+        size: 0,
+        rest: [0; 26],
+    }
+    // SAFETY: Linux statx writes the fixed 256-byte struct only during this call.
+    // AT_SYMLINK_NOFOLLOW rejects link metadata, AT_EMPTY_PATH binds to an open fd.
+    let flags = if fd == -100 { 0x100 } else { 0x1100 }
+    if !unsafe { linux_stat(fd, text.as_ptr(), flags, CHECK, &mut out as CPtr<OwnerStat>) }
+        || out.mask & CHECK != CHECK {
+        return Option.None
+    }
+    Option.Some(out)
+}
+priv fn trusted_dir(meta: OwnerStat, uid: u32): bool {
+    meta.mode & 0o170000 == 0o040000 && (meta.uid == 0 || meta.uid == uid) && meta.mode & 0o22 == 0
+}
+priv fn private_dir(path: &Path, create: bool): bool {
+    if os != Os.Linux || !path.is_absolute() {
+        return false
+    }
+    let uid = linux_uid() orelse return false
+    let mut at = Path.new("/")
+    let root = ownership("/") orelse return false
+    if !trusted_dir(root, uid) {
+        return false
+    }
+    for part in path.components() {
+        if part.as_str() == ".." {
+            return false
+        }
+        at = at.join(part.as_str())
+        if ownership(at.as_str()).is_none() {
+            if !create {
+                return false
+            }
+            let name = CString.from(at.as_str())
+            // SAFETY: the C string outlives mkdir. Existing paths are never chmod'ed.
+            unsafe { linux_mkdir(name.as_ptr()) }
+        }
+        let info = ownership(at.as_str()) orelse return false
+        if !trusted_dir(info, uid) {
+            return false
+        }
+    }
+    let final_dir = ownership(at.as_str()) orelse return false
+    final_dir.uid == uid && final_dir.mode & 0o777 == 0o700
+}
+priv fn private_file(meta: OwnerStat, uid: u32, max: usize): bool {
+    meta.mode & 0o170000 == 0o100000
+        && meta.uid == uid
+        && meta.nlink == 1
+        && meta.mode & 0o077 == 0
+        && meta.size <= max as u64
+}
+priv fn read_private(path: &Path, max: usize): Option<List<u8>> {
+    if os != Os.Linux {
+        return Option.None
+    }
+    let uid = linux_uid() orelse return Option.None
+    let info = ownership(path.as_str()) orelse return Option.None
+    // Reject FIFOs/devices before an open might block; verify the descriptor too.
+    if !private_file(info, uid, max) {
+        return Option.None
+    }
+    let mut options = fs.OpenOptions.new()
+    options.read(true)
+    options.no_follow(true)
+    let mut file = options.open(path.as_str()).ok() orelse return Option.None
+    let opened = ownership("", file.as_raw_fd() as i32) orelse return Option.None
+    if !private_file(opened, uid, max) {
+        return Option.None
+    }
+    let mut bytes = List<u8>.with_capacity(opened.size as usize)
+    while bytes.len() <= max {
+        let remain = max + 1 - bytes.len()
+        let n = file.read(&mut bytes, remain.min(65536)).ok() orelse return Option.None
+        if n == 0 {
+            return Option.Some(bytes)
+        }
+    }
+    Option.None
+}
+priv fn local_secret(dir: &Path): Option<List<u8>> {
+    let path = dir.join("key-v1")
+    if let Option.Some(key) = read_private(&path, MAC) {
+        return if key.len() == MAC { Option.Some(key) } else { Option.None }
+    }
+    if ownership(path.as_str()).is_some() {
+        return Option.None
+    }
+    let mut generated: [u8; MAC] = [0; MAC]
+    // SAFETY: getentropy initializes exactly this live 32-byte buffer; failure is
+    // an ordinary cache miss, not a reason to use predictable entropy.
+    if !unsafe { linux_entropy(&mut generated[0] as CPtr<u8>, MAC) } {
+        return Option.None
+    }
+    let mut temp = TempFile.new_in(dir.as_str()).ok() orelse return Option.None
+    temp.write_all(generated[0..MAC]).ok() orelse return Option.None
+    // A competing process may win. Open whichever private key actually survived.
+    let _ = temp.persist_noclobber_closed(path.as_str())
+    let key = read_private(&path, MAC) orelse return Option.None
+    if key.len() == MAC {
+        Option.Some(key)
+    } else {
+        Option.None
+    }
+}
+
+priv fn seal(key: [u8], identity: [u8], provider: [u8]): List<u8> {
+    let mut record = List<u8>.with_capacity(identity.len() + provider.len() + MAC)
+    record.extend_from_slice(identity)
+    record.extend_from_slice(provider)
+    let tag = hmac(HashAlg.Sha256, key, record.as_slice())
+    record.append(tag)
+    record
+}
+priv fn verified(key: [u8], identity: [u8], record: [u8]): bool {
+    if key.len() != MAC || identity.len() != MAC || record.len() <= 2 * MAC || record.len() > RECORD_MAX {
+        return false
+    }
+    for i in 0..MAC {
+        if record[i] != identity[i] {
+            return false
+        }
+    }
+    let end = record.len() - MAC
+    hmac_verify(HashAlg.Sha256, key, record[0..end], record[end..record.len()])
+}
+
+priv struct Store {
+    dir: Path,
+    secret: List<u8>,
+    identity: List<u8>,
+}
+priv fn local_store(driver: [u8], shader: str): Option<Store> {
+    if os != Os.Linux {
+        return Option.None
+    }
+    let dir = storage_dir("org.sprout.engine.pipeline-cache", StorageKind.Cache).ok() orelse return Option.None
+    if !private_dir(&dir, true) {
+        return Option.None
+    }
+    // Keep the authentication key outside the disposable cache directory.
+    // Replacing a whole cached download (including a purported key) cannot
+    // manufacture our local provenance.
+    let key_dir = storage_dir("org.sprout.engine.pipeline-key", StorageKind.Config).ok() orelse return Option.None
+    if !private_dir(&key_dir, true) {
+        return Option.None
+    }
+    let secret = local_secret(&key_dir) orelse return Option.None
+    let mut identity = List<u8>.new()
+    identity.extend_from_slice(driver)
+    // Reject cross-version cache records even when the provider identity matches.
+    identity.extend_from_slice("sprout-forward-v1".as_bytes())
+    identity.extend_from_slice(shader.as_bytes())
+    Option.Some(Store { dir, secret, identity: sha256(identity.as_slice()) })
+}
+/// Observable cache availability and import receipt, independent of driver hits.
+struct DriverCacheStatus : Copy, Clone, Debug {
+    active: bool,
+    private_storage: bool,
+    imported: bool,
+}
+struct DriverCache {
+    priv cache: Option<PipelineCache>,
+    priv store: Option<Store>,
+}
+DriverCache {
+    fn new(device: &Device, shader: str): DriverCache {
+        if !env.get("SPROUT_PIPELINE_CACHE").is_some_and(|v| v.as_str() == "1") {
+            return DriverCache { cache: Option.None, store: Option.None }
+        }
+        let identity =
+            device.pipeline_cache_identity() orelse return DriverCache { cache: Option.None, store: Option.None }
+        let store = local_store(identity[0..32], shader)
+        if let Option.Some(s) = store.as_ref() {
+            let path = s.dir.join("forward-v1.cache")
+            if let Option.Some(bytes) = read_private(&path, RECORD_MAX) {
+                if verified(s.secret.as_slice(), s.identity.as_slice(), bytes.as_slice()) {
+                    // SAFETY: directory/descriptor ownership plus a per-user secret
+                    // authenticate our previous local export. No project data enters.
+                    if let Result.Ok(cache) = unsafe {
+                        device.pipeline_cache_from_trusted(bytes[MAC..bytes.len() - MAC])
+                    } {
+                        return DriverCache { cache: Option.Some(cache), store }
+                    }
+                }
+            }
+        }
+        DriverCache { cache: device.pipeline_cache().ok(), store }
+    }
+    fn value(&self): Option<&PipelineCache> {
+        match self.cache {
+            Option.Some(c) => Option.Some(&c),
+            Option.None => Option.None,
+        }
+    }
+    fn status(&self): DriverCacheStatus {
+        DriverCacheStatus {
+            active: self.cache.is_some(),
+            private_storage: self.store.is_some(),
+            imported: self.value().is_some_and(|c| c.import_accepted()),
+        }
+    }
+    // Called at successful pipeline creation only. A fixed-size single record
+    // bounds disk use across changes of shader, device, and feature set.
+    fn persist(&self) {
+        let store = match self.store {
+            Option.Some(s) => &s,
+            Option.None => return,
+        }
+        let cache = self.value() orelse return
+        if !private_dir(&store.dir, false) {
+            return
+        }
+        let bytes = cache.export_bytes().ok() orelse return
+        if bytes.is_empty() || bytes.len() > MAX_PROVIDER {
+            return
+        }
+        let record = seal(store.secret.as_slice(), store.identity.as_slice(), bytes.as_slice())
+        let path = store.dir.join("forward-v1.cache")
+        let _ = save_atomic(path.as_str(), record.as_slice())
+    }
+}
+test "driver cache authenticated record rejects tampering and another compatibility key" {
+    let key: [u8; 32] = [77; 32]
+    let id: [u8; 32] = [11; 32]
+    let other: [u8; 32] = [12; 32]
+    let blob: [u8; 3] = [1, 2, 3]
+    let record = seal(key[0..32], id[0..32], blob[0..3])
+    assert(verified(key[0..32], id[0..32], record.as_slice()))?
+    assert(!verified(key[0..32], other[0..32], record.as_slice()))?
+    assert(!verified(other[0..32], id[0..32], record.as_slice()))?
+    for i in 0..record.len() {
+        let mut bad = record.clone()
+        bad[i] ^= 1
+        assert(!verified(key[0..32], id[0..32], bad.as_slice()))?
+    }
+    for n in 0..record.len() {
+        assert(!verified(key[0..32], id[0..32], record[0..n]))?
+    }
+    if os == Os.Linux {
+        assert_eq(size_of<OwnerStat>(), 256)?
+        assert(!private_dir(&Path.new("/tmp"), false))?
+        assert(!private_dir(&Path.new("/proc/self"), false))?
+    }
+}
