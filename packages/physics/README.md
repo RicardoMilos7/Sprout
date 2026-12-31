@@ -360,3 +360,26 @@ sleeping contact from actual separation. It asks Jolt about the current pair
 of shapes, not just their bounding boxes, and respects both bodies' masks.
 The tolerance is a distance in metres (0 for exact touching); it does not
 predict a future collision. Stale or foreign handles are rejected.
+
+### Oriented convex sweeps
+
+`World2D.cast_box_filtered` / `cast_capsule_filtered` take a starting
+position, displacement, dimensions in metres and an angle in radians.
+Their `World3D` counterparts take a unit XYZW quaternion. Orientation is
+fixed during translation (this is not continuous angular CCD). The exact
+Jolt shape, including its rotated extent, participates in the narrow-phase
+closest-hit collector. Layer/mask, sensor and excluded-body filtering is
+applied before selection, just as for ray and sphere casts. Zero capsule
+half-cylinder denotes a circle/sphere; invalid dimensions and stale handles
+return explicit errors.
+
+Games can call `PhysicsQueries.sweep` using the portable
+`PhysicsSweep.box(plane, origin, displacement, half_extents, rotation)`
+or `PhysicsSweep.capsule(plane, origin, displacement, radius, half_cylinder,
+rotation)` constructor. Use degrees here, as for the scene Transform;
+the enclosed `cast` can set layers, sensor inclusion or an excluded entity.
+The result is a durable entity ID rather than a native handle.
+
+Test with `python3 packages/physics/verify.py` and
+`carrot test packages/game_physics --locked` after installing the verified
+bridge and Jolt archives into the native library path.
