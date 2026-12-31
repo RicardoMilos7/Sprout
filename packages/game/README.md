@@ -390,6 +390,15 @@ fn calm(players: Query<&mut AudioPlayer>, game: Res<Game>) {
 What has a place is heard by the first current `AudioListener`, otherwise by the camera.
 On a 2D scene only the plane counts.
 
+When a clip should change pitch with the game clock, use
+`AudioPlayer.follow_time = true` (Studio: **Follow game time**) or
+`SoundCue.new("sound/hit.wav").with_game_time()`. This multiplies the original
+pitch by the effective game speed, clamped to the mixer range 0.05–8. At speed
+zero the chosen voice holds its sample cursor, including music/UI; ordinary
+music and UI keep playing. The `GameTime.sounds` switch disables this behavior.
+Changing speed while a cue is already playing does not restart it. Long-file
+streaming, gapless seek and save/restore of decoder state remain separate work.
+
 Every sound belongs to a bus: `effects` (a cue), `music` (a player), `dialogue` or `ui`.
 The resource `SoundLevels` holds the volume of each and of `all`.
 
