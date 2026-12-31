@@ -268,6 +268,21 @@ and sorted daily medians 13–15 ms). This is a real mounted, linked and
 rendered path, but **not a passing reference-PC timing receipt**. The
 reference hardware was unavailable; run the strict command above there.
 
+The final corrected wrapper was also linked and run against the same
+software GPU: 20 slices, at most **35 mounted rows / 1,398 elements**, and
+an explicit scroll-to-end assertion found the last appended row, `p9999`.
+The final target was readable after rendering. In one report-only run, CPU
+daily median/worst was **3.27 / 9.08 ms** without sorting and
+**4.02 / 6.78 ms** with the changing sort column; GPU-complete median/worst
+was **5.08 / 12.85 ms** and **8.60 / 31.04 ms** respectively. Opening
+GPU-complete median/worst was **19.02 / 51.66 ms**. The CPU medians are
+lower than the earlier sample, but shared-host variation prevents a
+controlled speedup claim. A subsequent real strict run (no `--measure`)
+correctly failed with exit **134** and `table budget exceeded`; its CPU
+medians were 3.18/3.72 ms, GPU-complete medians 3.50/9.53 ms, and opening
+worst 53.88 ms. The strict *gate* functions; reference-PC timing acceptance
+is not established by these software-rendering runs.
+
 ## Text with colours, icons and links
 
 ```carrot,ignore
