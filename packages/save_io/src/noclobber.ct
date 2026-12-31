@@ -1,16 +1,15 @@
 //! Moving an already-published slot must never replace a different save.
 //! Keep the success bit from the native call; an errno lookup is not proof
 //! that a move happened (in particular, a failed link must not unlink `from`).
+priv use std.channel.Channel
 priv use std.cstring.{CString, WideCString}
-priv use std.target.{Os, os}
+priv use std.target.{Arch, Os, arch, os}
 
 priv use tempfile
 
 c {
-    priv fn renameat2(old_dir: i32, from: CPtr<CChar>, new_dir: i32, to: CPtr<CChar>, flags: u32): i32
+    priv fn syscall(number: isize, ...): isize
     priv fn renamex_np(from: CPtr<CChar>, to: CPtr<CChar>, flags: u32): i32
-    priv fn linkat(old_dir: i32, from: CPtr<CChar>, new_dir: i32, to: CPtr<CChar>, flags: i32): i32
-    priv fn unlink(path: CPtr<CChar>): i32
     priv fn MoveFileExW(from: CPtr<u16>, to: CPtr<u16>, flags: u32): i32
 }
 
@@ -34,33 +33,30 @@ fn move_new(from: str, to: str): Result<(), String> {
     } else {
         let source = CString.from(from)
         let target = CString.from(to)
-        let here = if os == Os.MacOs || os == Os.Ios { -2 } else { -100 }
-        // SAFETY: pointers reference live, terminated path buffers. Both
-        // branches use the OS no-replace flag rather than check-then-rename.
+        // Linux and Android share the renameat2 kernel interface. Using
+        // syscall avoids imposing a newer glibc or Android libc symbol on
+        // otherwise supported distribution/player builds.
         let atomic = unsafe {
             if os == Os.MacOs || os == Os.Ios {
                 renamex_np(source.as_ptr(), target.as_ptr(), 4) == 0
-            } else if os == Os.Linux {
-                renameat2(here, source.as_ptr(), here, target.as_ptr(), 1) == 0
+            } else if os == Os.Linux || os == Os.Android {
+                // Supported native engine architectures; RENAME_NOREPLACE=1,
+                // AT_FDCWD=-100. The two owned pathname buffers remain live.
+                let number: isize = if arch == Arch.Aarch64 { 276 } else { 316 }
+                syscall(number, -100 as i32, source.as_ptr(), -100 as i32, target.as_ptr(), 1 as u32) == 0
             } else {
                 false
             }
         }
         if atomic {
-            return Result.Ok(())
+            Result.Ok(())
+        } else {
+            // Do not turn a failed atomic rename into link-and-unlink: a
+            // concurrent save could have replaced the source between those
+            // operations. Preserve both slots if the filesystem lacks the
+            // no-replace primitive or another operation already won the race.
+            Result.Err("cannot atomically move slot to an unused name".to_string())
         }
-        // On systems without the no-replace rename, give the complete file a
-        // second name. `linkat` fails if an intervening writer took that name.
-        // SAFETY: same live buffers; neither is modified and no link is followed.
-        if unsafe { linkat(here, source.as_ptr(), here, target.as_ptr(), 0) } != 0 {
-            return Result.Err("cannot move slot to an unused name".to_string())
-        }
-        // SAFETY: source still names the file just successfully linked above.
-        // On error leave both names, without deleting another writer's result.
-        if unsafe { unlink(source.as_ptr()) } != 0 {
-            return Result.Err("both slot names retained: cannot remove the old one".to_string())
-        }
-        Result.Ok(())
     }
 }
 
@@ -75,4 +71,40 @@ test "native no-replace path preserves both files and moves only to an unused na
     move_new(a.as_str(), c.as_str()).unwrap()
     assert(!fs.exists(a.as_str()))?
     assert_eq(read_to_string(c.as_str()).unwrap().as_str(), "a stays")?
+}
+
+test "racing native moves into the same empty slot preserve exactly one winner and one complete source" {
+    if os != Os.Browser && os != Os.Wasi {
+        let folder = tempfile.TempDir.new().unwrap()
+        let (a, b, goal) = (folder.join("a"), folder.join("b"), folder.join("goal"))
+        fs.write(a.as_str(), "first".as_bytes()).unwrap()
+        fs.write(b.as_str(), "second".as_bytes()).unwrap()
+        let start = Channel<()>.bounded(2)
+        let one = start.clone()
+        let two = start.clone()
+        let (first, second) = (a.clone(), b.clone())
+        let (left, right) = (goal.clone(), goal.clone())
+        let first = thread.spawn(|| {
+            let _ = one.recv()
+            move_new(first.as_str(), left.as_str()).is_ok()
+        })
+        let second = thread.spawn(|| {
+            let _ = two.recv()
+            move_new(second.as_str(), right.as_str()).is_ok()
+        })
+        start.send(()).unwrap()
+        start.send(()).unwrap()
+        let won_a = first.join()
+        let won_b = second.join()
+        assert(won_a != won_b)?
+        if won_a {
+            assert(!fs.exists(a.as_str()))?
+            assert_eq(read_to_string(b.as_str()).unwrap().as_str(), "second")?
+            assert_eq(read_to_string(goal.as_str()).unwrap().as_str(), "first")?
+        } else {
+            assert(!fs.exists(b.as_str()))?
+            assert_eq(read_to_string(a.as_str()).unwrap().as_str(), "first")?
+            assert_eq(read_to_string(goal.as_str()).unwrap().as_str(), "second")?
+        }
+    }
 }

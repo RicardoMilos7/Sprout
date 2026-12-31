@@ -6,7 +6,9 @@ priv use std.target.{Os, os}
 priv use appdirs.{StorageKind, create_storage_dir, load_settings_text, storage_dir}
 priv use sprout_game.{
     MAX_CAMPAIGN_BYTES,
+    MAX_READABLE_HEADER_BYTES,
     MAX_SLOT_BYTES,
+    READABLE_SLOT_START,
     SLOT_PREFIX_BYTES,
     SaveArea,
     SlotInfo,
@@ -19,6 +21,7 @@ priv use sprout_game.{
     SlotStore,
     publish_slot,
     read_slot_file,
+    readable_slot_notes,
     valid_slot,
 }
 priv use tempfile
@@ -189,20 +192,58 @@ DiskSlots {
                 continue
             }
             let path = self.path(area, name, false)?
-            let meta = fs.metadata(path.as_str()).map_err(|why| format("cannot inspect slot: {}", why))?
-            let mut notes = SlotNotes.empty()
-            notes.unix_seconds = meta.modified.max(0) as u64
-            let mut why = String.new()
-            if meta.size >= 4 {
+            // A game may publish a replacement while its menu is listing.
+            // Retry one changed stat rather than mislabeling a complete atomic
+            // predecessor/replacement as a corrupt file because sizes differ.
+            let mut observed = Option<SlotInfo>.None
+            for attempt in 0..2 {
+                let meta = match fs.metadata(path.as_str()) {
+                    Result.Ok(m) => m,
+                    Result.Err(why) if why.kind() == IoErrorKind.NotFound => break,
+                    Result.Err(why) => return Result.Err(format("cannot inspect slot: {}", why)),
+                }
+                if !meta.is_file() || meta.is_symlink() {
+                    break
+                }
+                let mut notes = SlotNotes.empty()
+                notes.unix_seconds = meta.modified.max(0) as u64
+                let mut why = String.new()
                 match read_notes(path.as_str(), meta.size) {
-                    Result.Ok(found) => if let Option.Some(index) = found { notes = index }
+                    Result.Ok(found) => if let Option.Some(index) = found {
+                        notes = index
+                        if notes.unix_seconds == 0 {
+                            // Transport checkpoints can have no publication
+                            // time. Once on disk they still have a useful date.
+                            notes.unix_seconds = meta.modified.max(0) as u64
+                        }
+                    }
                     Result.Err(problem) => why = problem,
                 }
+                let after = match fs.metadata(path.as_str()) {
+                    Result.Ok(m) => m,
+                    Result.Err(problem) if problem.kind() == IoErrorKind.NotFound => break,
+                    Result.Err(problem) => return Result.Err(format("cannot inspect slot: {}", problem)),
+                }
+                if !after.is_file() || after.is_symlink() {
+                    break
+                }
+                if meta.size != after.size || meta.modified != after.modified {
+                    if attempt == 0 {
+                        continue
+                    }
+                    notes = SlotNotes.empty()
+                    notes.unix_seconds = after.modified.max(0) as u64
+                    why = "slot changed during catalog read; refresh to see its preview".to_string()
+                }
+                observed = Option.Some(SlotInfo { name: name.to_string(), bytes: after.size, notes, problem: why })
+                break
             }
-            if slots.len() >= 128 {
-                return Result.Err("slot catalog contains more than 128 saves".to_string())
+            if let Option.Some(row) = observed {
+                if slots.len() >= 128 {
+                    return Result.Err("slot catalog contains more than 128 saves".to_string())
+                }
+                slots.push(row)
             }
-            slots.push(SlotInfo { name: name.to_string(), bytes: meta.size, notes, problem: why })
         }
         slots.sort_by(|a, b| a.name.cmp(&b.name))
         Result.Ok(slots)
@@ -223,8 +264,8 @@ DiskSlots {
         }
     }
 
-    /// Never overwrite another slot. The OS may keep both complete names
-    /// on filesystems that only support the fallback link-and-unlink move.
+    /// Never overwrite another slot. An unsupported atomic no-replace
+    /// filesystem fails closed, preserving the original and destination.
     fn move_slot(&self, area: SaveArea, from: str, to: str): Result<(), String> {
         let old = self.path(area, from, false)?
         let new = self.path(area, to, false)?
@@ -237,23 +278,56 @@ DiskSlots {
     }
 }
 priv fn read_notes(path: str, size: u64): Result<Option<SlotNotes>, String> {
+    if size < 4 {
+        return Result.Err("empty or truncated save prefix".to_string())
+    }
     let mut file = fs.File.open(path).map_err(|why| format("cannot open slot: {}", why))?
     let mut header = List<u8>.new()
     file.read_exact(&mut header, 4).map_err(|why| format("cannot read slot header: {}", why))?
-    if !header.as_slice().starts_with("SPS2".as_bytes()) {
-        return Result.Ok(Option.None)
+    if header.as_slice().starts_with("SPS2".as_bytes()) {
+        file
+            .read_exact(&mut header, SLOT_PREFIX_BYTES - 4)
+            .map_err(|why| format("cannot read campaign header: {}", why))?
+        let prefix = SlotPrefix.read(
+            header.as_slice(),
+            SlotLimit.new(MAX_CAMPAIGN_BYTES, sprout_game.MAX_CAMPAIGN_ENTITIES)?,
+        )?
+        if prefix.file_bytes() as u64 != size {
+            return Result.Err("save length disagrees with its header".to_string())
+        }
+        header.clear()
+        file.read_exact(&mut header, prefix.index_bytes).map_err(|why| format("cannot read slot index: {}", why))?
+        return Result.Ok(Option.Some(prefix.notes(header.as_slice())?))
     }
-    file.read_exact(&mut header, SLOT_PREFIX_BYTES - 4).map_err(|why| format("cannot read campaign header: {}", why))?
-    let prefix = SlotPrefix.read(
-        header.as_slice(),
-        SlotLimit.new(MAX_CAMPAIGN_BYTES, sprout_game.MAX_CAMPAIGN_ENTITIES)?,
-    )?
-    if prefix.file_bytes() as u64 != size {
-        return Result.Err("save length disagrees with its header".to_string())
+    let marker = READABLE_SLOT_START.as_bytes()
+    if header.as_slice().starts_with(marker[0..4]) {
+        file.read_exact(&mut header, marker.len() - 4).map_err(|why| format("truncated readable slot index: {}", why))?
+        if header.as_slice().starts_with(marker) {
+            // The pretty JSON campaign is after this first bounded index
+            // line. Do not parse or load any part of the campaign body.
+            while header.len() < MAX_READABLE_HEADER_BYTES + 1 {
+                let from = header.len()
+                let got = file
+                    .read(&mut header, (MAX_READABLE_HEADER_BYTES + 1 - from).min(4096))
+                    .map_err(|why| format("cannot read readable slot index: {}", why))?
+                if got == 0 {
+                    break
+                }
+                if let Option.Some(end) = header[from..header.len()].iter().position(|b| b == 10) {
+                    return Result.Ok(Option.Some(readable_slot_notes(header[0..from + end])?))
+                }
+            }
+            return Result.Err("missing or oversized readable slot index".to_string())
+        }
     }
-    header.clear()
-    file.read_exact(&mut header, prefix.index_bytes).map_err(|why| format("cannot read slot index: {}", why))?
-    Result.Ok(Option.Some(prefix.notes(header.as_slice())?))
+    // Old JSON has no separate menu index. Report obvious invalid prefixes
+    // but do not claim that a legacy payload was validated without loading it.
+    if let Option.Some(first) = header.iter().find(|b| b != 32 && b != 10 && b != 13 && b != 9) {
+        if first != 123 {
+            return Result.Err("unrecognized save format".to_string())
+        }
+    }
+    Result.Ok(Option.None)
 }
 
 test "a synced sibling replacement separates config and data, ignores interrupted writers and refuses corruption" {
@@ -342,4 +416,218 @@ test "linked Stage commands publish background campaign saves through the native
     assert_eq(rows[0].notes.picture.clone().unwrap().rgba, [255 as u8, 24, 0, 255].to_list())?
     assert(rows[0].notes.unix_seconds > 0)?
     assert_eq(disk.read_pack("trial", cap).unwrap().clock.unwrap().frame, 1)?
+}
+
+priv use sprout_game.{Component, ResMut, SlotData, SlotMenu}
+
+priv struct CatalogProbe : Default {
+    phase: u32,
+    saved: u32,
+    renamed: u32,
+}
+CatalogProbe : Component {}
+priv struct SavedLevel {
+    value: i32,
+}
+SavedLevel : Component {}
+
+priv fn notes(): SlotNotes {
+    SlotNotes {
+        unix_seconds: 0,
+        values: [Param.new("season", "winter\nnew year")].to_list(),
+        picture: Option.Some(sprout_game.SlotPicture { width: 1, height: 1, rgba: [21 as u8, 77, 201, 255].to_list() }),
+    }
+}
+priv fn catalog_system(commands: Commands, menu: SlotMenu, probe: ResMut<CatalogProbe>, level: ResMut<SavedLevel>) {
+    let mut probe = probe
+    let mut level = level
+    let state = probe.write()
+    let replies = menu.replies()
+    if state.phase == 0 {
+        if !commands.save_with_notes("binary", notes()) || !commands.save_readable_with_notes("readable", notes()) {
+            panic("could not queue both save formats")
+        }
+        state.phase = 1
+    } else if state.phase == 1 {
+        for reply in replies.iter() {
+            if reply.op == SlotOp.Save {
+                if !reply.problem.is_empty() {
+                    panic(reply.problem.as_str())
+                }
+                state.saved += 1
+            }
+        }
+        if state.saved == 2 {
+            level.write().value = 900
+            let _ = commands.list_slots()
+            state.phase = 2
+        }
+    } else if state.phase == 2 {
+        for reply in replies.iter() {
+            if reply.op == SlotOp.List {
+                if !reply.problem.is_empty() || reply.catalog.len() != 3 {
+                    panic("missing campaign or legacy catalog rows")
+                }
+                for name in ["binary", "readable"] {
+                    let row = reply.catalog.iter().find(|r| r.name.as_str() == name).unwrap()
+                    if !row.problem.is_empty()
+                        || row.bytes == 0
+                        || row.notes.unix_seconds == 0
+                        || row.notes.values[0].value != "winter\nnew year"
+                        || row.notes.picture.clone().unwrap().rgba != [21 as u8, 77, 201, 255].to_list() {
+                        panic("catalog missed game-selected notes, date, bytes or RGBA")
+                    }
+                }
+                let legacy = reply.catalog.iter().find(|r| r.name.as_str() == "legacy").unwrap()
+                if legacy.bytes == 0 || legacy.notes.unix_seconds == 0 || !legacy.notes.values.is_empty() {
+                    panic("legacy file did not get its native date and exact size")
+                }
+                let _ = commands.rename_slot("readable", "archive")
+                // Same destination, a distinct source: the old binary must stay.
+                let _ = commands.rename_slot("binary", "archive")
+                state.phase = 3
+            }
+        }
+    } else if state.phase == 3 {
+        for reply in replies.iter() {
+            if reply.op == SlotOp.Rename {
+                let succeeded = reply.problem.is_empty()
+                if (reply.name.as_str() == "readable" && !succeeded) || (reply.name.as_str() == "binary" && succeeded) {
+                    panic("rename didn't preserve the occupied destination")
+                }
+                state.renamed += 1
+            }
+        }
+        if state.renamed == 2 {
+            let _ = commands.load_slot("archive")
+            state.phase = 4
+        }
+    } else if state.phase == 4 {
+        for reply in replies.iter() {
+            if reply.op == SlotOp.Load {
+                if !reply.problem.is_empty() || level.read().value != 42 {
+                    panic("fresh readable campaign restore failed")
+                }
+                let _ = commands.delete_slot("archive")
+                state.phase = 5
+            }
+        }
+    } else if state.phase == 5 {
+        for reply in replies.iter() {
+            if reply.op == SlotOp.Delete {
+                if !reply.problem.is_empty() {
+                    panic("delete of renamed slot failed")
+                }
+                let _ = commands.load_slot("legacy")
+                state.phase = 6
+            }
+        }
+    } else if state.phase == 6 {
+        for reply in replies.iter() {
+            if reply.op == SlotOp.Load {
+                if !reply.problem.is_empty() || level.read().value != 17 {
+                    panic("legacy save did not load into the campaign Stage")
+                }
+                let _ = commands.list_slots()
+                state.phase = 7
+            }
+        }
+    } else if state.phase == 7 {
+        for reply in replies.iter() {
+            if reply.op == SlotOp.List {
+                if !reply.problem.is_empty()
+                    || reply.catalog.len() != 2
+                    || reply.catalog[0].name.as_str() != "binary"
+                    || reply.catalog[1].name.as_str() != "legacy" {
+                    panic("deleted or clobbered slot remained in the real catalog")
+                }
+                state.phase = 8
+            }
+        }
+    }
+}
+
+test "real Stage systems request readable and compact saves, list chosen previews, rename without clobber and restore legacy" {
+    let temp = tempfile.TempDir.new().unwrap()
+    let (progress, settings) = (temp.join("progress"), temp.join("settings"))
+    let mut disk = DiskSlots.in_folders(progress.as_str(), settings.as_str()).unwrap()
+    let legacy = SlotData {
+        format: 1,
+        game: "org.example.catalog".to_string(),
+        schema: 1,
+        area: SaveArea.Progress,
+        entities: .new(),
+        resources: [sprout_game.Part.new("SavedLevel").with("value", "17")].to_list(),
+    }
+        .encode()
+        .unwrap()
+    disk.write(SaveArea.Progress, "legacy", legacy.as_str()).unwrap()
+
+    let mut game = App.for_game("org.example.catalog")
+    game.slot_store("org.example.catalog", DiskSlots.in_folders(progress.as_str(), settings.as_str()).unwrap())
+    game.resource<CatalogProbe>("CatalogProbe")
+    game.resource<SavedLevel>("SavedLevel")
+    game.keep_resource("SavedLevel")
+    game.campaign_slots(SlotLimit.new(1024 * 1024, 8).unwrap()).unwrap()
+    game.bind(SystemNote.new("save menu", Phase.Update), catalog_system)
+    let mut setup = Setup.new()
+    setup.resources.push(sprout_game.Part.new("SavedLevel").with("value", "42"))
+    let mut stage = Stage.new(game, .new(), setup).unwrap()
+    let begin = time.Instant.now()
+    let mut captured = false
+    while stage.value("CatalogProbe.phase") < 8.0 && begin.elapsed() < time.Duration.from_secs(10) {
+        let _ = stage.tick(0.016, Controls.none()).unwrap()
+        // Check the actual published JSON at the native path before the
+        // subsequent system-directed rename, load and deletion.
+        if !captured && stage.value("CatalogProbe.phase") == 2.0 {
+            let path = disk.load_target("readable").unwrap()
+            let text = read_to_string(path.as_str()).unwrap()
+            assert(text.starts_with(READABLE_SLOT_START) && text.contains("\n  "))?
+            let pack = disk.read_pack("readable", stage.campaign_limit().unwrap()).unwrap()
+            assert_eq(pack.state.resources[0].fields[0].value.as_str(), "42")?
+            captured = true
+        }
+        time.sleep(time.Duration.from_millis(1))
+    }
+    assert(captured)?
+    assert_eq(stage.value("CatalogProbe.phase"), 8.0)?
+    assert_eq(stage.value("SavedLevel.value"), 17.0)?
+    assert_eq(disk.read(SaveArea.Progress, "legacy").unwrap(), legacy)?
+    assert(disk.read_pack("binary", stage.campaign_limit().unwrap()).is_ok())?
+    assert(!fs.exists(disk.load_target("archive").unwrap().as_str()))?
+    assert(!fs.exists(disk.load_target("readable").unwrap().as_str()))?
+}
+
+test "readable catalog validates only its bounded first-line index, not a giant damaged body" {
+    let temp = tempfile.TempDir.new().unwrap()
+    let (data, config) = (temp.join("data"), temp.join("config"))
+    let disk = DiskSlots.in_folders(data.as_str(), config.as_str()).unwrap()
+    let good = disk.save_target(SaveArea.Progress, "giant").unwrap()
+    let mut game = App.for_game("org.sprout.catalog")
+    let limit = SlotLimit.new(1024 * 1024, 8).unwrap()
+    game.campaign_slots(limit).unwrap()
+    let mut stage = Stage.new(game, .new(), Setup.new()).unwrap()
+    let pack = stage.freeze_slot().unwrap().document()
+    let text = pack.encode_readable(&notes(), limit).unwrap()
+    let newline = text.find('\n').unwrap()
+    // Valid menu index, deliberately corrupt sparse body beyond the game cap.
+    // The catalog must still show the chosen index/date/actual file size,
+    // while the actual loader refuses the oversized archive before allocation.
+    let mut file = fs.File.create(good.as_str()).unwrap()
+    file.write_all(text.as_bytes()[0..newline + 1]).unwrap()
+    file.seek(std.rw.SeekFrom.Start(4 * 1024 * 1024)).unwrap()
+    file.write_all("x".as_bytes()).unwrap()
+    file.sync_all().unwrap()
+    drop(file)
+    let first = disk.index_slots(SaveArea.Progress).unwrap()
+    assert_eq(first.len(), 1)?
+    assert_eq(first[0].bytes, (4 * 1024 * 1024 + 1) as u64)?
+    assert(first[0].problem.is_empty() && first[0].notes.unix_seconds > 0)?
+    assert_eq(first[0].notes.picture.clone().unwrap().rgba, notes().picture.unwrap().rgba)?
+    assert(disk.read_pack("giant", limit).is_err())?
+    let corrupt = disk.save_target(SaveArea.Progress, "wrong-index").unwrap()
+    fs.write(corrupt.as_str(), text.replace("winter", "summer").as_bytes()).unwrap()
+    let rows = disk.index_slots(SaveArea.Progress).unwrap()
+    assert_eq(rows.len(), 2)?
+    assert(rows[1].problem.contains("index checksum") && disk.read_pack("wrong-index", limit).is_err())?
 }
