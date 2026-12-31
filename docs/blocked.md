@@ -33,3 +33,5 @@ There was nothing to undo for [#2265](https://github.com/RicardoMilos7/carrot/is
 [#2267](https://github.com/RicardoMilos7/carrot/issues/2267).
 
 Unknown hardware/SDK availability is not by itself a compiler defect.
+
+- [carrot#2288](https://github.com/RicardoMilos7/carrot/issues/2288): official audio decoding cannot seek through hour-long compressed files using bounded memory. Sprout #179 has bounded PCM16 WAV reading/refill, but Ogg/MP3/FLAC long-file decode awaits the official streaming API.

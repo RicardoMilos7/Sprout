@@ -503,3 +503,15 @@ All three mailbox and named-tick checks also passed under ThreadSanitizer.
 ## Evidence conventions
 
 Report the precise commands, compiler identity and target, debug/release profile, test totals, and any unverified platforms. Keep measurements separate from performance goals.
+
+### Model animation layers (#180)
+
+A named subtree of a real imported rig can now play an independently timed
+second clip without replacing its base pose or base morphs. Studio picks
+clips and unique joint names from the model. The same pose (including every
+layer input) remains eligible for exact shared GPU skinning. The exact
+21d84931de7f/LLVM 23.1.9 native Linux Sapling fixture passed the layered
+Hop/Wave and named-bone transform test (one selected, zero failures). Game
+clock and grouped Player source tests are also checked separately. Automatic
+root-motion-to-controller, authored state graphs, world-space IK and
+automatic scene attachment remain separate acceptance work.
