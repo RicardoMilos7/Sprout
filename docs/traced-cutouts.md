@@ -16,9 +16,10 @@ The shared Player/Studio traced scene includes ordinary file-textured
 cutouts and keeps traced sun shadows when every required caster is known.
 Custom WGSL coverage and dynamic-made image alpha still use the raster
 shadow fallback; arbitrary project shader execution in a ray is not
-implemented. Blended materials are intentionally omitted as opaque ray
-blockers; transmissive reflection and particles in reflections are
-separate unfinished work. Ray triangle records gain one 16-byte alpha lane
+implemented. Blended materials are intentionally omitted as opaque shadow and binary
+visibility blockers; ordinary translucent surfaces now participate in
+secondary light paths as described below. Refraction and GPU particles in
+reflections remain separate unfinished work. Ray triangle records gain one 16-byte alpha lane
 (80 bytes versus 64); material records gain 16 bytes (64 versus 48).
 
 ```sh
@@ -35,7 +36,7 @@ equivalent emissive raster scene: 2,912 interior pixels within one output
 code, first fenced reference draw 3.580 s on the ray-query software lane.
 Naga 31.0.1 independently parsed and validated both candidate shaders.
 Exact render_trace all-target check/strict lint and Player test source check
-passed. Full native Player/Studio, transparent reflections, physical reference GPU timing and
+passed. Full native Player/Studio, physical reference GPU timing and
 sharp rim comparison are not yet qualified.
 
 ## Moving ray geometry
@@ -103,3 +104,40 @@ software BVH runs passed both policy settings with identical memory
 (74,176 bytes). This is not a robust cross-driver finding or physical ray
 hardware qualification: the default remains rebuild and no guaranteed
 speedup or actual driver refit is claimed.
+
+
+## Ordinary translucent surfaces in secondary light paths
+
+Standard blended PBR materials (including CPU-readable base alpha textures
+and barycentric vertex alpha) now participate in path-traced secondary rays,
+including the real-time reflection path. Each candidate independently
+samples its coverage using a ray seed, stable instance ID and canonical
+triangle ID. A rejected candidate transmits to the next intersection; the
+expected result matches ordinary alpha composition. This adds no buffer
+stride or per-ray layer allocation. Primary/reference paths also use this
+sampling; binary shadow and ray-cast queries still ignore blended surfaces.
+Opaque/cutout-only scenes retain their existing random streams and traversal.
+
+The shared native Player/Studio ledger installs ordinary casters first and
+then eligible blended meshes, without requiring unknown custom coverage or
+GPU-only particle geometry for the full sun-shadow path. Blends with unknown
+coverage or exhausted optional budgets are omitted. Physical glass refraction,
+transparent-media absorption, denoiser rim quality and GPU particles are not
+implemented by this ordinary alpha technique. Probe occlusion deliberately
+retains its opaque/masked visibility rule.
+
+```sh
+carrot run packages/render_trace --example blended_mirror --locked --release -j1
+SPROUT_FORCE_SOFTWARE_RAYS=1 carrot run packages/render_trace --example blended_mirror --locked --release -j1
+```
+
+The tracked example uses an actual tilted mirror: the translucent red and
+opaque blue emitters sit outside the primary camera frustum, so their light
+must arrive along the secondary reflected ray. At alpha 0.5, 144 interior
+pixels with 64 paths per pixel are compared to an independently authored
+opaque half-red/half-blue emitter. Alpha 0 and 1 verify transmission and
+coverage endpoints, and binary shadow queries remain unblocked. On Linux
+x86-64 Vulkan llvmpipe with ray-query API the pixel averages were red/blue
+141.71/142.26 versus oracle 142.01/142.01, transparent blue 175 and opaque
+red 175; first fenced 64-path render 4.682 s. This is a real software-adapter
+secondary path oracle, not full Player/Studio or physical GPU qualification.

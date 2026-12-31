@@ -10,7 +10,15 @@ fn path(start: vec3f, toward: vec3f, sun: bool) -> vec3f {
   var sum = vec3f(0);
   var left = vec3f(1);
   for (var bounce = 0u; bounce <= view.counts.w; bounce++) {
-    let h = trace(o, d, FAR, false);
+    // Stochastic alpha coverage chooses either the surface or transmission
+    // to the next candidate, without adding an opaque shadow. Do not disturb
+    // the random stream for the existing opaque/cutout-only case.
+    var h: Hit;
+    if (view.sky[2].w > 1.5) {
+      h=trace_sampled(o,d,FAR,u32(random()*16777216.0));
+    } else {
+      h=trace(o,d,FAR,false);
+    }
     if (bounce == 0u) {
       first_reach = min(h.t, 1e4);
       first_open = missed(h);

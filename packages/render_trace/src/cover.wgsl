@@ -29,13 +29,22 @@ fn ray_picture(c:Coat,uv:vec2f)->vec4f {
 fn triangle_uv(t:Tri,at:vec2f)->vec2f {
     return unpack2x16float(t.uv.x)*(1.0-at.x-at.y)+unpack2x16float(t.uv.y)*at.x+unpack2x16float(t.uv.z)*at.y;
 }
-fn covered(place:u32,index:u32,at:vec2f)->bool {
+// A stable independent hash per place and original triangle. Sampling alpha
+// this way does not depend on the order in which either traversal visits its
+// candidates or consume random numbers for rejected triangles.
+fn blend_chance(place:u32,number:u32,chance_seed:u32)->f32 {
+    var h=chance_seed^(places[place].number*0x9e3779b9u)^(number*0x85ebca6bu);
+    h=(h^(h>>16u))*0x7feb352du;
+    h=(h^(h>>15u))*0x846ca68bu;
+    h=h^(h>>16u);
+    return f32(h>>8u)*(1.0/16777216.0);
+}
+fn covered(place:u32,index:u32,at:vec2f,blend:bool,chance_seed:u32)->bool {
     let c=coats[places[place].paint];
     if c.rules.x==0u{return true;}
-    // Blended materials are not opaque ray blockers. A future transmissive
-    // path must accumulate their transmittance instead of treating them as masks.
-    if c.rules.x==2u{return false;}
+    if c.rules.x==2u && !blend{return false;}
     let t=tris[index];
-    let alpha=c.base.a*dot(t.alpha.xyz,vec3f(1.0-at.x-at.y,at.x,at.y))*ray_picture(c,triangle_uv(t,at)).a;
+    let alpha=clamp(c.base.a*dot(t.alpha,vec3f(1.0-at.x-at.y,at.x,at.y))*ray_picture(c,triangle_uv(t,at)).a,0.0,1.0);
+    if c.rules.x==2u{return blend_chance(place,t.number,chance_seed)<alpha;}
     return alpha>=bitcast<f32>(c.rules.y);
 }
