@@ -99,7 +99,7 @@ The files are written by hand for now. A designer for them in Studio is
 ## Elements
 
 `column`, `row`, `stack`, `grid`, `scroll`, `text`, `picture`, `button`, `input`, `check`,
-`slider`, `bar`, `space` and `table`. Each can have a width, height, share of the room (`grow`), gap,
+`slider`, `bar`, `space` and `table`. Each can have a [tooltip](#tooltips), a width, height, share of the room (`grow`), gap,
 padding, alignment, letter size, colours, round corners, a text for screen readers (`spoken`)
 and a hint. In a row, `Align(Fill)` makes all equally tall. Sizes are in logical pixels. A screen has at most 10,000 elements, 32 screens can
 be open, and one that was opened later is in front.
@@ -239,6 +239,50 @@ build at 1920×1080 on a Radeon RX 7800 XT, a frame that scrolls through it take
 the picture, 99 % below 2.3 ms ([text_speed](../packages/player/examples/text_speed.ct)). A line
 more takes 26 ms if the view makes all of them again. `KeptRows` avoids that.
 
+## Tooltips
+
+```carrot,ignore
+#[view]
+fn income(topic: Topic, realm: Res<Realm>): Ui {
+    let land = realm.value.land(topic.part(0).as_str())
+    Ui.column([
+        Ui.text(land.name.as_str()),
+        Ui.text(format("{} from taxes", land.taxes).as_str()).tip("taxes"),
+    ])
+}
+```
+
+`Ui.text("Income").tip("income/7")` opens it. The topic up to the first `/` names a view or a
+screen file, and `Topic` has the rest: `topic.text` is `7`. A tooltip is made when the player looks
+at it, not before, and is made again while it is open when something it reads changes. What is in it
+can have tooltips of its own, up to 16 inside each other. For plain words write `.explain("…")`.
+
+| Where | |
+| --- | --- |
+| An element | `Ui.tip`, `Ui.explain`, `{ "Tip": "taxes" }` in a file, or `{ "Tip": "=Plain words" }` |
+| Words of a text | `[tip=taxes]…[/]` in markup, `Piece.tip` |
+| A cell or the title of a column | `TableCell.tip`, `Column.tip` |
+| A place in the world | `screens.point_at("land/7")` for what is under the pointer now, and `point_at("")` for nothing |
+
+**For the player:**
+
+- It opens after 0.35 s, and at once when the pointer goes from one to the next. After a second it
+  is pinned and gets a blue edge: now the pointer can go into it. Before that the pointer goes
+  through it.
+- Away from a pinned tooltip and the ones it opened, they close after 0.35 s. Escape closes the
+  innermost first.
+- **T** pins one at once, and T again goes into it. For what has the keyboard's focus, T opens its
+  tooltip. Tab stays among the words of the tooltip, and Escape goes back to where the focus was.
+- **Controller:** the upper button does what T does, and the right one closes.
+- **Touch:** pressing words that have a tooltip and no link opens it. Other elements have none yet.
+
+Delay, pinning and the key are the resource `TipRules`. Let the player change them in your settings,
+like *Who rules whom* in [games/realm-demo](../games/realm-demo/README.md) does:
+`rules.value.pin_after = 0.0` leaves pinning to the key. A game's save has them like other resources.
+
+A test looks at topics with `Controls.none().looking("income/7")`, and then the first of them is
+`stage.screen("tip:1")`.
+
 ## Input
 
 - **Pointer and touch:** a screen takes what is on it. Between its elements, and where it has
@@ -273,6 +317,7 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
 - A game cannot draw an element of its own or use other widgets of Radish.
+- A place in the world has a tooltip only for a pointer, not for the keyboard or a controller.
 - A table has at most 100,000 rows and 64 columns. A text has at most 2,000 pieces.
 - **Chinese, Japanese, Korean, Arabic, Hindi and Thai** wrap and are put in order, but most of
   their letters are drawn as boxes on Windows

@@ -12,6 +12,9 @@ second. Open this folder in Sprout Studio and press **Play**.
   Japanese letters are boxes on Windows for now.
 - The note at the lower right is [a file](screens/notice.screen.json), and
   [text.markup.json](screens/text.markup.json) names the icons and styles.
+- **Tooltips** explain names, realms, gold, the titles of columns and the links of the chronicle.
+  Wait until the edge is blue, or press T, and go on to the words inside. **Who rules whom** has
+  the settings for them.
 - Every day changes 400 provinces. The selection and the place in the table stay.
 
 ```sh
@@ -20,4 +23,5 @@ carrot run games/realm-demo --example day_speed --release
 carrot run packages/player --example text_speed --release
 ```
 
-[realm.ct](src/realm.ct) has the tables, and [chronicle.ct](src/chronicle.ct) the texts. See [the guide](../../docs/game-screens.md#tables-lists-and-trees).
+[realm.ct](src/realm.ct) has the tables, [chronicle.ct](src/chronicle.ct) the texts, and
+[advice.ct](src/advice.ct) the tooltips. See [the guide](../../docs/game-screens.md#tables-lists-and-trees).

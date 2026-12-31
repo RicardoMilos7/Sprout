@@ -10,6 +10,12 @@ qualification.
 
 ### Added
 
+- Everything in a screen can have a tooltip: elements, words of a text, cells and titles of a table,
+  and places in the world. Views or files make them, only when the player looks, and their values
+  change while they are open. A tooltip is pinned after a second or with T, and its words can have
+  tooltips too. Keyboard and controller reach them, and `TipRules` lets the player choose the delay.
+  `games/realm-demo` explains its books this way, and `games/atlas-demo` its map.
+  See [the guide](docs/game-screens.md#tooltips).
 - Texts of a game can have colours, bold and larger words, icons and links, from markup or from
   code. They wrap, end with "…", and run from right to left where the language does. Names of
   players are never read as markup, and a mistake is told in the log. Rows of a table can be as tall

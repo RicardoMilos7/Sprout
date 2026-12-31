@@ -127,7 +127,8 @@ for these checks.
 
 `sprout-editor --project games/hud-demo --game-capture game.png --run hud:start`
 draws the game after pressing the control with the key `start`. Repeat `--run`
-for more presses.
+for more presses. `--run point:640/360` rests the pointer there for two seconds, which opens a
+[tooltip](game-screens.md#tooltips).
 
 To test the game logic, run `carrot test games/hud-demo --locked --offline`.
 To test the portable layout rules, run
