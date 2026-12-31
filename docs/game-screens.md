@@ -422,6 +422,14 @@ focus it and use Left and Right to read the original values. Home and End go to 
 ends; Page Up and Page Down go 12 samples at a time. Values are both written and
 exposed to accessibility tools, not only drawn in color.
 
+For the chart data and geometry check, run
+`carrot run packages/screens --example plot_speed --release --locked`. On Linux x86-64
+with Carrot `21d84931de7f`, the 20-series, 4,800-month fixture kept both extrema:
+96,000 original points became 38,900 at 720 columns. Geometry alone took 1.193 ms median
+and 1.373 ms p98 versus 1.762 ms and 2.062 ms in the full-detail lane (50 samples per
+lane after five warmups). This does not measure renderer, display or reference-PC frame time.
+
+
 ## Shortcuts
 
 `Ui.button("Armies").shortcut("armies")` is pressed by the action `armies` of
