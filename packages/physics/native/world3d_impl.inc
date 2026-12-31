@@ -344,6 +344,47 @@ int32_t sp3_cast_filtered(sp3_world *world,const sp3_vec *origin,const sp3_vec *
     return SP2_OK;
 }
 
+int32_t sp3_cast_convex(sp3_world *world,const sp3_vec *origin,const sp3_vec *delta,uint32_t kind,
+                       const sp3_vec *size,const sp3_quat *rotation,uint32_t include_sensors,uint32_t layers,uint32_t mask,
+                       const sp2_handle *exclude,sp3_hit *out,uint32_t *found) {
+    if (!world || !origin || !delta || !size || !rotation || !out || !found
+        || !valid_vec(*origin,100000) || !valid_vec(*delta,100000) || vector3(*delta).LengthSq()<1e-12f
+        || !valid_quat(*rotation) || !valid_vec(*size,1000) || !between(size->x,.001f,1000)
+        || (kind!=SP3_BOX && kind!=SP3_CAPSULE) || !between(size->y,kind==SP3_BOX ? .001f : 0.f,1000)
+        || (kind==SP3_BOX && !between(size->z,.001f,1000)) || !bit(include_sensors) || world->parallel_workers)
+        return SP2_ARGUMENT;
+    JPH::BodyID omitted;
+    if (exclude) {
+        const auto *slot=world->get(*exclude); if (!slot) return SP2_STALE;
+        omitted=slot->id;
+    }
+    const Query3DFilter filter(include_sensors!=0,omitted,layers,mask);
+    const auto &query=world->system.GetNarrowPhaseQuery();
+    const auto pose=JPH::RMat44::sRotationTranslation(rotation3(*rotation),position3(*origin));
+    const auto direction=vector3(*delta);
+    const auto sweep=[&](const JPH::Shape &shape)->int32_t {
+        const JPH::RShapeCast cast(&shape,JPH::Vec3::sReplicate(1),pose,direction);
+        JPH::ShapeCastSettings settings;
+        JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> collector;
+        query.CastShape(cast,settings,JPH::RVec3::sZero(),collector,{},{},filter);
+        if (!collector.HadHit()) { *found=0; return SP2_OK; }
+        const auto &result=collector.mHit;
+        sp3_hit hit{};
+        hit.body=world->handle(result.mBodyID2); if (!hit.body.world) return SP2_NATIVE;
+        hit.fraction=result.mFraction; hit.point=plain3(result.mContactPointOn2);
+        hit.normal=plain3(-result.mPenetrationAxis.NormalizedOr(JPH::Vec3::sZero())); hit.sensor=world->bodies[hit.body.slot].sensor;
+        if (!between(hit.fraction,0,1) || !valid_vec(hit.point,1000000) || !valid_vec(hit.normal,1.001f)) return SP2_NATIVE;
+        *out=hit; *found=1; return SP2_OK;
+    };
+    if (kind==SP3_BOX) {
+        const JPH::BoxShape shape(vector3(*size),std::min({size->x,size->y,size->z,.05f}));
+        return sweep(shape);
+    }
+    if (size->y==0) { const JPH::SphereShape shape(size->x); return sweep(shape); }
+    const JPH::CapsuleShape shape(size->y,size->x);
+    return sweep(shape);
+}
+
 #include "character_impl.inc"
 
 static_assert(sizeof(sp3_debug_triangle)==56);

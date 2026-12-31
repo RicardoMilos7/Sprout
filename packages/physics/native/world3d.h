@@ -82,6 +82,9 @@ int32_t sp3_set_gravity(sp3_world *world,const sp3_vec *gravity);
 int32_t sp3_step_seconds(sp3_world *world,float seconds,sp2_step_report *out);
 int32_t sp3_cast_filtered(sp3_world *world,const sp3_vec *origin,const sp3_vec *delta,float radius,uint32_t include_sensors,
                          uint32_t layers,uint32_t mask,const sp2_handle *exclude,sp3_hit *out,uint32_t *found);
+int32_t sp3_cast_convex(sp3_world *world,const sp3_vec *origin,const sp3_vec *delta,uint32_t kind,
+                       const sp3_vec *size,const sp3_quat *rotation,uint32_t include_sensors,uint32_t layers,uint32_t mask,
+                       const sp2_handle *exclude,sp3_hit *out,uint32_t *found);
 int32_t sp3_step(sp3_world *world, uint32_t ticks, sp2_step_report *out);
 int32_t sp3_parallel_begin(sp3_world *world, uint32_t ticks, uint32_t workers, uint32_t trace_workers);
 int32_t sp3_parallel_worker(sp3_world *world, uint32_t role);

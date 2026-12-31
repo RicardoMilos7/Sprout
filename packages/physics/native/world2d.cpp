@@ -1207,6 +1207,50 @@ int32_t sp2_cast_filtered(sp2_world *world,float x,float y,float dx,float dy,flo
     return SP2_OK;
 }
 
+// A convex sweep is translational with a fixed starting orientation. As with
+// sphere casts, filters apply before selecting the closest contact.
+int32_t sp2_cast_convex(sp2_world *world,float x,float y,float dx,float dy,uint32_t kind,
+                       float a,float b,float angle,uint32_t include_sensors,uint32_t layers,uint32_t mask,
+                       const sp2_handle *exclude,sp2_hit *out,uint32_t *found) {
+    if (!world || !out || !found || !bounded(x,100000) || !bounded(y,100000)
+        || !bounded(dx,100000) || !bounded(dy,100000) || (dx==0 && dy==0)
+        || !between(a,.001f,1000) || !bounded(angle,100000) || !bit(include_sensors)
+        || (kind!=SP2_BOX && kind!=SP2_CAPSULE)
+        || !between(b,kind==SP2_BOX ? .001f : 0.f,1000) || world->parallel_workers) return SP2_ARGUMENT;
+    JPH::BodyID omitted;
+    if (exclude) {
+        const auto *slot=world->get(*exclude); if (!slot) return SP2_STALE;
+        omitted=slot->id;
+    }
+    const QueryBodyFilter filter(include_sensors!=0,omitted,layers,mask);
+    const auto &query=world->system.GetNarrowPhaseQuery();
+    const auto pose=JPH::RMat44::sRotationTranslation(JPH::Quat::sRotation(JPH::Vec3::sAxisZ(),angle),JPH::RVec3(x,y,0));
+    const JPH::Vec3 direction(dx,dy,0);
+    const auto sweep=[&](const JPH::Shape &shape)->int32_t {
+        const JPH::RShapeCast cast(&shape,JPH::Vec3::sReplicate(1),pose,direction);
+        JPH::ShapeCastSettings settings;
+        JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> collector;
+        query.CastShape(cast,settings,JPH::RVec3::sZero(),collector,{},{},filter);
+        if (!collector.HadHit()) { *found=0; return SP2_OK; }
+        const auto &result=collector.mHit;
+        sp2_hit hit{};
+        hit.body=world->handle(result.mBodyID2); if (!hit.body.world) return SP2_NATIVE;
+        const auto normal=-result.mPenetrationAxis.NormalizedOr(JPH::Vec3::sZero());
+        hit.fraction=result.mFraction; hit.x=result.mContactPointOn2.GetX(); hit.y=result.mContactPointOn2.GetY();
+        hit.nx=normal.GetX(); hit.ny=normal.GetY(); hit.sensor=world->bodies[hit.body.slot].sensor;
+        if (!between(hit.fraction,0,1) || !std::isfinite(hit.x) || !std::isfinite(hit.y)
+            || !std::isfinite(hit.nx) || !std::isfinite(hit.ny)) return SP2_NATIVE;
+        *out=hit; *found=1; return SP2_OK;
+    };
+    if (kind==SP2_BOX) {
+        const JPH::BoxShape shape(JPH::Vec3(a,b,.5f),std::min({a,b,.5f,.05f}));
+        return sweep(shape);
+    }
+    if (b==0) { const JPH::SphereShape shape(a); return sweep(shape); }
+    const JPH::CapsuleShape shape(b,a);
+    return sweep(shape);
+}
+
 int32_t sp2_debug_lines(sp2_world *world, sp2_line *out, uint32_t capacity, uint32_t *needed) {
     if (!world || !needed || (!out && capacity)) return SP2_ARGUMENT;
     constexpr uint32_t circle_segments = 24;

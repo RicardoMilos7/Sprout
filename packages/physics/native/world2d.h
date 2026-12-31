@@ -115,6 +115,9 @@ int32_t sp2_set_gravity(sp2_world *world,float x,float y);
 int32_t sp2_step_seconds(sp2_world *world,float seconds,sp2_step_report *out);
 int32_t sp2_cast_filtered(sp2_world *world,float x,float y,float dx,float dy,float radius,uint32_t include_sensors,
                          uint32_t layers,uint32_t mask,const sp2_handle *exclude,sp2_hit *out,uint32_t *found);
+int32_t sp2_cast_convex(sp2_world *world,float x,float y,float dx,float dy,uint32_t kind,
+                       float a,float b,float angle,uint32_t include_sensors,uint32_t layers,uint32_t mask,
+                       const sp2_handle *exclude,sp2_hit *out,uint32_t *found);
 int32_t sp2_step(sp2_world *world, uint32_t ticks, sp2_step_report *out);
 /* Parallel protocol: exclusive owner calls begin, exactly one concurrent
    worker per role [0,workers), joins all workers, then end. No other world
