@@ -38,3 +38,17 @@ arithmetic oracle found 387 grain and ledger `7439663107937884838`. The peer
 loaded an 882-byte SPS2 checkpoint, the server detected a late seat, and the
 forced checkpoint loss produced six reliable retransmits in this run. The
 injected mismatch was reported as `tick 24 entity 42 County.grain`.
+
+### Replacing a lost connection
+
+The demo also deliberately drops its first remote connection after turn 12.
+It discards the old Stage, opens a different authenticated UDP seat with the
+same remote credential, and starts a fresh reliable lane. The authority
+retires the old transport, sends the bounded turn-two campaign again, and
+replays its retained input history through the current authoritative turn.
+The returning game reconstructs its world, then contributes new turns. The
+runner requires two complete checkpoint restorations and an authenticated
+replacement at turn 12 before checking the same final digest and mismatch
+oracle. This exercise runs the existing wire and save protocol, not a local
+simulation of reconnect. Production games must bind a distinct credential to
+each seat; the sample only authorizes its one designated remote seat.

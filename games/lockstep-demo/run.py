@@ -20,11 +20,15 @@ def verify(binary):
                 if host.poll() is not None or time.monotonic() >= cutoff:
                     raise RuntimeError("authority did not publish its local port")
                 time.sleep(0.02)
-            subprocess.run([binary, "join", folder], check=True, timeout=45)
+            peer_result = subprocess.run([binary, "join", folder], timeout=45,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            print(peer_result.stdout.rstrip())
+            if peer_result.returncode != 0 or "lost previous connection at turn 12" not in peer_result.stdout or "count=2" not in peer_result.stdout:
+                raise RuntimeError("peer did not discard and restore its Stage on a new authenticated connection")
             output, _ = host.communicate(timeout=10)
             print(output.rstrip())
-            if host.returncode != 0:
-                raise RuntimeError("authority failed")
+            if host.returncode != 0 or "authenticated replacement seat at turn 12" not in output or "rejoined=1" not in output:
+                raise RuntimeError("authority did not bind the replacement seat")
             subprocess.run([binary, "replay", folder], check=True, timeout=10)
             subprocess.run([binary, "compare", folder], check=True, timeout=10)
 
