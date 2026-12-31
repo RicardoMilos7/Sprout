@@ -107,3 +107,36 @@ host (no leak-sanitizer pass claimed). Keep the full sanitizer CI enabled.
 
 The browser serial example printed `completed=4 sum=30` from the generated
 Wasm under Node; this is not desktop/native-thread execution in a browser.
+
+## Keep the last drawing while a simulation runs
+
+`FrameLane<Input, Output>` keeps one actor on its owner thread. Give it a
+factory that creates the actor inside that thread. Inputs and outputs are
+owned and satisfy `Send`; the actor itself does not have to. The lane accepts
+one request until its reply is polled, returns rejected input unchanged, and
+never makes the window wait when you use `poll`. A serial replay or WebAssembly
+uses the same factory and handlers inline. `wait` is for initialization or
+a named simulation deadline, not input or drawing.
+
+```carrot
+use sprout_jobs.{FrameLane, FrameSource}
+
+struct Counter { total: i32 }
+Counter : FrameSource<i32, i32> {
+    fn step(&mut self, n: i32): i32 {
+        self.total += n
+        self.total
+    }
+}
+
+fn main() {
+    let mut lane = FrameLane<i32, i32>.open(|| Counter { total: 0 }, false)
+    let id = lane.try_submit(5).unwrap()
+    let reply = lane.poll().unwrap().unwrap()
+    assert(id == reply.sequence && reply.result == 5)
+}
+```
+
+Receipts include monotonic queue and working times. Dropping the native lane
+closes both directions and joins the actor; it cannot cancel code already
+inside a handler. Keep shutdown-aware long calculations bounded.

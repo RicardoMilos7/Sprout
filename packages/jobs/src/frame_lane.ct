@@ -1,0 +1,261 @@
+//! One owner for simulation or any stateful actor. Only input and completed
+//! results cross to the presentation thread, never the actor or its borrows.
+priv use std.channel.{Channel, TryRecv, TrySend}
+priv use std.time.{Duration, Instant}
+
+interface FrameSource<I, O> {
+    fn step(&mut self, input: I): O
+}
+
+/// A timing can tell presentation how long the worker really spent queued
+/// and executing. These clocks do not take part in simulation determinism.
+struct FrameReceipt<O> {
+    sequence: u64,
+    result: O,
+    queue_ns: u64,
+    work_ns: u64,
+}
+
+enum LaneError : Copy, Clone, Eq, Debug {
+    Closed,
+    WrongSequence,
+}
+
+priv struct Request<I> {
+    sequence: u64,
+    input: I,
+    sent: Instant,
+}
+priv fn execute<I, O, S: FrameSource<I, O>>(actor: &mut S, ask: Request<I>): FrameReceipt<O> {
+    let queue_ns = ask.sent.elapsed().as_nanos()
+    let started = Instant.now()
+    let result = actor.step(ask.input)
+    FrameReceipt { sequence: ask.sequence, result, queue_ns, work_ns: started.elapsed().as_nanos() }
+}
+
+priv interface Port<I, O> {
+    fn submit(&mut self, ask: Request<I>): Result<(), Request<I>>
+    fn receive(&mut self, wait: Option<Duration>): Result<Option<FrameReceipt<O>>, LaneError>
+}
+
+priv struct Inline<I, O> {
+    apply: FnMut(I): O,
+    latest: Option<FrameReceipt<O>>,
+}
+Inline<I, O> : Port<I, O> {
+    fn submit(&mut self, ask: Request<I>): Result<(), Request<I>> {
+        if self.latest.is_some() {
+            return Result.Err(ask)
+        }
+        let queue_ns = ask.sent.elapsed().as_nanos()
+        let started = Instant.now()
+        let result = (self.apply)(ask.input)
+        self.latest = Option.Some(
+            FrameReceipt { sequence: ask.sequence, result, queue_ns, work_ns: started.elapsed().as_nanos() },
+        )
+        Result.Ok(())
+    }
+    fn receive(&mut self, _wait: Option<Duration>): Result<Option<FrameReceipt<O>>, LaneError> {
+        Result.Ok(self.latest.take())
+    }
+}
+
+priv struct Native<I: Send, O: Send> {
+    asks: Channel<Request<I>>,
+    replies: Channel<FrameReceipt<O>>,
+    worker: Option<thread.Thread<()>>,
+}
+Native<I, O> : Port<I, O> {
+    fn submit(&mut self, ask: Request<I>): Result<(), Request<I>> {
+        match self.asks.try_send(ask) {
+            TrySend.Sent => Result.Ok(()),
+            TrySend.Full(value) | TrySend.Closed(value) => Result.Err(value),
+        }
+    }
+    fn receive(&mut self, wait: Option<Duration>): Result<Option<FrameReceipt<O>>, LaneError> {
+        let reply = if let Option.Some(limit) = wait {
+            self.replies.recv_timeout(limit)
+        } else {
+            self.replies.try_recv()
+        }
+        match reply {
+            TryRecv.Value(value) => Result.Ok(Option.Some(value)),
+            TryRecv.Empty => Result.Ok(Option.None),
+            TryRecv.Closed => Result.Err(LaneError.Closed),
+        }
+    }
+}
+Native<I, O> : Drop {
+    fn drop(&mut self) {
+        // Unblock a waiting actor before joining it. Closing replies also
+        // wakes a sender if the window closes before consuming the last result.
+        self.asks.close()
+        self.replies.close()
+        if let Option.Some(worker) = self.worker.take() {
+            worker.join()
+        }
+    }
+}
+priv fn serve<I: Send, O: Send, S: FrameSource<I, O>, F: FnOnce(): S + Send>(
+    start: F,
+    asks: Channel<Request<I>>,
+    replies: Channel<FrameReceipt<O>>,
+) {
+    // S need not implement Send. It is created, used and dropped here.
+    let mut actor = start()
+    while let Option.Some(ask) = asks.recv() {
+        if replies.send(execute(&mut actor, ask)).is_err() {
+            break
+        }
+    }
+    replies.close()
+}
+
+/// A bounded one-frame mailbox, with exactly one request or reply outstanding.
+/// Polling is nonblocking on the native path. Browser/WASI and an explicit
+/// serial replay use the same actor inline, with identical publication order.
+struct FrameLane<I: Send, O: Send> {
+    priv port: List<any Port<I, O>>,
+    priv pending: Option<u64>,
+    priv sequence: u64,
+    priv background: bool,
+}
+FrameLane<I, O> {
+    /// Build the actor on the thread that owns it. Supply a factory that owns
+    /// its inputs rather than moving any live actor state between threads.
+    fn open<S: FrameSource<I, O>, F: FnOnce(): S + Send>(start: F, background: bool = true): FrameLane<I, O> {
+        let mut port = List<any Port<I, O>>.new()
+        if target.os == target.Os.Browser || target.os == target.Os.Wasi || !background {
+            let mut actor = start()
+            let apply: FnMut(I): O = |input: I| actor.step(input)
+            port.push(Inline<I, O> { apply, latest: Option.None })
+            return FrameLane { port, pending: Option.None, sequence: 0, background: false }
+        } else {
+            let asks = Channel<Request<I>>.bounded(1)
+            let replies = Channel<FrameReceipt<O>>.bounded(1)
+            let input = asks.clone()
+            let output = replies.clone()
+            let worker = thread.spawn(|| serve<I, O, S, F>(start, input, output))
+            port.push(Native<I, O> { asks, replies, worker: Option.Some(worker) })
+            FrameLane { port, pending: Option.None, sequence: 0, background: true }
+        }
+    }
+
+    fn is_background(&self): bool {
+        self.background
+    }
+    fn is_busy(&self): bool {
+        self.pending.is_some()
+    }
+
+    /// Retain the last picture and input if the previous frame is still
+    /// pending. A rejected submission returns the original value untouched.
+    fn try_submit(&mut self, input: I): Result<u64, I> {
+        if self.pending.is_some() || self.sequence == u64.MAX {
+            return Result.Err(input)
+        }
+        let sequence = self.sequence + 1
+        let sent = Instant.now()
+        let mut port = self.port.pop().unwrap()
+        let submitted = port.submit(Request { sequence, input, sent })
+        self.port.push(port)
+        match submitted {
+            Result.Err(value) => Result.Err(value.input),
+            Result.Ok(()) => {
+                self.sequence = sequence
+                self.pending = Option.Some(sequence)
+                Result.Ok(sequence)
+            }
+        }
+    }
+    fn poll(&mut self): Result<Option<FrameReceipt<O>>, LaneError> {
+        self.listen(Option.None)
+    }
+    /// For startup or a named simulation deadline, not the presentation loop.
+    fn wait(&mut self, timeout: Duration): Result<Option<FrameReceipt<O>>, LaneError> {
+        self.listen(Option.Some(timeout))
+    }
+    priv fn listen(&mut self, limit: Option<Duration>): Result<Option<FrameReceipt<O>>, LaneError> {
+        let pending = self.pending orelse return Result.Ok(Option.None)
+        let mut port = self.port.pop().unwrap()
+        let outcome = port.receive(limit)
+        self.port.push(port)
+        let reply = outcome?
+        if let Option.Some(value) = reply {
+            if value.sequence != pending {
+                return Result.Err(LaneError.WrongSequence)
+            }
+            self.pending = Option.None
+            Result.Ok(Option.Some(value))
+        } else {
+            Result.Ok(Option.None)
+        }
+    }
+}
+
+priv struct Counter {
+    total: i32,
+}
+Counter : FrameSource<i32, i32> {
+    fn step(&mut self, n: i32): i32 {
+        self.total += n
+        self.total
+    }
+}
+
+test "inline simulation retains owned state and returns exactly one reply per accepted step" {
+    let mut lane = FrameLane<i32, i32>.open(|| Counter { total: 0 }, false)
+    assert(!lane.is_background())?
+    assert_eq(lane.try_submit(12).unwrap(), 1)?
+    assert_eq(lane.try_submit(13).unwrap_err(), 13)?
+    let seen = lane.poll().unwrap().unwrap()
+    assert_eq((seen.sequence, seen.result), (1 as u64, 12))?
+    assert(lane.poll().unwrap().is_none())?
+    assert_eq(lane.try_submit(-2).unwrap(), 2)?
+    assert_eq(lane.poll().unwrap().unwrap().result, 10)?
+}
+
+priv struct Gated {
+    entered: Channel<()>,
+    release: Channel<()>,
+}
+Gated : FrameSource<i32, i32> {
+    fn step(&mut self, n: i32): i32 {
+        self.entered.send(()).unwrap()
+        let _ = self.release.recv()
+        n * 2
+    }
+}
+
+test "presentation polling keeps its last state while a native actor is blocked" {
+    if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+        let entered = Channel<()>.bounded(1)
+        let release = Channel<()>.bounded(1)
+        let tell = entered.clone()
+        let gate = release.clone()
+        let make: FnOnce(): Gated + Send = || Gated { entered: tell, release: gate }
+        let mut lane = FrameLane<i32, i32>.open(make)
+        assert(lane.is_background())?
+        assert_eq(lane.try_submit(5).unwrap(), 1)?
+        // Delay the test result rather than exit early with a blocked worker.
+        let ran = match entered.recv_timeout(Duration.from_millis(2_000)) {
+            TryRecv.Value(_) => true,
+            _ => false,
+        }
+        let mut last_picture = 7
+        let mut painted = 0
+        for _ in 0..10 {
+            if let Option.Some(frame) = lane.poll().unwrap() {
+                last_picture = frame.result
+            }
+            painted += last_picture
+        }
+        let rejected = lane.try_submit(9)
+        release.send(()).unwrap()
+        release.close()
+        let latest = lane.wait(Duration.from_millis(2_000)).unwrap().unwrap()
+        assert(ran)?
+        assert_eq((painted, rejected.unwrap_err(), latest.result), (70, 9, 10))?
+        assert(!lane.is_busy())?
+    }
+}
