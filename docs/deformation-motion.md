@@ -63,3 +63,32 @@ measured frames was 6.040 ms median and 6.977 ms maximum. Whole-frame fenced
 times including warm-up across nine frames were 17.341 ms median and 117.813
 ms maximum. These are software-renderer results, not a reference gaming PC
 or independently posed 10,000-character measurement.
+
+## Walking character reference
+
+`games/aa-demo` now has a six-joint walking robot in the yard. Its arms and
+legs swing in opposite directions and its torso morphs; all the parts are
+one mesh and use the explicit current/prior skin sample. The 64 independently
+jittered reference frames use the very same current pose and lighting.
+
+```sh
+carrot run games/aa-demo --locked --release -j1 -- --case walker --mode off,taa,tsr67 --size 160x90
+```
+
+The exact AA demo source check passed. The same world, painter and reference
+modules, assembled into a small standalone native test harness (avoiding the
+large Editor/Player acceptance binary), ran on the Vulkan software adapter at
+160×90. Eight moving frames following 48 warm-up frames were compared to
+64 shifted samples each. 576 reference pixels changed between the first and
+last measured frames.
+
+| Mode | PSNR (dB, higher better) | Flicker error | Trail error |
+| --- | ---: | ---: | ---: |
+| Off | 24.695 | 0.310 | 9.768 |
+| TAA | 33.422 | 1.102 | 6.900 |
+| TSR67 | 31.095 | 1.237 | 9.230 |
+
+TAA improved spatial agreement and trail error on this scene (+8.727 dB,
+29.4% less trail error); temporal flicker error increased with both
+reconstruction modes. This is not a claim that every metric improved.
+The full AA executable and reference graphics hardware were not run here.
