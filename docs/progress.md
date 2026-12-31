@@ -435,7 +435,20 @@ creation to the first live frame, about **201.4 bytes/entity** for this
 workload. Those figures are not a reference-PC or renderer claim. The
 workflow compares three alternating same-machine pairs when the base uses
 the same workload and compiler, reporting repeated slowdowns above 10%.
-Full-size campaign save/reload verification is separate (#165).
+
+The authored fixture read and mounted all **300,000** objects at the same
+compiler, profile and host. Its 26,700,069-byte scene took **971 ms** to parse,
+**176 ms** to project and **189 ms** to start the real Stage. The revisited
+last World page took **40.6 µs**. A 300,001-entity input was rejected with
+the explicit scene-cap diagnostic.
+
+The independent [campaign save/reload gate](../packages/save_io/README.md)
+(#165) saved and reloaded all 300,000 rows on the same host and compiler.
+Its 3,880,236-byte slot matched digest `2076524115594857955`: a clean
+freeze took 14.7 µs, one dirty page refresh plus worker submission took
+868.8 µs, publication took 717.9 ms, and full reload and verification took
+2.308 s. These are Linux x86-64 Release receipts, not physical-device or
+cross-platform timings.
 
 ## Evidence conventions
 
