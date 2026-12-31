@@ -47,10 +47,10 @@ images:
 For a project model, use `ModelSource.read(project, "art/tree.gltf")`. This
 opens a GLB or JSON glTF and its declared local buffer and image files. No
 network fetching, absolute paths, parent traversal or paths resolving
-outside the project are permitted. The JSON header is limited to 1 MiB,
-the source to 34 MiB, and at most 128 external files totaling 64 MiB can
-be read. Use `source.model(room)` or `source.character(room)`.
-The existing byte-only APIs remain usable for embedded models.
+outside the project are permitted. The live-model profile is defined in
+`ModelReadLimits.new()` (see below). Use `source.model(room)` or
+`source.character(room)`; `ModelSource.try_from_bytes(data, limits)` provides
+the same bounded validation and metadata normalization for embedded models.
 
 ```carrot
 use sprout_asset_import.ModelSource
@@ -79,8 +79,56 @@ Sprout cooks RGBA level-zero pixels and generates its runtime mip chain.
 Unknown optional metadata is skipped with nonfatal notices, exposed through
 `source.warnings()` and the live model log. Supported emissive-strength
 materials retain their linear HDR emission.
-The pinned decoder still limits the model to 100,000 triangles, 300,000
-vertices, 4,096 nodes and 32 MiB of loaded geometry buffers.
+The authoring import and live preview use `ModelReadLimits.new()`. The
+default/hard engine ceilings are 4 MiB JSON, 136 MiB GLB, up to 128
+external files totaling 128 MiB, 128 MiB resolved buffers, 64 MiB encoded
+images, 256 MiB cumulative decoded numeric payload, 1,000,000 vertices
+and triangles, 8,192 nodes, and at most 1,000,000 placed vertices and
+triangles (repeated instances are charged again). The decoded RGBA budget
+is 256 MiB maximum and the caller's `room` may lower it; each individual
+image remains at most 4096×4096. Up to 4,096 material parts, 1,024 materials
+and 128 images are supported. These limits bound owned data, not total
+process RSS or guaranteed available GPU memory.
+
+Static parts larger than 200,000 triangles are split at complete triangle
+boundaries with the same material and unchanged index order; larger live
+models do not require a separate converter. Skin/morph imports have a
+separate 64 MiB expanded stream budget and an animated part cannot exceed
+200,000 triangles; split a larger skinned primitive before export.
+Collision geometry is independently bounded at 262,144 unique vertices
+and triangles. The eager `cook_source` recipe uses the compact profile
+(original Carrot limits) and the existing 8 MiB *whole artifact* ceiling;
+it does not increase pack sizes just because live models are larger.
+
+Choose lower finite limits when opening untrusted inputs:
+
+```carrot
+use sprout_asset_import.{ModelReadLimits, ModelSource}
+
+let mut limits = ModelReadLimits.new()
+limits.gltf.triangles = 250000
+limits.placed_triangles = 300000
+limits.external_bytes = 16 * 1024 * 1024
+let source = ModelSource.read("my-project", "art/terrain.glb", limits)?
+let model = source.model(32 * 1024 * 1024)?
+```
+
+The coverage-guided Linux/ASan fuzz harness has arbitrary-byte and
+independently generated GLB schema targets. Original CC0 compressed and
+material fixtures seed the byte corpus, while structured inputs generate
+fresh accessors, buffer ranges, topology, color, transforms and metadata.
+Run prolonged campaigns with Clang's sanitizer runtime and a bounded RSS:
+
+```sh
+carrot fuzz packages/asset_import gltf_bytes --release --max-time 3600 -- -max_len=65536 -rss_limit_mb=1024 -timeout=5
+carrot fuzz packages/asset_import gltf_structure --release --max-time 3600 -- -max_len=256 -rss_limit_mb=1024 -timeout=5
+carrot test packages/asset_import --fuzz-replay
+```
+
+Keep crash inputs in `fuzz/artifacts/` for deterministic replay. Native
+compression providers require their own instrumented builds for full
+coverage; the official native decoder is not recompiled with ASan by this
+Sprout harness.
 
 ## Characters
 

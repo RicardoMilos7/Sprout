@@ -182,3 +182,11 @@ The optional --tail gate performs an actual near-end seek then reads across
 the final/first source boundary; compressed history replay can take much
 longer. This measurement requires FFmpeg and a C compiler only for the
 generated fixtures and isolated measurement launcher, not to play a file.
+
+The same isolated 1-hour fixtures were also explicitly sought to their
+tail and read across the loop boundary. Peak KiB / decode+seek milliseconds:
+WAV 1372 / 0, FLAC 1320 / 142, MP3 1320 / 30626, Ogg Vorbis 1576 / 275.
+All four produced the correct rational phase and zero PCM sum. The memory
+bound is independent of duration here; random access to a compressed stream
+that needs history replay is not necessarily fast. The slow MP3 replay
+stays on the decoder worker rather than the audio callback.
