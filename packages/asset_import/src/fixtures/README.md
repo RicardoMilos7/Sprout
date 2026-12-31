@@ -13,3 +13,11 @@ were used. Recreate them with `python3 make.py` in this directory.
 - `sapling.glb`: an original character. A stem of three joints, leaves with a morph target, a hat on a node with a matrix, and the clips Sway, Hop and Wave.
 
 The animated models are original CC0-1.0; rebuild the first two with `python3 animated.py` and the sapling with `python3 sapling.py`.
+
+The `upstream/` fixtures were copied byte-for-byte from Carrot's original
+glTF fixture corpus at commit `46770beb526bb20bfa7976a1c317b33d1c7c1755`.
+See [the upstream fixture recipes and provenance](https://github.com/RicardoMilos7/carrot/tree/46770beb526bb20bfa7976a1c317b33d1c7c1755/packages/gltf/src/fixtures).
+They use original CC0 geometry and Khronos-generated ETC1S/UASTC reference
+textures; reference pixels were independently decoded with KTX Software.
+The native Draco library is an optional dependency of the reader, not
+embedded binary code in these fixtures.
