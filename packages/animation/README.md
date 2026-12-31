@@ -217,3 +217,27 @@ not a zero-copy claim. To repeat:
 ```sh
 carrot test packages/animation --lib --release --metrics --format json --filter 'two target timeline allocation probe' --locked
 ```
+
+### Aiming a limb and applying root motion
+
+With a contiguous root, middle and tip, `pose.aim_limb(&skeleton, root, mid,
+tip, target, pole, weight)` returns a new pose. Target and pole are positions
+in the rig's model basis; only the two local rotations change. A positive
+uniform ancestor scale is required; invalid hierarchy, non-finite targets
+and mirrored/nonuniform ancestor scale are refused. Out-of-reach targets
+are clamped by the analytical solve. A weight of zero preserves the pose.
+
+For imported assets, use `Character.aim_limb_world` with the owning model
+transform to aim using world coordinates. To apply translation yourself
+(e.g. via a character controller), `RigClip.translation_delta` measures the
+signed local displacement even over multiple loops or reverse playback.
+`Character.root_motion` accepts a uniquely named root bone and transforms
+the displacement through the object's world basis without adding its
+position. `Character.in_place` holds just the root's authored translation
+at the first key, so the visual pose does not repeat the controller's motion.
+
+These APIs do not automatically move an entity or attach another entity;
+a caller chooses when and how to consume displacement. The focused native
+test covers a translated Sapling limb and the attached hat, and the clip
+test covers reverse, one-shot and million-cycle displacement. Nothing in
+these functions requires a graphics provider.

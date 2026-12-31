@@ -543,5 +543,13 @@ layer input) remains eligible for exact shared GPU skinning. The exact
 21d84931de7f/LLVM 23.1.9 native Linux Sapling fixture passed the layered
 Hop/Wave and named-bone transform test (one selected, zero failures). Game
 clock and grouped Player source tests are also checked separately. Automatic
-root-motion-to-controller, authored state graphs, world-space IK and
-automatic scene attachment remain separate acceptance work.
+root-motion-to-controller, authored state graphs, and automatic scene
+attachment remain separate acceptance work. The character API now includes
+world-space named two-bone aiming (the imported Sapling tip reaches the
+translated target and its attached hat follows), plus an explicit signed
+multi-loop root displacement and in-place visual pose API. They have not yet
+been wired to controller movement or authored scene constraints. The native
+Linux exact-pin animation limb, root-delta and imported named-limb tests
+passed. Player scene WAV streaming also passed the selected long-WAV test
+on the same pin; compressed-stream and persistent playback cursors remain
+separate work.
