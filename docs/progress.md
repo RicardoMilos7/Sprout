@@ -470,7 +470,7 @@ carrot test packages/jobs --locked -j1 --sanitize thread "inline simulation" "pr
 carrot run packages/game --example off_drawing --locked -j1
 ```
 
-All 20 jobs tests passed on Linux x86-64 at compiler `21d84931de7f`, and the
+All 21 jobs tests passed on Linux x86-64 at compiler `21d84931de7f`, and the
 two original mailbox regressions passed under ThreadSanitizer. Browser-target Wasm under Node matched both the expected inline mailbox
 result 18 and the named-tick result 9. The real Stage smoke on this host took **100.921 ms** to compute once
 (0.717 ms queued), while the owner completed 1,000 nonblocking polls in
@@ -494,9 +494,14 @@ and its last worker receipt, run a native export as follows:
 carrot test packages/player --locked -j1 "linked native player keeps presenting"
 ```
 
-The pinned compiler checked the Player targets, and the separate Stage
-example above ran on the native thread. Physical input-to-screen timings
-still require a real desktop.
+On integrated revision `d1876be` with that pin, the five focused Linux
+Player tests passed: linked 100 ms background Stage, linked step/restart,
+teardown, particle rates and real-time camera smoothing. The disposable
+test checkout omitted unrelated Player tests to fit compiler memory; the
+tested source and fixtures were unchanged. The new stall test observed ten
+host turns on the last completed frame and then received the moved object
+only after the worker completed. Physical input-to-screen timings still
+require a real desktop.
 
 The World → Cost inspector reports the last frame's simulation-owner wait
 for parallel worker batches and the actual worker lanes that executed each
@@ -511,8 +516,10 @@ and reduction results in submission order. It does not expose a borrowed
 world to a worker. The exact native example ran over 321 rows with 0, 1, 2
 and 4 configured workers. Each run matched the independent first-tick
 ledger and produced an identical complete Stage save. The ordered-work
-regression also passed TSan, and the actual browser Wasm fallback produced
-the expected ordered-slot receipt `91625`.
+regressions also passed TSan, including the transfer of owned lists and
+strings rather than Copy values. The actual browser Wasm fallback produced
+the expected ordered-slot receipt `91625`. Jobs source checks passed for
+Windows x64, Apple Silicon macOS and WASI; those are not native timings.
 
 ```sh
 carrot run packages/game --example ordered_query --locked -j1
