@@ -82,15 +82,16 @@ source files or rewrite sidecars.
 It validates the batch, builds the canonical SHA-checked SPK1 pack and
 independently reopens/mounts it. The JSON receipt reports the pack's SHA-256,
 size, ordered stable IDs, decoded count and resident payload bytes. Publish
-uses a synced, unique sibling file and an atomic no-replace hard link:
+uses a synced, unique sibling file and the standard library's atomic
+no-replace rename:
 `--output` must be a fresh portable root-level `.spk` filename. Existing
 files, directories and symlink aliases cannot be overwritten. Filesystems
-without same-directory hard links fail closed. Path containment checks both
+without an atomic no-replace rename fail closed. Path containment checks both
 portable lexical names and actual canonical regular files (including
 sidecars), not merely string prefixes. This is a trusted **local** project
 tool, not a race-proof filesystem sandbox against another malicious process
-renaming project directories concurrently. If staging cleanup fails the
-receipt identifies the temporary name. All input/batch limits are inherited
+renaming project directories concurrently. If a failed publication also
+cannot clean staging, the error identifies the temporary name. All input/batch limits are inherited
 from the actual bounded asset importer.
 
 Run the real subprocess fixture:
