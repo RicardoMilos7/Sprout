@@ -1,7 +1,9 @@
 """Fail closed on missing measurements, different workloads and regressions."""
 import copy
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -53,6 +55,20 @@ class Gate(unittest.TestCase):
             return bench.verify(r, base)
         self.assertEqual(bench.repeated(slow("events"), slow("iterate")), [])
         self.assertEqual(len(bench.repeated(slow("events", "iterate"), slow("iterate"))), 1)
+        with tempfile.TemporaryDirectory() as folder:
+            def saved(name, receipt):
+                path = Path(folder) / name
+                path.write_text(json.dumps(receipt))
+                return path
+            slower = copy.deepcopy(base)
+            slower["results"]["1000"]["events"]["time_ns"]["median"] = 200
+            same, worse = saved("same", base), saved("worse", slower)
+            errors = bench.verify(slower, base)
+            bench.finish(errors, [(same, worse), (same, same)])
+            with self.assertRaises(SystemExit):
+                bench.finish(errors, [(same, worse), (same, worse)])
+            with self.assertRaises(SystemExit):
+                bench.finish(errors, [])
         greedy = copy.deepcopy(base)
         greedy["results"]["1000"]["iterate"]["max_heap_requests"] = 1
         self.assertEqual(len(bench.repeated(bench.verify(greedy, base), [])), 1)

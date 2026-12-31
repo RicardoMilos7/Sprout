@@ -22,6 +22,9 @@ any read errors. `files.base` holds the project's authored map, not the
 player's overrides. `save_project` is an explicit authoring operation;
 `rebind` changes the user's private settings only.
 
+`kept(name)` and `keep(name, text)` read and write a small file of the player beside those settings.
+The hosts keep the places of a game's windows there, in `windows.json`.
+
 Read the [game input guide](../../docs/game-input.md). Run `carrot test
 packages/input_io --offline` to exercise real disk restart, independent
 namespaces, merging new project defaults and corruption/invalid input.

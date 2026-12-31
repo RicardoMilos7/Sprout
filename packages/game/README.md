@@ -747,7 +747,8 @@ fn purse(money: Res<Money>): Ui {
 trees with up to 100,000 rows that the player sorts, searches and folds: `games/realm-demo`.
 `Ui.rich` shows text with styles, icons and links, `Markup` reads it, and `Language` writes numbers
 and dates for the player. `.tip("income/7")` gives anything a tooltip that the view `income` makes when
-the player looks: [tooltips](../../docs/game-screens.md#tooltips).
+the player looks: [tooltips](../../docs/game-screens.md#tooltips). `Ui.window`, `Ui.dialog`, `.menu`,
+`.drags`, `.takes` and `.shortcut` are for [windows, menus and dragging](../../docs/game-screens.md#windows-and-dialogs).
 
 ### Textures, meshes and shaders
 

@@ -97,24 +97,40 @@ SLOWER = " ms, over 10%"
 
 
 def repeated(errors, earlier):
-    """Of two measured pairs, a slower time counts only if both show it; any
+    """Of several measured pairs, a slower time counts only if all show it; any
     other problem always counts."""
     places = {e.split(":")[0] for e in earlier if e.endswith(SLOWER)}
     return [e for e in errors if not e.endswith(SLOWER) or e.split(":")[0] in places]
+
+
+def finish(errors, confirms):
+    for pair in confirms:
+        before, after = (json.loads(p.read_text()) for p in pair)
+        errors = repeated(errors, verify(after, before))
+    if errors:
+        raise SystemExit("\n".join(errors))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--compiler")
-    parser.add_argument("--machine-id", required=True, help="Unique, nonsecret execution-host identifier")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--machine-id", default="", help="Unique, nonsecret execution-host identifier")
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--baseline", type=Path)
-    parser.add_argument("--confirms", type=Path, nargs=2, metavar=("BEFORE", "AFTER"),
+    parser.add_argument("--confirms", type=Path, nargs=2, metavar=("BEFORE", "AFTER"), action="append", default=[],
                         help="an earlier pair: only times that were slower there too are an error")
+    parser.add_argument("--compare", type=Path, nargs=2, metavar=("BEFORE", "AFTER"),
+                        help="compare two receipts and measure nothing, for a pair that was measured in the other order")
     parser.add_argument("--frames", type=int, default=21)
     parser.add_argument("--processes", type=int, default=5)
     args = parser.parse_args()
+    if args.compare:
+        before, after = (json.loads(p.read_text()) for p in args.compare)
+        finish(verify(after, before), args.confirms)
+        return
+    if not args.out:
+        parser.error("--out is needed to measure")
     if args.frames < 5 or args.processes < 3 or not args.machine_id.strip():
         parser.error("need at least five measured frames, three processes, and a machine identity")
     exe, identity = compiler(args.compiler)
@@ -178,11 +194,7 @@ def main():
             print(f"{n:>6} {op:>15}: {stats['time_ns']['median']/1e6:9.3f} ms p50,"
                   f" {stats['time_ns']['p99']/1e6:9.3f} ms p99; {stats['max_heap_requests']} max heap requests")
     errors = verify(receipt, json.loads(args.baseline.read_text()) if args.baseline else None)
-    if args.confirms:
-        before, after = (json.loads(p.read_text()) for p in args.confirms)
-        errors = repeated(errors, verify(after, before))
-    if errors:
-        raise SystemExit("\n".join(errors))
+    finish(errors, args.confirms)
 
 
 if __name__ == "__main__":

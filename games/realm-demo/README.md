@@ -15,6 +15,10 @@ second. Open this folder in Sprout Studio and press **Play**.
 - **Tooltips** explain names, realms, gold, the titles of columns and the links of the chronicle.
   Wait until the edge is blue, or press T, and go on to the words inside. **Who rules whom** has
   the settings for them.
+- **Armies** (R) is a window. Drag regiments between the camp and the army, one or several; a ninth is
+  refused. Drag a province from the ledger to its page **Orders**. Right click a province or a
+  regiment for its menu, and **Disband** asks first. The window is where you left it the next time.
+- **Keys** (K) changes the keys, and says when one does two things.
 - Every day changes 400 provinces. The selection and the place in the table stay.
 
 ```sh
@@ -23,5 +27,5 @@ carrot run games/realm-demo --example day_speed --release
 carrot run packages/player --example text_speed --release
 ```
 
-[realm.ct](src/realm.ct) has the tables, [chronicle.ct](src/chronicle.ct) the texts, and
-[advice.ct](src/advice.ct) the tooltips. See [the guide](../../docs/game-screens.md#tables-lists-and-trees).
+[realm.ct](src/realm.ct) has the tables, [chronicle.ct](src/chronicle.ct) the texts, [advice.ct](src/advice.ct) the tooltips, and
+[council.ct](src/council.ct) the windows, menus and keys. See [the guide](../../docs/game-screens.md#tables-lists-and-trees).

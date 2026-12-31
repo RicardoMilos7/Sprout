@@ -99,8 +99,9 @@ The files are written by hand for now. A designer for them in Studio is
 ## Elements
 
 `column`, `row`, `stack`, `grid`, `scroll`, `text`, `picture`, `button`, `input`, `check`,
-`slider`, `bar`, `space` and `table`. Each can have a [tooltip](#tooltips), a width, height, share of the room (`grow`), gap,
-padding, alignment, letter size, colours, round corners, a text for screen readers (`spoken`)
+`slider`, `bar`, `space`, `table`, [`choice`, `tabs`](#menus-choices-and-tabs) and
+[`window`](#windows-and-dialogs). Each can have a [tooltip](#tooltips), a
+[menu](#menus-choices-and-tabs), a width, height, share of the room (`grow`), gap, padding, alignment, letter size, colours, round corners, a text for screen readers (`spoken`)
 and a hint. In a row, `Align(Fill)` makes all equally tall. Sizes are in logical pixels. A screen has at most 10,000 elements, 32 screens can
 be open, and one that was opened later is in front.
 
@@ -281,7 +282,97 @@ like *Who rules whom* in [games/realm-demo](../games/realm-demo/README.md) does:
 `rules.value.pin_after = 0.0` leaves pinning to the key. A game's save has them like other resources.
 
 A test looks at topics with `Controls.none().looking("income/7")`, and then the first of them is
-`stage.screen("tip:1")`.
+`stage.screen("tip:1")`. A menu is looked at in the same way.
+
+## Windows and dialogs
+
+```carrot,ignore
+#[view]
+fn armies(war: Res<War>): Ui {
+    Ui.window("Armies", Ui.table(roll(&*war.value)).height(230.0)).at(Place.Start, Place.Center)
+}
+#[view]
+fn disband(): Ui {
+    Ui.dialog(
+        "Disband a regiment",
+        Ui.row([
+            Ui.button("Keep them").sends(&Disband { yes: false }),
+            Ui.button("Disband").sends(&Disband { yes: true }),
+        ]),
+    )
+}
+```
+
+A window is a whole screen, opened and hidden like any other. Without `width` and `height` it is
+as large as what is in it.
+
+- The player moves a **window** by its title, resizes it at its edges and closes it with the cross.
+  A press on one brings it to the front. Where it was and how large is remembered for this player,
+  under the name of the screen, also after the game was closed. It is kept inside the picture.
+- **Escape**, or the right button of a controller, closes one thing at a time: what is dragged, a
+  menu, a pinned tooltip, then the windows from the front to the back. After that it goes to the game.
+- When the player closed one, systems hear `ScreenClosed { screen }`. `Ui.closes(false)` makes a
+  window that only the game closes.
+- While a **dialog** is open, nothing behind it gets the pointer or the keys, and `Input` of the
+  game is empty, except for shortcuts of the dialog itself. It has no cross, so give it buttons.
+  Time does not stop: [pause it](../packages/game/README.md#pause-and-speed) if it should.
+
+## Menus, choices and tabs
+
+```carrot,ignore
+Ui.text("Oakton").menu("deeds/7")                  // a right click makes the view `deeds`
+Table.new(columns).menu("deeds")                   // the topic is the key of the row
+Ui.choice(war.pace.as_str(), [("road", "On the roads"), ("night", "By night")])
+    .sends(&Pace { pace: String.new() }, into: "pace")
+Ui.tabs([("Regiments", lists), ("Orders", orders)]).key("pages")
+```
+
+- A **menu** is a view with a `Topic`, like a [tooltip](#tooltips), and any elements can be in it.
+  Pressing one of its buttons closes it. Shift+F10, the menu key and the left button of a
+  controller open the menu of what has the focus.
+- A **choice** shows the chosen text and opens the list. The event gets the key of the answer.
+  `choice_of` takes a list, of up to 1,000 answers.
+- **Tabs** are turned without the game. With `sends`, the event gets the number of the page, and
+  `open:` is the page the game wants.
+
+## Drag and drop
+
+```carrot,ignore
+Ui.table(roll(war, true)).key("army")
+    .drags("regiment")
+    .takes("regiment", &Move { regiment: String.new(), marches: true }, into: "regiment")
+    .refuses(if full { "The army has room for 8 regiments" } else { "" })
+```
+
+- `drags(kind, what)` lets the player take an element away. In a table, the rows are dragged, all
+  selected ones together, and `what` is the key of each.
+- `takes(kind, event, into:)` sends the event with what was dropped, once for each. `row:` names a
+  field that gets the row of a table it was dropped on. Call it again for another kind.
+- While something is dragged, it hangs at the pointer, and the place that would take it is green.
+  `refuses("Why")` says in red why a place does not take it now. A view can ask `Res<Dragged>` what
+  is dragged, and a system can mark places in the world with it.
+- A table scrolls when something is held near its end. Escape and a right click let go of it.
+
+**The world** takes part through `screens.spot(ui)`: call it in every frame with what is under the
+pointer. Only `tip`, `menu`, `drags`, `takes` and `refuses` of that element count.
+
+```carrot,ignore
+screens.spot(
+    Ui.space().tip("land/7").menu("deal/7").drags("land", "7").takes(
+        "banner", &Plant { land: 7, realm: String.new() }, into: "realm",
+    ),
+)
+```
+
+[games/atlas-demo](../games/atlas-demo/README.md) gives lands away with it, in 2D and in 3D.
+
+## Shortcuts
+
+`Ui.button("Armies").shortcut("armies")` is pressed by the action `armies` of
+[`input.sprout.json`](game-input.md), and shows its key: **Armies (R)**. A check is turned by it. The
+screen in front hears an action alone, and none while the player types. When the player
+[changes the key](game-input.md#implement-a-rebinding-screen), the button shows the new one. That
+page also has how to tell the player that two actions share a key.
 
 ## Input
 
@@ -289,7 +380,7 @@ A test looks at topics with `Controls.none().looking("income/7")`, and then the 
   no background, the game gets the pointer.
 - **Keyboard:** Tab goes to the first control and on to the next. The arrow keys belong to
   the game until a control has the focus, and then move among the controls. Enter and Space
-  press. Escape gives the keys back to the game. While an input has the focus, the game hears
+  press. Escape gives the keys back to the game when no window is left to close. While an input has the focus, the game hears
   no letters.
 - **Controller:** the directional pad goes to and among the controls, and the lower button
   presses.
@@ -309,6 +400,10 @@ assert_eq(stage.screen("market").unwrap().find("coins").unwrap().words(), "11 co
 its column 3, counted from 0. `"news/link:trade"` and `"log/n1/0/link:trade"` follow a link in a text and
 in a cell.
 
+`ScreenEvent.close("armies")` closes a window as its cross does. `ScreenEvent.dropped(screen, take, what, row)`
+drops something, with a `take` from `takings()` of the element, and an empty `screen` for the world.
+`Controls.none().dragging("regiment", "3")` is the moment before, and `.holding("armies")` a shortcut.
+
 Over [`sprout remote`](../packages/remote/README.md), `game.inspect` lists the open screens
 with their keyed elements, `game.step` presses one with `"press": ["market/Rake"]`, and
 `game.picture` shows it.
@@ -318,6 +413,12 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
 - A game cannot draw an element of its own or use other widgets of Radish.
 - A place in the world has a tooltip only for a pointer, not for the keyboard or a controller.
+- **Windows and menus:** a menu cannot open another one or have a choice in it. Windows are moved
+  and things are dragged only with a pointer. On a touchscreen there is no way to open a menu yet.
+- **Shortcuts** are single keys or buttons, not chords such as Ctrl+S.
+- A text that is exactly as wide as its box can wrap one word too early
+  ([carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286)). A `width` with some room
+  avoids it.
 - A table has at most 100,000 rows and 64 columns. A text has at most 2,000 pieces.
 - **Chinese, Japanese, Korean, Arabic, Hindi and Thai** wrap and are put in order, but most of
   their letters are drawn as boxes on Windows

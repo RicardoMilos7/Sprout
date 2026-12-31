@@ -102,6 +102,16 @@ Studio. A bundled game without a source tree can use `Bindings.paths()`
 with an explicit project map and user configuration file. The portable
 `sprout_game` and `sprout_input` packages never depend on filesystem access.
 
+### Tell the player about a shared key
+
+`player.shares("armies")` lists the other actions that one of its controls also does, and
+`player.clashes()` all such controls with their labels. Two actions may share a key on purpose, so
+Sprout reports it and refuses nothing. The usual names, such as `pad_a` or `left` beside `move_x`, do
+not count. Studio's **Input** panel says the same while you edit a binding.
+
+The window **Keys** of [games/realm-demo](../games/realm-demo/src/council.ct) does all of this. While
+a screen is open, Tab, Enter and Escape belong to it and cannot be learned there.
+
 ## Verify
 
 ```sh

@@ -10,6 +10,13 @@ qualification.
 
 ### Added
 
+- Games can have windows that the player moves, resizes, stacks and closes with Escape in order, and
+  that are where they were the next time. Dialogs that must be answered, menus on a right click,
+  choices and tabs work with pointer, keyboard and controller. Things are dragged between lists,
+  windows and the world, and a place that does not take them says why. Buttons have shortcuts that
+  the player can change, and a key that does two things is reported. `games/realm-demo` commands
+  armies this way, and `games/atlas-demo` gives lands away.
+  See [the guide](docs/game-screens.md#windows-and-dialogs).
 - Everything in a screen can have a tooltip: elements, words of a text, cells and titles of a table,
   and places in the world. Views or files make them, only when the player looks, and their values
   change while they are open. A tooltip is pinned after a second or with T, and its words can have
