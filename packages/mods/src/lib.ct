@@ -1,6 +1,8 @@
 //! Resolve a project-selected set of content mods into a bounded,
 //! immutable overlay. This layer never builds or loads native code.
+priv use std.io.IoError
 priv use std.path.Path
+priv use std.rw.{Read, Seek, SeekFrom}
 priv use std.serialize.deny_unknown_fields
 
 priv use archive.{ZipArchive, ZipWriter}
@@ -121,8 +123,41 @@ ModPlan {
 
 // The ordinary progress format remains unchanged when no mods are enabled.
 // A single bounded JSON header precedes, but does not re-encode, progress data.
-priv const SAVE_MODS: str = "sprout-mods-v1\n"
-priv const SAVE_RECEIPT_BYTES: usize = 32768
+/// Legacy progress wrapper; the ordinary save bytes follow one receipt line.
+const MOD_SAVE_PREFIX: str = "sprout-mods-v1\n"
+/// Maximum bytes in that JSON receipt line, excluding its trailing newline.
+const MOD_SAVE_RECEIPT_BYTES: usize = 32768
+
+priv fn validate_saved_receipts(receipts: [ModStamp]): Result<(), String> {
+    if receipts.is_empty() || receipts.len() > MAX_MODS {
+        return Result.Err("The save has invalid mod receipts.".to_string())
+    }
+    let mut ids = Set<String>.new()
+    for receipt in receipts {
+        if !valid_id(receipt.id.as_str())
+            || receipt.version.is_empty()
+            || receipt.version.len() > 128
+            || semver.Version.parse(receipt.version.as_str()).is_err()
+            || receipt.sha256.len() != 64
+            || !receipt.sha256.chars().all(|c| c.is_ascii_hexdigit())
+            || !ids.insert(receipt.id.clone()) {
+            return Result.Err("The save has invalid or duplicate mod receipts.".to_string())
+        }
+    }
+    Result.Ok(())
+}
+
+/// Read a complete bounded receipt line shared by the loader and native
+/// catalog. An index can check its format without decoding any saved world.
+/// Only the running game's ModPlan can establish which mods are installed.
+fn read_save_receipts(line: str): Result<List<ModStamp>, String> {
+    if line.len() > MOD_SAVE_RECEIPT_BYTES {
+        return Result.Err("The save's mod receipts exceed their byte budget.".to_string())
+    }
+    let receipts = json.from_str<List<ModStamp>>(line).map_err(|why| format("Read mod receipts: {}", why))?
+    validate_saved_receipts(receipts.as_slice())?
+    Result.Ok(receipts)
+}
 
 ModPlan {
     /// Associate the current content receipts with one ordinary progress save.
@@ -130,27 +165,25 @@ ModPlan {
         if self.mounted.is_empty() {
             return Result.Ok(body.to_string())
         }
+        validate_saved_receipts(self.mounted.as_slice())?
         let meta = json.to_string(&self.mounted).map_err(|why| format("Save mod receipts: {}", why))?
-        if meta.len() > SAVE_RECEIPT_BYTES {
+        if meta.len() > MOD_SAVE_RECEIPT_BYTES {
             return Result.Err("The save's mod receipts exceed their byte budget.".to_string())
         }
-        Result.Ok(format("{}{}\n{}", SAVE_MODS, meta, body))
+        Result.Ok(format("{}{}\n{}", MOD_SAVE_PREFIX, meta, body))
     }
 
     /// Check saved content before making any change to the running game.
     fn load_payload(&self, saved: str): Result<str, String> {
-        if let Option.Some(rest) = saved.strip_prefix(SAVE_MODS) {
-            let end = rest.find('\n').ok_or("The save's mod receipt header is incomplete.".to_string())?
-            if end > SAVE_RECEIPT_BYTES {
-                return Result.Err("The save's mod receipts exceed their byte budget.".to_string())
-            }
-            let receipts = json
-                .from_str<List<ModStamp>>(rest[0..end])
-                .map_err(|why| format("Read mod receipts: {}", why))?
-            if receipts.len() > MAX_MODS
-                || receipts.iter().any(|r| r.id.len() > 64 || r.version.len() > 128 || r.sha256.len() != 64) {
-                return Result.Err("The save has invalid mod receipts.".to_string())
-            }
+        if let Option.Some(rest) = saved.strip_prefix(MOD_SAVE_PREFIX) {
+            // Search no more than the maximum line plus its newline, even
+            // when an invalid payload is megabytes long with no delimiter.
+            let prefix = rest.as_bytes()
+            let end = prefix[0..prefix.len().min(MOD_SAVE_RECEIPT_BYTES + 1)]
+                .iter()
+                .position(|b| b == 10)
+                .ok_or("The save's mod receipt header is incomplete or too large.".to_string())?
+            let receipts = read_save_receipts(rest[0..end])?
             self.check_receipts(receipts.as_slice())?
             return Result.Ok(rest[end + 1..rest.len()])
         }
@@ -284,13 +317,14 @@ Scan {
         }
         let config_path = format("mods/{}/mod.sprout.json", id)
         let zip_path = format("mods/{}.zip", id)
-        let mut packed = List<ZipArchive<fs.File>>.new()
+        let mut packed = List<ZipArchive<ModArchiveFile>>.new()
         if fs.exists(Path.new(self.root).join(zip_path.as_str()).as_str()) {
             if fs.exists(Path.new(self.root).join(config_path.as_str()).as_str()) {
                 return Result.Err(format("{} is installed as both a folder and a ZIP.", id))
             }
-            let (file, _) = bounded_file(self.root, zip_path.as_str(), MAX_TOTAL)?
-            let zip = ZipArchive.new(file).map_err(|why| format("{}: {}", id, why))?
+            let (file, size) = bounded_file(self.root, zip_path.as_str(), MAX_TOTAL)?
+            let source = ModArchiveFile { file, size: size as u64, at: 0 }
+            let zip = ZipArchive.new(source).map_err(|why| format("{}: {}", id, why))?
             check_zip(&zip)?
             packed.push(zip)
         }
@@ -434,29 +468,66 @@ priv fn bounded_file(root: str, file: str, max: usize): Result<(fs.File, usize),
         || exact.replace("\\", "/") != at.as_str().replace("\\", "/") {
         return Result.Err(format("{} is not a bounded ordinary mod file.", file))
     }
-    let source = fs.File.open(at.as_str()).map_err(|why| format("{}: {}", file, why))?
-    Result.Ok((source, info.size as usize))
+    // The path check rejects stable nonregular files and intermediate
+    // aliases. Size and final-file type are then bound to the opened handle.
+    let mut options = fs.OpenOptions.new()
+    options.read(true)
+    options.no_follow(true)
+    let source = options.open(at.as_str()).map_err(|why| format("{}: {}", file, why))?
+    let opened = source.metadata().map_err(|why| format("{}: {}", file, why))?
+    if !opened.is_file() || opened.is_symlink() || opened.size > max as u64 {
+        return Result.Err(format("{} is not a bounded ordinary mod file.", file))
+    }
+    Result.Ok((source, opened.size as usize))
 }
 
 priv fn read_short(root: str, file: str, max: usize): Result<List<u8>, String> {
     let (mut source, size) = bounded_file(root, file, max)?
-    let mut data = List<u8>.with_capacity(size)
-    loop {
-        let room = (max + 1 - data.len()).min(65536)
-        let n = source.read(&mut data, room).map_err(|why| format("{}: {}", file, why))?
-        if data.len() > max {
-            return Result.Err(format("{} grew beyond the mod byte limit.", file))
-        }
-        if n == 0 {
-            break
-        }
+    let mut data = List<u8>.with_capacity(size + 1)
+    source.read_exact(&mut data, size).map_err(|why| format("{}: {}", file, why))?
+    if source.read(&mut data, 1).map_err(|why| format("{}: {}", file, why))? != 0 {
+        return Result.Err(format("{} grew while mounting the mod.", file))
     }
     Result.Ok(data)
 }
 
+// A ZIP view is anchored to the descriptor's admitted length. Even if
+// another process appends to the file while its central directory is being
+// decoded, the archive reader cannot allocate or read the appended bytes.
+priv struct ModArchiveFile {
+    file: fs.File,
+    size: u64,
+    at: u64,
+}
+ModArchiveFile : Read {
+    fn read(&mut self, buf: &mut List<u8>, max: usize): Result<usize, IoError> {
+        if self.at >= self.size {
+            return Result.Ok(0)
+        }
+        let count = (self.size - self.at).min(max as u64) as usize
+        let actual = self.file.read(buf, count)?
+        self.at += actual as u64
+        Result.Ok(actual)
+    }
+}
+ModArchiveFile : Seek {
+    fn seek(&mut self, from: SeekFrom): Result<u64, IoError> {
+        let next: i128 = match from {
+            SeekFrom.Start(at) => at as i128,
+            SeekFrom.Current(delta) => self.at as i128 + delta as i128,
+            SeekFrom.End(delta) => self.size as i128 + delta as i128,
+        }
+        if next < 0 || next > u64.MAX as i128 {
+            return Result.Err(IoError.Seek)
+        }
+        self.at = self.file.seek(SeekFrom.Start(next as u64))?
+        Result.Ok(self.at)
+    }
+}
+
 // Inspect the whole directory before allocating decompressed bytes. Keep all
 // payloads in the overlay, so the ZIP never extracts a path to disk.
-priv fn check_zip(zip: &ZipArchive<fs.File>): Result<(), String> {
+priv fn check_zip(zip: &ZipArchive<ModArchiveFile>): Result<(), String> {
     if zip.entries().len() > MAX_FILES + 128 {
         return Result.Err("Too many entries in a mod ZIP.".to_string())
     }
@@ -490,7 +561,7 @@ priv fn check_zip(zip: &ZipArchive<fs.File>): Result<(), String> {
     Result.Ok(())
 }
 
-priv fn zip_file(zip: &mut ZipArchive<fs.File>, file: str, max: usize): Result<List<u8>, String> {
+priv fn zip_file(zip: &mut ZipArchive<ModArchiveFile>, file: str, max: usize): Result<List<u8>, String> {
     let i = zip.find(file).ok_or(format("No {} in the mod ZIP.", file))?
     if zip.entries()[i].is_dir || zip.entries()[i].size > max as u64 {
         return Result.Err(format("Invalid or oversized mod ZIP file {}.", file))
@@ -590,4 +661,56 @@ test "saved mod receipts preserve progress bytes and reject changed or missing c
     mods.mounted[0].sha256 = "b".repeat(64)
     assert(mods.load_payload(saved.as_str()).unwrap_err().contains("content differs"))?
     assert(mods.load_payload(body).is_err())?
+}
+
+test "mod receipt parser refuses duplicate or malformed records and scans only a bounded header" {
+    let stamp = ModStamp { id: "autumn".to_string(), version: "1.0.0".to_string(), sha256: "a".repeat(64) }
+    let line = json.to_string(&[stamp.clone()].to_list()).unwrap()
+    assert_eq(read_save_receipts(line.as_str()).unwrap()[0], stamp)?
+    let duplicate = json.to_string(&[stamp.clone(), stamp.clone()].to_list()).unwrap()
+    assert(read_save_receipts(duplicate.as_str()).is_err())?
+    assert(read_save_receipts("[]").is_err())?
+    assert(read_save_receipts(line.replace("autumn", "../autumn").as_str()).is_err())?
+    assert(read_save_receipts(line.replace("1.0.0", "not-semver").as_str()).is_err())?
+    assert(read_save_receipts(line.replace("a".repeat(64).as_str(), "z".repeat(64).as_str()).as_str()).is_err())?
+    let no_newline = format("{}{}", MOD_SAVE_PREFIX, "x".repeat(MOD_SAVE_RECEIPT_BYTES + 1))
+    assert(ModPlan.empty().load_payload(no_newline.as_str()).is_err())?
+}
+
+test "mod file admission uses the opened descriptor size and refuses final aliases" {
+    let dir = TempDir.new().unwrap()
+    let root = fs.canonicalize(dir.path()).unwrap()
+    fs.write(dir.join("good").as_str(), "1234".as_bytes()).unwrap()
+    assert_eq(read_short(root.as_str(), "good", 4).unwrap(), "1234".as_bytes().to_list())?
+    assert(read_short(root.as_str(), "good", 3).is_err())?
+    if target.os == target.Os.Linux || target.os == target.Os.MacOs {
+        let mut link = process.Command.new("ln")
+        link.arg("-s")
+        link.arg(dir.join("good").as_str())
+        link.arg(dir.join("alias").as_str())
+        assert(link.status().unwrap().success())?
+        assert(read_short(root.as_str(), "alias", 4).is_err())?
+    }
+}
+
+test "the admitted archive view cannot seek to or read newly appended file contents" {
+    let dir = TempDir.new().unwrap()
+    let root = fs.canonicalize(dir.path()).unwrap()
+    let path = dir.join("pack")
+    fs.write(path.as_str(), "1234".as_bytes()).unwrap()
+    let (file, size) = bounded_file(root.as_str(), "pack", 4).unwrap()
+    let mut view = ModArchiveFile { file, size: size as u64, at: 0 }
+    let mut options = fs.OpenOptions.new()
+    options.append(true)
+    let mut other = options.open(path.as_str()).unwrap()
+    other.write_all("appended".as_bytes()).unwrap()
+    drop(other)
+    assert_eq(view.seek(SeekFrom.End(0)).unwrap(), 4 as u64)?
+    view.seek(SeekFrom.Start(0)).unwrap()
+    let mut bytes = List<u8>.new()
+    assert_eq(view.read(&mut bytes, 20).unwrap(), 4)?
+    assert_eq(bytes, "1234".as_bytes().to_list())?
+    assert_eq(view.read(&mut bytes, 20).unwrap(), 0)?
+    assert(view.seek(SeekFrom.End(-5)).is_err())?
+    assert_eq(view.seek(SeekFrom.Current(0)).unwrap(), 4 as u64)?
 }

@@ -24,6 +24,7 @@ priv use sprout_game.{
     readable_slot_notes,
     valid_slot,
 }
+priv use sprout_mods.{MOD_SAVE_PREFIX, MOD_SAVE_RECEIPT_BYTES, read_save_receipts}
 priv use tempfile
 
 /// Uses the OS per-user data/config folders on desktop. Android/iOS hosts can
@@ -300,6 +301,9 @@ priv fn read_notes(file: &mut fs.File, size: u64): Result<Option<SlotNotes>, Str
         file.read_exact(&mut header, prefix.index_bytes).map_err(|why| format("cannot read slot index: {}", why))?
         return Result.Ok(Option.Some(prefix.notes(header.as_slice())?))
     }
+    if header.as_slice().starts_with(MOD_SAVE_PREFIX.as_bytes()[0..4]) {
+        return read_mod_legacy_notes(file, size, header)
+    }
     let marker = READABLE_SLOT_START.as_bytes()
     if header.as_slice().starts_with(marker[0..4]) {
         file.read_exact(&mut header, marker.len() - 4).map_err(|why| format("truncated readable slot index: {}", why))?
@@ -321,14 +325,66 @@ priv fn read_notes(file: &mut fs.File, size: u64): Result<Option<SlotNotes>, Str
             return Result.Err("missing or oversized readable slot index".to_string())
         }
     }
-    // Old JSON has no separate menu index. Report obvious invalid prefixes
-    // but do not claim that a legacy payload was validated without loading it.
-    if let Option.Some(first) = header.iter().find(|b| b != 32 && b != 10 && b != 13 && b != 9) {
-        if first != 123 {
-            return Result.Err("unrecognized save format".to_string())
+    legacy_notes(file, size, header)
+}
+
+// Legacy mod saves contain only a bounded receipt line before ordinary
+// progress JSON. Never parse the body just to list it.
+priv fn read_mod_legacy_notes(file: &mut fs.File, size: u64, header: List<u8>): Result<Option<SlotNotes>, String> {
+    let mut header = header
+    let prefix = MOD_SAVE_PREFIX.as_bytes()
+    file.read_exact(&mut header, prefix.len() - 4).map_err(|why| format("cannot read mod save prefix: {}", why))?
+    if !header.as_slice().starts_with(prefix) {
+        return Result.Err("unrecognized save format".to_string())
+    }
+    let start = prefix.len()
+    let stop = start + MOD_SAVE_RECEIPT_BYTES + 1
+    while header.len() < stop {
+        let from = header.len()
+        let count = file
+            .read(&mut header, (stop - from).min(4096))
+            .map_err(|why| format("cannot read mod receipts: {}", why))?
+        if count == 0 {
+            break
+        }
+        if let Option.Some(end) = header[from..header.len()].iter().position(|b| b == 10) {
+            let at = from + end
+            let line = str.from_utf8(header[start..at]).map_err(|_| "mod receipts are not UTF-8".to_string())?
+            let _ = read_save_receipts(line)?
+            let body = at + 1
+            return legacy_notes(file, size.saturating_sub(body as u64), header[body..header.len()].to_list())
         }
     }
-    Result.Ok(Option.None)
+    Result.Err("missing or oversized mod receipt header".to_string())
+}
+
+priv fn legacy_notes(file: &mut fs.File, size: u64, header: List<u8>): Result<Option<SlotNotes>, String> {
+    let mut header = header
+    // Old JSON has no separate menu index. Inspect only a bounded prefix,
+    // but don't mark a whitespace-only file or an invalid first token just
+    // after four leading spaces as an ordinary legacy save.
+    let prefix_limit: usize = 4096
+    loop {
+        if let Option.Some(first) = header.iter().find(|b| b != 32 && b != 10 && b != 13 && b != 9) {
+            if first != 123 {
+                return Result.Err("unrecognized save format".to_string())
+            }
+            return Result.Ok(Option.None)
+        }
+        if header.len() as u64 >= size {
+            return Result.Err("empty or whitespace-only save".to_string())
+        }
+        if header.len() >= prefix_limit {
+            // A valid (though unusual) legacy JSON document can start with
+            // more whitespace than our bounded preview. Leave its validation
+            // to the actual slot loader rather than declaring it corrupt.
+            return Result.Ok(Option.None)
+        }
+        let room = prefix_limit - header.len()
+        if file.read(&mut header, room).map_err(|why| format("cannot read legacy slot prefix: {}", why))? == 0 {
+            return Result.Err("empty or whitespace-only save".to_string())
+        }
+    }
 }
 
 test "a synced sibling replacement separates config and data, ignores interrupted writers and refuses corruption" {
@@ -668,4 +724,154 @@ test "descriptor-bound slot preview survives pathname replacement; oversized and
     file.write_all("x".as_bytes()).unwrap()
     drop(file)
     assert(disk.read(SaveArea.Progress, "too-large").is_err())?
+}
+
+test "catalog distinguishes whitespace-only damage and bad tokens after padding from a legacy JSON prefix" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let (data, config) = (dir.join("data"), dir.join("config"))
+    let mut disk = DiskSlots.in_folders(data.as_str(), config.as_str()).unwrap()
+    disk.write(SaveArea.Progress, "blank", " \t\n\r").unwrap()
+    disk.write(SaveArea.Progress, "bad", "    \nnot-json").unwrap()
+    disk.write(SaveArea.Progress, "legacy", "    \n{{\"state\":{{}}}}").unwrap()
+    let rows = disk.index_slots(SaveArea.Progress).unwrap()
+    assert_eq(rows.len(), 3)?
+    assert(rows[0].problem.contains("unrecognized"))?
+    assert(rows[1].problem.contains("whitespace-only"))?
+    // Prefix recognition is not full verification; the reader still refuses
+    // a fabricated payload with no valid saved checksum.
+    assert(rows[2].problem.is_empty())?
+    assert(disk.read_pack("legacy", SlotLimit.new(1024, 8).unwrap()).is_err())?
+}
+
+priv use json
+priv use sprout_game.{LogLevel, SlotMod}
+priv use sprout_mods.{ModPlan, open_mods}
+
+priv const MOD_PAYLOAD: str = "mods/autumn/content/data/market.txt"
+priv const MOD_INITIAL: str = "autumn harvest"
+
+priv fn physical_mod(dir: &tempfile.TempDir): ModPlan {
+    fs.create_dir_all(dir.join("mods/autumn/content/data").as_str()).unwrap()
+    fs
+        .write(
+            dir.join("sprout.mods.json").as_str(),
+            r#"{"allowed":["Data"],"enabled":["autumn"]}"#.as_bytes(),
+        )
+        .unwrap()
+    fs
+        .write(
+            dir.join("mods/autumn/mod.sprout.json").as_str(),
+            r#"{"id":"autumn","name":"Autumn","version":"1.0.0","files":["data/market.txt"],"requires":[]}"#.as_bytes(),
+        )
+        .unwrap()
+    fs.write(dir.join(MOD_PAYLOAD).as_str(), MOD_INITIAL.as_bytes()).unwrap()
+    open_mods(dir.path()).unwrap()
+}
+
+test "a mounted mod's legacy progress wrapper appears in the native slot catalog without parsing the body" {
+    let temp = tempfile.TempDir.new().unwrap()
+    let plan = physical_mod(&temp)
+    assert_eq(plan.mounted.len(), 1)?
+    let (progress, settings) = (temp.join("progress"), temp.join("settings"))
+    let mut disk = DiskSlots.in_folders(progress.as_str(), settings.as_str()).unwrap()
+    let old = SlotData {
+        format: 1,
+        game: "org.sprout.mod-campaign".to_string(),
+        schema: 1,
+        area: SaveArea.Progress,
+        entities: .new(),
+        resources: [sprout_game.Part.new("SavedLevel").with("value", "17")].to_list(),
+    }
+        .encode()
+        .unwrap()
+    let wrapped = plan.save_payload(old.as_str()).unwrap()
+    let expected = format("{}{}\n{}", MOD_SAVE_PREFIX, json.to_string(&plan.mounted).unwrap(), old)
+    assert_eq(wrapped.as_str(), expected.as_str())?
+    disk.write(SaveArea.Progress, "good", wrapped.as_str()).unwrap()
+    let bad_digest = wrapped.replace(plan.mounted[0].sha256.as_str(), "z".repeat(64).as_str())
+    disk.write(SaveArea.Progress, "bad", bad_digest.as_str()).unwrap()
+    let no_body = format("{}{}\n", MOD_SAVE_PREFIX, json.to_string(&plan.mounted).unwrap())
+    disk.write(SaveArea.Progress, "empty", no_body.as_str()).unwrap()
+    let too_large = format("{}{}\n{}", MOD_SAVE_PREFIX, "x".repeat(MOD_SAVE_RECEIPT_BYTES + 1), old)
+    disk.write(SaveArea.Progress, "oversize", too_large.as_str()).unwrap()
+    let rows = disk.index_slots(SaveArea.Progress).unwrap()
+    assert_eq(rows.len(), 4)?
+    assert(!rows[0].problem.is_empty() && !rows[1].problem.is_empty())?
+    assert_eq(rows[2].name.as_str(), "good")?
+    assert(rows[2].problem.is_empty())?
+    assert_eq(rows[2].bytes, wrapped.len() as u64)?
+    assert(!rows[3].problem.is_empty())?
+    let read = disk.read(SaveArea.Progress, "good").unwrap()
+    assert_eq(read.as_str(), wrapped.as_str())?
+    assert_eq(plan.load_payload(read.as_str()).unwrap(), old.as_str())?
+    assert(ModPlan.empty().load_payload(read.as_str()).unwrap_err().contains("missing"))?
+}
+
+priv fn campaign_with_physical_mod(progress: str, settings: str, plan: &ModPlan, saving: bool): Stage {
+    let mut game = App.for_game("org.sprout.mod-campaign")
+    game.resource<SavedLevel>("SavedLevel")
+    game.keep_resource("SavedLevel")
+    game.campaign_slots(SlotLimit.new(1024 * 1024, 8).unwrap()).unwrap()
+    game.slot_store("org.sprout.mod-campaign", DiskSlots.in_folders(progress, settings).unwrap())
+    if saving {
+        game.bind(SystemNote.new("save modded campaign", Phase.Startup), |commands: Commands| {
+            let _ = commands.save_slot("mounted")
+        })
+    } else {
+        game.bind(SystemNote.new("load modded campaign", Phase.Startup), |commands: Commands| {
+            let _ = commands.load_slot("mounted")
+        })
+    }
+    let mut setup = Setup.new()
+    setup.resources.push(sprout_game.Part.new("SavedLevel").with("value", if saving { "42" } else { "900" }))
+    let mut stage = Stage.new(game, .new(), setup).unwrap()
+    let stamps = plan.mounted.iter().map(|one| SlotMod {
+            id: one.id.clone(),
+            version: one.version.clone(),
+            sha256: one.sha256.clone(),
+        }).collect<List<SlotMod>>()
+    stage.set_campaign_mods(stamps).unwrap()
+    stage
+}
+
+test "physical mod campaign Commands save and load preserve exact mounted content and reject missing or changed mods" {
+    let temp = tempfile.TempDir.new().unwrap()
+    let plan = physical_mod(&temp)
+    assert_eq(plan.mounted.len(), 1)?
+    let (progress, settings) = (temp.join("progress"), temp.join("settings"))
+    let disk = DiskSlots.in_folders(progress.as_str(), settings.as_str()).unwrap()
+    let mut origin = campaign_with_physical_mod(progress.as_str(), settings.as_str(), &plan, true)
+    let _ = origin.tick(0.016, Controls.none()).unwrap()
+    let started = time.Instant.now()
+    while origin.slot_busy("mounted") && started.elapsed() < time.Duration.from_secs(10) {
+        time.sleep(time.Duration.from_millis(1))
+    }
+    assert(!origin.slot_busy("mounted"))?
+    let saved = disk.read_pack("mounted", origin.campaign_limit().unwrap()).unwrap()
+    assert_eq(saved.mods.len(), 1)?
+    assert_eq(saved.mods[0].id.as_str(), plan.mounted[0].id.as_str())?
+    assert_eq(saved.mods[0].version.as_str(), plan.mounted[0].version.as_str())?
+    assert_eq(saved.mods[0].sha256.as_str(), plan.mounted[0].sha256.as_str())?
+
+    let mut absent = campaign_with_physical_mod(progress.as_str(), settings.as_str(), &ModPlan.empty(), false)
+    let frame = absent.tick(0.016, Controls.none()).unwrap()
+    assert(frame.logs.iter().any(|line| line.level == LogLevel.Error && line.text.contains("Missing mod autumn")))?
+    assert_eq(absent.value("SavedLevel.value"), 900.0)?
+
+    fs.write(temp.join(MOD_PAYLOAD).as_str(), "bad harvest".as_bytes()).unwrap()
+    let changed = open_mods(temp.path()).unwrap()
+    assert(changed.mounted[0].sha256 != plan.mounted[0].sha256)?
+    let mut wrong = campaign_with_physical_mod(progress.as_str(), settings.as_str(), &changed, false)
+    let frame = wrong.tick(0.016, Controls.none()).unwrap()
+    assert(frame.logs.iter().any(|line| line.level == LogLevel.Error && line.text.contains("content differs")))?
+    assert_eq(wrong.value("SavedLevel.value"), 900.0)?
+
+    fs.write(temp.join(MOD_PAYLOAD).as_str(), MOD_INITIAL.as_bytes()).unwrap()
+    let restored = open_mods(temp.path()).unwrap()
+    assert_eq(restored.mounted, plan.mounted)?
+    let mut resumed = campaign_with_physical_mod(progress.as_str(), settings.as_str(), &restored, false)
+    let frame = resumed.tick(0.016, Controls.none()).unwrap()
+    assert(!frame.logs.iter().any(|line| line.level == LogLevel.Error))?
+    assert_eq(resumed.value("SavedLevel.value"), 42.0)?
+    assert_eq(disk.read_pack("mounted", origin.campaign_limit().unwrap()).unwrap().mods, saved.mods)?
 }
