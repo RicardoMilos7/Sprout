@@ -374,6 +374,10 @@ Ui.table(roll(war, true)).key("army")
   `refuses("Why")` says in red why a place does not take it now. A view can ask `Res<Dragged>` what
   is dragged, and a system can mark places in the world with it.
 - A table scrolls when something is held near its end. Escape and a right click let go of it.
+- Without a pointer, focus the source and use **F2** or the controller's left bumper. Tab, the
+  arrows or the directional pad cycle compatible visible destinations, including table rows.
+  Enter, Space or South drops; Escape or East puts it back. Focus returns to the source.
+  A refusal is shown and announced, and pressing Drop on it does not send an event.
 
 **The world** takes part through `screens.spot(ui)`: call it in every frame with what is under the
 pointer. Only `tip`, `menu`, `drags`, `takes` and `refuses` of that element count.
@@ -435,8 +439,7 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
 - A game cannot draw an element of its own or use other widgets of Radish.
 - A place in the world has a tooltip only for a pointer, not for the keyboard or a controller.
-- **Drag and drop:** things are dragged only with a pointer. On a touchscreen, there is no
-  way to open a context menu yet.
+- On a touchscreen, there is no way to open a context menu yet.
 - **Shortcuts** are single keys or buttons, not chords such as Ctrl+S.
 - A text that is exactly as wide as its box can wrap one word too early
   ([carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286)). A `width` with some room
