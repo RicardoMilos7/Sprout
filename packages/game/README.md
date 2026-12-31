@@ -1140,9 +1140,19 @@ let mut stage = Stage.new(app, .new(), Setup.new())?
 Set the same or a sufficient capacity when registering the app for reload;
 restoring more live entities than it permits fails rather than dropping entities.
 The world reserves handle storage at startup but allocates component storage
-as needed. This setting does **not** raise the bounds on documents and named
-prefab/scene assets, player saves, or host transport messages. Those are input
-validation limits, not limits on how many entities systems can simulate.
+as needed. Set `app.set_entity_capacity(300_000)?` for a 300,000-object scene;
+files still have a hard 300,000-entity ceiling (`sprout_core.MAX_CONTENT_ENTITIES`),
+128 MiB of scene JSON, and a separate total for named assets. Host transport and
+save encoding have their own byte limits. Smaller games keep the same default.
+
+Use `commands.spawn_data("Province").with(Province { ... })` for entities
+which are only simulated. They still have a stable ID, name, components and
+relationships, and can be found in World; they have no default `Transform` or
+`Look`, so the picture diff never visits their archetype rows. Give a data
+entity a `Transform` when it should become a picture-space object (including
+cameras, lights and guides). Removing the transform takes away only that
+presentation row, not the entity or its saved data. World caches its ID index
+across pages until entities or component membership actually change.
 
 ## Deterministic simulation
 

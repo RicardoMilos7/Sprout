@@ -142,6 +142,10 @@ struct Stage {
     // In id order, as reported last.
     priv shown: List<Body>,
     priv picture_changes: List<u8>,
+    // One cached, sorted World page index. Value-only writes cannot invalidate it.
+    priv browse_ids: List<u64>,
+    priv browse_filter: String,
+    priv browse_revision: Option<u64>,
     priv tallies: List<Tally>,
     // The sound levels that the host knows.
     priv levels: Option<SoundLevels>,
@@ -363,6 +367,9 @@ Stage {
                 shown: .new(),
                 used_known: false,
                 picture_changes: .new(),
+                browse_ids: .new(),
+                browse_filter: String.new(),
+                browse_revision: Option.None,
                 tallies: .new(),
                 levels: Option.None,
                 lanes,
@@ -1611,30 +1618,37 @@ Stage {
         let mut out = self.inspect(request.object)
         let needle = request.component.as_str()
         let core = self.home.get()
-        let mut match_key: Option<usize> = Option.None
-        if !needle.is_empty() {
-            for i in 0..self.app.kind_names.len() {
-                if self.app.kind_names[i].eq_ignore_ascii_case(needle) {
-                    match_key = self.app.kinds[i].key(core)
-                    break
-                }
-            }
-        }
-        let mut ids = List<u64>.new()
-        for table in 0..core.world.archetype_count() {
+        let revision = core.world.membership_revision()
+        let same_filter = self.browse_filter == request.component
+        if self.browse_revision != Option.Some(revision) || !same_filter {
+            self.browse_ids.clear()
+            let mut match_key: Option<usize> = Option.None
             if !needle.is_empty() {
-                let Option.Some(key) = match_key else {
-                    break
-                }
-                if !core.world.table_has(table, key) {
-                    continue
+                for i in 0..self.app.kind_names.len() {
+                    if self.app.kind_names[i].eq_ignore_ascii_case(needle) {
+                        match_key = self.app.kinds[i].key(core)
+                        break
+                    }
                 }
             }
-            for row in 0..core.world.table_len(table) {
-                ids.push(core.world.row_id(table, row).object())
+            for table in 0..core.world.archetype_count() {
+                if !needle.is_empty() {
+                    let Option.Some(key) = match_key else {
+                        break
+                    }
+                    if !core.world.table_has(table, key) {
+                        continue
+                    }
+                }
+                for row in 0..core.world.table_len(table) {
+                    self.browse_ids.push(core.world.row_id(table, row).object())
+                }
             }
+            self.browse_ids.sort()
+            self.browse_filter = request.component.clone()
+            self.browse_revision = Option.Some(revision)
         }
-        ids.sort()
+        let ids = &self.browse_ids
         let total = ids.len()
         let offset = (request.offset / WORLD_PAGE_SIZE).min(total.saturating_sub(1) / WORLD_PAGE_SIZE) * WORLD_PAGE_SIZE
         let mut rows = List<LiveObject>.new()
@@ -2453,15 +2467,32 @@ Stage {
     }
     priv fn bodies(&self): Result<List<Body>> {
         let core = self.home.get()
-        let poses = all_poses(core)
-        let mut out = List<Body>.with_capacity(core.world.len())
-        for id in self.ids().iter() {
+        // Data-only archetypes are skipped, not copied into a list of IDs.
+        let ids = if core.world.sparse_component<Transform>() {
+            let mut ids = List<u64>.new()
+            for id in core.world.live_ids().iter() {
+                if core.world.has<Transform>(core.world.find(id).unwrap()) {
+                    ids.push(id.object())
+                }
+            }
+            ids.sort()
+            ids
+        } else {
+            self.with<Transform>()
+        }
+        let mut out = List<Body>.with_capacity(ids.len())
+        let hierarchical = !ids.is_empty() && core.world.has_hierarchy()
+        let forest = if hierarchical { poses.picture_poses(core, ids.as_slice()) } else { .new() }
+        for id in ids.iter() {
             let Option.Some(h) = core.handle(Entity { id }) else {
                 continue
             }
-            let at =
-                poses.get(&id).map(|p| *p)
-                orelse return refuse(StageError.Field(format("entity {} has an overflowing world pose", id)))
+            let local = if hierarchical {
+                forest.get(&id).and_then(|p: &Option<Transform>| *p)
+            } else {
+                core.world.snapshot<Transform>(h).filter(|p| valid(*p))
+            }
+            let at = local orelse return refuse(StageError.Field(format("entity {} has an overflowing world pose", id)))
             let look = core.world.snapshot<Look>(h) orelse Look.new("", 0xffffff)
             let name = core.world.snapshot<Name>(h) orelse Name { text: String.new() }
             let now = Moved {
@@ -2697,21 +2728,26 @@ Stage {
     // Exclusively sparse or hierarchical pictures use the full compositor.
     priv fn flat_membership(&self): bool {
         let world = &self.home.get().world
-        if world.len() != self.shown.len()
-            || world.has_hierarchy()
-            || world.sparse_component<Transform>()
-            || world.sparse_component<Name>()
-            || world.sparse_component<Look>() {
+        if world.sparse_component<Transform>() || world.sparse_component<Name>() || world.sparse_component<Look>() {
             return false
         }
+        let key = world.component_key<Transform>() orelse return self.shown.is_empty()
+        let mut picture_rows: usize = 0
         for table in 0..world.archetype_count() {
+            if !world.table_has(table, key) {
+                continue
+            }
+            picture_rows += world.table_len(table)
+            if picture_rows > self.shown.len() || (picture_rows != 0 && world.has_hierarchy()) {
+                return false
+            }
             for row in 0..world.table_len(table) {
                 if picture_index(self.shown.as_slice(), world.row_id(table, row).object()).is_none() {
                     return false
                 }
             }
         }
-        true
+        picture_rows == self.shown.len()
     }
     // Read each dense column once per table. Stable identity determines the
     // destination, not row order. Strings are copied only for changed names or
@@ -2729,14 +2765,14 @@ Stage {
             if count == 0 {
                 continue
             }
-            let positions = world.read_column<Transform>(table)
+            let positions = world.read_column<Transform>(table) orelse continue
             let looks = world.read_column<Look>(table)
             let names = world.read_column<Name>(table)
             for row in 0..count {
                 let id = world.row_id(table, row).object()
                 let ix = picture_index(self.shown.as_slice(), id).unwrap()
                 let old = &mut self.shown[ix]
-                let t = if let Option.Some(ts) = positions { ts[row] } else { Transform.default() }
+                let t = positions[row]
                 let mut color: u32 = 0xffffff
                 let mut visible = true
                 let mut full = false

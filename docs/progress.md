@@ -398,6 +398,24 @@ Compiler `21d84931de7f`, Linux x86-64 cloud host, 10 systems and 10,000 rows,
 This is a focused in-process Stage workload: the same systems, row count and
 frame path, not a graphics measurement or a claim about unsupported targets.
 
+## Simulation-scale worlds (#156)
+
+`Commands.spawn_data` creates named simulation entities that do not enter
+window frame deltas until they gain a transform. Hierarchical rendering
+only composes chains with pictured descendants; the World inspector caches
+its stable ID index across repeated page requests. The shared scene/live/save
+content limit is 300,000; typical games keep their 16,384 default and larger
+games call `App.set_entity_capacity` before starting.
+
+```sh
+carrot test packages/game --locked -j1 "transformless entities stay" "world browser pages"
+```
+
+Both native tests passed on Linux x86-64 at compiler `21d84931de7f`. They
+exercise render deltas, an invisible ancestor, exact component filtering,
+same-filter page invalidation after edits, and a real Stage save/restore.
+This does not certify reference-PC timing or a 300,000-entity save.
+
 ## Evidence conventions
 
 Report the precise commands, compiler identity and target, debug/release profile, test totals, and any unverified platforms. Keep measurements separate from performance goals.

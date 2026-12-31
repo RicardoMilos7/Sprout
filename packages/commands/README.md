@@ -67,7 +67,7 @@ Errors have `code`, `location`, `message` and `suggestion` fields.
 
 Inputs use strict JSON (duplicate and unknown fields rejected, bounded byte and
 node limits, finite coordinates only). Version-2 authoring snapshots allow up
-to 16,384 entities, 8 MiB parsed input, names of 1–96 UTF-8 bytes without control
+to 300,000 entities, 128 MiB parsed input, names of 1–96 UTF-8 bytes without control
 characters, and up to 4 KiB per command JSON payload. These are authoring
 bounds, not ECS runtime capacities.
 
