@@ -49,3 +49,36 @@ carrot check games/net-demo --target wasm32-browser --offline
 5. Record extracted bundle and Wasm sizes, time to first working frame, and
    frame-time distributions in named browser versions. Native, Node-only and
    portable Pong evidence do not qualify the scene path.
+
+## Experimental screen-only scene profile
+
+The separate branch now contains an explicit `screen-scene-v1` profile, first
+used by the actual [Market Stall](../games/screens-demo) authored scene. The
+native exporter projects scenes, screens and bounded `data/` files through
+the same SceneBook and Setup types as Studio. The browser-specific source
+overlay is generated from the same app annotations; it omits native C exports,
+not gameplay. A static browser package runs the original Stage and sends its
+screen changes to accessible DOM controls. Native Jolt, world drawing, audio,
+rich widgets and unsupported player capabilities are explicitly not part of this
+profile. The original desktop games remain unchanged in capability.
+
+Build the current CLI from the engine root, then:
+
+```sh
+sprout export web --project-root games/screens-demo --output market-web.zip --json
+unzip games/screens-demo/market-web.zip -d /tmp/sprout-market-web
+cp games/screens-demo/web/verify.mjs /tmp/sprout-market-web/
+node /tmp/sprout-market-web/verify.mjs
+python3 -m http.server --directory /tmp/sprout-market-web 8000
+```
+
+Open localhost:8000. The sample uses the same authored eight wares, welcome
+screen, typed market rules and ordinary data. Buy something, save, reload, and
+continue the stall; storage failures must preserve the previous checkpoint.
+The Node verifier executes the real browser-target guest with an injected
+Storage-shaped host, not real browser rendering. Exact pinned compiler
+source checks passed for the CLI and browser wrapper; the release build,
+program execution, browser-host measurements and the full CLI/native tests
+remain **pending** at this checkpoint. The interpreter could not execute the
+filesystem/materialization or mutable-iterator code-generation test, so no
+test-pass claim is made for those two tests. Do not close #193 yet.
