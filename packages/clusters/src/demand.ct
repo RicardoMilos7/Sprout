@@ -1,0 +1,279 @@
+//! CPU page-demand aggregation. The GPU still selects the actual closed cut;
+//! this only avoids evaluating objects whose pages cannot beat a request
+//! already found for the same immutable tree.
+priv use sprout_math.Vec3f
+
+priv use choose.{Choice, Sight, Stand}
+priv use soup.Ball
+priv use tree.ClusterTree
+
+priv struct Envelope : Copy, Clone {
+    ball: Ball,
+    off: f32,
+    active: bool,
+}
+priv fn empty(): Envelope {
+    Envelope { ball: Ball { at: Vec3f.new(0.0, 0.0, 0.0), radius: 0.0 }, off: 0.0, active: false }
+}
+
+/// Build once for each streamed tree. Always-resident root pages do not
+/// compete for streaming capacity; do not let their sentinel error prevent
+/// pruning requests for the finer pages.
+struct PageDemand {
+    priv nodes: List<Envelope>,
+    priv floors: List<f32>,
+}
+PageDemand {
+    fn new(tree: &ClusterTree): PageDemand {
+        let mut nodes = List<Envelope>.new()
+        nodes.resize(tree.nodes.len(), empty())
+        for at in (0..tree.nodes.len()).rev() {
+            let n = &tree.nodes[at]
+            let mut balls = List<Ball>.new()
+            let mut off: f32 = 0.0
+            for i in n.first..n.first + n.count {
+                if n.last {
+                    let g = &tree.groups[i as usize]
+                    if g.page as usize >= tree.roots {
+                        balls.push(g.ball)
+                        off = off.max(g.off)
+                    }
+                } else {
+                    let e = nodes[i as usize]
+                    if e.active {
+                        balls.push(e.ball)
+                        off = off.max(e.off)
+                    }
+                }
+            }
+            if !balls.is_empty() {
+                nodes[at] = Envelope { ball: Ball.over(balls.as_slice()), off, active: true }
+            }
+        }
+        let mut floors = List<f32>.new()
+        floors.resize(tree.nodes.len(), 0.0)
+        PageDemand { nodes, floors }
+    }
+
+    /// The largest possible priority of any non-root group in this envelope.
+    /// Ignore the hidden-object discount when bounding: it could be visible.
+    /// Conservative padding covers f32 transforms and near-side cancellation.
+    /// On exceptional inputs, infinity simply forces the exact slow walk.
+    priv fn upper(e: &Envelope, s: &Sight, at: &Stand): f64 {
+        if !e.active {
+            return 0.0
+        }
+        let scale = at.scale as f64
+        let most = e.off as f64 * scale * s.focal as f64
+        if !most.is_finite() || most < 0.0 {
+            return f64.MAX
+        }
+        if s.flat {
+            return (most * 1.00001).max(0.0000011)
+        }
+        let center = at.world.transform_point(e.ball.at) orelse return f64.MAX
+        let radius = e.ball.radius as f64 * scale
+        let local = e.ball.at.x.abs().max(e.ball.at.y.abs()).max(e.ball.at.z.abs()) as f64
+        let mag = center.x.abs().max(center.y.abs()).max(center.z.abs()) as f64
+        let eye = s.eye.x.abs().max(s.eye.y.abs()).max(s.eye.z.abs()) as f64
+        if !radius.is_finite() || scale < 0.0 || mag + radius + local * scale + eye > 1e15 {
+            return f64.MAX
+        }
+        let dx = center.x as f64 - s.eye.x as f64
+        let dy = center.y as f64 - s.eye.y as f64
+        let dz = center.z as f64 - s.eye.z as f64
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+        let pad = (mag + eye + scale * local + radius + distance + 1.0) * 0.00001 + radius * 0.0002
+        let near = (distance - radius - pad).max(s.nearest as f64)
+        if near <= 0.0 || !near.is_finite() {
+            return f64.MAX
+        }
+        (most * 1.00001 / near).max(0.0000011)
+    }
+    priv fn thresholds(&mut self, tree: &ClusterTree, worst: [f32], accepted: f32) {
+        for at in (0..tree.nodes.len()).rev() {
+            let n = &tree.nodes[at]
+            let mut floor = f32.MAX
+            for i in n.first..n.first + n.count {
+                if n.last {
+                    let g = &tree.groups[i as usize]
+                    if g.page as usize >= tree.roots {
+                        floor = floor.min(worst[g.page as usize].max(accepted))
+                    }
+                } else if self.nodes[i as usize].active {
+                    floor = floor.min(self.floors[i as usize])
+                }
+            }
+            self.floors[at] = floor
+        }
+    }
+    priv fn visit(&self, tree: &ClusterTree, choice: &Choice, worst: &mut List<f32>) {
+        // The serialized tree may have arbitrary checked depth. Keep the
+        // normal growable stack as a fallback for unusually wide/deep data.
+        let mut open = List<u32>.with_capacity(tree.depth * 7 + 1)
+        open.push(0)
+        while let Option.Some(id) = open.pop() {
+            let at = id as usize
+            let e = &self.nodes[at]
+            if !e.active || PageDemand.upper(e, &choice.sight, &choice.stand) <= self.floors[at] as f64 {
+                continue
+            }
+            // Preserve the exact existing traversal predicate and ranking.
+            let n = &tree.nodes[at]
+            if choice.sight.pixels(&choice.stand.ball(&n.ball), n.off * choice.stand.scale) <= choice.sight.accepted {
+                continue
+            }
+            for i in n.first..n.first + n.count {
+                if n.last {
+                    let g = &tree.groups[i as usize]
+                    if g.page as usize >= tree.roots {
+                        let score = choice.off(tree, i)
+                        if score > choice.sight.accepted {
+                            let page = g.page as usize
+                            worst[page] = worst[page].max(score).max(1e-6)
+                        }
+                    }
+                } else {
+                    open.push(i)
+                }
+            }
+        }
+    }
+    /// Exact fine-page priorities (roots remain zero). Seed with the object
+    /// that can occupy the most pixels, then use its lower bounds to eliminate
+    /// distant objects in a single test. Later improvements can only increase
+    /// priorities, so the seed's thresholds remain conservative.
+    fn pages(&mut self, tree: &ClusterTree, sight: &Sight, stands: [Stand], worst: &mut List<f32>) {
+        worst.clear()
+        worst.resize(tree.pages.len(), 0.0)
+        if stands.is_empty() || self.nodes.is_empty() || !self.nodes[0].active {
+            return
+        }
+        let mut seed = 0 as usize
+        let mut best: f64 = -1.0
+        for (i, stand) in stands.iter().enumerate() {
+            let upper = PageDemand.upper(&self.nodes[0], sight, &stand)
+            if upper > best {
+                best = upper
+                seed = i
+            }
+        }
+        // Verify even a directly constructed Stand's scale conservatively
+        // bounds its linear transform before using the optimization.
+        let base = Choice { sight: *sight, stand: stands[seed] }
+        base.pages(tree, worst)
+        for i in 0..tree.roots {
+            worst[i] = 0.0
+        }
+        self.thresholds(tree, worst.as_slice(), sight.accepted)
+        for (i, stand) in stands.iter().enumerate() {
+            if i == seed {
+                continue
+            }
+            let choice = Choice { sight: *sight, stand }
+            let safe = stand.scale >= Stand.new(stand.world).scale
+            if !safe {
+                choice.pages(tree, worst)
+                continue
+            }
+            if PageDemand.upper(&self.nodes[0], sight, &choice.stand) > self.floors[0] as f64 {
+                self.visit(tree, &choice, worst)
+            }
+        }
+        for i in 0..tree.roots {
+            worst[i] = 0.0
+        }
+    }
+}
+
+priv fn stands(count: usize): List<Stand> {
+    let mut out = List<Stand>.with_capacity(count)
+    for i in 0..count {
+        let scale = 0.8 + (i % 7) as f32 * 0.11
+        let p = Vec3f.new((i % 25) as f32 * 3.0 - 35.0, 0.0, -((i / 25) as f32) * 3.0)
+        let r = sprout_math.Quatf.from_axis_angle(Vec3f.new(0.0, 1.0, 0.0), (i % 23) as f32 * 0.25).unwrap()
+        // lint: expect(large_copy_in_loop, reason = "each authored fixture transform is constructed once")
+        let world = sprout_math.Transform3.trs(p, r, Vec3f.new(scale, scale * 0.9, scale * 1.1)).unwrap()
+        // lint: expect(large_copy_in_loop, reason = "one authored stand per fixture object")
+        out.push(Stand.new(world))
+    }
+    out
+}
+priv fn sight_at(frame: usize, accepted: f32): Sight {
+    let x = (frame as f32 * 0.35).sin() * 3.0
+    let cam = sprout_render3d.Camera3d
+        .perspective(Vec3f.new(x, 2.2, 3.8), Vec3f.new(x, 0.0, -25.0), Vec3f.new(0.0, 1.0, 0.0), 1.0, 1.7, 0.05, 400.0)
+        .unwrap()
+    Sight.new(&cam, 1080, accepted).unwrap()
+}
+priv fn exact(tree: &ClusterTree, view: &Sight, all: [Stand], out: &mut List<f32>) {
+    out.clear()
+    out.resize(tree.pages.len(), 0.0)
+    for stand in all {
+        let choice = Choice { sight: *view, stand }
+        choice.pages(tree, out)
+    }
+    for i in 0..tree.roots {
+        out[i] = 0.0
+    }
+}
+
+test "page demand skipping preserves every competing priority across moving views" {
+    let tree = tree.build(&closed.bumpy(40, 64)).unwrap()
+    let mut demand = PageDemand.new(&tree)
+    let mut field = stands(130)
+    // An explicitly constructed invalid length bound must take the original
+    // path rather than depend on the optimization's sphere bound.
+    field[7].scale = 0.1
+    let mut want = List<f32>.new()
+    let mut got = List<f32>.new()
+    for frame in 0..26 as usize {
+        let accepted = [-1.0 as f32, 0.0, 0.2, 1.0, 3.0, 100.0][frame % 6]
+        let s = sight_at(frame, accepted)
+        exact(&tree, &s, field.as_slice(), &mut want)
+        demand.pages(&tree, &s, field.as_slice(), &mut got)
+        assert_eq(got, want)?
+    }
+}
+
+#[ignore]
+test "moving camera page-demand cost for one thousand rocks" {
+    let tree = tree.build(&closed.bumpy(64, 96)).unwrap()
+    let mut demand = PageDemand.new(&tree)
+    let field = stands(1000)
+    let mut want = List<f32>.new()
+    let mut got = List<f32>.new()
+    let mut old = List<u64>.new()
+    let mut new = List<u64>.new()
+    let mut checksum: u64 = 0
+    for frame in 0..35 as usize {
+        let s = sight_at(frame, 1.0)
+        let a = std.time.Instant.now()
+        exact(&tree, &s, field.as_slice(), &mut want)
+        let base = a.elapsed().as_nanos()
+        let b = std.time.Instant.now()
+        demand.pages(&tree, &s, field.as_slice(), &mut got)
+        let fast = b.elapsed().as_nanos()
+        assert_eq(got, want)?
+        if frame >= 4 {
+            old.push(base)
+            new.push(fast)
+        }
+        for p in got.iter() {
+            checksum = checksum.wrapping_add(p.to_bits() as u64)
+        }
+    }
+    old.sort()
+    new.sort()
+    println(
+        "1000 rocks triangles={} pages={} samples={} baseline_p50_ns={} baseline_max_ns={} pruned_p50_ns={} pruned_max_ns={} checksum={}",
+        tree.triangles,
+        tree.pages.len(),
+        old.len(),
+        old[15],
+        old[30],
+        new[15],
+        new[30],
+        checksum,
+    )
+}
