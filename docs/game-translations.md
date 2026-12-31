@@ -30,6 +30,24 @@ lookup falls back to the project default; an unknown key shows
 building, the exporter reports missing scene keys or translations whose keys
 or template placeholders don't match the default text.
 
+For native game screens, put the same caption key on a text, button, check,
+window title, tab title, choice answer, input hint, or spoken label. The
+**Screens** workspace uses the same controls: select a preview language to
+see changes without editing the screen file or resetting a focused input.
+A translation saved in Studio can refresh this preview in place. Input
+values, choice keys, and game event payloads are not translated.
+
+```carrot
+priv use sprout_game.Ui
+
+fn start_screen(): Ui {
+    Ui.window("@text:menu.play", Ui.column([
+        Ui.button("@text:menu.play").key("play"),
+        Ui.text("@@text:menu.play"),
+    ]))
+}
+```
+
 ## Translate from code
 
 Use the catalog independently of the host for data fields, dynamic captions
