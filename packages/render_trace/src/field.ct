@@ -1,6 +1,7 @@
 //! A grid of probes in the air: what light passes there, from every side, and how
 //! far one can see. A few rays a frame keep it up to date. Left alone, it is
 //! baked light: right for the lamps that were on, and nearly free.
+priv use crypto
 priv use gpu.{
     BindGroup,
     Buffer,
@@ -36,7 +37,48 @@ const MOST_PROBES: u32 = 16384
 priv const SETTINGS: usize = 40
 // Texels a side of the pictures of a probe: light, shine, reach.
 priv const SIDES: [u32; 3] = [8, 16, 16]
-priv const MAGIC: u32 = 0x50524f42
+// Version two binds a bake to its actual world-space lattice, not just
+// the number of probes. A checksum covers the header and every GPU texel.
+priv const MAGIC: u32 = 0x50524f43
+priv const BAKED_HEADER: usize = 40
+priv const BAKED_HASH: usize = 32
+priv fn bake_header(plan: &FieldPlan): List<u8> {
+    let words: [u32; 10] = [
+        MAGIC,
+        plan.counts[0],
+        plan.counts[1],
+        plan.counts[2],
+        plan.origin.x.to_bits(),
+        plan.origin.y.to_bits(),
+        plan.origin.z.to_bits(),
+        plan.spacing.x.to_bits(),
+        plan.spacing.y.to_bits(),
+        plan.spacing.z.to_bits(),
+    ]
+    let mut out = List<u8>.with_capacity(BAKED_HEADER)
+    for w in words {
+        out.extend_from_slice(w.to_le_bytes()[0..4])
+    }
+    out
+}
+priv fn sealed(plan: &FieldPlan, bytes: [u8], payload: usize): bool {
+    if plan.follows || bytes.len() != BAKED_HEADER + payload + BAKED_HASH {
+        return false
+    }
+    let head = bake_header(plan)
+    for i in 0..BAKED_HEADER {
+        if bytes[i] != head[i] {
+            return false
+        }
+    }
+    let hash = crypto.sha256(bytes[0..bytes.len() - BAKED_HASH])
+    for i in 0..BAKED_HASH {
+        if bytes[bytes.len() - BAKED_HASH + i] != hash[i] {
+            return false
+        }
+    }
+    true
+}
 
 /// Where probes are, and how they are kept up to date.
 struct FieldPlan : Copy, Clone {
@@ -91,6 +133,21 @@ FieldPlan {
         out.turns = 4
         out
     }
+    /// Exact authored plan equality, including origin and sampling settings.
+    fn same(&self, other: &FieldPlan): bool {
+        self.origin.x == other.origin.x
+            && self.origin.y == other.origin.y
+            && self.origin.z == other.origin.z
+            && self.spacing.x == other.spacing.x
+            && self.spacing.y == other.spacing.y
+            && self.spacing.z == other.spacing.z
+            && self.counts == other.counts
+            && self.follows == other.follows
+            && self.rays == other.rays
+            && self.turns == other.turns
+            && self.keep == other.keep
+            && self.brightest == other.brightest
+    }
     fn probes(&self): u32 {
         self.counts[0].saturating_mul(self.counts[1]).saturating_mul(self.counts[2])
     }
@@ -110,6 +167,7 @@ FieldPlan {
             && self.rays <= 256
             && self.turns >= 1
             && self.turns <= 16
+            && (self.probes() + self.turns - 1) / self.turns <= 8192
             && self.keep >= 0.0
             && self.keep <= 0.99
             && self.brightest > 0.0
@@ -272,6 +330,9 @@ ProbeField {
     /// Update until the light no longer changes, then freeze it. 64 is enough for
     /// light that bounces a few times.
     fn bake(&mut self, device: &Device, scene: &TraceScene, eye: Vec3f, updates: u32 = 64): Result<(), GpuError> {
+        if self.plan.follows || updates > 1024 {
+            return Result.Err(trace_problem("baking needs a fixed volume and at most 1024 updates"))
+        }
         self.frozen = false
         self.fresh = true
         let kept = self.plan.keep
@@ -338,12 +399,10 @@ ProbeField {
     }
     /// Its light, to bake once and `load` where nothing can be traced.
     fn save(&self, device: &Device): Result<List<u8>, GpuError> {
-        let mut out: List<u8> = .new()
-        for w in [MAGIC, self.plan.counts[0], self.plan.counts[1], self.plan.counts[2]] {
-            for b in w.to_le_bytes() {
-                out.push(b)
-            }
+        if self.plan.follows || self.fresh {
+            return Result.Err(trace_problem("bake an initialized fixed probe volume first"))
         }
+        let mut out = bake_header(&self.plan)
         // The card cannot copy such a texture, so a shader reads it.
         let pipe = device.compute_pipeline(&device.shader(BAKED)?, "take")?
         for t in self.kept[self.last] {
@@ -364,30 +423,26 @@ ProbeField {
             out.extend_from_slice(stage.mapped_range())
             stage.unmap()?
         }
+        let sum = crypto.sha256(out.as_slice())
+        out.extend_from_slice(sum.as_slice())
         Result.Ok(out)
     }
     /// Take over the light of `save` for the same counts, and freeze.
     fn load(&mut self, device: &Device, bytes: [u8]): Result<(), GpuError> {
-        let mut size: usize = 16
+        let mut payload: usize = 0
         for t in self.kept[0] {
-            size += t.width() as usize * t.height() as usize * 8
+            payload += t.width() as usize * t.height() as usize * 8
         }
-        let word = |i: usize|: u32 {
-            u32.from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]])
-        }
-        if bytes.len() != size
-            || word(0) != MAGIC
-            || word(1) != self.plan.counts[0]
-            || word(2) != self.plan.counts[1]
-            || word(3) != self.plan.counts[2] {
-            return Result.Err(trace_problem("this light was baked for other probes"))
+        // Reject stale location/spacing and corruption before any GPU write.
+        if !sealed(&self.plan, bytes, payload) {
+            return Result.Err(trace_problem("probe bake is damaged or for a different fixed volume; rebake"))
         }
         let queue = device.queue()?
         let mut c = RenderConfig.new()
         c.color = TextureFormat.Rgba16Float
         c.fragment_entry = "give".to_string()
         let pipe = device.render_pipeline(&device.shader(BAKED)?, &c)?
-        let mut from: usize = 16
+        let mut from: usize = BAKED_HEADER
         for t in self.kept[self.last] {
             let size = t.width() as usize * t.height() as usize * 8
             let saved = device.buffer(size as u64 + 8, BufferUsage.storage())?
@@ -457,4 +512,25 @@ test "a plan covers its box, and a grid follows the camera in whole steps" {
     assert_eq(f.first(Vec3f.new(1.1, 0.0, -10.0))[0], -3)?
     f.counts = [200, 200, 200]
     assert(!f.valid())?
+}
+
+test "baked lights cannot be reused after moving or resizing the same count lattice" {
+    let plan = FieldPlan.over(Vec3f.new(0.0, 0.0, 0.0), Vec3f.new(2.0, 2.0, 2.0), 1.0)
+    let mut out = bake_header(&plan)
+    out.extend_from_slice([0 as u8; 32][0..32])
+    let sum = crypto.sha256(out.as_slice())
+    out.extend_from_slice(sum.as_slice())
+    assert(sealed(&plan, out.as_slice(), 32))?
+    let mut moved = plan
+    moved.origin.x = 1.0
+    assert(!sealed(&moved, out.as_slice(), 32))?
+    let mut resized = plan
+    resized.spacing.x = 1.1
+    assert(!sealed(&resized, out.as_slice(), 32))?
+    moved = plan
+    moved.follows = true
+    assert(!sealed(&moved, out.as_slice(), 32))?
+    out[BAKED_HEADER + 3] = 12
+    assert(!sealed(&plan, out.as_slice(), 32))?
+    assert(!sealed(&plan, out.as_slice()[0..out.len() - 1], 32))?
 }
