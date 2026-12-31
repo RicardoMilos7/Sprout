@@ -430,6 +430,26 @@ and 1.373 ms p98 versus 1.762 ms and 2.062 ms in the full-detail lane (50 sample
 lane after five warmups). This does not measure renderer, display or reference-PC frame time.
 
 
+## Diagrams
+
+Place up to 500 ordinary views in world-coordinate boxes with `Ui.diagram`. A link names
+the source and destination by zero-based child index; each child can still have keys,
+actions, accessibility labels and tooltips.
+
+```carrot,ignore
+Ui.diagram(
+    Diagram.new(
+        [DiagramNode.new(40.0, 80.0), DiagramNode.new(220.0, 80.0)].to_list(),
+        [DiagramLink.new(0, 1)].to_list(),
+    ),
+    [Ui.button("Irrigation").key("irrigation"), Ui.button("Fertilizer").key("fertilizer")].to_list(),
+).key("research").spoken("Fields technology")
+```
+
+Drag on empty space to pan and use the wheel there to zoom around the pointer. Focus the
+diagram to pan with arrows, zoom with Page Up/Down, or press Home to reset. Tab reaches the
+ordinary view nodes.
+
 ## Shortcuts
 
 `Ui.button("Armies").shortcut("armies")` is pressed by the action `armies` of
