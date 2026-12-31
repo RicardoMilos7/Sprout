@@ -1,6 +1,8 @@
 //! Versioned campaign saves: bounded, self-describing and independent of file I/O.
 //! An SPS2 file stores a constant prefix, a bounded catalog entry, and one
 //! LZ4 block. Lengths and checksums are checked before parsing untrusted JSON.
+priv use std.serialize.default
+
 priv use compress.lz4
 priv use json
 
@@ -10,6 +12,9 @@ priv use wire.Param
 
 const SLOT_PREFIX_BYTES: usize = 32
 const MAX_SLOT_INDEX_BYTES: usize = 96 * 1024
+/// A readable archive starts with its complete bounded catalog on one line.
+const READABLE_SLOT_START: str = r#"{"slot_notes":"#
+const MAX_READABLE_HEADER_BYTES: usize = MAX_SLOT_INDEX_BYTES + 96
 const MAX_CAMPAIGN_BYTES: usize = 256 * 1024 * 1024
 const MAX_CAMPAIGN_ENTITIES: usize = 1_000_000
 
@@ -165,6 +170,43 @@ SlotPack {
         Result.Ok(text)
     }
 
+    /// A valid, pretty-printed JSON document with compact menu metadata on
+    /// its first line. The checksum is over the canonical campaign, regardless
+    /// of whitespace. A catalog can verify the index without parsing the body.
+    fn encode_readable(&self, notes: &SlotNotes, limit: SlotLimit): Result<String, String> {
+        self.check_shape(limit)?
+        notes.check()?
+        let index = json.to_string(notes).map_err(|why| format("cannot encode slot index: {}", why))?
+        if index.len() > MAX_SLOT_INDEX_BYTES {
+            return Result.Err("slot index exceeds its byte limit".to_string())
+        }
+        let raw = json.to_string(self).map_err(|why| format("cannot encode campaign save: {}", why))?
+        let sum = checksum_bytes(raw.as_bytes())
+        if raw.len() > limit.bytes {
+            return Result.Err("campaign save exceeds its byte limit".to_string())
+        }
+        // Do not keep both the compact campaign and its pretty representation.
+        drop(raw)
+        let pretty = json.to_string_pretty(self).map_err(|why| format("cannot write readable campaign: {}", why))?
+        let index_sum = checksum_bytes(index.as_bytes())
+        let prefix = format(
+            "{}{},\"index_checksum\":{},\n\"checksum\":{},\"campaign\": ",
+            READABLE_SLOT_START,
+            index,
+            index_sum,
+            sum,
+        )
+        if prefix.len().saturating_add(pretty.len()).saturating_add(2) > limit.bytes {
+            return Result.Err("readable save exceeds its byte limit".to_string())
+        }
+        let mut text = String.with_capacity(prefix.len() + pretty.len() + 2)
+        text.push_str(prefix.as_str())
+        text.push_str(pretty.as_str())
+        text.push('}')
+        text.push('\n')
+        Result.Ok(text)
+    }
+
     fn decode_text(text: str, limit: SlotLimit): Result<SlotPack, String> {
         let _ = SlotLimit.new(limit.bytes, limit.entities)?
         if text.len() > limit.bytes {
@@ -174,6 +216,12 @@ SlotPack {
             let state = json.to_string(&wire.campaign).map_err(|why| format("invalid campaign save: {}", why))?
             if checksum_bytes(state.as_bytes()) != wire.checksum {
                 return Result.Err("readable save checksum mismatch".to_string())
+            }
+            if let Option.Some(notes) = wire.slot_notes {
+                let sum = wire.index_checksum.ok_or("incomplete readable slot index".to_string())?
+                check_index(&notes, sum)?
+            } else if wire.index_checksum.is_some() {
+                return Result.Err("incomplete readable slot index".to_string())
             }
             wire.campaign.check_shape(limit)?
             return Result.Ok(wire.campaign)
@@ -236,6 +284,38 @@ SlotPack {
 priv struct Readable : Deserialize {
     checksum: u64,
     campaign: SlotPack,
+    #[default] slot_notes: Option<SlotNotes>,
+    #[default] index_checksum: Option<u64>,
+}
+priv struct ReadableIndex : Deserialize {
+    slot_notes: SlotNotes,
+    index_checksum: u64,
+}
+priv fn check_index(notes: &SlotNotes, sum: u64): Result<(), String> {
+    notes.check()?
+    let canonical = json.to_string(notes).map_err(|why| format("invalid slot index: {}", why))?
+    if canonical.len() > MAX_SLOT_INDEX_BYTES || checksum_bytes(canonical.as_bytes()) != sum {
+        return Result.Err("readable slot index checksum or length mismatch".to_string())
+    }
+    Result.Ok(())
+}
+/// Accept the complete first line, including its trailing comma but excluding
+/// the newline. A corrupt or hostile index never causes a body parse.
+fn readable_slot_notes(line: [u8]): Result<SlotNotes, String> {
+    if line.len() > MAX_READABLE_HEADER_BYTES
+        || !line.starts_with(READABLE_SLOT_START.as_bytes())
+        || line.is_empty()
+        || line[line.len() - 1] != 44 {
+        return Result.Err("invalid readable slot index prefix".to_string())
+    }
+    let text = str.from_utf8(line[0..line.len() - 1]).map_err(|_| "readable slot index is not UTF-8".to_string())?
+    let mut envelope = text.to_string()
+    envelope.push('}')
+    let index = json
+        .from_str<ReadableIndex>(envelope.as_str())
+        .map_err(|why| format("invalid readable slot index: {}", why))?
+    check_index(&index.slot_notes, index.index_checksum)?
+    Result.Ok(index.slot_notes)
 }
 priv fn unpack(raw: [u8], raw_sum: u64, limit: SlotLimit): Result<SlotPack, String> {
     if checksum_bytes(raw) != raw_sum {
@@ -385,4 +465,34 @@ test "campaign parents refuse cycles, missing parents and duplicate owners" {
         pack.parents = Option.Some(SlotParents { edges: edges.to_list() })
         assert(pack.encode(&SlotNotes.empty(), limit).is_err())?
     }
+}
+
+test "pretty campaign keeps a bounded verified first-line menu and remains compatible with old readable text" {
+    let save = sample()
+    let limit = SlotLimit.new(1024 * 1024, 8).unwrap()
+    let notes = SlotNotes {
+        unix_seconds: 12345,
+        values: [Param.new("season", "spring\nsecond line")].to_list(),
+        picture: Option.Some(SlotPicture { width: 1, height: 1, rgba: [255 as u8, 24, 0, 255].to_list() }),
+    }
+    let text = save.encode_readable(&notes, limit).unwrap()
+    let newline = text.find('\n').unwrap()
+    assert(text.starts_with(READABLE_SLOT_START) && newline <= MAX_READABLE_HEADER_BYTES)?
+    assert_eq(readable_slot_notes(text.as_bytes()[0..newline]).unwrap(), notes)?
+    assert_eq(
+        json.to_string(&SlotPack.decode_text(text.as_str(), limit).unwrap()).unwrap(),
+        json.to_string(&save).unwrap(),
+    )?
+    let old = save.encode_text(limit).unwrap()
+    assert_eq(
+        json.to_string(&SlotPack.decode_text(old.as_str(), limit).unwrap()).unwrap(),
+        json.to_string(&save).unwrap(),
+    )?
+    let poisoned_index = text.replace("spring", "winter")
+    assert(readable_slot_notes(poisoned_index.as_bytes()[0..newline]).is_err())?
+    assert(SlotPack.decode_text(poisoned_index.as_str(), limit).is_err())?
+    let poisoned_body = text.replace(r#""67""#, r#""68""#)
+    assert_eq(readable_slot_notes(poisoned_body.as_bytes()[0..newline]).unwrap(), notes)?
+    assert(SlotPack.decode_text(poisoned_body.as_str(), limit).is_err())?
+    assert(save.encode_readable(&notes, SlotLimit.new(128, 8).unwrap()).is_err())?
 }
