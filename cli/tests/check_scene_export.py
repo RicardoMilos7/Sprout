@@ -41,6 +41,12 @@ def main():
     tag = uuid.uuid4().hex[:12]
     name = f"browser-scene-probe-{tag}.zip"
     package = GAME / name
+    # The startup JSON must cross more than one 1 MiB host RPC. Use actual
+    # ordinary authored binary data, whose exact byte order is later checked.
+    extra = GAME / "data" / f"browser-scene-{tag}.bin"
+    payload = bytes(range(256)) * 2048
+    with extra.open("xb") as stream:
+        stream.write(payload)
     with tempfile.TemporaryDirectory(prefix="sprout-browser-scene-") as temp:
         tmp = Path(temp)
         site = tmp / "site"
@@ -70,7 +76,11 @@ def main():
                 for row in manifest["files"]:
                     body = archive.read(row["path"])
                     assert len(body) == row["bytes"] and hashlib.sha256(body).hexdigest() == row["sha256"]
-                startup = json.loads(archive.read("sprout-scene.json"))
+                startup_bytes = archive.read("sprout-scene.json")
+                assert 1024 * 1024 < len(startup_bytes) <= 8 * 1024 * 1024, len(startup_bytes)
+                startup = json.loads(startup_bytes)
+                file = next(item for item in startup["files"] if item["file"] == f"data/{extra.name}")
+                assert bytes(file["bytes"]) == payload, "ordinary binary data changed during export"
                 assert startup["start"]["setup"]["root"] == "", "native project root in browser bundle"
                 assert len(startup["start"]["scene"]) == 8
                 archive.extractall(site)
@@ -89,6 +99,7 @@ def main():
             assert not list(GAME.glob(".sprout-export-*")) and not list(GAME.glob(".sprout-staging-*"))
         finally:
             package.unlink(missing_ok=True)
+            extra.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

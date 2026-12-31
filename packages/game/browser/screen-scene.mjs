@@ -3,7 +3,7 @@
  * applies the Stage's screen diffs, provides explicit capabilities and paints
  * accessible DOM controls. Unsupported render features fail visibly.
  */
-import {browserFunctions, textFunction, MAX_BROWSER_BYTES} from "./sprout-interop.mjs";
+import {browserFunctions, textFunction} from "./sprout-interop.mjs";
 import {gameSaveFunctions} from "./sprout-save-slots.mjs";
 import {bulkFunctions} from "./sprout-bulk.mjs";
 
@@ -12,6 +12,7 @@ const settingNames = new Set(["Text", "Value", "Range", "On", "Width", "Height",
   "Align", "Size", "Color", "Back", "Round", "Enabled", "Spoken", "Hint", "At", "Sends"]);
 const align = {Start:"start",Center:"center",End:"end",Fill:"stretch"};
 const MAX_SCREENS = 32, MAX_NODES = 10000, MAX_EVENTS = 64;
+export const MAX_SCENE_START_BYTES = 8 * 1024 * 1024;
 const entries = obj => Object.entries(obj ?? {});
 const variant = obj => {
   const values = entries(obj);
@@ -234,7 +235,9 @@ function render(root, model, emit) {
  * No global state, dynamic JavaScript evaluation or arbitrary URL import.
  */
 export async function screenScene({instantiate, source, startup, game, storage, root, onError = () => {}, onFrame = () => {}}) {
-  if (typeof startup !== "string" || new TextEncoder().encode(startup).length > MAX_BROWSER_BYTES) fail("Invalid browser scene startup");
+  if (typeof startup !== "string" || startup.length > MAX_SCENE_START_BYTES) fail("Invalid browser scene startup");
+  let startupBytes = new TextEncoder().encode(startup);
+  if (!startupBytes.length || startupBytes.length > MAX_SCENE_START_BYTES) fail("Invalid browser scene startup");
   const model = new ScreenSceneModel();
   let events = [], held = [], disposed = false, fault = "", lastFrame = 0;
   let frameTimes = [];
@@ -279,8 +282,19 @@ export async function screenScene({instantiate, source, startup, game, storage, 
   ]);
   let wasm;
   try {
-    wasm = await instantiate(source, {functions: browserFunctions(calls, gameSaveFunctions(game, storage, textFunction, bulkFunctions))});
+    const initial = bulkFunctions("sprout.scene", {
+      maxBytes: MAX_SCENE_START_BYTES, maxTransfers: 1,
+      provide(selector, available) {
+        if (selector.length || !startupBytes || startupBytes.length > available) fail("Invalid startup request");
+        return startupBytes;
+      },
+    });
+    wasm = await instantiate(source, {functions: browserFunctions(calls, initial, gameSaveFunctions(game, storage, textFunction, bulkFunctions))});
     if (wasm.callExport("start") !== 1) fail(fault || "Could not start browser scene");
+    // The guest owns the scene and immutable files now. Don't retain a second
+    // potentially 8 MiB startup snapshot on the JS side for every frame.
+    startupBytes = null;
+    startup = "";
   } catch (error) {
     try { if (wasm) { try { wasm.callExport("stop"); } finally { wasm.dispose(); } } }
     finally { restoreSurface(); }
@@ -331,7 +345,7 @@ export async function fetchScene(url) {
       const {done, value} = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > MAX_BROWSER_BYTES) fail("Browser scene startup exceeds 1 MiB");
+      if (bytes > MAX_SCENE_START_BYTES) fail("Browser scene startup exceeds 8 MiB");
       text += decoder.decode(value, {stream:true});
     }
     text += decoder.decode();
