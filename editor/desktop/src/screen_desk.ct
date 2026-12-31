@@ -1,0 +1,587 @@
+//! Visual screen authoring with the player's own control tree and binder.
+priv use std.path.Path
+priv use std.serialize.default
+
+priv use filelock.{FileLock, LockMode}
+priv use json
+priv use radish.{Align, Element, Style, column_of, row_of, stack_of, text_input}
+priv use sprout_game.{Markup, ScreenFile, ScreenNews, Setting, Ui, UiKind, compare}
+priv use sprout_game_scene.screen_files.screen_files as list_screens
+priv use sprout_player.art.Art
+priv use sprout_player.hud.HudMsg
+priv use sprout_player.screens.{GameScreens, ScreenUse}
+priv use sprout_screens.{AuthorEdit, ScreenDraft, Values}
+priv use tempfile.TempFile
+
+priv use kit.Kit
+priv use studio.Msg
+
+priv const SCREEN_LIMIT: usize = 4 * 1024 * 1024
+priv const PREVIEW: str = "studio-screen-preview"
+
+priv struct Examples : Deserialize, Default {
+    #[default] values: Map<String, String>,
+    #[default] rows: Map<String, List<Map<String, String>>>,
+}
+Examples : Values {
+    fn value(&self, name: str): Option<String> {
+        self.values.get(&name.to_string()).map(|value| (*value).clone())
+    }
+    fn rows(&self, name: str): Option<List<Map<String, String>>> {
+        self.rows.get(&name.to_string()).map(|value| (*value).clone())
+    }
+}
+
+enum Action : Clone {
+    ListFiles,
+    Open(String),
+    Page(i32),
+    NewName(String),
+    New,
+    Select(List<u32>),
+    Insert(UiKind),
+    Remove,
+    Reorder(i32),
+    ExampleInput(String),
+    LoadExamples,
+    SettingsInput(String),
+    ApplySettings,
+    Undo,
+    Redo,
+    Save,
+    Discard(bool),
+    Size(f64, f64),
+    Locale(String),
+    Use(ScreenUse),
+    Ignore,
+}
+Msg : HudMsg {
+    fn of_hud(_event: sprout_game.HudEvent): Msg {
+        Msg.AuthorScreen(Action.Ignore)
+    }
+    fn of_screen(used: ScreenUse): Msg {
+        Msg.AuthorScreen(Action.Use(used))
+    }
+}
+
+/// The selected file and its separate undo history, and a live native preview.
+struct ScreenDesk {
+    root: String,
+    files: List<String>,
+    file: String,
+    source: Option<String>,
+    page: usize,
+    canonical: String,
+    draft: List<ScreenDraft>,
+    selected: List<u32>,
+    art: Art,
+    runtime: GameScreens,
+    view: Option<Ui>,
+    size: (f64, f64),
+    run: u32,
+    priv sample: Examples,
+    sample_text: String,
+    props: String,
+    new_name: String,
+    note: String,
+    problem: String,
+    asking: bool,
+}
+
+ScreenDesk {
+    fn new(): ScreenDesk {
+        ScreenDesk {
+            root: String.new(),
+            files: .new(),
+            file: String.new(),
+            source: Option.None,
+            page: 0,
+            canonical: String.new(),
+            draft: .new(),
+            selected: .new(),
+            art: Art.new(""),
+            runtime: GameScreens.new(),
+            view: Option.None,
+            size: (640.0, 360.0),
+            run: 1,
+            sample: Examples.default(),
+            sample_text: r#"{"values":{},"rows":{}}"#.to_string(),
+            props: "[]".to_string(),
+            new_name: String.new(),
+            note: String.new(),
+            problem: String.new(),
+            asking: false,
+        }
+    }
+    /// Enter a project without resetting an already open draft on each redraw.
+    fn visit(&mut self, root: str) {
+        if self.root.as_str() != root {
+            *self = Self.new()
+            self.root = root.to_string()
+            self.art = Art.new(root)
+            self.refresh()
+        }
+    }
+    priv fn refresh(&mut self) {
+        self.files = list_screens(self.root.as_str())
+    }
+    fn dirty(&self): bool {
+        !self.draft.is_empty() && self.draft[0].write() != self.canonical
+    }
+    priv fn current(&self): Option<&Ui> {
+        let root = self.draft.first()?.root()
+        piece(root, self.selected.as_slice())
+    }
+    priv fn props(&mut self) {
+        let details = if let Option.Some(ui) = self.current() {
+            json.to_string(&ui.set) orelse "[]".to_string()
+        } else {
+            "[]".to_string()
+        }
+        self.props = details
+    }
+    priv fn draw(&mut self) {
+        if self.draft.is_empty() {
+            return
+        }
+        let (view, needs) = self.draft[0].preview(&self.sample, &Markup.new())
+        let news = if let Option.Some(before) = self.view.clone() {
+            ScreenNews.Change { name: PREVIEW.to_string(), changes: compare(&before, &view) }
+        } else {
+            ScreenNews.Open { name: PREVIEW.to_string(), layer: 0, view: view.clone() }
+        }
+        self.view = Option.Some(view)
+        self.runtime.layout(0.0, 0.0, self.size.0, self.size.1)
+        let _ = self.runtime.take(self.run, [news].to_list(), &self.art)
+        self.note = if needs.is_empty() { String.new() } else { format("Example data needed: {}", needs.join(", ")) }
+    }
+    priv fn set_document(&mut self, relative: String, source: Option<String>, draft: ScreenDraft) {
+        self.draft.clear()
+        self.canonical = if source.is_some() { draft.write() } else { String.new() }
+        self.draft.push(draft)
+        self.file = relative
+        self.source = source
+        self.selected.clear()
+        self.page = 0
+        self.view = Option.None
+        self.run = self.run.wrapping_add(1)
+        self.props()
+        self.draw()
+    }
+    priv fn apply(&mut self, op: AuthorEdit): Result<(), String> {
+        let _ = self.draft[0].edit([op].to_list())?
+        self.props()
+        self.draw()
+        Result.Ok(())
+    }
+    priv fn open(&mut self, name: String): Result<(), String> {
+        if self.dirty() {
+            return Result.Err("Save the current screen before opening a different document.".to_string())
+        }
+        let path = safe_path(self.root.as_str(), name.as_str())?
+        let source = read(path.as_str())?
+        let draft = ScreenDraft.open(source.as_str())?
+        self.set_document(name, Option.Some(source), draft)
+        Result.Ok(())
+    }
+    priv fn new_screen(&mut self): Result<(), String> {
+        if self.dirty() {
+            return Result.Err("Save the current screen first.".to_string())
+        }
+        let name = self.new_name.trim()
+        if name.is_empty()
+            || name.len() > 80
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Result.Err("Use a screen name with letters, numbers, underscores, or hyphens.".to_string())
+        }
+        let file = format("screens/{}.screen.json", name)
+        let folder = Path.new(self.root.as_str()).join("screens")
+        if fs.exists(folder.join(format("{}.screen.json", name).as_str()).as_str()) {
+            return Result.Err("That screen already exists.".to_string())
+        }
+        let view = Ui.column([Ui.text("New screen")]).gap(12.0)
+        let draft = ScreenDraft.open(ScreenFile.new(view).write().as_str())?
+        self.set_document(file, Option.None, draft)
+        Result.Ok(())
+    }
+    priv fn save(&mut self): Result<(), String> {
+        if !self.dirty() {
+            return Result.Ok(())
+        }
+        let root = fs.canonicalize(self.root.as_str()).map_err(|why| format("{}", why))?
+        let folder = Path.new(root.as_str()).join("screens")
+        fs.create_dir_all(folder.as_str()).map_err(|why| format("{}", why))?
+        let path = safe_path(root.as_str(), self.file.as_str())?
+        let lock = folder.join(".sprout-screen-edit.lock")
+        if fs.exists(lock.as_str()) && !fs.metadata(lock.as_str()).is_ok_and(|m| m.is_file() && !m.is_symlink()) {
+            return Result.Err("The screen edit lock is not an ordinary file.".to_string())
+        }
+        let _lock = FileLock
+            .try_lock(lock.as_str(), LockMode.Exclusive)
+            .map_err(|why| format("{}", why))?
+            .ok_or("Another screen edit is being published.".to_string())?
+        let exact = if fs.exists(path.as_str()) { Option.Some(read(path.as_str())?) } else { Option.None }
+        if self.source != exact {
+            return Result.Err("The saved screen changed in another editor. Nothing was written.".to_string())
+        }
+        let result = self.draft[0].write()
+        let mut blank = TempFile.new_in(folder.as_str()).map_err(|why| format("{}", why))?
+        blank.write_all(result.as_bytes()).map_err(|why| format("{}", why))?
+        blank.persist_closed(path.as_str()).map_err(|why| format("{}", why))?
+        self.canonical = result.clone()
+        self.source = Option.Some(result)
+        self.refresh()
+        Result.Ok(())
+    }
+    fn handle(&mut self, action: Action) {
+        self.problem.clear()
+        if let Result.Err(why) = self.perform(action) {
+            self.problem = why
+        }
+    }
+    priv fn perform(&mut self, action: Action): Result<(), String> {
+        match action {
+            Action.ListFiles => self.refresh(),
+            Action.Open(name) => return self.open(name),
+            Action.Page(dir) if !self.draft.is_empty() => {
+                let last = self.draft[0].root().count().saturating_sub(1) / 80
+                self.page = ((self.page as i32 + dir).max(0) as usize).min(last)
+            }
+            Action.NewName(text) => self.new_name = text,
+            Action.New => return self.new_screen(),
+            Action.ExampleInput(text) => self.sample_text = text,
+            Action.LoadExamples => {
+                if self.sample_text.len() > 256 * 1024 {
+                    return Result.Err("Preview input exceeds 256 KiB.".to_string())
+                }
+                self.sample = json.from_str<Examples>(self.sample_text.as_str()).map_err(|why| format("{}", why))?
+                self.draw()
+            }
+            Action.Save => {
+                self.asking = false
+                return self.save()
+            }
+            Action.Discard(yes) => {
+                if yes && self.asking {
+                    self.asking = false
+                    if self.source.is_some() {
+                        let file = self.file.clone()
+                        let path = safe_path(self.root.as_str(), file.as_str())?
+                        let source = read(path.as_str())?
+                        let draft = ScreenDraft.open(source.as_str())?
+                        self.set_document(file, Option.Some(source), draft)
+                        return Result.Ok(())
+                    }
+                    self.file.clear()
+                    self.draft.clear()
+                    self.view = Option.None
+                    self.runtime = GameScreens.new()
+                    self.selected.clear()
+                } else {
+                    self.asking = self.dirty()
+                }
+            }
+            Action.Select(at) => {
+                self.selected = at
+                self.props()
+            }
+            Action.SettingsInput(text) => self.props = text,
+            Action.ApplySettings if !self.draft.is_empty() => {
+                let props = json.from_str<List<Setting>>(self.props.as_str()).map_err(|why| format("{}", why))?
+                let at = self.selected.clone()
+                return self.apply(AuthorEdit.Settings { at, props })
+            }
+            Action.Insert(kind) if !self.draft.is_empty() => {
+                let mut parent = self.selected.clone()
+                if !self.current().is_some_and(|ui| ui.kind.holds()) {
+                    let _ = parent.pop()
+                }
+                let n = piece(self.draft[0].root(), parent.as_slice()).map(|ui| ui.items.len()) orelse 0
+                let what = match kind {
+                    UiKind.Text => Ui.text("Label"),
+                    UiKind.Button => Ui.button("Button"),
+                    UiKind.Input => Ui.input("Text"),
+                    UiKind.Check => Ui.check("Option", false),
+                    UiKind.Slider => Ui.slider(0.5),
+                    UiKind.Window => Ui.window("Window", Ui.column_of(.new())).width(240.0),
+                    UiKind.Grid => Ui.grid(2, .new()),
+                    _ => Ui.new(kind),
+                }
+                self.apply(AuthorEdit.Insert { at: n, parent: parent.clone(), element: what })?
+                parent.push(n as u32)
+                self.selected = parent
+                self.props()
+            }
+            Action.Remove if !self.selected.is_empty() => {
+                let at = self.selected.clone()
+                self.apply(AuthorEdit.Remove { at })?
+                let _ = self.selected.pop()
+                self.props()
+            }
+            Action.Reorder(dir) if !self.selected.is_empty() => {
+                let mut parent = self.selected.clone()
+                let old = parent.pop().unwrap() as i32
+                let n = piece(self.draft[0].root(), parent.as_slice()).map(|v| v.items.len()) orelse 0
+                let new = old + dir
+                if new >= 0 && new < n as i32 {
+                    let before = if dir > 0 { new + 1 } else { new }
+                    let from = self.selected.clone()
+                    self.apply(AuthorEdit.Move { from, parent: parent.clone(), at: before as usize })?
+                    parent.push(new as u32)
+                    self.selected = parent
+                    self.props()
+                }
+            }
+            Action.Undo if !self.draft.is_empty() => {
+                let _ = self.draft[0].undo()?
+                self.selected.clear()
+                self.props()
+                self.draw()
+            }
+            Action.Redo if !self.draft.is_empty() => {
+                let _ = self.draft[0].redo()?
+                self.selected.clear()
+                self.props()
+                self.draw()
+            }
+            Action.Size(x, y) => {
+                self.size = (x, y)
+                self.runtime.layout(0.0, 0.0, x, y)
+            }
+            Action.Locale(tag) => {
+                let _ = self.art.select_language(tag.as_str())?
+                self.view = Option.None
+                self.draw()
+            }
+            Action.Use(input) => if let Option.Some(told) = self.runtime.accept(&input) {
+                self.note = format("Preview event: {:?}", told)
+            }
+            _ => {}
+        }
+        Result.Ok(())
+    }
+}
+
+priv fn piece(root: &Ui, at: [u32]): Option<&Ui> {
+    let mut node = root
+    for step in at {
+        node = node.items.get(step as usize)?
+    }
+    Option.Some(node)
+}
+
+priv fn safe_path(root: str, file: str): Result<String, String> {
+    let name = file.strip_prefix("screens/") orelse return Result.Err("Not a screen file.".to_string())
+    if name.contains("/")
+        || name.contains("\\")
+        || name.contains(":")
+        || name.starts_with(".")
+        || !name.ends_with(".screen.json") {
+        return Result.Err("Use a screen in the project's screens folder.".to_string())
+    }
+    let root = fs.canonicalize(root).map_err(|why| format("{}", why))?
+    let folder = Path.new(root.as_str()).join("screens")
+    let canonical = fs.canonicalize(folder.as_str()).map_err(|why| format("{}", why))?
+    if canonical.replace("\\", "/") != folder.as_str().replace("\\", "/") {
+        return Result.Err("The screens folder must not be a link.".to_string())
+    }
+    let path = folder.join(name)
+    if fs.exists(path.as_str()) {
+        let real = fs.canonicalize(path.as_str()).map_err(|why| format("{}", why))?
+        if real.replace("\\", "/") != path.as_str().replace("\\", "/") {
+            return Result.Err("The screen must not be a link.".to_string())
+        }
+    }
+    Result.Ok(path.as_str().to_string())
+}
+priv fn read(file: str): Result<String, String> {
+    let meta = fs.metadata(file).map_err(|why| format("{}", why))?
+    if !meta.is_file() || meta.is_symlink() || meta.size > SCREEN_LIMIT as u64 {
+        return Result.Err("Screens must be ordinary files within the 4 MiB limit.".to_string())
+    }
+    let mut input = fs.File.open(file).map_err(|why| format("{}", why))?
+    let mut bytes = List<u8>.with_capacity(meta.size as usize)
+    loop {
+        let room = (SCREEN_LIMIT + 1 - bytes.len()).min(65536)
+        if input.read(&mut bytes, room).map_err(|why| format("{}", why))? == 0 {
+            break
+        }
+        if bytes.len() > SCREEN_LIMIT {
+            return Result.Err("The file grew beyond 4 MiB.".to_string())
+        }
+    }
+    encoding.from_utf8(bytes.as_slice()).map_err(|why| format("{}", why))
+}
+
+priv fn act(what: Action): Msg {
+    Msg.AuthorScreen(what)
+}
+priv fn btn(kit: &Kit, title: str, key: str, what: Action): Element<Msg> {
+    kit.labelled("layout", title, act(what), key)
+}
+priv fn outline(
+    kit: &Kit,
+    out: &mut List<Element<Msg>>,
+    ui: &Ui,
+    path: List<u32>,
+    active: [u32],
+    at: &mut usize,
+    skip: usize,
+) {
+    if *at >= skip + 80 {
+        return
+    }
+    let show = *at >= skip
+    *at += 1
+    if show {
+        let address = path.iter().map(|one| format("{}", one)).collect<List<String>>().join(".")
+        let words = if ui.words().is_empty() { format("{:?}", ui.kind) } else { ui.words().to_string() }
+        let mut row = List<Element<Msg>>.new()
+        row.push(kit.space((path.len() as f64) * 8.0))
+        let on = path.as_slice().len() == active.len() && path.as_slice().iter().zip(active.iter()).all(|(a, b)| a == b)
+        row.push(
+            kit.choice(
+                words.as_str(),
+                act(Action.Select(path.clone())),
+                format("screen-node:{}", address).as_str(),
+                on,
+                true,
+            ),
+        )
+        out.push(row_of(row).height(22.0).shrink(0.0))
+    }
+    for (i, child) in ui.items.iter().enumerate() {
+        let mut next = path.clone()
+        next.push(i as u32)
+        outline(kit, out, child, next, active, at, skip)
+    }
+}
+
+/// Dock workspace: actual game widgets on the canvas, not simulated copies.
+fn panel(desk: &ScreenDesk, kit: &Kit): Element<Msg> {
+    let style = Style.new().background(kit.skin.field).foreground(kit.skin.ink).font_size(12.0).rounded(5.0)
+    let mut controls = List<Element<Msg>>.new()
+    controls.push(kit.title("Screens"))
+    controls.push(btn(kit, "Refresh files", "screen-author-refresh", Action.ListFiles))
+    for (i, file) in desk.files.iter().enumerate() {
+        controls.push(btn(kit, file.as_str(), format("screen-open:{}", i).as_str(), Action.Open((*file).clone())))
+    }
+    controls.push(
+        text_input<Msg>(desk.new_name.as_str(), "New screen name")
+            .on_input(|typed| act(Action.NewName(typed)))
+            .height(28.0)
+            .styled(style.clone()),
+    )
+    controls.push(btn(kit, "New screen", "screen-new", Action.New))
+    if let Option.Some(draft) = desk.draft.first() {
+        controls.push(kit.caption("Element tree"))
+        controls.push(btn(kit, "Previous elements", "screen-page-prev", Action.Page(-1)))
+        controls.push(btn(kit, "Next elements", "screen-page-next", Action.Page(1)))
+        let mut at = 0 as usize
+        outline(kit, &mut controls, draft.root(), .new(), desk.selected.as_slice(), &mut at, desk.page * 80)
+    }
+    let mut fields = List<Element<Msg>>.new()
+    fields.push(kit.title("Screen settings"))
+    for (name, kind) in [
+        ("Row", UiKind.Row),
+        ("Column", UiKind.Column),
+        ("Grid", UiKind.Grid),
+        ("Label", UiKind.Text),
+        ("Button", UiKind.Button),
+        ("Text field", UiKind.Input),
+        ("Check", UiKind.Check),
+        ("Slider", UiKind.Slider),
+        ("Window", UiKind.Window),
+    ] {
+        fields.push(btn(kit, name, format("screen-add:{:?}", kind).as_str(), Action.Insert(kind)))
+    }
+    fields.push(btn(kit, "Move earlier", "screen-up", Action.Reorder(-1)))
+    fields.push(btn(kit, "Move later", "screen-down", Action.Reorder(1)))
+    fields.push(btn(kit, "Remove element", "screen-remove", Action.Remove))
+    fields.push(
+        text_input<Msg>(desk.props.as_str(), "Properties JSON")
+            .on_input(|typed| act(Action.SettingsInput(typed)))
+            .height(28.0)
+            .styled(style.clone()),
+    )
+    fields.push(btn(kit, "Apply properties", "screen-props-apply", Action.ApplySettings))
+    fields.push(
+        text_input<Msg>(desk.sample_text.as_str(), "Example data JSON")
+            .on_input(|typed| act(Action.ExampleInput(typed)))
+            .height(28.0)
+            .styled(style),
+    )
+    fields.push(btn(kit, "Use example data", "screen-example-apply", Action.LoadExamples))
+    let mut bar = List<Element<Msg>>.new()
+    bar.push(btn(kit, "Undo", "screen-undo", Action.Undo))
+    bar.push(btn(kit, "Redo", "screen-redo", Action.Redo))
+    bar.push(btn(kit, if desk.dirty() { "Save changes" } else { "Save" }, "screen-save", Action.Save))
+    if desk.dirty() {
+        bar.push(
+            btn(
+                kit,
+                if desk.asking { "Confirm discard" } else { "Discard edits" },
+                "screen-discard",
+                Action.Discard(desk.asking),
+            ),
+        )
+    }
+    for (title, w, h) in [("Phone", 360.0, 540.0), ("Small", 640.0, 360.0), ("Desktop", 850.0, 510.0)] {
+        bar.push(btn(kit, title, format("screen-size:{}", title).as_str(), Action.Size(w, h)))
+    }
+    for tag in desk.art.languages().iter() {
+        bar.push(btn(kit, tag.as_str(), format("screen-language:{}", tag).as_str(), Action.Locale(tag.clone())))
+    }
+    let mut middle = List<Element<Msg>>.new()
+    middle.push(radish.wrap_of(bar).spacing(4.0).shrink(0.0))
+    if !desk.problem.is_empty() || !desk.note.is_empty() {
+        middle.push(kit.caption(if desk.problem.is_empty() { desk.note.as_str() } else { desk.problem.as_str() }))
+    }
+    let mut widgets = List<Element<Msg>>.new()
+    desk.runtime.widgets(&mut widgets)
+    middle.push(
+        stack_of(widgets)
+            .key("screen-preview")
+            .width(desk.size.0)
+            .height(desk.size.1)
+            .styled(Style.new().background(kit.skin.raised)),
+    )
+    row_of(List<Element<Msg>>.from([
+            radish.scroll(column_of(controls).spacing(3.0).padding(5.0)).width(166.0).shrink(0.0),
+            radish.scroll(column_of(middle).spacing(5.0).padding(5.0)).grow(),
+            radish.scroll(column_of(fields).spacing(3.0).padding(5.0)).width(166.0).shrink(0.0),
+        ])).spacing(3.0).align_children(Align.Stretch).grow()
+}
+
+test "screen workspace previews with real widgets and protects external edits" {
+    let root = tempfile.TempDir.new().unwrap()
+    fs.create_dir(root.join("screens").as_str()).unwrap()
+    let path = root.join("screens/front.screen.json")
+    let before = ScreenFile.new(Ui.column([Ui.text("Market {{fruit}}")])).write()
+    fs.write(path.as_str(), before.as_bytes()).unwrap()
+    let mut desk = ScreenDesk.new()
+    desk.visit(root.path())
+    desk.perform(Action.Open("screens/front.screen.json".to_string())).unwrap()
+    assert(desk.note.contains("fruit"))?
+    desk.perform(Action.ExampleInput(r#"{"values":{"fruit":"Pear"}}"#.to_string())).unwrap()
+    desk.perform(Action.LoadExamples).unwrap()
+    assert(desk.note.is_empty())?
+    assert_eq(desk.view.clone().unwrap().items[0].words(), "Market Pear")?
+    let mut controls = List<Element<Msg>>.new()
+    desk.runtime.widgets(&mut controls)
+    assert(!controls.is_empty())?
+    desk.perform(Action.Insert(UiKind.Button)).unwrap()
+    assert(desk.dirty())?
+    desk.perform(Action.Undo).unwrap()
+    assert(!desk.dirty())?
+    desk.perform(Action.Redo).unwrap()
+    assert_eq(desk.draft[0].root().count(), 3)?
+    desk.save().unwrap()
+    assert(!desk.dirty())?
+    assert_eq(ScreenFile.read(io.read_to_string(path.as_str()).unwrap().as_str()).unwrap().root.count(), 3)?
+    desk.perform(Action.Insert(UiKind.Check)).unwrap()
+    fs.write(path.as_str(), before.as_bytes()).unwrap()
+    assert(desk.save().unwrap_err().contains("changed in another editor"))?
+    assert(desk.dirty())?
+    assert_eq(io.read_to_string(path.as_str()).unwrap().as_str(), before.as_str())?
+}

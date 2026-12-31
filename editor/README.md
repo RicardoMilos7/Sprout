@@ -761,3 +761,17 @@ jump to an owner, unlink it, or use **Link … from** to choose a source without
 losing the selected target. Changes are undoable. Duplicating or pasting several
 objects remaps links *within* the selection; links to objects outside it keep
 their destinations. Fields on unrelated components are never guessed to be links.
+
+### Author game screens in Studio
+
+Open **View → Open Screen Workspace** (or find it in the command palette) to work on files in
+`screens/`. Create a screen, select an element in the outline, then add a control, move it among
+its siblings, or edit its settings. Screen Undo and Redo only change the open draft. Save writes
+the ordinary `*.screen.json` file atomically and refuses to overwrite a file another editor changed.
+
+The preview uses the same native Radish controls as the running game. Switch its dimensions or
+language, and supply example bindings such as
+`{"values":{"treasury":"120"},"rows":{"cities":[{"name":"Harbor"}]}}`.
+Clicking a control previews its event without starting your game. Use the existing settings
+syntax for richer details, including bindings and event names. The headless
+`sprout game edit-screen` command uses the same document and undoable edit model.
