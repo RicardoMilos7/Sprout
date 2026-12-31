@@ -22,9 +22,11 @@ runtime floor are separate acceptance checks still open.
   `sprout-determinism-v1 ticks=100000 hash=15486172965225692437`.
   The [original four-native-host run](https://github.com/RicardoMilos7/Sprout/actions/runs/52628805215)
   passed Linux x64 and arm64, Windows x64, macOS arm64, and the final comparison
-  on Carrot `b3790790df51`. The port to `21d84931de7f` passed all-target game
-  source checking and all nine Python receipt/trace tests; its distinct native
-  gate must still pass before it can be called cross-platform verified.
+  on Carrot `b3790790df51`. At the current pin `21d84931de7f` the integrated
+  revision `df8d7d0` ran all 100,000 ticks on Linux x86-64 Release and matched
+  the same digest and independent integer oracle. All-target Game source
+  checking and all nine Python receipt/trace tests passed; the other native
+  platforms still need receipts at the current pin.
 - Game tests cover exact numeric boundaries and save/inspector round trips,
   independent saved streams, nonportable nested fields, excluded presentation
   data, compact digest parity, canonical order and first field differences.
@@ -368,8 +370,10 @@ All suites below verified on `x86_64-pc-windows-msvc` (`carrot 0.12.1 dev`, comm
 requirements, replacement, stale targets and deliberately raw ECS insertion.
 `carrot test packages/player --locked "linked particles" "native player camera"`
 uses the linked player path with 2D and 3D emitters at 0×, 1× and 2×, and
-checks both smoothed cameras while the gameplay clock is stopped. These are
-CPU-side presentation tests, not physical display measurements.
+checks both smoothed cameras while the gameplay clock is stopped. On Linux
+x86-64 at compiler `21d84931de7f`, the Game check passed and both native
+Player tests passed. These are CPU-side presentation tests, not physical
+display measurements.
 
 ## Resource change windows (#198)
 
@@ -467,11 +471,10 @@ carrot run packages/game --example off_drawing --locked -j1
 ```
 
 All 19 jobs tests passed on Linux x86-64 at compiler `21d84931de7f`, and the
-two original mailbox regressions passed under ThreadSanitizer. Browser-target
-Wasm under Node exercised the inline path and matched the expected result
-18. The real Stage smoke on this host took **100.921 ms** to compute once
+two original mailbox regressions passed under ThreadSanitizer. Browser-target Wasm under Node matched both the expected inline mailbox
+result 18 and the named-tick result 9. The real Stage smoke on this host took **100.921 ms** to compute once
 (0.717 ms queued), while the owner completed 1,000 nonblocking polls in
-**0.490 ms** and drew only the last committed logical state. It then
+**0.490 ms** without changing the last committed logical state. It then
 received the new transform exactly once. This measures a headless CPU
 path, not display latency. Ordinary Cell-based systems still run serially;
 the pre-existing access-checked row-kernel pool is a separate path.
@@ -480,7 +483,9 @@ Normal native exports use the background Stage owner. While it runs, input
 edges are retained until a job is accepted, the existing last frame is
 available to draw, and the window keeps processing input and smoothing.
 Startup waits before opening the window; restart never blocks its loop.
-Fixed-frame export checks retain the old synchronous path for exact output
+The factory passed to `run_exported` owns transferable startup inputs;
+it constructs the live game on the simulation worker, not before entering
+it. Fixed-frame export checks retain the old synchronous path for exact output
 unless given `--background-sim`. To inspect the asynchronous export path
 and its last worker receipt, run a native export as follows:
 
