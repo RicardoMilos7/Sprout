@@ -827,5 +827,9 @@ removes an override). A piece is a reference in the screen, not an editable
 copy of all its children; the property inspector controls its root. **Refresh
 files** reloads shared definitions into the preview. Screen Undo/Redo and Save
 remain independent of definition files. See [the piece format and nested
-parameters](../docs/game-screens.md#reusable-widget-pieces). Live editing into an
-already running native game remains tracked in #169.
+parameters](../docs/game-screens.md#reusable-widget-pieces). While playing a native project in Studio, saving a screen or piece updates
+its file-backed retained view through the running game, including while paused.
+The unsaved draft stays in the design preview; Save publishes it to the watched
+project. Invalid edits keep the previous running UI and report the problem in
+the Console. Old game libraries must rebuild for Stage ABI 16. The developer
+watcher is bounded and does not run in packaged games.

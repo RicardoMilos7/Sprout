@@ -1,9 +1,11 @@
 # Authored probe volumes (#182)
 
 In Studio's **3D → ProbeVolume3D** node picker, position a volume in the room
-and scale its transform to the room's dimensions. The guide shows its
-world-aligned box and lattice lines; rotation deliberately does not rotate
-the world-space light lattice. Edit spacing, ray count, update turns,
+and scale its transform to the room's dimensions. The 3D pane shows
+every authored volume's world-aligned box. Selecting a volume reveals its
+actual anisotropic lattice on three faces (with a bounded number of
+subdivisions for large rooms); rotation deliberately does not rotate the
+world-space light lattice. Edit spacing, ray count, update turns,
 history retention and priority in the existing node inspector. The typed
 `sprout_game.ProbeVolume3D` component exposes the same settings to scripts.
 
@@ -26,6 +28,19 @@ or corrupt payload, and a camera-following field are rejected. Rebake older
 files. The public `ProbeField.bake/save/load` path remains usable with
 a fixed volume; Studio's project bake button and asset binding still need
 work. No wall-leak threshold or actual reference-PC frame budget is claimed.
+
+**Potential thin-wall leak guide.** When a volume is selected in the 3D
+Studio pane, orange outlines flag ordinary opaque cube/plane walls which
+intersect the authored field and are thinner than a cell projected onto
+the wall's local thin axis. This respects rotated boxes and the actual
+per-axis spacing. It skips transparent, custom-shader and ordinary thick
+objects; it is a conservative warning, not a ray-traced measurement.
+For responsive editing, it examines up to eight selected valid volumes,
+renders up to 128 visible warning boxes and bounds overlay quad growth.
+A finer spacing or separate room volumes may help. Imported geometry
+and arbitrary shader wall surfaces still need inspection: absence of an
+orange marker does not establish absence of a light leak. This guide
+does not bake or modify the scene.
 
 ```sh
 carrot run packages/render_trace --example authored_probe_volume --locked --release -j1

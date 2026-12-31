@@ -107,8 +107,31 @@ Palette insertion, nested relocation and snapped resizing use the same
 transaction and undo history as headless commands. Use the independent preview
 scale and theme switches to exercise 75–200% UI scale, high contrast, and both
 accessible palette alternatives without changing the project's theme file. The document remains
-unchanged until **Save**. Live authoring updates into a running native game are
-still tracked in [#169](https://github.com/RicardoMilos7/Sprout/issues/169).
+unchanged until **Save**. When Studio is running a native game, **Save** refreshes its authored screens
+and pieces through the game's own retained screen renderer. The watcher runs
+outside the drawing thread and compares complete bounded file contents, not
+just timestamps. It validates the whole screen book (including shared pieces,
+markup and already-open bound views) before publication. A changed open file
+emits only a retained `Change`; unchanged files stay mounted, deleted file-backed
+screens close, and malformed edits leave the previous accepted book running with
+an error in Studio's console. This also works while paused, without a simulation
+step, restart, or change to the frame counter. The separate unsaved designer
+preview is not a running-game edit until Save publishes it. Arbitrary component
+and data-definition picker links and the full physical GUI gates remain tracked
+in [#169](https://github.com/RicardoMilos7/Sprout/issues/169).
+
+The development shared-library screen-refresh request uses Stage ABI **16**;
+rebuild old game libraries. The ordinary packaged runtime does not watch developer
+screens. The `live_screen_refresh` editor-play example exercises a real native
+game library, paused update, bad-file refusal and recovery:
+
+```sh
+carrot run packages/editor_play --example live_screen_refresh --locked -- packages/game
+```
+
+This scanner refuses aliased or inaccessible project files, limits the complete
+book to 384 files and 16 MiB including markup, and leaves the last accepted book
+in use on an oversized or failed read.
 
 ### Reusable widget pieces
 
