@@ -27,22 +27,43 @@ says whether they may enter. The server's certificate proves who the server is; 
 ## From a web page
 
 `sprout_net` does no I/O, so a game compiled for the web uses the same `NetClient`. The
-page carries its bytes:
+page carries its bytes with the official [BrowserLink module](browser/link.mjs).
+Serve the module alongside the compiled guest and its JavaScript bridge:
 
 ```js
-const socket = new WebSocket("wss://play.example.org:7777/");
-socket.binaryType = "arraybuffer";
-socket.onopen = () => socket.send("ticket");      // first the pass, as text
-socket.onmessage = (e) => receive(new Uint8Array(e.data)); // NetClient.receive
-// after every step, for each packet of NetClient.outgoing:
-if (socket.bufferedAmount < 16384) socket.send(packet);    // else drop it, as UDP would
+import { BrowserLink } from "./link.mjs";
+
+const link = new BrowserLink("wss://play.example.org:7777/", "ticket");
+
+// In your regular simulation frame, not inside the network event handler:
+function update() {
+    if (link.state === "open") {
+        for (const packet of link.take()) receive(packet);  // NetClient.receive
+        // Let NetClient run the game step here; it owns protocol state.
+        for (const packet of outgoing()) link.send(packet); // NetClient.outgoing
+    }
+    // Render pending admission, a refusal/reason, or the game normally.
+}
 ```
 
-The browser needs a certificate that it trusts; a page cannot be told to trust one.
-[`browser_client.mjs`](tests/browser_client.mjs) joins a server with nothing but this
-interface. It is run in Node, which has the same `WebSocket`, and has not been run inside
-a browser. The Studio's web export does not connect `NetClient` to a socket yet. There is
-no WebTransport: Carrot has no server for it.
+The helper checks the server's admission acknowledgement before reporting open,
+reports refusals and timeouts, retains a bounded incoming queue, and rejects
+sends when the browser's buffer is saturated. Call close() to cancel a pending
+join or close a live seat. It does not expose a way to turn off trusted TLS;
+the browser needs a certificate it already trusts. The Studio's web export
+does not automatically connect NetClient yet. There is no WebTransport while
+the compiler pin has no WebTransport server implementation.
+
+The same module passes five Node transition and queue tests and is exercised
+over actual trusted WSS, including policy refusal and 200 simultaneous seats
+with 1,600 exact echo payloads. Node implements the browser WebSocket interface;
+that result does not qualify execution in a physical browser. To reproduce:
+
+```sh
+node --test packages/net_link/tests/browser_link.test.mjs
+# Start the ws_fleet server (see benchmark below); wait for its port and public cert:
+NODE_EXTRA_CA_CERTS=cert.pem node packages/net_link/tests/browser_fleet.mjs wss://127.0.0.1:PORT/
+```
 
 ## Limits
 
