@@ -422,10 +422,32 @@ game has itself first, then the items of each package under its name. The list *
 the end has a switch that keeps all systems of one from running in this scene, and says when
 another plugin needs it.
 
-**Add plugin** offers the ones that come with Sprout, and takes the folder of any other. It
-adds the package to the game's `carrot.toml`. **Remove** takes it out again and first tells how
-many objects of the open scene still have its components; those stay in the scene, and the game
-leaves them out with a warning. The files of a plugin are never deleted.
+**Add plugin** offers bundled plugins and takes the folder of any other. For a published Git
+plugin, enter its public HTTPS repository and exact version tag. Studio verifies the tag and
+checks any declared `sprout_game` dependency range before it writes a pinned revision to the
+game's `carrot.toml`. The next **Play** builds the plugin with the game. Install only code you trust.
+
+For shared recommendations, add a `plugins.sprout.json` file at the project root and click
+**Read project plugin catalog**. Choosing an entry fills in the form without installing it:
+
+```json
+[
+  {
+    "name": "Farm Clock",
+    "description": "A calendar for crops",
+    "url": "https://example.test/games/farm-clock.git",
+    "tag": "v1.2.0"
+  }
+]
+```
+
+**Check for Git updates** looks for a newer stable tag and verifies it against the engine in
+this project. Review the version, then click **Apply reviewed update** to pin it. Checking and
+reviewing never change the dependency. If the tag has moved, check it again before applying.
+
+**Remove** lists the components, resource settings and disabled systems in the current scene.
+Leave them for later, or remove them in one undoable scene edit. Undo restores the scene's
+settings, not the package dependency. The files of a plugin are never deleted.
 
 Settings of a plugin are its resources: open one under **Resources** to give it first values
 for this scene. [Plugins](../packages/game/README.md#plugins) says how to write one.

@@ -3,9 +3,11 @@
 //! has the keyword `sprout-plugin`; nothing else has to be declared.
 priv use std.path.Path
 priv use std.process.{Command, Stdio}
+priv use std.serialize.default
 priv use std.time.Duration
 
 priv use json
+priv use semver.{Version, VersionReq}
 priv use subprocess
 priv use tempfile.TempDir
 priv use toml
@@ -46,6 +48,8 @@ priv struct Manifest : Default {
     plugin: bool,
     /// Its normal dependencies: the name, and the folder of one with a path.
     needs: List<(String, Option<String>)>,
+    git_urls: Map<String, String>,
+    engine_need: String,
 }
 
 priv fn wrong(text: String): HostError {
@@ -72,16 +76,22 @@ Manifest {
         }
     }
 }
-// The folder of a dependency that has one.
-priv fn path_in(value: &toml.Value): Option<String> {
+// A named string option of a table dependency; simple version strings are
+// also accepted by Carrot.
+priv fn dep_option(value: &toml.Value, key: str): Option<String> {
     if let toml.Value.Table(says) = *value {
         for word in says.iter() {
-            if word.key.as_str() == "path" {
+            if word.key.as_str() == key {
                 return words(&*word.item.value)
             }
         }
+        return Option.None
     }
-    Option.None
+    if key == "version" {
+        words(value)
+    } else {
+        Option.None
+    }
 }
 priv fn parse_manifest(text: str): Result<Manifest, String> {
     let doc = toml.parse(text).map_err(|why| format("{}", why))?
@@ -94,7 +104,17 @@ priv fn parse_manifest(text: str): Result<Manifest, String> {
             for pair in table.iter() {
                 match entry.key.as_str() {
                     "package" => out.describe(pair.key.as_str(), &*pair.item.value),
-                    "dependencies" => out.needs.push((pair.key.clone(), path_in(&*pair.item.value))),
+                    "dependencies" => {
+                        let dependency = &*pair.item.value
+                        let package = dep_option(dependency, "package") orelse pair.key.clone()
+                        if package.as_str() == "sprout_game" {
+                            out.engine_need = dep_option(dependency, "version") orelse String.new()
+                        }
+                        if let Option.Some(url) = dep_option(dependency, "git") {
+                            out.git_urls.insert(pair.key.clone(), url)
+                        }
+                        out.needs.push((pair.key.clone(), dep_option(dependency, "path")))
+                    }
                     _ => {}
                 }
             }
@@ -381,6 +401,8 @@ struct GitPlugin : Clone, Eq, Debug {
     url: String,
     tag: String,
     commit: String,
+    /// A declared dependency range for `sprout_game`, or empty if absent.
+    engine_need: String,
 }
 
 priv fn git_input(address: str, tag: str): Result<(), HostError> {
@@ -434,7 +456,12 @@ priv fn git(root: str, args: [str], capture: bool, local: bool): Result<String, 
         command.arg(arg)
     }
     let mut child = command.spawn().map_err(|why| wrong(format("Start Git: {}", why)))?
-    let answer = child.capture(Duration.from_secs(30)).map_err(|why| wrong(format("Read Git: {}", why)))?
+    let answer = child
+        .capture_bounded(Duration.from_secs(30), 512 * 1024, 0, 512 * 1024)
+        .map_err(|why| wrong(format("Read Git: {}", why)))?
+    if answer.stdout_truncated {
+        return Result.Err(wrong("Git response exceeds 512 KiB.".to_string()))
+    }
     if !answer.status.success() {
         return Result.Err(wrong(format("Git {} failed. Check the URL, version tag and repository access.", args[0])))
     }
@@ -484,16 +511,216 @@ priv fn probe(address: str, tag: str, local: bool): Result<GitPlugin, HostError>
         url: address.to_string(),
         tag: tag.to_string(),
         commit: commit.to_string(),
+        engine_need: spec.engine_need,
     })
+}
+
+priv fn current_engine(root: str, game: &Manifest): Option<String> {
+    for (name, path) in game.needs.iter() {
+        if name.as_str() == "sprout_game" {
+            if let Option.Some(path) = path.clone() {
+                return manifest_at(folder_of(root, path.as_str()).as_str()).ok().map(|one| one.version)
+            }
+        }
+    }
+    // Installed projects can also use a resolved package without a path.
+    // Metadata respects an existing lock and does not compile a program.
+    let source = carrot(root, ["metadata", "."].to_list()).ok()?
+    let packages = package_places(source.as_str()).ok()?
+    for (owner, name, path) in packages.iter() {
+        if owner == game.name && name.as_str() == "sprout_game" {
+            return manifest_at(path.as_str()).ok().map(|one| one.version)
+        }
+    }
+    Option.None
+}
+
+priv fn check_engine(root: str, game: &Manifest, plugin: &GitPlugin): Result<(), HostError> {
+    if plugin.engine_need.is_empty() {
+        return Result.Ok(())
+    }
+    let needed = VersionReq
+        .parse(plugin.engine_need.as_str())
+        .map_err(|why| wrong(format("{} declares an invalid sprout_game version requirement: {}", plugin.name, why)))?
+    let current = current_engine(root, game).ok_or(
+        wrong("Cannot read the project's current sprout_game version before installing this plugin.".to_string()),
+    )?
+    let version = Version
+        .parse(current.as_str())
+        .map_err(|why| wrong(format("Cannot read the project's sprout_game version: {}", why)))?
+    if !needed.matches(&version) {
+        return Result.Err(
+            wrong(
+                format(
+                    "{} {} needs sprout_game {}, but this project has {}. Choose a compatible plugin tag or change the project's engine version first.",
+                    plugin.name,
+                    plugin.version,
+                    plugin.engine_need,
+                    current,
+                ),
+            ),
+        )
+    }
+    Result.Ok(())
+}
+
+/// A project-owned discovery entry. Selection copies the address and tag;
+/// it never installs a package or runs any code on its own.
+struct SuggestedPlugin : Clone, Eq, Debug, Serialize, Deserialize {
+    name: String,
+    #[default] description: String,
+    url: String,
+    tag: String,
+}
+const PLUGIN_CATALOG: str = "plugins.sprout.json"
+
+/// Read the optional, bounded catalog from the project directory.
+fn plugin_catalog(project: str): Result<List<SuggestedPlugin>, HostError> {
+    let at = Path.new(project).join(PLUGIN_CATALOG)
+    if !fs.exists(at.as_str()) {
+        return Result.Ok(List<SuggestedPlugin>.new())
+    }
+    let info = fs.metadata(at.as_str()).map_err(|why| wrong(format("Plugin catalog: {}", why)))?
+    let max = 32768 as usize
+    if !info.is_file() || info.is_symlink() || info.size > max as u64 {
+        return Result.Err(wrong("plugins.sprout.json must be an ordinary file no larger than 32 KiB.".to_string()))
+    }
+    let mut file = fs.File.open(at.as_str()).map_err(|why| wrong(format("Open plugin catalog: {}", why)))?
+    let mut bytes = List<u8>.with_capacity(info.size as usize)
+    loop {
+        let room = max + 1 - bytes.len()
+        let n = file.read(&mut bytes, room).map_err(|why| wrong(format("Read plugin catalog: {}", why)))?
+        if bytes.len() > max {
+            return Result.Err(wrong("The plugin catalog grew beyond 32 KiB.".to_string()))
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let words = encoding.from_utf8(bytes.as_slice()).map_err(|why| wrong(format("Plugin catalog text: {}", why)))?
+    let catalog = json
+        .from_str<List<SuggestedPlugin>>(words.as_str())
+        .map_err(|why| wrong(format("Plugin catalog: {}", why)))?
+    if catalog.len() > 64 {
+        return Result.Err(wrong("The plugin catalog contains more than 64 entries.".to_string()))
+    }
+    let mut seen = Set<(String, String)>.new()
+    for plugin in catalog.iter() {
+        if plugin.name.trim().is_empty() || plugin.name.len() > 120 || plugin.description.len() > 512 {
+            return Result.Err(wrong("Each catalog entry needs a short name and description.".to_string()))
+        }
+        git_input(plugin.url.as_str(), plugin.tag.as_str())?
+        if !seen.insert((plugin.url.clone(), plugin.tag.clone())) {
+            return Result.Err(wrong("The plugin catalog lists the same URL and version twice.".to_string()))
+        }
+    }
+    Result.Ok(catalog)
+}
+
+/// The selected, verified update of an installed git plugin; no manifest is
+/// changed by suffix discovery or by reading the fetched package metadata.
+struct PluginUpgrade : Clone, Eq, Debug {
+    name: String,
+    key: String,
+    url: String,
+    tag: String,
+    version: String,
+    commit: String,
+}
+
+priv fn newest_tag(rows: str, current: &Version): Option<String> {
+    let mut newest = (*current).clone()
+    let mut name = Option<String>.None
+    for row in rows.lines() {
+        let at = row.find('\t') orelse continue
+        let hex = row[0..at]
+        if (hex.len() != 40 && hex.len() != 64) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue
+        }
+        let tag = row[at + 1..row.len()].strip_prefix("refs/tags/") orelse continue
+        let number = tag.strip_prefix("v") orelse tag
+        if let Result.Ok(version) = Version.parse(number) {
+            if !version.is_prerelease() && version > newest {
+                newest = version
+                name = Option.Some(tag.to_string())
+            }
+        }
+    }
+    name
+}
+
+/// Look up newer tagged releases for the URL already present in the game.
+/// No fetch is made until the viewer explicitly asks for an update check.
+fn git_plugin_update(root: str, key: str, name: str, installed: str): Result<Option<PluginUpgrade>, HostError> {
+    let game = manifest_at(root)?
+    let url = game.git_urls
+        .get(&key.to_string())
+        .map(|one| (*one).clone())
+        .ok_or(wrong("This plugin is not a direct Git dependency.".to_string()))?
+    git_input(url.as_str(), "preview")?
+    let version = Version.parse(installed).map_err(|why| wrong(format("Installed plugin version: {}", why)))?
+    let request = TempDir.new().map_err(|why| wrong(format("Prepare update check: {}", why)))?
+    let answer = git(
+        request.path(),
+        ["ls-remote", "--refs", "--tags", "--", url.as_str()].to_list().as_slice(),
+        true,
+        false,
+    )?
+    let tag = newest_tag(answer.as_str(), &version) orelse return Result.Ok(Option.None)
+    let found = probe(url.as_str(), tag.as_str(), false)?
+    if found.name.as_str() != name {
+        return Result.Err(wrong("The new tag contains a different package. It cannot update this plugin.".to_string()))
+    }
+    let actual_version = Version
+        .parse(found.version.as_str())
+        .map_err(|why| wrong(format("Published plugin version: {}", why)))?
+    if actual_version <= version {
+        return Result.Err(wrong("The new tag does not contain a newer plugin package version.".to_string()))
+    }
+    check_engine(root, &game, &found)?
+    Result.Ok(
+        Option.Some(
+            PluginUpgrade {
+                name: found.name,
+                key: key.to_string(),
+                url,
+                tag,
+                version: found.version,
+                commit: found.commit,
+            },
+        ),
+    )
 }
 
 /// Inspect the immutable tag first, then ask Carrot to resolve compatibility
 /// and edit the manifest. This does not compile or run the plugin.
-fn add_git_plugin(root: str, address: str, tag: str): Result<GitPlugin, HostError> {
+fn add_git_plugin(root: str, address: str, tag: str, upgrade: Option<PluginUpgrade> = Option.None): Result<
+    GitPlugin,
+    HostError,
+> {
     git_input(address, tag)?
     let path = Path.new(root).join("carrot.toml")
     let before = io.read_to_string(path.as_str()).map_err(|why| wrong(format("Read game manifest: {}", why)))?
     let found = probe(address, tag, false)?
+    let manifest = parse_manifest(before.as_str()).map_err(|why| wrong(format("Read game manifest: {}", why)))?
+    if let Option.Some(reviewed) = upgrade {
+        let source = manifest.git_urls.get(&reviewed.key).map(|p| (*p).clone())
+        if reviewed.name != found.name || reviewed.commit != found.commit || source != Option.Some(found.url.clone()) {
+            return Result.Err(
+                wrong(
+                    "The installed source or remote tag changed during review. Check for an update again.".to_string(),
+                ),
+            )
+        }
+        if reviewed.key != found.name {
+            // `carrot add --git` uses the resolved package name as its key.
+            // Do not add a competing version under a different key.
+            return Result.Err(
+                wrong("This dependency has a local alias. Update its Git revision in carrot.toml instead.".to_string()),
+            )
+        }
+    }
+    check_engine(root, &manifest, &found)?
     if io.read_to_string(path.as_str()).map_err(|why| wrong(format("Read game manifest: {}", why)))? != before {
         return Result.Err(
             wrong("The game manifest changed during inspection. Retry from the updated project.".to_string()),
@@ -510,7 +737,7 @@ fn add_git_plugin(root: str, address: str, tag: str): Result<GitPlugin, HostErro
     }
     let mut task = add.spawn().map_err(|why| wrong(format("Start the Carrot package resolver: {}", why)))?
     let result = task
-        .capture(Duration.from_secs(90))
+        .capture_bounded(Duration.from_secs(90), 0, 128 * 1024, 128 * 1024)
         .map_err(|why| wrong(format("Resolve the pinned plugin: {}", why)))?
     if !result.status.success() {
         let detail = encoding.from_utf8(result.stderr.as_slice()) orelse "No UTF-8 resolver details.".to_string()
@@ -519,6 +746,58 @@ fn add_git_plugin(root: str, address: str, tag: str): Result<GitPlugin, HostErro
         )
     }
     Result.Ok(found)
+}
+
+test "published plugin compatibility uses the actual game package version before installation" {
+    let dir = TempDir.new().unwrap()
+    fs.create_dir(dir.join("engine").as_str()).unwrap()
+    fs
+        .write(
+            dir.join("engine/carrot.toml").as_str(),
+            "[package]\nname = \"sprout_game\"\nversion = \"1.5.0\"\n".as_bytes(),
+        )
+        .unwrap()
+    let game = parse_manifest(
+        "[package]\nname = \"farm\"\n[dependencies]\nsprout_game = {{ path = \"engine\" }}\n",
+    ).unwrap()
+    let got = parse_manifest("[dependencies]\nsprout_game = {{ version = \"^2.0.0\" }}\n").unwrap()
+    let mut plugin = GitPlugin {
+        name: "farm_clock".to_string(),
+        version: "2.1.0".to_string(),
+        url: String.new(),
+        tag: String.new(),
+        commit: String.new(),
+        engine_need: got.engine_need,
+    }
+    let why = format("{}", check_engine(dir.path(), &game, &plugin).unwrap_err())
+    assert(why.contains("^2.0.0") && why.contains("1.5.0"))?
+    plugin.engine_need = ">=1.3, <2.0".to_string()
+    assert(check_engine(dir.path(), &game, &plugin).is_ok())?
+}
+
+test "update discovery compares version precedence and ignores nonrelease refs" {
+    let commit = "0123456789012345678901234567890123456789"
+    let refs = ["v1.2.0", "v1.9.9", "v1.10.0", "v2.0.0-rc.1", "latest", "v1.10.1^{{}}"]
+        .iter()
+        .map(|r| format("{}\trefs/tags/{}", commit, r))
+        .collect<List<String>>()
+        .join("\n")
+    assert_eq(newest_tag(refs.as_str(), &Version.parse("1.9.0").unwrap()).unwrap().as_str(), "v1.10.0")?
+    assert(newest_tag(refs.as_str(), &Version.parse("1.10.0").unwrap()).is_none())?
+}
+
+test "project plugin catalogs are optional, local, bounded and never accept duplicate entries" {
+    let dir = TempDir.new().unwrap()
+    assert(plugin_catalog(dir.path()).unwrap().is_empty())?
+    let out = dir.join(PLUGIN_CATALOG)
+    let row = r#"{"name":"Farm Clock","description":"Calendar for crops","url":"https://example.test/clock.git","tag":"v1.2.0"}"#
+    fs.write(out.as_str(), format("[{}]", row).as_bytes()).unwrap()
+    assert_eq(plugin_catalog(dir.path()).unwrap()[0].tag.as_str(), "v1.2.0")?
+    fs.write(out.as_str(), format("[{},{}]", row, row).as_bytes()).unwrap()
+    assert(format("{}", plugin_catalog(dir.path()).unwrap_err()).contains("twice"))?
+    let too_large = "x".repeat(33000)
+    fs.write(out.as_str(), too_large.as_bytes()).unwrap()
+    assert(format("{}", plugin_catalog(dir.path()).unwrap_err()).contains("32 KiB"))?
 }
 
 test "Git plugin input needs an explicit version tag and an unambiguous HTTPS address" {
