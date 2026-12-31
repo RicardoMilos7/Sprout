@@ -39,3 +39,32 @@ bounded to 262,144 points and triangles per map. One-way platforms are planar
 only; a 3D map containing one is rejected with a conversion diagnostic, not
 silently made solid. Keep the existing 2D tile drawing separately from the
 3D presentation of your level.
+
+## Set a base light for a night or cave
+
+Add an **AmbientLight2D** node to the scene and set its **Base light**. It
+lights the 2D world everywhere: 1 is full strength and 0 is dark. Its object
+color tints the light. The game's UI stays as bright as before. In a system,
+change `AmbientLight2D.energy` and the ambient entity's `Look.color`, just
+as you change other component fields.
+
+Local lamps add light on top of that base, then the combined illumination
+multiplies the scene's existing colors. A lamp reveals the art under it
+instead of drawing a flat colored overlay; tile-light visibility fans
+still stop at saved walls. The first active ambient node is used. Without
+one the game keeps its old additive-only lighting, so existing scenes do
+not darken on upgrade.
+
+```sh
+SPROUT_AMBIENT_ONLY=1 carrot run games/mesh-demo --locked --release -j1
+```
+
+This offscreen check compares the actual scene pixels under a white base,
+a tinted dark base with a bright lamp, and a resized mask. The Level2D
+geometry tests above separately verify the light wall boundaries.
+
+On exact-pin Linux Vulkan (llvmpipe), the ambient oracle matched all
+2,048 lamp/night pixels and all 544 dark pixels after resize. Full-brightness
+lighting left RGB unchanged, and the multiplication pass preserved transparent
+coverage. This is pixel-level GPU evidence; the standalone check does not
+exercise a physical window or measure full-game frame pacing.
