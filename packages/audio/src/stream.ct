@@ -1,21 +1,39 @@
 //! One uniquely owned producer; one active mixer voice per stream. RingBuffer
 //! is official Carrot audio’s preallocated single-producer/single-consumer queue.
-priv use std.atomic.AtomicBool
+priv use std.atomic.{AtomicBool, AtomicUsize}
 priv use std.sync.Shared
 
 priv use audio.RingBuffer
 
-priv use control.{StreamId, stream_id}
+priv use control.{StreamId, stream_id, stream_lease_id}
 priv use mix_types.{MixError, Stereo}
+
+// A reusable lane belongs to exactly one writer generation. The callback
+// alone returns a retired lane to Free, after the writer signals EOF.
+priv const FREE: usize = 0
+priv const RESERVED: usize = 1
+priv const PLAYING: usize = 2
+priv const RETIRING: usize = 3
+
+struct StreamTicket {
+    priv bank: u64,
+    priv index: usize,
+    priv ring: RingBuffer,
+    priv eof: Shared<AtomicBool>,
+    priv state: Shared<AtomicUsize>,
+}
 
 struct StreamLane {
     ring: RingBuffer,
     eof: Shared<AtomicBool>,
+    priv state: Option<Shared<AtomicUsize>>,
 }
 struct StreamFeed {
     priv id: StreamId,
     priv ring: RingBuffer,
     priv eof: Shared<AtomicBool>,
+    priv state: Option<Shared<AtomicUsize>>,
+    priv finished: bool,
 }
 
 fn stream_pair(bank: u64, index: usize, frames: usize): Result<(StreamLane, StreamFeed), MixError> {
@@ -25,16 +43,87 @@ fn stream_pair(bank: u64, index: usize, frames: usize): Result<(StreamLane, Stre
     let ring = RingBuffer.new(frames * 2)
     let eof = Shared.new(AtomicBool.new(false))
     Result.Ok(
-        (StreamLane { ring: ring.clone(), eof: eof.clone() }, StreamFeed { id: stream_id(bank, index), ring, eof }),
+        (
+            StreamLane { ring: ring.clone(), eof: eof.clone(), state: Option.None },
+            StreamFeed { id: stream_id(bank, index), ring, eof, state: Option.None, finished: false },
+        ),
     )
+}
+
+fn reusable_stream_pair(bank: u64, index: usize, frames: usize): Result<(StreamLane, StreamTicket), MixError> {
+    if frames < 2 || frames > 1048576 {
+        return Result.Err(MixError.Invalid("stream capacity must be 2..1048576 stereo frames".to_string()))
+    }
+    let ring = RingBuffer.new(frames * 2)
+    let eof = Shared.new(AtomicBool.new(true))
+    let state = Shared.new(AtomicUsize.new(FREE))
+    Result.Ok(
+        (
+            StreamLane { ring: ring.clone(), eof: eof.clone(), state: Option.Some(state.clone()) },
+            StreamTicket { bank, index, ring, eof, state },
+        ),
+    )
+}
+
+StreamTicket {
+    fn checkout(&self): Option<StreamFeed> {
+        let old = self.state.get().load()
+        let generation = (old >> 2) + 1
+        if old & 3 != FREE || generation > (usize.MAX >> 5) {
+            return Option.None
+        }
+        // Only the uniquely owned mixer controller can check out lanes; the
+        // old producer already finished and the callback cleared the ring.
+        self.eof.get().store(false)
+        self.state.get().store((generation << 2) | RESERVED)
+        Option.Some(StreamFeed {
+            id: stream_lease_id(self.bank, self.index, generation),
+            ring: self.ring.clone(),
+            eof: self.eof.clone(),
+            state: Option.Some(self.state.clone()),
+            finished: false,
+        })
+    }
+
+    fn retire(&self, id: StreamId): bool {
+        if id.index() != self.index || id.generation() == 0 {
+            return false
+        }
+        loop {
+            let old = self.state.get().load()
+            if old >> 2 != id.generation() || old & 3 == FREE {
+                return false
+            }
+            if old & 3 == RETIRING || self.state.get().compare_exchange(old, ((old >> 2) << 2) | RETIRING).is_ok() {
+                return true
+            }
+        }
+    }
+
+    fn owns(&self, id: StreamId): bool {
+        id.index() == self.index
+    }
 }
 
 StreamFeed {
     fn id(&self): StreamId {
         self.id
     }
+    /// True if the controller cancelled this checkout. Finish before
+    /// abandoning it so the callback can safely return the lane to the pool.
+    fn retired(&self): bool {
+        if self.finished {
+            return true
+        }
+        if let Option.Some(state) = self.state.clone() {
+            let now = state.get().load()
+            return now >> 2 != self.id.generation() || now & 3 == RETIRING || now & 3 == FREE
+        }
+        false
+    }
+
     fn writable_frames(&self): usize {
-        if self.eof.get().load() {
+        if self.retired() || self.eof.get().load() {
             0
         } else {
             self.ring.available_write() / 2
@@ -44,7 +133,8 @@ StreamFeed {
     /// Never publish part of a stereo frame to the consumer. The source must
     /// be finite normalized PCM; stalled/full writes return false for retry.
     fn push(&mut self, frame: Stereo): bool {
-        if self.eof.get().load()
+        if self.retired()
+            || self.eof.get().load()
             || !frame.left.is_finite()
             || !frame.right.is_finite()
             || frame.left < -1.0
@@ -59,17 +149,53 @@ StreamFeed {
         true
     }
     fn finish(&mut self) {
-        self.eof.get().store(true)
+        if !self.finished {
+            self.finished = true
+            self.eof.get().store(true)
+        }
     }
 }
 
 StreamFeed : Drop {
     fn drop(&mut self) {
-        self.eof.get().store(true)
+        self.finish()
     }
 }
 
 StreamLane {
+    fn begin(&self, generation: usize): bool {
+        if let Option.Some(state) = self.state.clone() {
+            let expected = (generation << 2) | RESERVED
+            return generation != 0 && state.get().compare_exchange(expected, (generation << 2) | PLAYING).is_ok()
+        }
+        generation == 0
+    }
+
+    fn playing(&self, generation: usize): bool {
+        if let Option.Some(state) = self.state.clone() {
+            return state.get().load() == ((generation << 2) | PLAYING)
+        }
+        generation == 0
+    }
+
+    fn reclaim(&self, active: bool) {
+        if active {
+            return
+        }
+        if let Option.Some(state) = self.state.clone() {
+            let old = state.get().load()
+            if old & 3 == PLAYING {
+                let _ = state.get().compare_exchange(old, ((old >> 2) << 2) | RETIRING)
+            }
+            let now = state.get().load()
+            if now & 3 == RETIRING && self.eof.get().load() {
+                // Writer ownership ended; only the consumer advances head.
+                self.ring.clear()
+                state.get().store((now >> 2) << 2)
+            }
+        }
+    }
+
     fn pop(&self): Option<Stereo> {
         if self.ring.available_read() < 2 {
             return Option.None

@@ -7,6 +7,7 @@ priv use audio.{AudioBuffer, ResampleQuality, remix_channels, resample}
 
 priv use command_pipe.PipeWriter
 priv use mix_types.{Bus, BusSettings, MixError, VoiceSettings}
+priv use stream.{StreamFeed, StreamTicket}
 
 /// How many clips a mixer can hold.
 const MAX_CLIPS: usize = 1024
@@ -45,11 +46,18 @@ struct StreamId : Copy, Clone, Eq, Debug {
 }
 StreamId {
     fn index(&self): usize {
-        self.slot
+        self.slot & 31
+    }
+
+    fn generation(&self): usize {
+        self.slot >> 5
     }
 }
 fn stream_id(bank: u64, index: usize): StreamId {
     StreamId { bank, slot: index }
+}
+fn stream_lease_id(bank: u64, index: usize, generation: usize): StreamId {
+    StreamId { bank, slot: (generation << 5) | index }
 }
 
 struct VoiceId : Copy, Clone, Eq, Debug {
@@ -172,6 +180,7 @@ struct MixerControl {
     priv shelf: PipeWriter<Delivery>,
     priv counters: Shared<RuntimeCounters>,
     priv next: u64,
+    priv streams: List<StreamTicket>,
 }
 
 fn controls(
@@ -181,7 +190,7 @@ fn controls(
     shelf: PipeWriter<Delivery>,
     counters: Shared<RuntimeCounters>,
 ): MixerControl {
-    MixerControl { bank, rate, queue, shelf, counters, next: 1 }
+    MixerControl { bank, rate, queue, shelf, counters, next: 1, streams: .new() }
 }
 /// The next free place for a clip.
 fn claim_clip(counters: &RuntimeCounters): Result<usize, MixError> {
@@ -234,6 +243,42 @@ MixerControl {
         let _ = self.shelf.push(Delivery { slot, clip })
         Result.Ok(clip_id(self.bank, slot))
     }
+    fn same_bank(&self, bank: u64): bool {
+        self.bank == bank
+    }
+
+    fn register_stream(&mut self, ticket: StreamTicket) {
+        self.streams.push(ticket)
+    }
+
+    /// Check out a preallocated lane on the control thread. Return Capacity
+    /// while every lane is playing or waiting for its old producer to finish.
+    fn checkout_stream(&mut self): Result<StreamFeed, MixError> {
+        if self.counters.get().closed.load() {
+            return Result.Err(MixError.ControlClosed)
+        }
+        for ticket in self.streams.iter() {
+            if let Option.Some(feed) = ticket.checkout() {
+                return Result.Ok(feed)
+            }
+        }
+        Result.Err(MixError.Capacity("reusable stream lanes".to_string()))
+    }
+
+    /// Cancel a reserved or playing generation. The old writer must finish;
+    /// a subsequent checkout can never consume its queued audio or commands.
+    fn retire_stream(&self, stream: StreamId): bool {
+        if stream.bank != self.bank {
+            return false
+        }
+        for ticket in self.streams.iter() {
+            if ticket.owns(stream) {
+                return ticket.retire(stream)
+            }
+        }
+        false
+    }
+
     fn play_clip(&mut self, clip: ClipId, bus: Bus, settings: VoiceSettings): Result<VoiceId, MixError> {
         if clip.bank != self.bank {
             return Result.Err(MixError.Invalid("clip belongs to another mixer".to_string()))
@@ -247,7 +292,7 @@ MixerControl {
         if settings.looping {
             return Result.Err(MixError.Invalid("a non-seekable stream cannot loop".to_string()))
         }
-        self.play(Source.Stream(stream.index()), bus, settings)
+        self.play(Source.Stream(stream.slot), bus, settings)
     }
     fn update(&mut self, id: VoiceId, settings: VoiceSettings): Result<(), MixError> {
         if !settings.valid() {

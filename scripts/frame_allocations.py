@@ -61,7 +61,11 @@ def check():
                rounds="1000 ticks")
     check_case(exe, ["packages/audio", "audio allocation probe", "--lib"],
                "audio allocation probe one block", "audio allocation probe one thousand blocks",
-               max_allocs=31, max_bytes=15176, rounds="1000 blocks")
+               max_allocs=31, max_bytes=15240, rounds="1000 blocks")
+
+    check_case(exe, ["packages/audio", "reusable stream allocation probe", "--lib"],
+               "reusable stream allocation probe one generation", "reusable stream allocation probe one thousand generations",
+               max_allocs=30, max_bytes=12176, rounds="1000 stream generations")
 
 
 if __name__ == "__main__":

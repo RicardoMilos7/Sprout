@@ -26,7 +26,7 @@ fn main(): Result<()> {
 
 ## Control and routing
 
-- `GameMixer.new(sample_rate, voices, commands)` supports 8–192 kHz, 1–128 active voices and a command capacity of 2–4,096 (rounded up to a power of two). Prepare up to 32 stream lanes before moving the mixer into `GameAudioDevice.open`. A mixer holds up to 1,024 clips: add them with `mix.add_clip` before that, or while it plays with `PreparedClip.new(&pcm, rate)?` on a loading thread and `game.add_clip(clip)?`. PCM must be finite and normalized; the loader converts channel count and sample rate once, off the mixing thread.
+- `GameMixer.new(sample_rate, voices, commands)` supports 8–192 kHz, 1–128 active voices and a command capacity of 2–4,096 (rounded up to a power of two). Prepare up to 32 stream lanes before moving the mixer into `GameAudioDevice.open`. For continuously changing streams, use `mix.reserve_streams(&mut game, count, frames)?` before opening the device; then `game.checkout_stream()?` obtains a new generation of a preallocated lane. `game.retire_stream(id)` cancels a lane; its writer must finish before the audio callback can clear and reuse it. Stale handles cannot address the new generation. A mixer holds up to 1,024 clips: add them with `mix.add_clip` before that, or while it plays with `PreparedClip.new(&pcm, rate)?` on a loading thread and `game.add_clip(clip)?`. PCM must be finite and normalized; the loader converts channel count and sample rate once, off the mixing thread.
 - `VoiceSettings.pitch` runs a clip 0.05 to 8 times as fast, with straight lines between its samples. `game.update` changes a voice at once, `game.glide(voice, settings, seconds)?` evenly and without a click, and `stop: true` ends it there. `game.hold(voice, true)?` keeps a voice where it is until it is let go.
 - Each sound belongs to `Effects`, `Music`, `Dialogue`, or `Ui`. Set `BusSettings.normal()` fields `gain`, `muted`, `low_pass`, and `high_pass`, then submit with `game.set_bus(bus, settings)?`. These are normalized one-pole coefficients, **not hertz**. Each channel has separate history. Muting keeps time and filter history advancing; the summed master output is clamped to [-1, 1].
 - `VoiceSettings.normal()` has unity gain, centered balance and no loop. Clip loops repeat on sample boundaries. `VoiceSettings.spatial(right, up, forward, reference_distance, gain)` computes listener-relative stereo balance and inverse-distance attenuation beyond the reference distance (not binaural/HRTF audio).
@@ -68,7 +68,7 @@ python3 scripts/frame_allocations.py
 
 The [contact-click demo](../../games/audio-demo) generates original nonmusical PCM; no recordings or third-party assets are distributed. The reference render is 1,024 stereo frames at 48 kHz: impulse L/R = 0.25/0.5, rebound at frame 96 = -0.125/-0.25, then silence from frame 192. The browser example in that directory uses the same prepared Carrot mixer.
 
-On the pinned Linux x64 build, Release one-block and 1,000-block probes both took **30 heap allocations / 15,176 bytes including identical setup**: zero additional heap events or bytes for 16,000 frames. The gate submits controls, writes the stream, and mixes four filtered/routed clip voices and one 2×-pitch stream, now using a double-capacity ring and bounded interpolation state. These are allocation metrics, not all-platform timing guarantees. Three tests explicitly require native threads (refill/cancel, concurrent FIFO, paced Null/simulated removal); browser Wasm passes the portable PCM tests and does not claim to run those three.
+On the pinned Linux x64 build, Release one-block and 1,000-block probes both took **30 heap allocations / 15,240 bytes including identical setup**: zero additional heap events or bytes for 16,000 frames. The gate submits controls, writes the stream, and mixes four filtered/routed clip voices and one 2×-pitch stream, now using a double-capacity ring and bounded interpolation state. These are allocation metrics, not all-platform timing guarantees. Three tests explicitly require native threads (refill/cancel, concurrent FIFO, paced Null/simulated removal); browser Wasm passes the portable PCM tests and does not claim to run those three.
 
 The test suite does not prove a physical speaker worked or a real device was unplugged. The pinned Carrot now has AAudio and iOS backends, so `GameAudioDevice.open` can select them, but Sprout has **not run them on a device**. Until it has, keep the explicit OS sinks and the physical-device checklist in the [platform spike](../../spikes/platforms).
 
@@ -120,7 +120,10 @@ with two cached stereo samples. A hold or refill shortage preserves the
 fractional consumer position; the bounded callback advances at most eight
 source frames per output sample. Two additional native PCM regressions check
 hold, live pitch change, starvation, EOF and interpolation. The pinned full
-Release audio suite passed 24/24. Seeking/restoring a stopped decoder uses a fresh stream lane; a saved decoder position is not the
+Release audio suite includes reusable-lane cancellation, stale command refusal
+and finite/held stream tests. A second allocation probe checks 1 versus 1,000
+checkout/play/finish generations: both incurred exactly 30 heap requests and
+12,176 bytes including initial mixer and ring allocation. Seeking/restoring a stopped decoder uses a fresh stream lane; a saved decoder position is not the
 playback cursor because the worker buffers ahead. Compressed Ogg/MP3/FLAC
 streaming, automatic scene-player selection, and seamless seek on an active
 voice are not yet provided by this reader.
