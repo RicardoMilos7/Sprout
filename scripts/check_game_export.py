@@ -182,6 +182,14 @@ def faults(sprout):
 
 
 
+def project_member(path):
+    """Unwrap only the export container, not the project's own data folder."""
+    if path.startswith("data/"):
+        return path.removeprefix("data/")
+    _, inside_app, project_file = path.partition(".app/Contents/Resources/data/")
+    return project_file if inside_app else None
+
+
 def media_selection(sprout, pack=False):
     """Use the true desktop CLI; optionally build and read its resulting ZIP."""
     repo = Path(__file__).resolve().parents[1]
@@ -232,7 +240,7 @@ def media_selection(sprout, pack=False):
             receipt = call("--output", str(archive), *options, timeout=1500)
             assert receipt["omitted_media"] == slim["omitted_media"], receipt
             contents = inspect(archive)["files"]
-            names = {row["path"].split("/data/", 1)[-1].removeprefix("data/") for row in contents}
+            names = {project_member(row["path"]) for row in contents}
             assert required <= names and unused not in names, names
     print("Scene media plan retained the model, material, dynamic keep-list and data; omitted only unreferenced media."
           + (" Verified in the packaged archive." if pack else ""))
