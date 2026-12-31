@@ -58,6 +58,8 @@ struct Piece {
 struct PieceSkin {
     corners: List<VertexSkin>,
     morphs: List<VertexMorph>,
+    /// Largest absolute position delta per morph and axis. Computed at import.
+    morph_extent: List<Vec3f>,
     /// Its morph weights among those of the model.
     first: usize,
     count: usize,
@@ -65,7 +67,8 @@ struct PieceSkin {
     still: MeshData,
 }
 // The exact node inputs sampled by ModelGoods.stance. Instance transforms,
-// tint, material, and mesh asset identity are handled outside these inputs.
+// tint, material, mesh asset identity and world-target constraints are
+// handled outside these inputs. Aimed characters never enter this grouping.
 priv const POSE_FIELDS: [str; 15] = [
     "animation",
     "playing",
@@ -112,6 +115,11 @@ fn same_pose(a: &NodeUse, b: &NodeUse): bool {
         }
     }
     pose_value(a, "faded") == pose_value(b, "faded")
+}
+/// World-target constraints depend on object transform, not just the
+/// animation settings. Ordinary un-aimed models keep shared GPU streams.
+fn aim_on(node: &NodeUse): bool {
+    !pose_value(node, "aim_root").is_empty() && node.number("aim_weight") > 0.0
 }
 /// A pose as the graphics card wants it.
 struct Stance {
@@ -165,6 +173,9 @@ ModelGoods {
     }
     /// How a `Model3D` stands `after` seconds of what its settings say.
     fn stance(&self, node: &NodeUse, after: f64): Option<Stance> {
+        self.stance_at(node, after, &Transform3.identity())
+    }
+    fn stance_at(&self, node: &NodeUse, after: f64, world: &Transform3): Option<Stance> {
         let rig = self.rig.clone()?
         let whole = rig.get()
         let ran = if node.on("playing") { after * node.number("speed") as f64 } else { 0.0 }
@@ -187,6 +198,24 @@ ModelGoods {
             // An unknown/ambiguous mask leaves the valid base pose visible.
             if let Result.Ok(layered) = whole.layer(&pose, &top, node.text("layer_bone").as_str(), strength.min(1.0)) {
                 pose = layered
+            }
+        }
+        if aim_on(node) {
+            let target = Vec3f.new(node.number("aim_x"), node.number("aim_y"), node.number("aim_z"))
+            let pole = Vec3f.new(node.number("pole_x"), node.number("pole_y"), node.number("pole_z"))
+            // The input can be authored with arbitrary strings; keep the
+            // previous animation when a named chain does not exist.
+            if let Result.Ok(aimed) = whole.aim_limb_world(
+                &pose,
+                node.text("aim_root").as_str(),
+                node.text("aim_mid").as_str(),
+                node.text("aim_tip").as_str(),
+                world,
+                target,
+                pole,
+                node.number("aim_weight"),
+            ) {
+                pose = aimed
             }
         }
         let palette = whole.palette(&pose).ok()?
@@ -231,6 +260,53 @@ ModelGoods {
     }
 }
 
+Piece {
+    /// Conservative model-space box for a new arbitrary pose. Expand the
+    /// immutable base box by each signed morph's absolute extent, then
+    /// transform all eight corners through every palette entry. A normalized
+    /// non-negative skin blend lies inside their union. Work scales with
+    /// joints and morphs, not mesh vertices; no CPU skinning or GPU readback.
+    fn pose_bounds(&self, stance: &Stance): Option<Bounds3> {
+        let skin = self.skin.clone()?
+        let skin = skin.get()
+        if skin.first > stance.weights.len()
+            || skin.count > stance.weights.len() - skin.first
+            || stance.palette.is_empty() {
+            return Option.None
+        }
+        let mut extent = Vec3f.new(0.0, 0.0, 0.0)
+        for i in 0..skin.count {
+            let w = stance.weights[skin.first + i].abs()
+            let e = skin.morph_extent[i]
+            extent = Vec3f.new(extent.x + w * e.x, extent.y + w * e.y, extent.z + w * e.z)
+        }
+        let b = self.mesh.bounds()
+        let lo = b.min()
+        let hi = b.max()
+        let mut low = Vec3f.new(f32.MAX, f32.MAX, f32.MAX)
+        let mut high = Vec3f.new(-f32.MAX, -f32.MAX, -f32.MAX)
+        for joint in stance.palette.iter() {
+            for i in 0..8 {
+                let p = Vec3f.new(
+                    if i & 1 == 0 { lo.x - extent.x } else { hi.x + extent.x },
+                    if i & 2 == 0 { lo.y - extent.y } else { hi.y + extent.y },
+                    if i & 4 == 0 { lo.z - extent.z } else { hi.z + extent.z },
+                )
+                let p = joint.transform_point(p)?
+                low = Vec3f.new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+                high = Vec3f.new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+            }
+        }
+        // Keep the floating point rounding boundary conservative.
+        let pad =
+            0.00002 *
+            (1.0 + low.x.abs().max(low.y.abs()).max(low.z.abs()).max(high.x.abs()).max(high.y.abs()).max(high.z.abs()))
+        Bounds3.new(
+            Vec3f.new(low.x - pad, low.y - pad, low.z - pad),
+            Vec3f.new(high.x + pad, high.y + pad, high.z + pad),
+        )
+    }
+}
 priv fn unit(v: f32): f32 {
     if v.is_finite() {
         v.max(0.0).min(1.0)
@@ -446,11 +522,16 @@ priv fn bend(
     let point = |p: [f32; 3]|: Vec3f { Vec3f.new(p[0], p[1], p[2]) }
     let mut out = List<VertexSkin>.with_capacity(kept.len())
     let mut morphs = List<VertexMorph>.with_capacity(kept.len() * skin.weights)
+    let mut morph_extent = List<Vec3f>.with_capacity(skin.weights)
     for t in 0..skin.weights {
+        let mut area = Vec3f.new(0.0, 0.0, 0.0)
         for id in kept {
             let m = skin.morphs[t * count + id as usize]
-            morphs.push(VertexMorph { position: point(m.position), normal: point(m.normal) })
+            let d = point(m.position)
+            area = Vec3f.new(area.x.max(d.x.abs()), area.y.max(d.y.abs()), area.z.max(d.z.abs()))
+            morphs.push(VertexMorph { position: d, normal: point(m.normal) })
         }
+        morph_extent.push(area)
     }
     let mut still = List<MeshVertex>.with_capacity(kept.len())
     for id in kept {
@@ -481,6 +562,7 @@ priv fn bend(
         PieceSkin {
             corners: out,
             morphs,
+            morph_extent,
             first: skin.first_weight,
             count: skin.weights,
             still: MeshData.from_vertices(still.as_slice()).map_err(|e| format("{}", e))?,
@@ -916,4 +998,72 @@ test "exact character pose grouping preserves phases and fade inputs, not author
     }
     one.set("faded", "0.2")
     assert(!same_pose(&one, &two))?
+}
+
+test "authored world limb uses the owning transform and bounds contain every aimed corner" {
+    let goods = model_of(&ModelSource.from_bytes(SAPLING[0..SAPLING.len()]), "sapling.glb").unwrap()
+    let mut node = NodeUse.new("Model3D")
+    node.set("aim_root", "Root")
+    node.set("aim_mid", "Middle")
+    node.set("aim_tip", "Top")
+    node.set("aim_x", "10.4")
+    node.set("aim_y", "-1.6")
+    node.set("aim_z", "4")
+    node.set("pole_x", "10")
+    node.set("pole_y", "-2")
+    node.set("pole_z", "5")
+    assert(aim_on(&node))?
+    let world = Transform3.from_matrix(Mat4f.translation(Vec3f.new(10.0, -2.0, 4.0))).unwrap()
+    let pose = goods.stance_at(&node, 0.0, &world).unwrap()
+    let rig = goods.rig.clone().unwrap()
+    let rig = rig.get()
+    let expected = rig.aim_limb_world(
+        &rig.rest(),
+        "Root",
+        "Middle",
+        "Top",
+        &world,
+        Vec3f.new(10.4, -1.6, 4.0),
+        Vec3f.new(10.0, -2.0, 5.0),
+    )?
+    let expected = rig.palette(&expected)?
+    for i in 0..pose.palette.len() {
+        let actual = pose.palette[i].matrix()
+        let want = expected[i].matrix()
+        for k in 0..16 as usize {
+            assert_eq(actual.column_major()[k].to_bits(), want.column_major()[k].to_bits())?
+        }
+    }
+    for piece in goods.pieces.iter() {
+        let bounds = piece.pose_bounds(&pose).unwrap()
+        let lo = bounds.min()
+        let hi = bounds.max()
+        let skin = piece.skin.clone().unwrap()
+        let skin = skin.get()
+        let data = piece.mesh.corners()
+        for i in 0..data.len() / 12 {
+            let at = sprout_render3d
+                .posed_corner(
+                    data,
+                    i,
+                    skin.corners.as_slice(),
+                    skin.morphs.as_slice(),
+                    pose.palette.as_slice(),
+                    pose.weights.as_slice()[skin.first..skin.first + skin.count],
+                )
+                .unwrap()
+            assert(at.x >= lo.x && at.y >= lo.y && at.z >= lo.z && at.x <= hi.x && at.y <= hi.y && at.z <= hi.z)?
+        }
+    }
+    let second = Transform3.from_matrix(Mat4f.translation(Vec3f.new(10.3, -2.0, 4.0))).unwrap()
+    let other = goods.stance_at(&node, 0.0, &second).unwrap()
+    let actual = other.palette[2].matrix()
+    let want = pose.palette[2].matrix()
+    let mut differs = false
+    for k in 0..16 as usize {
+        differs = differs || (actual.column_major()[k] - want.column_major()[k]).abs() > 0.0001
+    }
+    assert(differs)?
+    node.set("aim_weight", "0")
+    assert(!aim_on(&node))?
 }

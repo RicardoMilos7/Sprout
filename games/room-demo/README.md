@@ -17,7 +17,7 @@ something lies on it.
 | Way out | `Area` | Hears `Entered` |
 | Crates | `Model3D` with [crate.glb](art/crate.glb) | Nothing |
 | North walls | `Material` with colour, surface and normal maps | Nothing |
-| Sapling | `Model3D` with [sapling.glb](art/sapling.glb): joints, a morph target and three animations | `greet` plays "Sway", "Wave" when the walker comes and "Hop" beside it |
+| Sapling | `Model3D` with [sapling.glb](art/sapling.glb): joints, a morph target and three animations | `greet` plays "Sway", layers "Wave" on the Top bone and aims toward the walker in world space, then plays "Hop" beside it |
 | Lamps, prize | `Model3D`, and a `Material` for the prize | `furnish` spawns them |
 
 Everything in [art](art) is original and drawn by [make_sample_models.py](../../scripts/make_sample_models.py),

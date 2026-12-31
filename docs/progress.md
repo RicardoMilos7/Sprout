@@ -551,8 +551,12 @@ root-motion-to-controller, authored state graphs, and automatic scene
 attachment remain separate acceptance work. The character API now includes
 world-space named two-bone aiming (the imported Sapling tip reaches the
 translated target and its attached hat follows), plus an explicit signed
-multi-loop root displacement and in-place visual pose API. They have not yet
-been wired to controller movement or authored scene constraints. The native
+multi-loop root displacement and in-place visual pose API. Model3D now exposes named world-space aims as fields in Studio and via
+`aim_limb` in systems; the room's Sapling layers its Wave and aims toward
+the nearby walker. Rendering and picking share the owner basis, and
+arbitrary aimed poses get a conservative palette/morph envelope rather than
+the sampled clip-only envelope. Ordinary un-aimed models keep shared GPU
+streams. Root motion has not yet been wired to controller movement. The native
 Linux exact-pin animation limb, root-delta and imported named-limb tests
 passed. Player scene WAV streaming also passed the selected long-WAV test
 on the same pin; compressed-stream and persistent playback cursors remain
