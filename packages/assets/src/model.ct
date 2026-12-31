@@ -1,12 +1,13 @@
-//! SMH2/SMH3: a static model with authored normals, tangents, texture coordinates,
+//! SMH2/SMH3/SMH4: a static model with authored normals, tangents, texture coordinates,
 //! materials and the images they use. Everything is little endian.
 //!
-//! - header: "SMH2" or "SMH3", then u32 counts of vertices, indices, parts, materials, images
+//! - header: "SMH2", "SMH3", or "SMH4", then u32 counts of vertices, indices, parts, materials, images
 //! - SMH2 vertices: 12 f32 each: position, normal, tangent + handedness, UV
 //! - SMH3 adds four linear RGBA f32 per vertex, including alpha
 //! - indices: u32, three per counterclockwise triangle
 //! - parts: u32 first index, index count and material
-//! - materials: 23 words, see `material`
+//! - SMH2/3 materials: 23 words, see `material`
+//! - SMH4 retains the colored stride and adds per-map UV metadata and unlit
 //! - images: u32 width and height each, then all RGBA8 pixels in the same order
 priv use identity.{AssetError, MAX_SOURCE}
 priv use source.u32le
@@ -19,6 +20,7 @@ priv const VERTEX: usize = 48
 priv const VERTEX_COLOR: usize = 64
 priv const PART: usize = 12
 priv const MATERIAL: usize = 92
+priv const MATERIAL_EXTENDED: usize = 212
 priv const NO_IMAGE: u32 = 0xffffffff
 
 struct ModelVertex : Copy, Clone {
@@ -47,12 +49,44 @@ enum ModelWrap : Copy, Clone, Eq, Debug {
     Mirror,
     Clamp,
 }
+/// Independent glTF-style material map transform. Scale first, rotate in
+/// radians, then translate. +V points down; derivative transforms omit offset.
+struct ModelUvTransform : Copy, Clone, Eq, Debug {
+    offset: [f32; 2],
+    scale: [f32; 2],
+    rotation: f32,
+}
+ModelUvTransform {
+    fn identity(): ModelUvTransform {
+        ModelUvTransform { offset: [0.0; 2], scale: [1.0; 2], rotation: 0.0 }
+    }
+    fn valid(&self): bool {
+        self.offset[0].is_finite()
+            && self.offset[1].is_finite()
+            && self.scale[0].is_finite()
+            && self.scale[1].is_finite()
+            && self.rotation.is_finite()
+    }
+    /// Row-major 2x2 linear portion, also applied to sampling derivatives.
+    fn matrix(&self): [f32; 4] {
+        let c = self.rotation.cos()
+        let s = self.rotation.sin()
+        [c * self.scale[0], -s * self.scale[1], s * self.scale[0], c * self.scale[1]]
+    }
+    fn apply(&self, uv: [f32; 2]): [f32; 2] {
+        let m = self.matrix()
+        [self.offset[0] + m[0] * uv[0] + m[1] * uv[1], self.offset[1] + m[2] * uv[0] + m[3] * uv[1]]
+    }
+}
 /// An image of this model and how to sample it.
 struct ModelMap : Copy, Clone, Eq, Debug {
     image: u32,
     wrap_u: ModelWrap,
     wrap_v: ModelWrap,
     linear: bool,
+    /// Authored effective UV set, with the selected coordinate stream in ModelVertex.uv.
+    texcoord: u32,
+    transform: ModelUvTransform,
 }
 /// Metallic-roughness parameters. Colors are linear; each map multiplies its
 /// factor. Base color and emissive maps hold sRGB, the other maps linear data.
@@ -64,6 +98,8 @@ struct ModelMaterial : Clone {
     alpha: ModelAlpha,
     alpha_cutoff: f32,
     double_sided: bool,
+    /// KHR_materials_unlit uses base color/tint/texture without illumination.
+    unlit: bool,
     normal_scale: f32,
     occlusion_strength: f32,
     base_color_map: Option<ModelMap>,
@@ -92,7 +128,7 @@ ModelMaterial {
         }
         for m in self.maps() {
             if let Option.Some(map) = m {
-                if map.image as usize >= images {
+                if map.image as usize >= images || map.texcoord >= 8 || !map.transform.valid() {
                     return false
                 }
             }
@@ -129,14 +165,28 @@ ModelData {
         ModelData { vertices: .new(), indices: .new(), parts: .new(), materials: .new(), images: .new() }
     }
     fn encode(&self): Result<List<u8>, AssetError> {
-        let colored = self.vertices.iter().any(|v| v.color != [1.0 as f32; 4])
+        let mut extended = false
+        for m in self.materials.iter() {
+            if m.unlit {
+                extended = true
+            }
+            for slot in m.maps() {
+                if let Option.Some(map) = slot {
+                    if map.texcoord != 0 || map.transform != ModelUvTransform.identity() {
+                        extended = true
+                    }
+                }
+            }
+        }
+        let colored = extended || self.vertices.iter().any(|v| v.color != [1.0 as f32; 4])
         let stride = if colored { VERTEX_COLOR } else { VERTEX }
+        let material_stride = if extended { MATERIAL_EXTENDED } else { MATERIAL }
         let mut size =
             HEAD as u64 +
             self.vertices.len() as u64 * stride as u64 +
             self.indices.len() as u64 * 4 +
             self.parts.len() as u64 * PART as u64 +
-            self.materials.len() as u64 * MATERIAL as u64
+            self.materials.len() as u64 * material_stride as u64
         for i in self.images.iter() {
             size += 8 + i.pixels.len() as u64
         }
@@ -144,7 +194,9 @@ ModelData {
             return Result.Err(AssetError.Limit)
         }
         let mut out = List<u8>.with_capacity(size as usize)
-        out.extend_from_slice(if colored { "SMH3".as_bytes() } else { "SMH2".as_bytes() })
+        out.extend_from_slice(
+            if extended { "SMH4".as_bytes() } else if colored { "SMH3".as_bytes() } else { "SMH2".as_bytes() },
+        )
         for n in [
             self.vertices.len(),
             self.indices.len(),
@@ -189,7 +241,7 @@ ModelData {
                 .Mask => 1,
                 .Blend => 2,
             }
-            word(&mut out, mode | (if m.double_sided { 4 } else { 0 }))
+            word(&mut out, mode | (if m.double_sided { 4 } else { 0 }) | (if m.unlit { 8 } else { 0 }))
             for slot in m.maps() {
                 match slot {
                     Option.Some(map) => {
@@ -203,6 +255,18 @@ ModelData {
                         word(&mut out, NO_IMAGE)
                         word(&mut out, 0)
                     }
+                }
+            }
+            if extended {
+                for slot in m.maps() {
+                    let (texcoord, transform) = match slot {
+                        Option.Some(map) => (map.texcoord, map.transform),
+                        Option.None => (0, ModelUvTransform.identity()),
+                    }
+                    word(&mut out, texcoord)
+                    real(&mut out, transform.offset[0..2])
+                    real(&mut out, transform.scale[0..2])
+                    word(&mut out, transform.rotation.to_bits())
                 }
             }
         }
@@ -251,6 +315,7 @@ struct ModelView : Copy, Clone {
     materials: usize,
     images: usize,
     priv colored: bool,
+    priv extended: bool,
     priv data: [u8],
 }
 struct ModelImageView {
@@ -278,8 +343,15 @@ ModelView {
     priv fn material_base(&self): usize {
         self.part_base() + self.parts * PART
     }
+    priv fn material_stride(&self): usize {
+        if self.extended {
+            MATERIAL_EXTENDED
+        } else {
+            MATERIAL
+        }
+    }
     priv fn image_base(&self): usize {
-        self.material_base() + self.materials * MATERIAL
+        self.material_base() + self.materials * self.material_stride()
     }
     fn vertex(&self, n: usize): Option<ModelVertex> {
         if n >= self.vertices {
@@ -341,11 +413,25 @@ ModelView {
         }
         Option.Some(low)
     }
-    priv fn map(&self, at: usize): Option<ModelMap> {
+    priv fn map(&self, base: usize, slot: usize): Option<ModelMap> {
+        let at = base + 52 + slot * 8
         let image = u32le(self.data, at)
         let how = u32le(self.data, at + 4)
         if image == NO_IMAGE {
             return Option.None
+        }
+        let extra = base + MATERIAL + slot * 24
+        let (texcoord, transform) = if self.extended {
+            (
+                u32le(self.data, extra),
+                ModelUvTransform {
+                    offset: [self.f(extra + 4), self.f(extra + 8)],
+                    scale: [self.f(extra + 12), self.f(extra + 16)],
+                    rotation: self.f(extra + 20),
+                },
+            )
+        } else {
+            (0, ModelUvTransform.identity())
         }
         Option.Some(
             ModelMap {
@@ -353,6 +439,8 @@ ModelView {
                 wrap_u: wrap_from(how) orelse return Option.None,
                 wrap_v: wrap_from(how >> 2) orelse return Option.None,
                 linear: how & 16 != 0,
+                texcoord,
+                transform,
             },
         )
     }
@@ -363,7 +451,7 @@ ModelView {
         if n >= self.materials {
             return Option.None
         }
-        let at = self.material_base() + n * MATERIAL
+        let at = self.material_base() + n * self.material_stride()
         let mut v: [f32; 12] = [0.0; 12]
         for i in 0..12 as usize {
             v[i] = self.f(at + i * 4)
@@ -384,11 +472,12 @@ ModelView {
                     _ => ModelAlpha.Blend,
                 },
                 double_sided: flags & 4 != 0,
-                base_color_map: self.map(at + 52),
-                metallic_roughness_map: self.map(at + 60),
-                normal_map: self.map(at + 68),
-                occlusion_map: self.map(at + 76),
-                emissive_map: self.map(at + 84),
+                unlit: flags & 8 != 0,
+                base_color_map: self.map(at, 0),
+                metallic_roughness_map: self.map(at, 1),
+                normal_map: self.map(at, 2),
+                occlusion_map: self.map(at, 3),
+                emissive_map: self.map(at, 4),
             },
         )
     }
@@ -417,10 +506,15 @@ ModelView {
 
 /// Check the framing only. Every accessor above stays inside `data` after it.
 fn model(data: [u8]): Result<ModelView, AssetError> {
-    if data.len() < HEAD || data[0] != 83 || data[1] != 77 || data[2] != 72 || (data[3] != 50 && data[3] != 51) {
+    if data.len() < HEAD
+        || data[0] != 83
+        || data[1] != 77
+        || data[2] != 72
+        || (data[3] != 50 && data[3] != 51 && data[3] != 52) {
         return Result.Err(AssetError.InvalidSource)
     }
-    let colored = data[3] == 51
+    let extended = data[3] == 52
+    let colored = data[3] >= 51
     let stride = if colored { VERTEX_COLOR } else { VERTEX }
     let mut n: [usize; 5] = [0; 5]
     for i in 0..5 as usize {
@@ -434,7 +528,16 @@ fn model(data: [u8]): Result<ModelView, AssetError> {
         || n[4] > MAX_MODEL_IMAGES {
         return Result.Err(AssetError.Limit)
     }
-    let v = ModelView { vertices: n[0], indices: n[1], parts: n[2], materials: n[3], images: n[4], colored, data }
+    let v = ModelView {
+        vertices: n[0],
+        indices: n[1],
+        parts: n[2],
+        materials: n[3],
+        images: n[4],
+        colored,
+        extended,
+        data,
+    }
     let table = v.image_base()
     let mut size = table as u64 + n[4] as u64 * 8
     if size > data.len() as u64 {
@@ -499,9 +602,9 @@ fn validate_model(data: [u8]): Result<(), AssetError> {
         return bad
     }
     for i in 0..v.materials {
-        let at = v.material_base() + i * MATERIAL
+        let at = v.material_base() + i * v.material_stride()
         let flags = u32le(data, at + 48)
-        if flags > 7 || flags & 3 == 3 || !v.material(i).unwrap().valid(v.images) {
+        if flags > (if v.extended { 15 } else { 7 }) || flags & 3 == 3 || !v.material(i).unwrap().valid(v.images) {
             return bad
         }
         for k in 0..5 as usize {
@@ -512,6 +615,17 @@ fn validate_model(data: [u8]): Result<(), AssetError> {
                 || wrap_from(how >> 2).is_none()
                 || (image == NO_IMAGE && how != 0) {
                 return bad
+            }
+            if v.extended && image == NO_IMAGE {
+                let extra = at + MATERIAL + k * 24
+                if u32le(data, extra) != 0
+                    || v.f(extra + 4) != 0.0
+                    || v.f(extra + 8) != 0.0
+                    || v.f(extra + 12) != 1.0
+                    || v.f(extra + 16) != 1.0
+                    || v.f(extra + 20) != 0.0 {
+                    return bad
+                }
             }
         }
     }
@@ -547,11 +661,30 @@ priv fn sample(): ModelData {
             alpha: .Mask,
             alpha_cutoff: 0.35,
             double_sided: true,
+            unlit: false,
             normal_scale: 0.8,
             occlusion_strength: 0.9,
-            base_color_map: Option.Some(ModelMap { image: 1, wrap_u: .Mirror, wrap_v: .Clamp, linear: true }),
+            base_color_map: Option.Some(
+                ModelMap {
+                    image: 1,
+                    wrap_u: .Mirror,
+                    wrap_v: .Clamp,
+                    linear: true,
+                    texcoord: 0,
+                    transform: ModelUvTransform.identity(),
+                },
+            ),
             metallic_roughness_map: Option.None,
-            normal_map: Option.Some(ModelMap { image: 0, wrap_u: .Repeat, wrap_v: .Repeat, linear: false }),
+            normal_map: Option.Some(
+                ModelMap {
+                    image: 0,
+                    wrap_u: .Repeat,
+                    wrap_v: .Repeat,
+                    linear: false,
+                    texcoord: 0,
+                    transform: ModelUvTransform.identity(),
+                },
+            ),
             occlusion_map: Option.None,
             emissive_map: Option.None,
         },
@@ -570,8 +703,32 @@ test "SMH2 round trips geometry, material values, sampling and images" {
     let m = v.material(0).unwrap()
     assert(m.base_color[3] == 0.4 && m.metallic == 0.5 && m.roughness == 0.6 && m.emissive[0] == 7.0)?
     assert(m.alpha == ModelAlpha.Mask && m.alpha_cutoff == 0.35 && m.double_sided && m.normal_scale == 0.8)?
-    assert_eq(m.base_color_map, Option.Some(ModelMap { image: 1, wrap_u: .Mirror, wrap_v: .Clamp, linear: true }))?
-    assert_eq(m.normal_map, Option.Some(ModelMap { image: 0, wrap_u: .Repeat, wrap_v: .Repeat, linear: false }))?
+    assert_eq(
+        m.base_color_map,
+        Option.Some(
+            ModelMap {
+                image: 1,
+                wrap_u: .Mirror,
+                wrap_v: .Clamp,
+                linear: true,
+                texcoord: 0,
+                transform: ModelUvTransform.identity(),
+            },
+        ),
+    )?
+    assert_eq(
+        m.normal_map,
+        Option.Some(
+            ModelMap {
+                image: 0,
+                wrap_u: .Repeat,
+                wrap_v: .Repeat,
+                linear: false,
+                texcoord: 0,
+                transform: ModelUvTransform.identity(),
+            },
+        ),
+    )?
     assert(m.occlusion_map.is_none())?
     let i = v.image(1).unwrap()
     assert_eq((i.width, i.height), (1, 2))?
@@ -604,7 +761,16 @@ test "SMH2 rejects every truncation and each out-of-range reference" {
     m.materials[0].metallic = 1.5
     assert(m.encode().is_err())?
     m = sample()
-    m.materials[0].base_color_map = Option.Some(ModelMap { image: 2, wrap_u: .Clamp, wrap_v: .Clamp, linear: false })
+    m.materials[0].base_color_map = Option.Some(
+        ModelMap {
+            image: 2,
+            wrap_u: .Clamp,
+            wrap_v: .Clamp,
+            linear: false,
+            texcoord: 0,
+            transform: ModelUvTransform.identity(),
+        },
+    )
     assert(m.encode().is_err())?
     m = sample()
     let _ = m.images[0].pixels.pop()
@@ -637,5 +803,35 @@ test "SMH3 retains linear vertex RGBA including transparent coverage, legacy sta
     m.vertices[0].color[3] = 2.0
     assert(m.encode().is_err())?
     m.vertices[0].color[3] = f32.NAN
+    assert(m.encode().is_err())?
+}
+
+test "SMH4 preserves each UV transform and unlit flags without changing legacy model layouts" {
+    let old = sample().encode()?
+    assert_eq(old[3], 50)?
+    let mut m = sample()
+    m.materials[0].unlit = true
+    let mut slot = m.materials[0].base_color_map.unwrap()
+    slot.texcoord = 1
+    slot.transform = ModelUvTransform { offset: [0.25, 0.5], scale: [2.0, -1.0], rotation: 0.0 }
+    m.materials[0].base_color_map = Option.Some(slot)
+    let bytes = m.encode()?
+    assert_eq(bytes[3], 52)?
+    assert_eq(bytes.len(), old.len() + 16 * 3 + 120)?
+    let view = model(bytes.as_slice())?
+    let read = view.material(0).unwrap()
+    assert(read.unlit && read.double_sided)?
+    assert_eq(read.base_color_map, Option.Some(slot))?
+    assert_eq(read.normal_map.unwrap().transform, ModelUvTransform.identity())?
+    assert_eq(read.base_color_map.unwrap().transform.apply([0.25, 0.25]), [0.75, 0.25])?
+    for n in 0..bytes.len() {
+        assert(validate_model(bytes.as_slice()[0..n]).is_err())?
+    }
+    slot.transform.rotation = f32.NAN
+    m.materials[0].base_color_map = Option.Some(slot)
+    assert(m.encode().is_err())?
+    slot.transform = ModelUvTransform.identity()
+    slot.texcoord = 8
+    m.materials[0].base_color_map = Option.Some(slot)
     assert(m.encode().is_err())?
 }

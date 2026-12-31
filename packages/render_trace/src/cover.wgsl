@@ -1,7 +1,7 @@
 // Coverage of the standard material at a candidate triangle intersection.
 // Texture color is sRGB, alpha is linear. Coordinates follow the same wrap
 // and nearest/bilinear rules as raster material maps at level zero.
-struct Coat { base:vec4f, glow:vec3f, metallic:f32, roughness:f32, texel:u32, size:vec2u, rules:vec4u }
+struct Coat { base:vec4f, glow:vec3f, metallic:f32, roughness:f32, texel:u32, size:vec2u, rules:vec4u, uv_matrix:vec4f, uv_extra:vec4f }
 @group(0) @binding(4) var<storage,read> coats:array<Coat>;
 @group(0) @binding(6) var<storage,read> texels:array<u32>;
 fn wrap_ray(i:i32,n:i32,mode:u32)->i32 {
@@ -17,11 +17,12 @@ fn ray_texel(c:Coat,x:i32,y:i32)->vec4f {
 }
 fn ray_picture(c:Coat,uv:vec2f)->vec4f {
     if c.size.x==0u || c.size.y==0u{return vec4f(1);}
+    let mapped=vec2f(dot(c.uv_matrix.xy,uv),dot(c.uv_matrix.zw,uv))+c.uv_extra.xy;
     if c.rules.w==0u {
-        let i=vec2i(floor(uv*vec2f(c.size)));
+        let i=vec2i(floor(mapped*vec2f(c.size)));
         return ray_texel(c,i.x,i.y);
     }
-    let p=uv*vec2f(c.size)-0.5;
+    let p=mapped*vec2f(c.size)-0.5;
     let i=vec2i(floor(p));let f=fract(p);
     return mix(mix(ray_texel(c,i.x,i.y),ray_texel(c,i.x+1,i.y),f.x),
                mix(ray_texel(c,i.x,i.y+1),ray_texel(c,i.x+1,i.y+1),f.x),f.y);

@@ -412,3 +412,28 @@ measure **only** broad-phase CPU candidates, not a game-view pick including
 camera transforms, model intersection, alpha or UI occlusion, and not the
 reference Windows PC. This is a building block for #149; it does not yet
 connect selection to the live game host.
+
+
+### Imported texture transforms and unlit surfaces (#178)
+
+SMH4 imported material maps may carry independent finite UV transforms:
+scale, rotate in radians, then translate. The renderer applies that affine
+map to sampling coordinates and its linear portion to both texture
+derivatives, including the tangent-space normal map. Old maps keep literal
+identity transforms. The unlit material flag multiplies base color, vertex
+tint and the base texture with ordinary alpha/sidedness and motion, but
+skips incident illumination and occlusion. It uses the same scene color
+management as other material results. Secondary traced base-map sampling
+uses the transform; unlit hits return their visual color without a lit BRDF
+(this is a visual approximation, not physical emissive material authoring).
+Different underlying UV streams on a primitive are not yet supported; equal
+streams with different authored IDs are allowed by the importer.
+
+Run the portable shader oracle with the actual GPU provider:
+
+```sh
+carrot run packages/render3d --example material_extensions --release
+```
+
+It compares the transformed base map with independent, explicitly baked UVs,
+and checks an unlit surface under dark and bright lighting.

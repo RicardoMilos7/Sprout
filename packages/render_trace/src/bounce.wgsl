@@ -28,6 +28,7 @@ fn path(start: vec3f, toward: vec3f, sun: bool) -> vec3f {
       break;
     }
     let s = surface_of(h, o, d);
+    if s.unlit { sum += left * s.albedo; break; }
     sum += left * s.glow;
     let v = -d;
     sum += left * direct_light(s, v);

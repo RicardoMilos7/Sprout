@@ -25,3 +25,8 @@ embedded binary code in these fixtures.
 the consecutive COLOR_0 and COLOR_1 accessor numbers exchanged in the GLB
 JSON, making the real normalized U8 RGBA stream the standard base-color tint
 and coverage source. The binary payload is unchanged.
+
+`upstream/material-extensions.glb` is the original upstream CC0 fixture:
+five independent UV transforms (including an equivalent second UV set),
+linear HDR emission and a separate alpha-mask unlit material, with unknown
+optional extension metadata mixed into the container.

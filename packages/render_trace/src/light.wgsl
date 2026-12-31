@@ -14,6 +14,7 @@ struct Surface {
   glow: vec3f,
   // The ray came from inside.
   back: bool,
+  unlit: bool,
 }
 fn surface_of(h: Hit, o: vec3f, d: vec3f) -> Surface {
   let t = tris[h.tri];
@@ -38,6 +39,7 @@ fn surface_of(h: Hit, o: vec3f, d: vec3f) -> Surface {
   s.metallic = c.metallic;
   s.roughness = c.roughness;
   s.glow = c.glow;
+  s.unlit = c.uv_extra.z > 0.5;
   return s;
 }
 // A start that does not hit the surface it leaves.

@@ -17,7 +17,7 @@ shell converter or URL downloaded by an importer.
   SMH2 (see below). Skins, animations and external URIs are refused; load
   an animated file with `import_character` (see below).
 
-An SMH2/SMH3 model keeps indices, normals, tangents, one UV set per material,
+An SMH2/SMH3/SMH4 model keeps indices, normals, tangents, one UV set per material,
 metallic-roughness factors, alpha modes, sampler settings and decoded RGBA8
 images:
 
@@ -30,7 +30,14 @@ images:
   SMH2 bytes are unchanged and render with white tint. The renderer consumes
   the first standard glTF color set.
 - **Images:** stored once each, however many materials share them.
-- **Refused, never dropped:** a material whose maps use different UV sets.
+- **Material extensions:** SMH4 retains an unlit flag and each map's own
+  UV transform (scale, rotation, offset) plus its effective authored set.
+  A material may share one coordinate stream, including different set indices
+  whose coordinates match exactly. Distinct coordinate streams on the same
+  primitive still fail explicitly rather than being sampled incorrectly.
+  Color, normal, mask, shadow and secondary base-map sampling use the map's
+  transform; the normal-map tangent derivatives use the linear portion.
+  Earlier SMH2 and SMH3 artifacts have identity transforms and lit materials.
 - **Limits:** 4,096 parts, 1,024 materials, 128 images and 8 MiB for the whole
   artifact, *including decoded pixels*. A 1024×1024 image is 4 MiB, so larger
   textures need to be separate `rgba8` assets for now.
@@ -54,7 +61,9 @@ let model = source.model(16 * 1024 * 1024)?
 
 `model_dependencies` reads only the bounded JSON header and validates the
 referenced local files for packaging; it does not decode images or load
-binary geometry. The live model loader watches each sidecar's size and
+binary geometry. `model_codec_requirements` uses that same secure bounded
+header read to identify required Draco/Basis codecs without opening sidecars
+or loading a native decoder. The live model loader watches each sidecar's size and
 modification time and reloads the model when a sidecar changes or appears.
 For the existing standalone cooked asset recipe, embedded GLB remains the
 supported format. Imported compressed geometry is decoded by the pinned official glTF package.
@@ -101,7 +110,7 @@ loader.submit_with(&store, files, Option.Some(cache),
 ```
 
 Cooked SRG1/SAU1/SMH1 inputs pass through, then the core importer checks their
-layout at publication. The versioned mesh recipe `sprout-official-media/2` (image/audio remain
+layout at publication. The versioned mesh recipe `sprout-official-media/3` (image/audio remain
 `sprout-official-media/1`) and original source digest participate in dependency and cache invalidation;
 changing converter behavior requires bumping the recipe.
 

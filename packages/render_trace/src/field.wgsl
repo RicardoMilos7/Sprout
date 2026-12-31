@@ -28,6 +28,7 @@ fn probes() -> i32 { return field.counts.x * field.counts.y * field.counts.z; }
   if (missed(h)) { return vec4f(sky_light(d, false), 1e4); }
   let s = surface_of(h, o, d);
   if (s.back) { return vec4f(0, 0, 0, -h.t); }
+  if s.unlit { return vec4f(s.albedo,h.t); }
   var light = s.glow + direct_light(s, -d);
   let around = field_at(s.at, s.normal, -d, s.normal);
   light += mix(sky_light(s.normal, false), around.around, around.sure) * s.albedo * (1.0 - 0.3 * s.metallic);
