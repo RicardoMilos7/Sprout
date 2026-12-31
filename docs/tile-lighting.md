@@ -38,7 +38,11 @@ a map without changing its shape uses a static-body transform. 3D meshes are
 bounded to 262,144 points and triangles per map. One-way platforms are planar
 only; a 3D map containing one is rejected with a conversion diagnostic, not
 silently made solid. Keep the existing 2D tile drawing separately from the
-3D presentation of your level.
+3D presentation of your level. The exact pinned Linux native Jolt Release tests
+`3D tile prisms preserve holes, reflection, masks, and old geometry on refusal`
+and `3D painted tiles hold a ball and a dug hole releases it` both passed (one
+focused test each). This is a real physics execution, not a physical display
+run or a claim about other native platforms.
 
 ## Set a base light for a night or cave
 
