@@ -41,21 +41,40 @@ For web games, see the [browser SlotStore and fresh-instance test](../../spikes/
 
 Native player and script hosts use `DiskSlots` for file names, menu operations,
 and verified loads. One stage-owned background writer keeps the immutable
-page snapshot, compresses pages independently and publishes a complete file
-atomically. The frame retains only immutable page references; a dirty page is
+page snapshot, builds and compresses the complete campaign payload on the
+worker, and publishes a complete file atomically. The frame retains only immutable page references; a dirty page is
 copied before a previously submitted save can see any change. Unlike old JSON
 saves, campaign limits are chosen by the game and hard-capped at 256 MiB of
 uncompressed content and 1,000,000 live rows. Unchanged custom stores can
 continue to read/write the plain text form. `SlotPack` also reads the original
 8 MiB JSON format for migrations.
 
-The slot catalog reads only the bounded `SPS2` prefix and index, not entity
-pages. It includes file size, timestamp, game-supplied values and an optional
-small RGBA8 thumbnail. Legacy files are listed with size and file date. Renaming never
-replaces an existing slot. Where no-replace atomic rename is unavailable, the
-adapter uses link-and-unlink. A stop in that fallback can keep both complete
-names. An invalid header
-is listed with an error so the user can distinguish damage from a missing save.
+The slot catalog reads only the bounded `SPS2` prefix/index or the bounded
+first-line index of a pretty JSON campaign, not its entity payload. It includes
+the exact file size, publication timestamp, up to 16 game-supplied values and
+an optional 64×64 RGBA8 thumbnail. Legacy files are listed with size and file
+date; their complete payload is checked only when loading. A corrupted index
+is listed with an error so a menu can distinguish damage from a missing save.
+A valid index is not proof of an intact entire campaign. Transport checkpoints
+with an unspecified publication date use the native file's date; if an atomic
+replacement races a listing, the adapter retries its metadata read once.
+
+`commands.save_readable("debug")` explicitly requests human-readable JSON;
+`commands.save_readable_with_notes("winter-debug", notes)` keeps the same
+menu preview as the default compressed save. Both execute on the native
+background worker. The byte limit includes the pretty text and metadata.
+Readable JSON can be substantially larger than its compressed equivalent,
+so it is opt-in. The original compact readable and legacy JSON formats also
+load. Checksums cover the canonical campaign and menu index, not whitespace;
+do not change saved values manually without recomputing the checksums.
+
+Renaming never replaces an existing slot. Windows, Linux/Android, and
+macOS/iOS use their atomic no-replace operations; if a filesystem does not
+support the primitive, the request fails and leaves the original and
+destination intact. A check followed by a replacing rename or a link followed
+by unlink is not an atomic substitute. A list/rename/delete/load request is
+available to ordinary game systems using the typed slot menu replies.
+
 
 The native executable exercises a real Stage, its background writer, a fresh
 Stage load and every entity, parent, typed relationship, clock and random
@@ -76,3 +95,18 @@ nine clean freezes was **14.742 µs**, dirty-page refresh and enqueue took
 **868.777 µs**, worker publication completed after **717.869 ms**, and a fresh
 load with the full oracle took **2.308 s**. These measurements do not certify
 16 ms on other hardware or on frames that replace every campaign page.
+
+### Save-menu and readable-format gate
+
+Run `carrot test packages/save_io --locked --offline -j1`. On native Linux
+x86-64 at exact Carrot `21d84931de7f`, the complete suite passed **7/7**.
+A real game Stage requested compact and readable background saves, then used
+its own SlotMenu replies to inspect the publication date, actual size, title
+values and chosen RGBA thumbnail. It renamed the readable slot, denied a
+second request targeting the occupied name, restored it, deleted it and
+loaded the original v1 JSON save. A 4 MiB deliberately invalid sparse body
+still exposed its bounded readable index; the loader rejected the oversized
+body and the catalog reported a damaged index. Two actual native moves racing
+for one empty destination produced exactly one winner, retaining the losing
+source and winning contents. These are native filesystem and Stage receipts,
+not reference-PC latency, Android/iOS device, or power-loss certification.

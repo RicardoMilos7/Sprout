@@ -738,8 +738,8 @@ A slot stores named fields and stable entity ids. Loading replaces opted-in
 component membership and values; it never replaces transient components or
 resources. A missing persistent entity is recreated with only its saved
 components: opt into `Name`, `Look` and `Transform` as needed, or construct
-the base scene before loading. Parent relationships and the simulation clock
-belong to full reload snapshots, not to the named-slot contract. New fields start
+the base scene before loading. Parent relationships and the simulation clock are absent from legacy named
+slots; opt into campaign slots below to include them in a player save. New fields start
 with their current typed default. Use `app.save_schema(version, converter)` to
 rename or transform older saved fields before validation. Format/version/area
 or game mismatch, bad checksums, duplicate ids/fields, invalid field values and
@@ -758,15 +758,42 @@ does not broaden what a game may load. Old saves still follow their original
 membership semantics and do not invent a hierarchy or a clock.
 
 Call `commands.save_with_notes("winter", notes)` to attach bounded title values
-and an optional 64×64-or-smaller RGBA8 thumbnail. `SlotMenu.replies()` yields the save result only
-after publication. `commands.list_slots()`, `rename_slot`, and `delete_slot`
-use the same replies. A native player or script host starts one background
-writer lazily and allows two outstanding writes; attempts to edit a busy slot
-refuse without risking the previous file. A custom store still receives text
-through `SlotStore`, or can use `Stage.freeze_slot()` and `SlotPack.encode_text`
-explicitly. Large compressed file reads replace the stage only after typed
+and an optional 64×64-or-smaller RGBA8 thumbnail. The default campaign is a
+compressed archive. For a human-readable debugging save, use
+`commands.save_readable("winter-debug")`, or attach the same metadata with
+`commands.save_readable_with_notes("winter-debug", notes)`. Campaign slots
+must be enabled first; the larger pretty JSON still obeys the game's selected
+byte limit. The native background writer performs either serialization after
+the immutable snapshot is taken.
+
+```carrot
+use sprout_game.{Commands, Param, SlotNotes, SlotPicture}
+
+fn checkpoint(commands: Commands) {
+    let notes = SlotNotes {
+        unix_seconds: 0, // filled at publication by the native worker
+        values: [Param.new("season", "winter"), Param.new("counties", "300000")].to_list(),
+        picture: Option.Some(SlotPicture { width: 1, height: 1,
+            rgba: [255 as u8, 24, 0, 255].to_list() }),
+    }
+    let _ = commands.save_with_notes("winter", notes)
+}
+```
+
+`SlotMenu.replies()` yields a save result only after publication. A successful
+`commands.list_slots()` reply contains the bounded menu catalog; inspect each
+row's `name`, `bytes`, `notes.unix_seconds`, `notes.values`,
+`notes.picture` and `problem`. Use `commands.rename_slot("winter", "archive")`
+or `commands.delete_slot("archive")` to queue a host operation. Confirm its
+reply instead of assuming submission succeeded. A native player or script
+host starts one background writer lazily and allows two outstanding writes;
+attempts to edit a busy slot refuse without risking the previous file.
+A custom store still receives text through `SlotStore`, or can use
+`Stage.freeze_slot()` and `SlotPack.encode_text` / `encode_readable` explicitly.
+Large compressed or readable file loads replace the stage only after typed
 content and its parent graph pass validation. For the native round-trip and
 performance command see [the save adapter](../save_io/).
+
 
 ### Configure the generated Studio App
 
