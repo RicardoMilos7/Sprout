@@ -10,6 +10,8 @@ qualification.
 
 ### Added
 
+- Game screens can show made textures, embed 2D and 3D cameras, and draw a named custom element from simple marks. Unchanged captures and drawing geometry are retained; pointer presses report the original drawing coordinates (#196). See [game drawing](docs/game-drawing.md#textures-in-game-screens).
+
 - Game input profiles support modifier-key shortcuts, one-shot rebinding of navigation keys, and native clipboard shortcuts in game text fields (#174).
 - Editing part of a made mesh updates only the affected triangles in its existing 2D or 3D GPU buffer. Shared corners keep their adjoining flat normals and bounds correct (#186). A WGSL `// sprout: cutout` header makes its holes match the sun and lamp shadows and contact depth.
 - Studio can edit several tile levels at once, with separate undo and recovery. Double-click a TileMap in the hierarchy to open its file. The Tile map pane can open, create, copy, rename and delete levels, and Play offers to save first (#190).
