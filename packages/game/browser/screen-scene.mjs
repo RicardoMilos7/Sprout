@@ -8,6 +8,9 @@ import {gameSaveFunctions} from "./sprout-save-slots.mjs";
 import {bulkFunctions} from "./sprout-bulk.mjs";
 
 const supported = new Set(["Column", "Row", "Grid", "Stack", "Scroll", "Text", "Button", "Input", "Check", "Slider", "Bar", "Space"]);
+const settingNames = new Set(["Text", "Value", "Range", "On", "Width", "Height", "Grow", "Gap", "Pad", "Columns",
+  "Align", "Size", "Color", "Back", "Round", "Enabled", "Spoken", "Hint", "At", "Sends"]);
+const align = {Start:"start",Center:"center",End:"end",Fill:"stretch"};
 const MAX_SCREENS = 32, MAX_NODES = 10000, MAX_EVENTS = 64;
 const entries = obj => Object.entries(obj ?? {});
 const variant = obj => {
@@ -16,6 +19,16 @@ const variant = obj => {
   return values[0];
 };
 const props = v => Object.fromEntries((v.set ?? []).map(variant));
+// Carrot's JSON enum codec emits a scalar for one payload field and a
+// positional array for multiple fields, including named enum variants.
+const tuple = (body, count) => {
+  if (!Array.isArray(body) || body.length !== count) throw Error("Malformed screen tuple");
+  return body;
+};
+const screenName = name => {
+  if (typeof name !== "string" || name.length < 1 || name.length > 128) throw Error("Invalid screen name");
+  return name;
+};
 const children = v => v.items ?? [];
 const fail = why => { throw Error(why); };
 const at = (root, path) => path.reduce((node, i) => {
@@ -26,9 +39,18 @@ const check = (v, depth = 0, count = {value: 0}) => {
   if (!v || depth > 32 || ++count.value > MAX_NODES || !supported.has(v.kind)) {
     fail("Unsupported element in screen-only browser scene: " + v?.kind);
   }
-  const p = props(v);
-  for (const k of ["Rich", "Chart", "Diagram", "Drawing", "Camera", "Tip", "Menu", "Drags", "Takes"]) {
-    if (p[k] !== undefined) fail("Unsupported browser screen setting: " + k);
+  if (!Array.isArray(v.set) || !Array.isArray(v.items) || (v.table !== undefined && (!Array.isArray(v.table) || v.table.length))) {
+    fail("Malformed or unsupported table/element payload");
+  }
+  const seen = new Set();
+  for (const setting of v.set) {
+    const [name,value] = variant(setting);
+    if (!settingNames.has(name) || seen.has(name)) fail("Unsupported or duplicate browser screen setting: " + name);
+    if (name === "At" && (depth !== 0 || !Array.isArray(value) || value.length !== 2 || value.some(place => !Object.hasOwn(align,place)))) {
+      fail("Invalid browser screen placement");
+    }
+    if (name === "Align" && !Object.hasOwn(align,value)) fail("Invalid browser element alignment");
+    seen.add(name);
   }
   for (const child of children(v)) check(child, depth + 1, count);
 };
@@ -45,35 +67,41 @@ export class ScreenSceneModel {
     for (const item of news) {
       const [kind, body] = variant(item);
       switch (kind) {
-        case "Open":
-          check(body.view);
-          next.set(body.name, {layer: body.layer, view: structuredClone(body.view)});
+        case "Open": {
+          const [name,layer,view] = tuple(body,3);
+          screenName(name);
+          if (!Number.isSafeInteger(layer)) fail("Invalid screen layer");
+          check(view);
+          next.set(name, {layer, view: structuredClone(view)});
           break;
+        }
         case "Close":
-          next.delete(body.name);
+          next.delete(screenName(body));
           break;
         case "Change": {
-          const old = next.get(body.name);
-          if (!old || !Array.isArray(body.changes)) fail("Screen patch without an open screen");
+          const [name,changes] = tuple(body,2);
+          const old = next.get(screenName(name));
+          if (!old || !Array.isArray(changes)) fail("Screen patch without an open screen");
           let view = structuredClone(old.view);
-          for (const diff of body.changes) {
-            const [type, d] = variant(diff);
-            if (!Array.isArray(d.at) || d.at.length > 32) fail("Invalid screen patch path");
+          for (const diff of changes) {
+            const [type, value] = variant(diff);
+            const [path,payload] = tuple(value,2);
+            if (!Array.isArray(path) || path.length > 32) fail("Invalid screen patch path");
             if (type === "Whole") {
-              if (d.at.length === 0) view = structuredClone(d.view);
+              if (path.length === 0) view = structuredClone(payload);
               else {
-                const parent = at(view, d.at.slice(0, -1));
-                at(view, d.at); // validate replacement target before changing it
-                parent.items[d.at.at(-1)] = structuredClone(d.view);
+                const parent = at(view, path.slice(0, -1));
+                at(view, path); // validate replacement target before changing it
+                parent.items[path.at(-1)] = structuredClone(payload);
               }
             } else if (type === "Set") {
-              at(view, d.at).set = structuredClone(d.set);
+              at(view, path).set = structuredClone(payload);
             } else if (type === "Items") {
-              const node = at(view, d.at);
+              const node = at(view, path);
               const oldKids = children(node);
-              if (!Array.isArray(d.items) || d.items.length > MAX_NODES) fail("Too many screen children");
+              if (!Array.isArray(payload) || payload.length > MAX_NODES) fail("Too many screen children");
               const seen = new Set();
-              node.items = d.items.map(kid => {
+              node.items = payload.map(kid => {
                 const [which, v] = variant(kid);
                 if (which === "New") return structuredClone(v);
                 if (which !== "Old" || seen.has(v) || !Number.isSafeInteger(v) || v < 0 || v >= oldKids.length) {
@@ -85,7 +113,7 @@ export class ScreenSceneModel {
             } else fail("Unsupported browser screen patch: " + type);
           }
           check(view);
-          next.set(body.name, {layer: old.layer, view});
+          next.set(name, {layer: old.layer, view});
           break;
         }
         // Rules alone are configuration, not a feature request. An actual
@@ -123,7 +151,7 @@ function makeNode(doc, screen, view, emit, enabled, path) {
       el.style.gridTemplateColumns = "1fr";
     }
     if (view.kind === "Scroll") el.style.overflow = "auto";
-    if (p.Align) el.style.alignItems = ({Start:"start",Center:"center",End:"end",Fill:"stretch"})[p.Align] ?? "start";
+    if (p.Align) el.style.alignItems = align[p.Align] ?? "start";
     for (let i=0; i<children(view).length; ++i) {
       const child = makeNode(doc, screen, view.items[i], emit, live, path + "/" + i);
       if (view.kind === "Stack") child.style.gridArea = "1 / 1";
@@ -179,6 +207,11 @@ function render(root, model, emit) {
     const section = doc.createElement("section");
     section.dataset.sproutScreen = name;
     section.setAttribute("aria-label", name);
+    section.style.gridArea = "1 / 1";
+    const [x,y] = props(info.view).At ?? ["Start","Start"];
+    // Screen placement treats Fill as Start, unlike container alignment.
+    section.style.justifySelf = x === "Fill" ? "start" : align[x];
+    section.style.alignSelf = y === "Fill" ? "start" : align[y];
     section.append(makeNode(doc, name, info.view, emit, true, ""));
     fragment.append(section);
   }
@@ -205,6 +238,20 @@ export async function screenScene({instantiate, source, startup, game, storage, 
   const model = new ScreenSceneModel();
   let events = [], held = [], disposed = false, fault = "", lastFrame = 0;
   let frameTimes = [];
+  // Dedicated surface: give all screens the same grid cell, matching their
+  // authored layer order and alignment. Restore the caller's original style.
+  const savedStyle = root?.getAttribute("style");
+  if (root) {
+    root.style.display = "grid";
+    root.style.gridTemplate = "minmax(0, 1fr) / minmax(0, 1fr)";
+    root.style.alignContent = "stretch";
+  }
+  const restoreSurface = () => {
+    if (!root) return;
+    root.replaceChildren();
+    if (savedStyle === null) root.removeAttribute("style");
+    else root.setAttribute("style", savedStyle);
+  };
   const emit = event => {
     if (events.length >= MAX_EVENTS) fail("Too many screen events before a frame");
     events.push(event);
@@ -222,17 +269,21 @@ export async function screenScene({instantiate, source, startup, game, storage, 
       const frame = JSON.parse(text);
       if (!Number.isSafeInteger(frame.frame) || frame.frame !== lastFrame + 1) fail("Noncontiguous browser scene frame");
       lastFrame = frame.frame;
-      if (model.apply(frame.screens) && root) render(root, model, emit);
-      onFrame(frame);
+      try {
+        if (model.apply(frame.screens) && root) render(root, model, emit);
+        onFrame(frame);
+      } catch (error) { problem(error.message); throw error; }
       return "ok";
     })],
     ["sprout.scene.error", textFunction(why => { problem(why); return "ok"; })],
   ]);
-  const wasm = await instantiate(source, {functions: browserFunctions(calls, gameSaveFunctions(game, storage, textFunction, bulkFunctions))});
+  let wasm;
   try {
+    wasm = await instantiate(source, {functions: browserFunctions(calls, gameSaveFunctions(game, storage, textFunction, bulkFunctions))});
     if (wasm.callExport("start") !== 1) fail(fault || "Could not start browser scene");
   } catch (error) {
-    try { wasm.callExport("stop"); } finally { wasm.dispose(); }
+    try { if (wasm) { try { wasm.callExport("stop"); } finally { wasm.dispose(); } } }
+    finally { restoreSurface(); }
     throw error;
   }
   return {
@@ -260,7 +311,7 @@ export async function screenScene({instantiate, source, startup, game, storage, 
       if (disposed) return;
       disposed = true;
       try { wasm.callExport("stop"); }
-      finally { wasm.dispose(); if (root) root.replaceChildren(); }
+      finally { wasm.dispose(); restoreSurface(); }
     },
   };
 }

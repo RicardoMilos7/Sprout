@@ -67,7 +67,7 @@ try {
   press(app,"market","load"); coins(app,17);
   assert.match(text(view(app,"market")), /Market for Ada/);
   const old = app.model.views.get("market");
-  assert.throws(() => app.model.apply([{Change:{name:"market",changes:[{Set:{at:[999],set:[]}}]}}]));
+  assert.throws(() => app.model.apply([{Change:["market",[{Set:[[999],[]]}]]}]));
   assert.equal(app.model.views.get("market"), old);
   for (let i=0;i<120;i++) step(app);
   const times = app.timings().sort((a,b)=>a-b);
@@ -79,13 +79,20 @@ try {
 // A partially applied diff and a world-only element must not publish.
 const model = new ScreenSceneModel();
 const button = {kind:"Button",key:"x",set:[{Text:"X"}],items:[]};
-model.apply([{Open:{name:"one",layer:0,view:{kind:"Column",key:"",set:[],items:[button]}}}]);
+model.apply([{Open:["one",0,{kind:"Column",key:"",set:[],items:[button]}]}]);
 const original = model.views.get("one");
-assert.throws(() => model.apply([{Change:{name:"one",changes:[
-  {Set:{at:[0],set:[{Text:"Y"}]}}, {Whole:{at:[5],view:button}}
-]}}]));
+assert.throws(() => model.apply([{Change:["one",[
+  {Set:[[0],[{Text:"Y"}]]}, {Whole:[[5],button]}
+]]}]));
 assert.equal(model.views.get("one"),original);
-assert.throws(() => model.apply([{Open:{name:"bad",layer:2,view:{kind:"Camera",set:[],items:[]}}}]));
+assert.throws(() => model.apply([{Open:["bad",2,{kind:"Camera",set:[],items:[]}]}]));
 assert(!model.views.has("bad"));
-model.apply([{Change:{name:"one",changes:[{Items:{at:[],items:[{New:{...button,key:"y"}},{Old:0}]}}]}}]);
+model.apply([{Change:["one",[{Items:[[],[{New:{...button,key:"y"}},{Old:0}]]}]]}]);
 assert.equal(model.views.get("one").view.items[1].key,"x");
+
+// A setting not implemented by this profile is never silently discarded.
+assert.throws(() => model.apply([{Open:["picture",0,{...button,set:[{Picture:"art/icon.png"}]}]}]));
+assert(!model.views.has("picture"));
+// Reject an object masquerading as the named enum rather than guessing shape.
+assert.throws(() => model.apply([{Open:{name:"invalid",layer:0,view:button}}]));
+assert(!model.views.has("invalid"));

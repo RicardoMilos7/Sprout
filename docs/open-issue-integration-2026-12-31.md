@@ -55,6 +55,35 @@ This is a working branch, not a release or a claim that every open issue is clos
 | [#61 [M10] Package Android and iOS apps through the same export CLI](https://github.com/RicardoMilos7/Sprout/issues/61) | Partial / hosted device gate | Android/iOS unsigned builds and native C ABI input/recreate/relaunch; revised emulator/simulator input and physical install gates not yet rerun. |
 | [#59 [M10] Gate: web and mobile export](https://github.com/RicardoMilos7/Sprout/issues/59) | Umbrella | Web and mobile gate remains open until real sample runs. |
 
+## Migration receipts with Carrot 46770beb526b
+
+The compiler and package migration is still in progress. Coherent changes are
+pushed to this branch while their remaining hosted/native gates run.
+
+- #178: project reading now preserves supported Meshopt, Draco and Basis
+  extensions and HDR emissive strength. Native asset_import **27/27** with
+  actual configured codecs, strict lint. Backward-compatible SMH3 retains
+  vertex RGBA, including alpha; source-checked static/skinned paths and renderer
+  oracle, native pixel qualification pending.
+- #197: child-only lazy row retention and independent roving cell/Tab focus.
+  Actual native Player Driver **10/10** with the corrected compiler, including
+  direct focus of previously non-Tab cells and moving stripe/identity. Mounted
+  10k table latency/reference-PC acceptance still requires measurement.
+- #144: weighted rich text now requests and measures the native face it paints.
+  Source check passes; native multilingual execution and Windows glyph coverage
+  remain separate gates.
+- #179: official bounded cancellable FileDecoder integration for four codecs,
+  producer-owned streams and decoded-size policy. Native source checks pass,
+  native PCM/ring tests pending; live listener cursor serialization is not
+  implied by requested-start serialization.
+- #165/#193: atomic no-replace and descriptor-bound bounded reads source-check
+  with native save and project code. Browser slot bulk transfer and bundle
+  integration source-check. Actual Stage export and multipart browser tests
+  remain in qualification.
+- Media provenance and notice checks pass with upstream repaired packages.
+  All 62 Python tooling tests passed before subsequent source changes; the
+  media inventory suite was rerun on each new fixture checkpoint.
+
 ## Upstream reports
 
 See [Blocked work](blocked.md#december-31-open-issue-integration-additional-upstream-reports) for 35 distinct compiler, standard library, Radish, GPU, audio, glTF and networking follow-ups discovered with this pin.

@@ -40,9 +40,10 @@ export function gameSaveFunctions(game, storage, textFunction, bulkFunctions) {
     }
     return ['sprout/slots/v1/' + game + '/' + area + '/' + slot, message.slice(third + 1)];
   }
-  function store(key, value) {
+  function store(key, value, byteLength) {
     if (!value) throw new TypeError('Empty slot');
-    boundedUtf8(value, SLOT_BYTES);
+    if (byteLength === undefined) boundedUtf8(value, SLOT_BYTES);
+    else if (byteLength > SLOT_BYTES) throw new RangeError('Slot exceeds byte limit');
     // setItem either replaces the old value or throws, e.g. for quota.
     storage.setItem(key, value);
   }
@@ -50,7 +51,9 @@ export function gameSaveFunctions(game, storage, textFunction, bulkFunctions) {
     ['sprout.slot.read', textFunction(message => {
       const [key, rest] = split(message);
       if (rest !== '') throw new TypeError('Unexpected bytes in read');
-      return storage.getItem(key) ?? '';
+      const value = storage.getItem(key) ?? '';
+      boundedUtf8(value, 1024 * 1024);
+      return value;
     })],
     ['sprout.slot.write', textFunction(message => {
       const [key, value] = split(message);
@@ -66,8 +69,11 @@ export function gameSaveFunctions(game, storage, textFunction, bulkFunctions) {
       maxBytes: SLOT_BYTES + HEADER_BYTES,
       maxTransfers: 1,
       receive(bytes) {
-        const [key, value] = split(decoder.decode(bytes));
-        store(key, value);
+        const message = decoder.decode(bytes);
+        const [key, value] = split(message);
+        // split proved the routing header is ASCII, so its UTF-16 length
+        // is exactly its UTF-8 byte count. The decoder validated the rest.
+        store(key, value, bytes.length - (message.length - value.length));
       },
       provide(selector, available) {
         if (selector.length > HEADER_BYTES) throw new RangeError('Invalid slot selector');
