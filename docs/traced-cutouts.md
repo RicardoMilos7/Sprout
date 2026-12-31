@@ -35,6 +35,38 @@ equivalent emissive raster scene: 2,912 interior pixels within one output
 code, first fenced reference draw 3.580 s on the ray-query software lane.
 Naga 31.0.1 independently parsed and validated both candidate shaders.
 Exact render_trace all-target check/strict lint and Player test source check
-passed. Full native Player/Studio, animated and procedural geometry
-updates, transparent reflections, physical reference GPU timing and
+passed. Full native Player/Studio, transparent reflections, physical reference GPU timing and
 sharp rim comparison are not yet qualified.
+
+## Moving ray geometry
+
+`TraceScene.update_corners` replaces a same-size triangle stream in its
+reserved shape slot, rebuilds that shape's lower BVH or BLAS, and requires
+`place` to rebuild the enclosing tree. Invalid geometry is rejected before
+upload. Built-in procedural mesh edits now mirror the exact changed expanded
+triangle ranges into the same shared Player/Studio ledger; skinned and
+morphed meshes mirror the current pose on the CPU without GPU readback.
+The ordinary raster pose remains GPU-deformed. Geometry versions avoid
+rebuilding unchanged poses; topology-size changes allocate a replacement
+slot and use the existing bounded scene refresh strategy.
+
+```sh
+carrot run packages/render_trace --example dynamic_rays --locked --release -j1
+SPROUT_FORCE_SOFTWARE_RAYS=1 carrot run packages/render_trace --example dynamic_rays --locked --release -j1
+carrot run games/skin-demo --locked --release -j1
+```
+
+On the same Vulkan llvmpipe adapter, twelve successive 512-triangle updates
+checked moving nearest hits and preserved exact triangle capacity and
+reported storage. After two warm-up updates, fenced update+place median/max
+was 458/534 µs for the ray-query API (41,280 bytes), and 877/984 µs for the
+explicit software BVH (74,176 bytes). The cutout reference oracle on that
+software BVH also passed 2,912 interior pixels within one code, 5.647 s
+for the first fenced 16-path draw. The native skin-demo compared the CPU
+trace corner mirror to all twelve GPU stream values of three corners in
+all ten valid poses, tolerance 2e-5, including morph and nonuniform scale.
+
+These are software adapter/component results, not a fully mounted traced
+Player or a physical GPU budget. Animated CPU mirroring and lower-tree
+rebuild cost can grow with the number of unique poses/triangles; neither
+hardware BLAS refitting nor GPU-only dynamic ray deformation is claimed.
