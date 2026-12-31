@@ -105,7 +105,10 @@ pushed to this branch while their remaining hosted/native gates run.
   WebTransport + native UDP Stage joined the same authority; 49/62 frames,
   exact x=600, peers/pong/rejection and two clean leave replies. Wrong pin,
   ticket and origin refused. This is local real transport, not physical
-  multi-computer or 200 H3 peer scale.
+  multi-computer or 200 H3 peer scale. Separate verified real WSS under Chromium
+  with browser sandbox ON and isolated NSS CA: 46 browser / 63 native UDP
+  frames, exact x=600 and authority two leave/replies, peers and refusal.
+  No TLS bypass.
 - #157: ordinary resource handlers can opt into bounded owned disjoint worker
   projections with deterministic publish and serial barriers. Source checks
   pass; actual native Debug **3/3** passed after ordering change-window

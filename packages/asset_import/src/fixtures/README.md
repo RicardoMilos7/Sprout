@@ -30,3 +30,9 @@ and coverage source. The binary payload is unchanged.
 five independent UV transforms (including an equivalent second UV set),
 linear HDR emission and a separate alpha-mask unlit material, with unknown
 optional extension metadata mixed into the container.
+
+The seven GLBs in `../../fuzz/corpus/gltf_bytes/` are byte-identical copies
+of these fixtures: `triangle.glb`, `rich.glb`, and the five files of the same
+name in `upstream/` (basis-required, colors-alpha, draco-flat,
+material-extensions, meshopt-triangles). They retain CC0-1.0 provenance.
+The other corpus entries are synthetic bytes, not third-party media.
