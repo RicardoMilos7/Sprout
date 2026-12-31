@@ -16,7 +16,8 @@ The server has already applied four turns. The new player gets a bounded, compre
 from tick two, restores its own Stage, catches up using the recorded turns, then
 contributes inputs to each new simulation tick. A seeded impairment queue models
 150 ms one-way delay, 5% loss and reordering in both directions. The assertion
-requires slow-seat waiting, dropped traffic and a real reliable retry. The demo
+requires slow-seat waiting and a real reliable retry after intentionally losing
+the first checkpoint packet even if the modeled loss hits acknowledgments only. The demo
 then opens the saved input history in a separate replay process and compares
 its Stage trace to both network peers and an independent arithmetic oracle. Finally it deliberately changes one
 field and checks that the diagnostic gives the first divergent entity and field.
@@ -26,3 +27,7 @@ sample credential and temporary certificate are for local testing, not public
 servers. A real lobby binds each authenticated account to its own seat and
 negotiates compatibility before publishing a checkpoint. This is a headless
 loopback test, not a physical two-computer session or a WAN capacity benchmark.
+
+For the smallest offline example, see [a typed local turn](../../packages/game/examples/lockstep_local.ct).
+The example source also checks for wasm32-browser, Android arm64, Windows x64
+and macOS arm64 without importing a native transport.
