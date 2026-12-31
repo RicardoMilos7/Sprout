@@ -406,9 +406,9 @@ only composes chains with pictured descendants; the World inspector caches
 its stable ID index across repeated page requests. Search for an exact
 component type (including sparse types) or enter `name:substring` for
 case-insensitive object names. A name-only edit invalidates name results;
-unrelated payload writes do not. The shared scene/live/save
-content limit is 300,000; typical games keep their 16,384 default and larger
-games call `App.set_entity_capacity` before starting.
+unrelated payload writes do not. Scene, prefab and save-slot content share
+a 300,000-entity cap. Typical games keep their 16,384 live default; call
+`App.set_entity_capacity` before starting a larger simulation.
 
 ```sh
 carrot test packages/game --locked -j1 "transformless entities stay" "world browser pages" "world name searches"
@@ -418,7 +418,24 @@ All three native tests passed on Linux x86-64 at compiler `21d84931de7f`.
 They exercise render deltas, an invisible ancestor, dense and sparse component
 filters, a paged Unicode name search and invalidation after an in-place rename,
 and a real Stage save/restore.
-This does not certify reference-PC timing or a 300,000-entity save.
+
+```sh
+carrot run packages/game --example whole_world --locked --release -j1
+carrot run packages/game_scene --example large_scene --locked --release -j1
+python benches/whole_world.py --out .sprout/whole-world.json
+```
+
+The scheduler example runs a fixed typed query over 300,000 transformless
+provinces and exercises a reverse relation with 4,096 live sources. A single
+Linux x86-64 Release process at the pinned compiler measured 61 samples per
+operation: fixed-system median/p99 **1.499/1.562 ms**, frame publication
+**4.376/44.255 µs**, cached World page **33.550/63.975 µs**, and reverse
+relations **7.261/13.240 µs**. RSS grew by 60,424,192 bytes from before Stage
+creation to the first live frame, about **201.4 bytes/entity** for this
+workload. Those figures are not a reference-PC or renderer claim. The
+workflow compares three alternating same-machine pairs when the base uses
+the same workload and compiler, reporting repeated slowdowns above 10%.
+Full-size campaign save/reload verification is separate (#165).
 
 ## Evidence conventions
 
