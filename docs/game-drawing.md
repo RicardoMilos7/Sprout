@@ -240,3 +240,38 @@ and Stage handoff regressions are in
 `carrot test packages/player --locked --lib 'screen query'`. Reference-PC
 point and box timing is separate; use the ignored 10,000-object host benchmark
 under the same package and report the prepared query times and buildup time.
+
+## Textures in game screens
+
+For a color texture made by `Graphics.texture`, pass `texture.name().as_str()` to
+`Ui.picture`. The open screen keeps the texture alive, just as a sprite or material
+does. A changed texture appears in the next game picture without re-opening the view;
+an unchanged texture does not rebuild the UI image. Screen previews use a bounded
+512-pixel maximum edge from the original RGBA data, with no GPU readback.
+
+## Draw a screen element
+
+```carrot,ignore
+use sprout_game.{DrawMark, ScreenDrawing, Ui}
+
+let marks = ScreenDrawing.new(240.0, 120.0)
+    .with(DrawMark.Box { x: 0.0, y: 0.0, width: 240.0, height: 120.0, radius: 5.0, color: 0x12161cff })
+    .with(DrawMark.Line { x1: 10.0, y1: 20.0, x2: 200.0, y2: 80.0, width: 2.0, color: 0x55cc88ff })
+Ui.drawing("Survey map", marks).key("survey")
+```
+
+Marks are lines, rectangles, ovals, images or text, painted in list order. Give every
+drawing a name that means something without its pixels. To make it interactive,
+attach `.sends(&Survey { point: ScreenPoint.default() }, into: "point")`; a press
+reports a `ScreenPoint` in the drawing's original units after any layout resize.
+Keyboard or assistive activation chooses the center. Unchanged views keep their
+retained picture and the game sends no new marks.
+
+## A scene camera in an element
+
+`Ui.camera("Scouting camera", ScreenCamera.new(entity_id, 320, 180))` displays the 2D
+or 3D camera on that entity without making it the main game camera. Width and height
+are the render resolution, each at most 512 pixels; ordinary UI sizing still controls
+the placement. Up to two camera previews are rendered per game window. Preview
+captures are reused until the scene, made graphics or animation changes. A changed
+preview is captured and copied once; remove it from the view when it is not needed.
