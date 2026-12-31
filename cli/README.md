@@ -154,6 +154,25 @@ It also holds how the picture is made, in the same window under **Picture**:
   Preview the result and list any dynamically loaded files with repeatable
   `--file PATH` before making the trimmed archive. Without opt-in, all media
   is still shipped.
+- A selected source model with required Draco or Basis Universal compression
+  must have its decoder in the destination package. The exporter includes the
+  pinned Carrot SDK's native Draco provider and original notices when a model
+  is selected. A developer can explicitly set `SPROUT_DRACO_REDIST_DIR` to a
+  reviewed directory containing the native `carrot_draco.dll`,
+  `libcarrot_draco.dylib` or `libcarrot_draco.so`, plus `LICENSE-DRACO` and
+  `NOTICE-DRACO.md` from that provider. Optional glTF compressed sources can
+  still use their uncompressed core fallback. KTX2 is included in media
+  selection and glTF dependencies; arbitrary code-based loads are kept with
+  `--file`.
+- KTX/Basis is an optional separate redistribution: `SPROUT_KTX_REDIST_DIR`
+  must identify a publisher-reviewed directory containing `ktx.dll`,
+  `libktx.4.dylib` or `libktx.so.4` and **complete original**
+  `LICENSE-KTX.txt`/`NOTICE-KTX.txt`. The exporter checks the native ABI and
+  nonempty, bounded notice files, not a publisher's distribution rights. It
+  never copies an arbitrary `CARROT_KTX_LIBRARY` or system installation, nor
+  downloads a decoder. Check upstream's complete license inventory before
+  supplying it. The game resolves a bundled KTX library beside its executable
+  or in its `lib/`; explicit `CARROT_KTX_LIBRARY` remains authoritative.
 - `--replace` puts the package in place of an older one.
 - `--engine FOLDER` names the folder with Sprout's source for a project without
   code. A project with code names it in its `carrot.toml`.
@@ -178,6 +197,7 @@ sprout export desktop --project-root games/pong --output pong-release.zip
 sprout export aarch64-unknown-linux-gnu --project-root games/pong --output pong-arm64.zip
 sprout export web --project-root games/sprites-web --file verify.mjs --output web-release.zip
 sprout export web --project-root games/pong/web --file host.mjs --output pong-web.zip
+sprout export web --project-root games/screens-demo --output market-web.zip
 ```
 
 `desktop` packages a program for this machine. A standalone Carrot program can

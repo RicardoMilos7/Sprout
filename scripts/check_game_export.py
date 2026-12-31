@@ -72,6 +72,19 @@ def inspect_notices(package, carrot_packages):
     with zipfile.ZipFile(package) as archive:
         if any("accesskit-" in Path(name).name for name in archive.namelist()):
             expected["AccessKit-chromium.txt"] = engine / "export" / "src" / "licenses" / "AccessKit-chromium.txt"
+        providers = [n for n in archive.namelist() if Path(n).name in
+                     ("libcarrot_draco.so", "libcarrot_draco.dylib", "carrot_draco.dll")]
+        if (directory := os.environ.get("SPROUT_DRACO_REDIST_DIR")):
+            assert len(providers) == 1, "publisher-selected Draco provider missing from archive"
+            source = Path(directory)
+            assert archive.read(providers[0]) == (source / Path(providers[0]).name).read_bytes()
+            expected["Draco-LICENSE.txt"] = source / "LICENSE-DRACO"
+            expected["Draco-NOTICE.md"] = source / "NOTICE-DRACO.md"
+        elif providers:
+            assert len(providers) == 1, "ambiguous native codec providers"
+            source = carrot_packages.parent / "lib"
+            expected["Draco-LICENSE.txt"] = source / "LICENSE-DRACO"
+            expected["Draco-NOTICE.md"] = source / "NOTICE-DRACO.md"
         for name, source in expected.items():
             matches = [path for path in archive.namelist() if path == f"licenses/{name}"
                        or path.endswith(f".app/Contents/Resources/licenses/{name}")]

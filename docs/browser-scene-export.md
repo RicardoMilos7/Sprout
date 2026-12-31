@@ -1,8 +1,7 @@
 # Browser scene export status
 
 [`sprout export web`](../cli/README.md#export-a-package-that-is-a-program-or-a-browser-site)
-packages a browser program and its own `index.html`. It does not convert a Studio
-scene project to a browser program. The [browser scene issue](https://github.com/RicardoMilos7/Sprout/issues/193)
+packages a browser program and its own `index.html`. An explicit `screen-scene-v1` profile supports a bounded authored screen-only scene; native physics/world-rendering projects are not automatically converted to a browser program. The [browser scene issue](https://github.com/RicardoMilos7/Sprout/issues/193)
 remains open.
 
 ## Reproduce the boundary
@@ -52,7 +51,7 @@ carrot check games/net-demo --target wasm32-browser --offline
 
 ## Experimental screen-only scene profile
 
-The separate branch now contains an explicit `screen-scene-v1` profile, first
+The exporter contains an explicit `screen-scene-v1` profile, first
 used by the actual [Market Stall](../games/screens-demo) authored scene. The
 native exporter projects scenes, screens and bounded `data/` files through
 the same SceneBook and Setup types as Studio. The browser-specific source
@@ -60,7 +59,14 @@ overlay is generated from the same app annotations; it omits native C exports,
 not gameplay. A static browser package runs the original Stage and sends its
 screen changes to accessible DOM controls. Native Jolt, world drawing, audio,
 rich widgets and unsupported player capabilities are explicitly not part of this
-profile. The original desktop games remain unchanged in capability.
+profile. `studio_preview_meshes:true` is an explicit declaration that authored
+primitive selection guides in this one screen-only project are not rendered in
+the web release; dynamic world meshes, model assets and native nodes remain
+rejected, not silently discarded. The original desktop game retains all of its
+visuals and components. The startup packet transfers up to 8 MiB over Carrot's
+bounded multipart adapter; per-frame text calls remain 1 MiB. The same mounted
+host supplies bounded multipart slot saves, with actual browser Storage quota
+and old-save preservation semantics.
 
 Build the current CLI from the engine root, then:
 
@@ -76,9 +82,21 @@ Open localhost:8000. The sample uses the same authored eight wares, welcome
 screen, typed market rules and ordinary data. Buy something, save, reload, and
 continue the stall; storage failures must preserve the previous checkpoint.
 The Node verifier executes the real browser-target guest with an injected
-Storage-shaped host, not real browser rendering. Exact pinned compiler
-source checks passed for the CLI and browser wrapper; the release build,
-program execution, browser-host measurements and the full CLI/native tests
-remain **pending** at this checkpoint. The interpreter could not execute the
-filesystem/materialization or mutable-iterator code-generation test, so no
-test-pass claim is made for those two tests. Do not close #193 yet.
+Storage-shaped host; the Chromium gate opens the original `index.html` from
+the exact extracted archive on an isolated local origin, exercises accessible
+controls, actual `localStorage`, quota refusal and a fresh page restoring the
+save. Run both with:
+
+```sh
+python3 cli/tests/check_scene_export.py /path/to/sprout --chromium /path/to/chromium
+```
+
+This also verifies every archive file's SHA-256, adds a disposable 512 KiB
+ordinary binary fixture to force a startup packet larger than 1 MiB, and checks
+that its exact bytes travel in the startup package. It reports archive/Wasm
+sizes and first-frame and callback-time measurements, not GPU presentation
+latency. With the new Carrot pin, the real release Wasm and Chromium156.0.8078.159
+passed the initial Market runtime rehearsal using a separately projected small
+startup packet. The full actual CLI archive and larger multipart qualification
+are the hosted/local acceptance gate above; do not close #193 until those
+receipts and the remaining native-world browser gaps are resolved.
