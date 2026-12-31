@@ -1,7 +1,7 @@
 //! Real SMH5 forward-pixel oracle: independent per-triangle UV charts vs
 //! ordinary meshes whose individual material transforms are the same charts.
 //! The reference draws two materials; the authored asset draws one.
-use gpu.{Backend, Device}
+use gpu.{Backend, Device, RenderConfig}
 use sprout_assets.{
     AssetId,
     AssetKind,
@@ -26,6 +26,7 @@ use sprout_render3d.{
     DrawInstance,
     EdgeSamples,
     ForwardRenderer,
+    GpuCullPipeline,
     LightRig,
     MapOptions,
     MaterialMap,
@@ -78,12 +79,12 @@ priv fn map(at: u32): Option<ModelMap> {
         transform: ModelUvTransform.identity(),
     })
 }
-priv fn asset(distinct: bool): Result<List<u8>> {
+priv fn asset(distinct: bool, split: bool = false, shared_face: i32 = -1): Result<List<u8>> {
     let mut model = ModelData.new()
     let corners = vertices()
     for (i, v) in corners[0..6].iter().enumerate() {
         let mut rows: [[f32; 2]; 4] = [v.uv; 4]
-        if distinct {
+        if distinct && (i / 3) as i32 != shared_face {
             for j in 0..4 as usize {
                 rows[j] = chart(i / 3, j + 1).apply(v.uv)
             }
@@ -100,7 +101,12 @@ priv fn asset(distinct: bool): Result<List<u8>> {
         )
         model.indices.push(i as u32)
     }
-    model.parts.push(ModelPart { first_index: 0, index_count: 6, material: 0 })
+    if split {
+        model.parts.push(ModelPart { first_index: 0, index_count: 3, material: 0 })
+        model.parts.push(ModelPart { first_index: 3, index_count: 3, material: 0 })
+    } else {
+        model.parts.push(ModelPart { first_index: 0, index_count: 6, material: 0 })
+    }
     model.materials.push(ModelMaterial {
         base_color: [1.0; 4],
         metallic: 0.8,
@@ -140,39 +146,116 @@ priv fn lights(): Result<LightRig> {
     let _ = rig.add_directional(DirectionalLight.new(Vec3f.new(0.25, 0.3, -1.0), [1.0, 0.9, 0.7], 2.0)?)?
     Result.Ok(rig)
 }
-priv fn config(samples: EdgeSamples): Render3dConfig {
-    let mut settings = Render3dConfig.portable(SIDE, SIDE)
-    settings.motion_vectors_enabled = false
+priv fn config(samples: EdgeSamples, surface: bool = false): Render3dConfig {
+    let mut settings = if surface { Render3dConfig.hdr(SIDE, SIDE) } else { Render3dConfig.portable(SIDE, SIDE) }
+    settings.motion_vectors_enabled = surface
     settings.samples = samples
     settings
 }
-priv fn cooked(d: &Device, distinct: bool, samples: EdgeSamples): Result<List<u8>> {
+// Copy the actual RGBA16F world-normal/roughness surface pass to an RGBA8
+// probe image using a separate shader. No lighting or scene-depth readback
+// contributes to the comparison. The four channels stay uninterpreted bytes.
+priv fn surface_pixels(r: &mut ForwardRenderer, d: &Device, c: &Camera3d, items: [DrawInstance]): Result<List<u8>> {
+    r.set_traced_light(d, true)?
+    r.draw_surface(d, c, &RenderQueue.build(c, items))?
+    let src = &r.surface_images().unwrap().normal
+    let shader = d.shader(
+        r#"
+@group(0) @binding(0) var normals:texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) n:u32)->@builtin(position) vec4f {
+    let pos=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
+    return vec4f(pos[n],0,1);
+}
+@fragment fn fs_main(@builtin(position) at:vec4f)->@location(0) vec4f {
+    let v=textureLoad(normals,vec2i(at.xy),0);
+    return vec4f(v.xyz*0.5+0.5,v.w);
+}
+"#,
+    )?
+    let mut settings = RenderConfig.new()
+    settings.vertex_entry = "vs_main".to_string()
+    settings.fragment_entry = "fs_main".to_string()
+    let pipe = d.render_pipeline(&shader, &settings)?
+    let mut b = pipe.bind_group_layout(0)?.bindings()?
+    b.texture(0, &src.view()?)?
+    let group = b.finish()?
+    let dst = d.render_target(SIDE, SIDE)?
+    let mut pass = d.command_encoder()?.begin_render(&dst, 0)?
+    pass.set_pipeline(&pipe)?
+    pass.set_bind_group(0, &group)?
+    pass.draw(3)?
+    d.queue()?.submit(pass.end()?.finish()?)?
+    Result.Ok(d.read_rgba_raw(&dst)?)
+}
+priv fn cooked(
+    d: &Device,
+    distinct: bool,
+    samples: EdgeSamples,
+    split: bool = false,
+    shared_face: i32 = -1,
+    replace_image: bool = false,
+    surface: bool = false,
+): Result<List<u8>> {
     let id = AssetId.parse("024361e2-90e7-496b-bbb3-c223a791ef18")?
     let meta = Sidecar.new(id, AssetKind.Mesh, "independent original UV oracle", "CC0-1.0")?
-    let bytes = asset(distinct)?
+    let bytes = asset(distinct, split, shared_face)?
     assert_eq(bytes[3], if distinct { 53 } else { 52 })
     let mut store = AssetStore.new(100000)?
     let _ = store.import(Source.new("charts.smh5", meta, bytes)?)?
     let handle = store.acquire(id)?
     let model = store.get(&handle).unwrap().model()?
-    let mut r = ForwardRenderer.new(d, config(samples), 3, 3)?
+    let mut r = ForwardRenderer.new(d, config(samples, surface), 3, 3)?
     r.set_lights(&lights()?)?
     let added = r.add_model(d, &model)?
-    let part = added.draws[0]
+    let mut draw = List<DrawInstance>.new()
+    for part in added.draws.iter() {
+        draw.push(DrawInstance.new(part.mesh, part.material, Transform3.identity(), part.bounds, part.alpha))
+    }
     let cam = camera()
-    let draw = [DrawInstance.new(part.mesh, part.material, Transform3.identity(), part.bounds, part.alpha)]
-    let _ = r.draw(d, &cam, &RenderQueue.build(&cam, draw[0..1]), BG)?
+    if surface {
+        return surface_pixels(&mut r, d, &cam, draw.as_slice())
+    }
+    let _ = r.draw(d, &cam, &RenderQueue.build(&cam, draw.as_slice()), BG)?
     let once = d.read_rgba(r.output())?
     // Repeated frame must reuse the alternate layout and group.
-    let _ = r.draw(d, &cam, &RenderQueue.build(&cam, draw[0..1]), BG)?
+    let _ = r.draw(d, &cam, &RenderQueue.build(&cam, draw.as_slice()), BG)?
     assert_eq(once, d.read_rgba(r.output())?)
-    Result.Ok(once)
+    if !replace_image {
+        return Result.Ok(once)
+    }
+    // Both mesh/material groups were already created. Replacing the shared
+    // emission texture must rebind the image of each group.
+    let replacement: [u8; 4] = [255, 7, 71, 255]
+    let tex = d.rgba_texture(1, 1, replacement[0..4])?
+    r.set_material_map(d, added.draws[0].material, .Emissive, &tex, MapOptions.nearest())?
+    let _ = r.draw(d, &cam, &RenderQueue.build(&cam, draw.as_slice()), BG)?
+    let changed = d.read_rgba(r.output())?
+    assert(changed != once)
+    if d.info().backend == Backend.Vulkan && samples == EdgeSamples.One {
+        // Indirect draws must use the exact same per-corner storage and
+        // per-mesh groups, despite their independent visible instance group.
+        let culler = GpuCullPipeline.new(d)?
+        let _ = r.prepare_gpu(d, &culler, draw.as_slice())?
+        let _ = r.draw_gpu(d, &culler, &cam, BG)?
+        assert_eq(changed, d.read_rgba(r.output())?)
+    }
+    Result.Ok(changed)
 }
-priv fn reference(d: &Device, samples: EdgeSamples): Result<List<u8>> {
-    let mut r = ForwardRenderer.new(d, config(samples), 3, 3)?
+priv fn reference(
+    d: &Device,
+    samples: EdgeSamples,
+    shared_face: i32 = -1,
+    replace_image: bool = false,
+    surface: bool = false,
+): Result<
+    List<u8>,
+> {
+    let mut r = ForwardRenderer.new(d, config(samples, surface), 3, 3)?
     r.set_lights(&lights()?)?
     let px = texels()
     let image = d.rgba_texture(4, 4, px.as_slice())?
+    let replacement: [u8; 4] = [255, 7, 71, 255]
+    let changed = d.rgba_texture(1, 1, replacement[0..4])?
     let corners = vertices()
     let mut items = List<DrawInstance>.new()
     for face in 0..2 as usize {
@@ -183,8 +266,11 @@ priv fn reference(d: &Device, samples: EdgeSamples): Result<List<u8>> {
                 d,
                 mat,
                 kind,
-                &image,
-                MapOptions { transform: chart(face, i), ..MapOptions.nearest() },
+                if replace_image && kind == MaterialMap.Emissive { &changed } else { &image },
+                MapOptions {
+                    transform: if face as i32 == shared_face { ModelUvTransform.identity() } else { chart(face, i) },
+                    ..MapOptions.nearest()
+                },
                 if kind == MaterialMap.Occlusion { 0.9 } else { 1.0 },
             )?
         }
@@ -193,6 +279,9 @@ priv fn reference(d: &Device, samples: EdgeSamples): Result<List<u8>> {
         items.push(DrawInstance.new(id, mat, Transform3.identity(), mesh.bounds()))
     }
     let cam = camera()
+    if surface {
+        return surface_pixels(&mut r, d, &cam, items.as_slice())
+    }
     let _ = r.draw(d, &cam, &RenderQueue.build(&cam, items.as_slice()), BG)?
     Result.Ok(d.read_rgba(r.output())?)
 }
@@ -221,6 +310,26 @@ fn main(): Result<()> {
             max,
             changed,
         )
+        // Two separate meshes reuse one material; their UV buffers cannot
+        // accidentally alias. Alternate and normal pipelines can occur in
+        // either sort order. Source-correct texture edits rebind each group.
+        assert_eq(got, cooked(&d, true, samples, split: true)?)
+        for shared in [-1, 0, 1] {
+            let edited = cooked(&d, true, samples, split: true, shared_face: shared, replace_image: true)?
+            let expected = reference(&d, samples, shared_face: shared, replace_image: true)?
+            assert_eq(edited, expected)
+        }
+        println(
+            "split material reuse, both mixed pipeline orders and live map replacement exact; Vulkan single-sample indirect path exact",
+        )
+    }
+    if d.supports_depth_texture_load() {
+        for shared in [-1, 0, 1] {
+            let surface = cooked(&d, true, EdgeSamples.One, split: true, shared_face: shared, surface: true)?
+            let want = reference(&d, EdgeSamples.One, shared_face: shared, surface: true)?
+            assert_eq(surface, want)
+        }
+        println("distinct material normal/roughness surface output exact, including both mixed pipeline orders")
     }
     Result.Ok(())
 }
