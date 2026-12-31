@@ -402,3 +402,12 @@ Skeletal and morph animation do not deform collision shapes.
 collider rather than manually matching a box. Native Linux exact-pin tests
 exercise source revision replacement, shape ownership and actual Jolt contact.
 The authored room run and other operating systems require their own checks.
+
+Studio exposes the Model shape in its collider inspector and the static
+collision overlay samples the actual cached bind-pose triangles (up to 2,048
+per model, 8,192 in a view). The same overlay is available in Play, with no
+file reads on the viewport path. It intentionally does not draw the visible,
+possibly concave source as if it were the dynamic convex hull. A native
+linked Stage regression additionally creates the Model3D through reflected
+parts and settles a rigid body on its floor, independently of the direct
+provider tests.
