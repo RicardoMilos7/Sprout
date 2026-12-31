@@ -323,6 +323,10 @@ as large as what is in it.
 - The player moves a **window** by its title, resizes it at its edges and closes it with the cross.
   A press on one brings it to the front. Where it was and how large is remembered for this player,
   under the name of the screen, also after the game was closed. It is kept inside the picture.
+  Tab or a directional pad reaches a window's **Move** and **Size** controls. Activate one and
+  use arrows or the directional pad. Shift+arrow moves in finer steps. Enter, Space or the
+  controller's South button keeps the new place; Escape or East restores the old place.
+  Focusing a control within a window brings that window to the front.
 - **Escape**, or the right button of a controller, closes one thing at a time: what is dragged, a
   menu, a pinned tooltip, then the windows from the front to the back. After that it goes to the game.
 - When the player closed one, systems hear `ScreenClosed { screen }`. `Ui.closes(false)` makes a
@@ -431,8 +435,8 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
 - A game cannot draw an element of its own or use other widgets of Radish.
 - A place in the world has a tooltip only for a pointer, not for the keyboard or a controller.
-- **Windows and menus:** windows are moved and things are dragged only with a pointer. On a
-  touchscreen, there is no way to open a context menu yet.
+- **Drag and drop:** things are dragged only with a pointer. On a touchscreen, there is no
+  way to open a context menu yet.
 - **Shortcuts** are single keys or buttons, not chords such as Ctrl+S.
 - A text that is exactly as wide as its box can wrap one word too early
   ([carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286)). A `width` with some room
