@@ -40,8 +40,10 @@ priv const SHORT_BYTES: u64 = 512 * 1024
 priv const SHORT_SAMPLES: u64 = SHORT_BYTES / 4
 priv const SHORT_OUTPUT_FRAMES: u64 = SHORT_SAMPLES / 2
 priv const MAX_EARLY: usize = 64
-/// Eight independently refillable long tracks, each with a 64 KiB PCM ring.
+/// Eight independently refillable long tracks, plus one reserved 64 KiB
+/// ring so even a full set can prepare one replacement without stopping.
 priv const STREAM_COUNT: usize = 8
+priv const STREAM_LANES: usize = STREAM_COUNT + 1
 priv const STREAM_FRAMES: usize = 8192
 /// More cues than the mixer has voices, so that a long one is not forgotten.
 priv const MAX_LOOSE: usize = 256
@@ -264,6 +266,25 @@ priv struct Loaded {
     clip: Result<LoadedSound, String>,
 }
 
+/// At most one prepared replacement per track. A new request may cancel
+/// an unused lease; a submitted command is observed before a later seek.
+priv struct SeekLease {
+    id: StreamId,
+    starts: String,
+    frame: u64,
+    start_bits: u32,
+    looping: bool,
+    new_voice: Option<VoiceId>,
+    told: Option<VoiceSettings>,
+}
+SeekLease {
+    fn matches(&self, desired: &Player): bool {
+        self.starts == desired.starts
+            && self.start_bits == desired.start_seconds.to_bits()
+            && self.looping == desired.looping
+    }
+}
+
 /// What the mixer plays for one player of the band.
 priv struct Track {
     want: Player,
@@ -278,12 +299,17 @@ priv struct Track {
     origin_frame: u64,
     last_end: Option<SlotAudio>,
     pending_cursor: Option<SlotAudio>,
+    seek: Option<SeekLease>,
+    seeking: bool,
+    seek_retry: f32,
+    receipt_current: bool,
 }
 /// The open device, if there is one, and the way to its mixer.
 priv struct ActiveStream {
     id: StreamId,
     file: String,
     worker: RefillWorker,
+    failed: bool,
 }
 priv struct Desk {
     device: List<GameAudioDevice>,
@@ -519,7 +545,7 @@ Speaker {
     /// Open a mixer without a device, for a test to listen to.
     priv fn offline(&mut self): GameMixer {
         let (mut mixer, mut control) = GameMixer.new(RATE, VOICES, 1024, observe_playheads: true).unwrap()
-        mixer.reserve_streams(&mut control, STREAM_COUNT, STREAM_FRAMES).unwrap()
+        mixer.reserve_streams(&mut control, STREAM_LANES, STREAM_FRAMES).unwrap()
         self.desk.push(Desk { device: .new(), control, levels: SoundLevels.default() })
         mixer
     }
@@ -527,7 +553,7 @@ Speaker {
         let (mut mixer, mut control) = GameMixer
             .new(RATE, VOICES, 1024, observe_playheads: true)
             .map_err(|e| format("{}", e))?
-        mixer.reserve_streams(&mut control, STREAM_COUNT, STREAM_FRAMES).map_err(|e| format("{}", e))?
+        mixer.reserve_streams(&mut control, STREAM_LANES, STREAM_FRAMES).map_err(|e| format("{}", e))?
         let device = GameAudioDevice.open(mixer, StreamConfig.new(RATE, 2, 256)).map_err(|e| format("{}", e))?
         let mut opened = List<GameAudioDevice>.new()
         opened.push(device)
@@ -543,6 +569,9 @@ Speaker {
         for t in self.tracks.iter_mut() {
             t.voice = Option.None
             t.told = Option.None
+            t.seek = Option.None
+            t.seeking = false
+            t.receipt_current = false
             // Music goes on with the next device; what was heard once is over.
             t.begun = t.begun && !t.want.looping
         }
@@ -582,7 +611,7 @@ Speaker {
         }
         // Device loss can leave a slow reader retiring. Bound those workers
         // too, rather than starting an unbounded thread per new device.
-        if self.streams.len() >= STREAM_COUNT * 2 {
+        if self.streams.len() >= STREAM_LANES * 2 || self.desk[0].control.occupied_streams() >= STREAM_COUNT {
             return Option.None
         }
         let feed = self.desk[0].control.checkout_stream().ok()?
@@ -598,7 +627,7 @@ Speaker {
         }
         let path = path.Path.new(self.project.as_str()).join(file).as_str().to_string()
         let worker = RefillWorker.start_file_at(feed, path.as_str(), RATE, set.looping, frame)
-        self.streams.push(ActiveStream { id, file: file.to_string(), worker })
+        self.streams.push(ActiveStream { id, file: file.to_string(), worker, failed: false })
         voice
     }
 
@@ -619,8 +648,16 @@ Speaker {
             if let Option.Some(why) = self.streams[i].worker.take_error() {
                 let message = format("The stream {} cannot be played: {}", self.streams[i].file, why)
                 self.troubles.push(message)
+                self.streams[i].failed = true
             }
-            if self.streams[i].worker.reap_ready() {
+            if self.streams[i].worker.invalid_sample() && !self.streams[i].failed {
+                let message = format("The stream {} produced invalid PCM", self.streams[i].file)
+                self.troubles.push(message)
+                self.streams[i].failed = true
+            }
+            let id = self.streams[i].id
+            let pending = self.tracks.iter().any(|t| t.seek.as_ref().is_some_and(|s| s.id == id))
+            if self.streams[i].worker.reap_ready() && !pending {
                 let _ = self.streams.remove(i)
             } else {
                 i += 1
@@ -640,7 +677,9 @@ Speaker {
             if out.len() >= 128 {
                 break
             }
-            if !track.want.playing || out.iter().any(|r| r.id == track.want.id) {
+            // The currently audible source may still belong to an older
+            // play/seek generation. Never label that cursor as the new start.
+            if !track.want.playing || !track.receipt_current || out.iter().any(|r| r.id == track.want.id) {
                 continue
             }
             let voice =
@@ -835,6 +874,7 @@ Speaker {
             if band.players.iter().any(|p| p.id == track.want.id) {
                 kept.push(track)
             } else {
+                self.cancel_seek(track.seek)
                 self.dismiss(track.voice, &track.told)
             }
         }
@@ -863,6 +903,10 @@ Speaker {
                         origin_frame: 0,
                         last_end: Option.None,
                         pending_cursor: Option.None,
+                        seek: Option.None,
+                        seeking: false,
+                        seek_retry: 0.0,
+                        receipt_current: false,
                     },
                 )
             }
@@ -882,6 +926,116 @@ Speaker {
             self.leaving.push((id, VoiceSettings { gain: 0.0, ..last }))
         }
     }
+    priv fn cancel_seek(&mut self, pending: Option<SeekLease>) {
+        if let Option.Some(lease) = pending {
+            if !self.desk.is_empty() {
+                let _ = self.desk[0].control.retire_stream(lease.id)
+                if let Option.Some(next) = lease.new_voice {
+                    let _ = self.desk[0].control.stop(next)
+                }
+            }
+            for active in self.streams.iter() {
+                if active.id == lease.id {
+                    active.worker.request_stop()
+                }
+            }
+        }
+    }
+
+    /// Keep the old mixer voice playing while a worker decodes the target
+    /// into a different reserved ring. Only a verified successful callback
+    /// receipt transfers ownership; rejection never stops the old voice.
+    priv fn prepare_seek(&mut self, at: usize, now: &Player, set: VoiceSettings, seconds: f32) {
+        if !self.tracks[at].seeking {
+            return
+        }
+        if self.tracks[at].seek_retry > 0.0 {
+            self.tracks[at].seek_retry = (self.tracks[at].seek_retry - seconds).max(0.0)
+            return
+        }
+        let mut lease =
+            self.tracks[at].seek.take()
+            orelse {
+                if self.streams.len() >= STREAM_LANES * 2 {
+                    return
+                }
+                if !now.start_seconds.is_finite() || now.start_seconds < 0.0 || now.start_seconds > 604800.0 {
+                    self.tracks[at].seeking = false
+                    return
+                }
+                let feed = self.desk[0].control.checkout_stream().ok() orelse return
+                let id = feed.id()
+                let frame = authored_frame(now.start_seconds)
+                let path = path.Path.new(self.project.as_str()).join(now.sound.as_str()).as_str().to_string()
+                let worker = RefillWorker.start_file_at(feed, path.as_str(), RATE, now.looping, frame)
+                self.streams.push(ActiveStream { id, file: now.sound.clone(), worker, failed: false })
+                self.tracks[at].seek = Option.Some(SeekLease {
+                    id,
+                    frame,
+                    starts: now.starts.clone(),
+                    start_bits: now.start_seconds.to_bits(),
+                    looping: now.looping,
+                    new_voice: Option.None,
+                    told: Option.None,
+                })
+                return
+            }
+        if let Option.Some(new_voice) = lease.new_voice {
+            // Once submitted, a superseding seek waits for admission before
+            // replacing it. Otherwise cancellation could stop the incoming
+            // voice after the callback already began fading its predecessor.
+            if self.desk[0].control.playhead(new_voice).is_some() {
+                let matches = lease.matches(now)
+                let track = &mut self.tracks[at]
+                track.voice = Option.Some(new_voice)
+                track.told = lease.told
+                track.origin_frame = lease.frame
+                track.seeking = !matches
+                track.receipt_current = matches
+                track.last_end = Option.None
+                track.pending_cursor = Option.None
+                return
+            }
+            if !self.desk[0].control.stream_active(lease.id) {
+                self.cancel_seek(Option.Some(lease))
+                self.tracks[at].seek_retry = 0.25
+                return
+            }
+            self.tracks[at].seek = Option.Some(lease)
+            return
+        }
+        if !lease.matches(now) {
+            self.cancel_seek(Option.Some(lease))
+            return
+        }
+        let mut ready = false
+        let mut failed = true
+        for active in self.streams.iter() {
+            if active.id == lease.id {
+                ready = active.worker.prefilled()
+                failed = active.failed || (active.worker.finished() && !ready)
+                break
+            }
+        }
+        if failed {
+            self.cancel_seek(Option.Some(lease))
+            self.tracks[at].seeking = false
+            return
+        }
+        if ready {
+            if let Option.Some(old) = self.tracks[at].voice {
+                if let Result.Ok(next) = self
+                    .desk[0]
+                    .control
+                    .replace_stream(old, lease.id, bus(now.bus.as_str()), set, held: now.paused) {
+                    lease.new_voice = Option.Some(next)
+                    lease.told = Option.Some(set)
+                }
+            }
+        }
+        self.tracks[at].seek = Option.Some(lease)
+    }
+
     priv fn play_one(&mut self, at: usize, now: Player, seconds: f32, ears: Ears) {
         let before = self.tracks[at].want.clone()
         if now.playing
@@ -892,21 +1046,43 @@ Speaker {
                     || before.sound != now.sound
                     || (before.looping != now.looping && self.streaming(now.sound.as_str()))
             ) {
-            let (voice, told) = (self.tracks[at].voice, self.tracks[at].told)
-            self.dismiss(voice, &told)
-            let track = &mut self.tracks[at]
-            track.voice = Option.None
-            track.told = Option.None
-            track.begun = false
-            track.last_end = Option.None
-            track.pending_cursor = Option.None
-            track.held = false
-            track.level = if now.fade > 0.0 { 0.0 } else { now.volume }
-            track.pace = if now.fade > 0.0 { now.volume / now.fade } else { 0.0 }
+            let can_seek =
+                before.playing
+                && before.sound == now.sound
+                && self.streaming(now.sound.as_str())
+                && self.tracks[at].voice.is_some()
+            if can_seek {
+                let track = &mut self.tracks[at]
+                track.seeking = true
+                track.seek_retry = 0.0
+                track.receipt_current = false
+            } else {
+                let pending = self.tracks[at].seek.take()
+                self.cancel_seek(pending)
+                let (voice, told) = (self.tracks[at].voice, self.tracks[at].told)
+                self.dismiss(voice, &told)
+                let track = &mut self.tracks[at]
+                track.voice = Option.None
+                track.told = Option.None
+                track.begun = false
+                track.last_end = Option.None
+                track.pending_cursor = Option.None
+                track.held = false
+                track.seeking = false
+                track.seek_retry = 0.0
+                track.receipt_current = false
+                track.level = if now.fade > 0.0 { 0.0 } else { now.volume }
+                track.pace = if now.fade > 0.0 { now.volume / now.fade } else { 0.0 }
+            }
         } else if before.volume != now.volume || before.playing != now.playing {
             let goal = if now.playing { now.volume } else { 0.0 }
             let track = &mut self.tracks[at]
             track.pace = if now.fade > 0.0 { (goal - track.level).abs() / now.fade } else { 0.0 }
+        }
+        if !now.playing && self.tracks[at].seeking {
+            let pending = self.tracks[at].seek.take()
+            self.cancel_seek(pending)
+            self.tracks[at].seeking = false
         }
         self.tracks[at].want = now.clone()
         let goal = if now.playing { now.volume } else { 0.0 }
@@ -938,6 +1114,7 @@ Speaker {
             if saved.is_some_and(|r| r.ended) {
                 self.tracks[at].begun = true
                 self.tracks[at].last_end = saved
+                self.tracks[at].receipt_current = true
                 self.resume.retain(|r| r.id != now.id)
                 return
             }
@@ -959,7 +1136,17 @@ Speaker {
                 self.tracks[at].begun = true
                 self.tracks[at].origin_frame = frame
                 self.tracks[at].pending_cursor = saved
+                self.tracks[at].receipt_current = true
                 self.resume.retain(|r| r.id != now.id)
+            }
+        }
+        // Observe an already-submitted atomic handoff before sending any
+        // new gain command. Updating the predecessor after it began its
+        // fade could accidentally cancel its stop and leak an audible voice.
+        if self.tracks[at].seek.as_ref().is_some_and(|s| s.new_voice.is_some()) {
+            self.prepare_seek(at, &now, set, seconds)
+            if self.tracks[at].seek.as_ref().is_some_and(|s| s.new_voice.is_some()) {
+                return
             }
         }
         let voice = self.tracks[at].voice orelse return
@@ -980,6 +1167,7 @@ Speaker {
         if news && self.desk[0].control.glide(voice, set, seconds.max(SOFT).min(1.0)).is_ok() {
             self.tracks[at].told = Option.Some(set)
         }
+        self.prepare_seek(at, &now, set, seconds)
     }
     priv fn play_cues(&mut self, band: &mut Band, seconds: f32, ears: Ears) {
         for i in 0..self.loose.len() {
@@ -1497,4 +1685,92 @@ test "linked speaker restores the exact fractional clip cursor and does not repl
     booth.mixer.mix(&mut out)
     assert_eq(out.get_frame(0, 0), 0.0)?
     assert(booth.speaker.receipts()[0].ended)?
+}
+
+test "long active WAV seek keeps the prior PCM until bounded replacement is ready and cancels superseded targets" {
+    let mut booth = Booth.new(.new())
+    let format = audio.PcmSpec.new(RATE, 1).unwrap()
+    let mut samples = List<i16>.with_capacity(288000)
+    for i in 0..288000 {
+        samples.push(if i < 144000 { 8192 } else { 16384 })
+    }
+    let wave = audio.encode_wave_pcm16(format, samples.as_slice()).unwrap()
+    fs.write("game/seek.wav", wave.as_slice())?
+    booth.change("sound=seek.wav volume=1 bus=music loop=true")
+    let mut heard = false
+    for _ in 0..500 {
+        time.sleep(time.Duration.from_millis(5))
+        if booth.listen() == (8192, 8192) {
+            heard = true
+            break
+        }
+    }
+    assert(heard)?
+    let mut block = RtBuffer.new(RATE, 2, 256)
+    booth.change("sound=seek.wav volume=1 bus=music loop=true starts=1 start_seconds=4")
+    booth.speaker.follow(&mut booth.band, booth.run, true, 0.005, booth.ears)
+    // The old producer remains audible; the newly requested generation has
+    // not yet been mislabeled as the current callback cursor.
+    assert(booth.speaker.receipts().is_empty())?
+    booth.mixer.mix(&mut block)
+    assert_eq(block.get_frame(0, 0), 0.25)?
+    let mut arrived = false
+    for _ in 0..500 {
+        time.sleep(time.Duration.from_millis(5))
+        booth.speaker.follow(&mut booth.band, booth.run, true, 0.005, booth.ears)
+        booth.mixer.mix(&mut block)
+        for i in 0..block.frames() {
+            assert(block.get_frame(i, 0) >= 0.24999 && block.get_frame(i, 0) <= 0.50001)?
+        }
+        let receipt = booth.speaker.receipts()
+        if !receipt.is_empty() && receipt[0].starts == 1 && block.get_frame(255, 0) == 0.5 {
+            assert(receipt[0].frame >= 4 * RATE as u64)?
+            arrived = true
+            break
+        }
+    }
+    assert(arrived)?
+    // Supersede a reserved but not yet submitted lease without dropping
+    // the current audible source. Only the latest target may reach a voice.
+    booth.change("sound=seek.wav volume=1 bus=music loop=true starts=2 start_seconds=4.5")
+    booth.speaker.follow(&mut booth.band, booth.run, true, 0.005, booth.ears)
+    booth.change("sound=seek.wav volume=1 bus=music loop=true starts=3 start_seconds=0.5")
+    booth.speaker.follow(&mut booth.band, booth.run, true, 0.005, booth.ears)
+    let mut newest = false
+    for _ in 0..500 {
+        time.sleep(time.Duration.from_millis(5))
+        booth.speaker.follow(&mut booth.band, booth.run, true, 0.005, booth.ears)
+        booth.mixer.mix(&mut block)
+        for i in 0..block.frames() {
+            assert(block.get_frame(i, 0) >= 0.24999)?
+        }
+        let receipt = booth.speaker.receipts()
+        if !receipt.is_empty() && receipt[0].starts == 3 && block.get_frame(255, 0) == 0.25 {
+            assert(receipt[0].frame >= RATE as u64 / 2)?
+            newest = true
+            break
+        }
+    }
+    assert(newest)?
+    // Authored pause during active seek transfers a zero-advance cursor.
+    booth.change("sound=seek.wav volume=1 bus=music loop=true paused=true starts=4 start_seconds=4")
+    let mut held = false
+    for _ in 0..500 {
+        time.sleep(time.Duration.from_millis(5))
+        booth.speaker.follow(&mut booth.band, booth.run, true, 0.005, booth.ears)
+        booth.mixer.mix(&mut block)
+        assert_eq(block.get_frame(255, 0), 0.0)?
+        let receipt = booth.speaker.receipts()
+        if !receipt.is_empty() && receipt[0].starts == 4 {
+            assert_eq(receipt[0].frame, 4 * RATE as u64)?
+            held = true
+            break
+        }
+    }
+    assert(held)?
+    booth.change("sound=seek.wav volume=1 bus=music loop=true starts=4 start_seconds=4")
+    booth.speaker.follow(&mut booth.band, booth.run, true, 0.005, booth.ears)
+    booth.mixer.mix(&mut block)
+    assert_eq(block.get_frame(0, 0), 0.5)?
+    assert(booth.speaker.troubles.is_empty())?
 }

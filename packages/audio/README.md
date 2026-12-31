@@ -131,8 +131,9 @@ checkout/play/finish generations: both incurred exactly 30 heap requests and
 playback cursor because the worker buffers ahead. The native player selects this decoder for any supported source whose
 decoded PCM or resampled stereo frame count exceeds the short-clip budget,
 even if its compressed file is tiny on disk. Short clips are also decoded in
-bounded blocks, and only then prepared for the mixer. Eight reusable
-8,192-frame stereo rings occupy 512 KiB in total. The loader probes metadata
+bounded blocks, and only then prepared for the mixer. Eight normal reusable
+8,192-frame stereo rings and one spare replacement ring occupy 576 KiB in
+total. The loader probes metadata
 asynchronously; each active refill worker owns its decoder on its own thread.
 Cancellation is propagated into compressed duration scans and history replay;
 retiring a lease is not reported as a damaged audio source. Cancelled or
@@ -170,10 +171,22 @@ campaign and returns only a bounded audio receipt after a successful load.
 Old library versions are rejected before other exports are used. The
 disposable native host/guest integration test is
 `python scripts/check_dynamic_audio.py --carrot /absolute/pinned/carrot`.
-Gapless active seek remains outstanding. Logical seeks can replay codec
-history on the worker; a slow source must keep the producer ring ahead of
-the consumer. Physical device and slow-disk latency need separate
-validation.
+An active seek within the same streamed file keeps the previous voice
+playing while a distinct, bounded worker primes the spare ring. One atomic
+callback command admits the new voice before a 20 ms crossfade; a rejected
+or cancelled replacement does not stop its predecessor, and a paused
+replacement retains its exact start until resumed. At most one replacement
+lease per track is prepared, with a global ring/worker cap; a superseding
+unsubmitted seek cancels the obsolete worker rather than increasing that
+cap. A submitted transition is acknowledged before another can replace it.
+If all replacement capacity is busy, the old voice continues. While a
+seek is pending the old sample receipt is not mislabeled as the new
+authored generation. A decoder error before admission keeps the old voice.
+Logical seeks can replay codec history on the worker; slow history replay
+delays the transition rather than forcing the audio thread to wait.
+Producer starvation, natural EOF and physical device loss are not covered
+by the no-gap admission guarantee. Physical device and slow-disk latency
+need separate validation.
 
 ### Long-file decoder measurement (#179)
 

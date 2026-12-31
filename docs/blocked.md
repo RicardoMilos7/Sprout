@@ -117,3 +117,5 @@ passes with the new pin. See [integration status](open-issue-integration-2026-12
 - [carrot#2338](https://github.com/RicardoMilos7/carrot/issues/2338): interpreter raw-tuple defaults for owned List/Map break `as_slice`/`insert` and omitted serde default collections. Minimal native controls passed, interpreter failed; native campaign restore is not implicated. #2324's empty List.resize control passes with the new pin.
 
 - [carrot#2339](https://github.com/RicardoMilos7/carrot/issues/2339) (decision): allow per-package optimization levels, so live-reload entry code can build at O0 while stable engine libraries use cached O2. Exact BP7 reproducer rejects the opt-level override; Release C-boundary 167–219ms is not an end-to-end live development reload benchmark.
+
+- [carrot#2340](https://github.com/RicardoMilos7/carrot/issues/2340): KTX2 provider error recovery. Invalid-image testing observed a provider process abort. Valid-image decode tests pass; robust error recovery remains upstream work.

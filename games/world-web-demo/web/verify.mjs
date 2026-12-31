@@ -15,6 +15,8 @@ try {
   assert.equal(app.world.bodies.size,7);
   assert.equal(app.world.bodies.get("2").pose.x,-3);
   assert.equal(app.world.cameras.get("1").size,8);
+  assert.equal(app.world.sprites.get("2").texture,"art/gardener.png");
+  assert.equal(app.world.textures.get("art/gardener.png").pixels.length,256);
   app.axes(1,0);
   for(let i=0;i<100;i++) assert(app.step(),app.fault());
   app.axes(0,0);
@@ -26,8 +28,10 @@ try {
   for(const id of ["3","4","5"])assert.equal(app.world.bodies.get(id).pose.visible,false);
   // A genuine runtime pose changes, then remains unchanged after input release.
   assert(last.world);
+  app.axes(-1,0);assert(app.step(),app.fault());
+  assert.equal(app.world.sprites.get("2").flip,true);
   const t=app.timings().sort((a,b)=>a-b);
-  console.log(JSON.stringify({firstMs,frames:t.length,p50Ms:t[Math.floor(t.length*.5)],p99Ms:t[Math.floor(t.length*.99)],x,verified:"actual Stage movement and all three seed visibility changes"}));
+  console.log(JSON.stringify({firstMs,frames:t.length,p50Ms:t[Math.floor(t.length*.5)],p99Ms:t[Math.floor(t.length*.99)],x,verified:"actual Stage movement, sprite flip and all three seed visibility changes"}));
 }finally{app.dispose();}
 const retained=new World2d();
 const pose={id:"9223372036854775809",x:0,y:0,z:0,angle:0,sx:1,sy:1,visible:true,color:0xffffff};

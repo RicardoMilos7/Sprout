@@ -240,7 +240,7 @@ export async function screenScene({instantiate, source, startup, game, storage, 
   let startupBytes = new TextEncoder().encode(startup);
   if (!startupBytes.length || startupBytes.length > MAX_SCENE_START_BYTES) fail("Invalid browser scene startup");
   const model = new ScreenSceneModel();
-  const world = canvas || headlessWorld ? new World2d(canvas) : null;
+  const world = canvas || headlessWorld ? new World2d(canvas, JSON.parse(startup).textures ?? []) : null;
   let axes = [0,0];
   let events = [], held = [], disposed = false, fault = "", lastFrame = 0;
   let frameTimes = [];

@@ -160,3 +160,37 @@ See [Blocked work](blocked.md#december-31-open-issue-integration-additional-upst
 ## Upstream-first handoff
 
 Upstream repairs are open in [Carrot PR #2335](https://github.com/RicardoMilos7/carrot/pull/2335). This development branch temporarily pins its public, exact head `46770beb526bb20bfa7976a1c317b33d1c7c1755` (0.14.0, LLVM 23.1.9); the locally built compiler reports that revision, and all 29 tracked lockfiles were refreshed offline. This is not a released or merged Carrot revision. Replace the pin with the corresponding accepted revision after upstream CI and merge, and rerun the gates. The PR contains 43 issue closure references; #2306 normally trusted public-CA browser evidence and #2331 WASI GPU capability remain open. The browser screen-scene export has actual extracted CLI ZIP evidence; a separate larger startup stress passed, but direct updated CLI large-archive and playable Jolt scene verification remain pending. Resume using an exact tested revision of the upstream fix branch; keep physical-device and hosted-CI receipts explicit.
+
+### Subsequent implementation and verification checkpoints
+
+- #163: native Linux exact-pin linked save_io dispatcher **11/11** passed,
+  including physical mounted legacy catalog, padded malformed prefix, real
+  Stage Commands save/load with exact mod identity, rejection of missing or
+  changed mods without mutation, and restored value 42. A separate native
+  duplicate/hybrid envelope regression passed 1/1. This is native execution,
+  not just source checking; no physical power-loss durability claim.
+- #169: actual mounted native Studio designer drag regression **1/1** passed
+  (palette, group, snapped resize, undo, move, cancel and Interact). Portable
+  screen tests 27/27 and localization 13/13 passed. Reusable typed widget
+  definitions, asset/localization closure, save-selection/insert/override/reset
+  and undo/redo preview now implemented; new mounted reusable-piece gate
+  remains to run. Studio source and strict lint passed.
+- #197: optional per-phase instrumentation reports guest diff/pack, decode,
+  host apply, layout, drawing submission and GPU queue fence without changing
+  strict budgets. Flat appends retain unchanged row revisions (511 of 512 in
+  the focused source-checked scenario); native timing is still pending.
+- #179: replacement producer prebuffers the bounded ring before transferring
+  an accepted generation to the mixer and fading the old voice. Native Release
+  primitive tests **8/8** passed; active host seek, stale-generation handling,
+  supersession, and paused restore are wired, full native linked/DSO gates
+  remain pending. Upstream #2337 still tracks compressed seek latency.
+- #181: real software GL packed-depth shadows/SSAO and Vulkan forced/direct
+  paths each matched 101,376 analytic pixels, 8,256 contact probes and 3,072
+  preserved direct/emissive channels, including resize and cutout oracles.
+  Native render3d 46 passed / 1 ignored, Windows/Apple/browser source and
+  strict lint checks passed. No physical GPU timing claim.
+- #193: shape-only `world-2d-v1` Canvas2D shared Stage owner, authored Seed
+  Garden, camera, inputs, score and stable IDs implemented; browser/native
+  source checks passed. Full extracted CLI archive and real browser gate for
+  this distinct scene profile still pending, not equivalent to the previously
+  verified screen-scene Market sample.

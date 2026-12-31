@@ -136,3 +136,52 @@ world rendering before publishing any ZIP. **#193 remains open:** the screen
 scene runtime, actual browser interaction and the separate real WSS game are
 qualified, but Hop/Room playable world exports and full fresh large ZIP
 qualification are not.
+
+## Portable 2D world profile
+
+`world-2d-v1` is an additional explicit profile, exercised by
+[Seed Garden](../games/world-web-demo). The same annotated game and authored
+scene drive both hosts; the browser receives bounded Stage body, camera and
+sprite deltas, and sends input through the ordinary Controls wire. World IDs
+remain exact decimal strings rather than lossy JavaScript numbers. The player
+collects seeds by pure Carrot distance logic and the shared score screen updates.
+
+```sh
+sprout export web --project-root games/world-web-demo --output garden.zip --json
+unzip games/world-web-demo/garden.zip -d /tmp/sprout-garden
+python3 -m http.server --directory /tmp/sprout-garden 8000
+```
+
+The deliberately limited Canvas2D host draws planar rectangles, ellipses and
+triangles, unsmoothed Camera2D and static Sprite2D with alpha, tint, signed
+horizontal scale, layer and filtering. The exporter decodes only explicit
+project-relative PNG/QOI references under `art/`, including references from
+other authored scenes and prefabs (512×512 max image dimensions, 1 MiB aggregate
+decoded RGBA, 128 texture names). A system may select another texture from the
+profile’s explicit `textures` list; unselected files cannot be loaded dynamically.
+All raw pixels are in the bounded startup packet, not untrusted URLs. Malformed
+or missing capabilities fail instead of substituting blank meshes.
+
+`world-2d-v1` is not production Jolt, 3D, GPU rendering, animated sprites,
+tile-map rendering or audio. Do not select it for Hop or Room until those
+separate providers exist. The hosted `check_scene_export.py` gate creates and
+checks the real Garden archive, runs the extracted Wasm guest under Node, and
+opens the archived first-party page in Chromium to verify input, score and
+actual Canvas2D pixels. Source checks and host-model tests alone do not prove
+that this full archive gate has passed.
+
+The host maintains validated sparse delta overlays rather than cloning the
+whole retained world when one object moves. A local Node microbenchmark
+(`games/world-web-demo/web/bench-deltas.mjs`, four ABBA groups after warmup,
+10,000 retained bodies, 1,000 one-body updates per sample) measured median
+**1,277.78 ms → 1.287 ms** against the initial cloned-map implementation.
+Both variants retained exactly 10,000 bodies and the same final x=99. This is
+a validated host map-update microbenchmark, not Wasm frame latency, Canvas
+drawing, or physical GPU performance.
+
+The production Canvas2D host also passed an independent pixel oracle in
+sandboxed HeadlessChrome **156.0.8078.159** on Linux x86-64: exact tint and
+orientation, fully transparent and half-transparent layering, horizontal
+mirror and removal. This test renders the actual host, but supplies synthetic
+Stage deltas; the separate Garden Wasm/archive gate is needed for full
+gameplay qualification.

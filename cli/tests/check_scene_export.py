@@ -33,6 +33,7 @@ def export(sprout, project, name, success=True):
 
 def world_game(sprout, args, tmp, name):
     game = ROOT / "games/world-web-demo"
+    subprocess.run(["node", "--test", str(game / "web/world-model.test.mjs")], check=True, timeout=60)
     package = game / name
     site = tmp / "world"
     site.mkdir()
@@ -45,6 +46,10 @@ def world_game(sprout, args, tmp, name):
             assert startup["world_2d"] is True
             objects = startup["start"]["scene"]
             assert len(objects) == 7 and any(row["mesh"] == "sphere" for row in objects)
+            assert len(startup["textures"]) == 1
+            texture = startup["textures"][0]
+            assert (texture["file"], texture["width"], texture["height"]) == ("art/gardener.png", 8, 8)
+            assert len(texture["rgba"]) == 256 and texture["rgba"][:4] == [0,0,0,0] and texture["rgba"][4:8] == [128,199,166,255]
             manifest = json.loads(archive.read("sprout-export.json"))
             names = archive.namelist()
             assert len(names) == len(set(names)) == receipt["files"]
