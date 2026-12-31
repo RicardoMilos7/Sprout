@@ -1,0 +1,60 @@
+# Translate a Sprout project
+
+Put a locale index in `data/locales/index.json`:
+
+```json
+{"default":"en","languages":["en","es"]}
+```
+
+In `data/locales/en.json`, give each key an English caption:
+
+```json
+{"menu.play":"Play","market.greeting":"Hello, {name}!"}
+```
+
+Use the same keys and placeholders in `data/locales/es.json`:
+
+```json
+{"menu.play":"Jugar","market.greeting":"¡Hola, {name}!"}
+```
+
+Put `@text:menu.play` in a world **Label**, **Screen Text** or **Screen Button**.
+You can use the marker for a control's accessible name as well. Text without a
+marker is literal. To show the marker itself, type `@@text:menu.play`.
+
+The native player and visual preview load the project default from the same
+files. A host that embeds Sprout can offer a language switch with
+`Playing.select_language("es")` without restarting the current scene. Runtime
+lookup falls back to the project default; an unknown key shows
+`[[missing:menu.play]]`. An exported game includes the locale files.
+
+## Translate from code
+
+Use the catalog independently of the host for data fields, dynamic captions
+and locale-format numbers and dates. `load_project` is for native projects and
+`parse` accepts caller-supplied language files, including embedded data.
+
+```carrot
+priv use sprout_l10n.GameTexts
+
+fn greeting(texts: &mut GameTexts): Result<String, String> {
+    texts.select("es")?
+    let args = Map.from([("name".to_string(), "Ari".to_string())])
+    Result.Ok(texts.text("market.greeting", &args).text)
+}
+```
+
+Pass keys to catalog lookup as plain names; the `@text:` marker is for
+authored captions. `number`, `money`, and `date` use the selected language's
+Carrot `i18n` rules.
+
+The `text_load` example in `packages/l10n` measures loading a real
+50,000-key catalog, including reading and validating its language files:
+
+```sh
+carrot run packages/l10n --example text_load --release --locked
+```
+
+In the Linux x86-64 cloud build, seven reads of the 1.23 MB fixture took
+22.5 to 56.9 ms (22.7 ms median, including JSON parse and catalog construction).
+The filesystem cache was warm; this is not a reference-PC or cold-disk result.
