@@ -159,8 +159,11 @@ It also holds how the picture is made, in the same window under **Picture**:
 - The first export builds the player in release mode, which takes a minute or so.
 - The program is not signed. Windows SmartScreen and macOS Gatekeeper warn
   about it until you sign it, and on macOS notarize it, yourself.
-- Linux needs a Vulkan driver, and a C library at least as new as the one of the
-  system that made the package.
+- Linux needs a Vulkan driver and a compatible C library. Check the versioned
+  glibc requirements of a bundle with
+  `python3 scripts/check_game_export.py linux-floor game.zip --at-most 2.36`.
+  This does not substitute for launching it with your target's display and
+  graphics drivers.
 - `<program> --frames 300 --picture shot.png` plays that many frames, saves the
   last one and prints what was seen and heard, to check a package.
 

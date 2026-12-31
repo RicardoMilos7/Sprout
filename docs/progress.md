@@ -11,8 +11,13 @@ unreferenced assets when requested. A no-build preview and repeated
 The package regression exercises the default and trimmed plans, including
 an authored model, audio, screen image, icon, data directory and dynamic
 keep rule. The native export workflow additionally compares the true CLI
-preview with the actual archive. Cross-OS packaging and an older-Linux
-runtime floor are separate acceptance checks still open.
+preview with the actual archive. The `linux-floor` check inspects the player
+and bundled ELF libraries without running them. The generic exported Pong
+ZIP (297,973 bytes) from Debian 13 needed glibc **2.34** and completed its
+487-tick, 3:1 replay using the Debian 12 **2.36** loader and libraries. This
+used the older userspace on the cloud kernel, not an older desktop with its
+own graphics stack. Cross-OS packaging and full Studio scene replay on an
+older Linux desktop remain open.
 ## Deterministic simulation (#158)
 
 - `packages/game/examples/deterministic_ticks.ct` runs a real registered fixed

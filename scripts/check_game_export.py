@@ -4,6 +4,7 @@
   make SPROUT PROJECT PACKAGE.zip   export a project and inspect the package
   faults SPROUT                     projects that cannot be exported, and one without code
   run PACKAGE.zip [--picture FILE]  unpack it and play it with real key presses
+  linux-floor PACKAGE.zip          inspect glibc requirements without running it
   names PACKAGE.zip                 play games/hud-demo as a screen reader does (Windows)
 
 `run` and `names` need nothing from this repository, so that it can be copied to a computer
@@ -99,6 +100,55 @@ def system_only(package, manifest):
             print(f"{Path(file).name} needs {', '.join(needs)}")
             odd = [n for n in needs if re.search(r"homebrew|/usr/local|runner|ssl|crypto|jolt", n, re.I)]
             assert not odd, odd
+
+
+def glibc_version(text):
+    if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", text):
+        raise argparse.ArgumentTypeError("use a glibc version like 2.36")
+    numbers = tuple(map(int, text.split(".")))
+    return numbers + (0,) * (3 - len(numbers))
+
+
+def glibc_floor(version_info):
+    """Version needs, not definitions; a bundled library may define versions too."""
+    needed = version_info.partition("Version needs section")[2].partition("\nVersion ")[0]
+    versions = []
+    for symbol in re.findall(r"\bName: GLIBC_(\S+)", needed):
+        if symbol == "ABI_DT_RELR":
+            versions.append((2, 36, 0))
+        else:
+            try:
+                versions.append(glibc_version(symbol))
+            except argparse.ArgumentTypeError as e:
+                raise ValueError(f"cannot certify a glibc floor for GLIBC_{symbol}") from e
+    return max(versions, default=None)
+
+
+def linux_floor(package, at_most=None):
+    manifest = inspect(package)
+    if not manifest["target"].endswith("-unknown-linux-gnu"):
+        raise ValueError(f"not a glibc Linux export: {manifest['target']}")
+    floors = {}
+    env = {**os.environ, "LC_ALL": "C"}
+    with tempfile.TemporaryDirectory() as temp, zipfile.ZipFile(package) as archive:
+        for row in manifest["files"]:
+            path = row["path"]
+            if path != manifest["entry"] and not re.search(r"\.so(?:\.\d+)*$", path):
+                continue
+            elf = archive.extract(path, temp)
+            info = subprocess.check_output(["readelf", "--version-info", elf], text=True, env=env)
+            floor = glibc_floor(info)
+            if floor is not None:
+                floors[path] = floor
+    found = max(floors.values(), default=None)
+    def version(v):
+        return ".".join(map(str, v if v[-1] else v[:2]))
+    for path, floor in sorted(floors.items()):
+        print(f"{path}: GLIBC_{version(floor)}")
+    print(f"Bundled glibc floor: {version(found)}" if found is not None else "No versioned glibc needs found")
+    if at_most is not None and found is not None and found > at_most:
+        raise ValueError(f"glibc {version(found)} exceeds the selected {version(at_most)} floor")
+    return found
 
 
 def make(sprout, project, package):
@@ -466,6 +516,9 @@ if __name__ == "__main__":
     media = jobs.add_parser("media")
     media.add_argument("sprout")
     media.add_argument("--pack", action="store_true", help="also export and inspect the resulting ZIP")
+    linux = jobs.add_parser("linux-floor")
+    linux.add_argument("package")
+    linux.add_argument("--at-most", type=glibc_version, help="fail if the bundle needs newer glibc symbols")
     four = jobs.add_parser("names")
     four.add_argument("package")
     a = parser.parse_args()
@@ -475,6 +528,11 @@ if __name__ == "__main__":
         faults(a.sprout)
     elif a.job == "media":
         media_selection(a.sprout, a.pack)
+    elif a.job == "linux-floor":
+        try:
+            linux_floor(a.package, a.at_most)
+        except (ValueError, OSError, subprocess.CalledProcessError) as e:
+            parser.exit(1, f"linux-floor: {e}\n")
     elif a.job == "names":
         names(a.package)
     else:
