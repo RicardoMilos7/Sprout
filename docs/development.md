@@ -195,3 +195,18 @@ machine; a report from another machine is not a reference-PC pass.
 `SPROUT_BUILD_TRACE=1` also emits the same compiler and reload phase lines on
 standard error for a normal `sprout game run <game> --watch --json`; the
 standard output protocol stays unchanged.
+
+The watcher no longer scans game and plugin sources twice just to include and
+exclude the lockfile. `scan-before` and `scan-after` in the same trace show
+those costs. To measure only the fingerprint on unchanged files:
+
+```sh
+carrot build packages/script_host --example fingerprint_cost --locked --offline -o /tmp/fingerprint
+/tmp/fingerprint /path/to/your/game
+```
+
+In a native Linux x86-64 dev build, using the exact `21d84931de7f` compiler,
+a warm 512-file fixture (8 MiB of source bytes) took a median **146.97 ms**
+per pair with two traversals versus **66.53 ms** with one. Three A/B/B/A
+groups, eight invocations per sample, verified identical fingerprints.
+This is just source scanning, not compile, link, swap or frame latency.
