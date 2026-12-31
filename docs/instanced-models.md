@@ -34,3 +34,29 @@ packing, material grouping and the unchanged payload size. These checks do
 not establish 60 FPS for a full native game on the reference PC. That needs
 time spent in a game hosting the imported assets and measuring physical
 presentation at target settings, including animated models and the editor.
+
+On exact-pin Linux Vulkan (llvmpipe), the tint check passed with identical
+bytes at all 13,456 visible pixels: eight material batches became one.
+GPU culling preserved those pixels. The standalone 50,000-instance fixture
+used one GPU bucket, with 45.69 ms preparation including its fence and
+80.98 ms median / 140.17 ms worst fenced frame over nine samples. This is
+software rendering, not the reference PC target.
+
+An animated character also shares geometry with copies of the same model
+**at the same exact pose**. Keeping the same clip, playback settings, time
+and fade settings lets the player deform one mesh and draw it from many
+transforms. For a crowd, use a small number of intentionally staggered phases
+instead of a different floating-point time for every far-away character.
+Different phases or live fades keep separate streams so characters do not
+snap into one another's animation. The engine does not yet automatically
+reduce the animation rate for distant objects.
+
+```sh
+SPROUT_SKIN_INSTANCES=1 carrot run games/skin-demo --locked --release -j1
+```
+
+On Linux Vulkan (llvmpipe), the synthetic shared-pose fixture rendered all
+10,000 animated instances in one color draw with one skin dispatch each
+frame. The pose change changed 65,320 pixels. The fenced renderer time was
+14.12 ms median / 138.37 ms worst over nine samples. This is a shared-geometry
+GPU fixture, not a physical 60 FPS claim for Studio or an exported game.
