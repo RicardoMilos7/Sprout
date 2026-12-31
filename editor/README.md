@@ -768,8 +768,15 @@ their destinations. Fields on unrelated components are never guessed to be links
 
 Open **View → Open Screen Workspace** (or find it in the command palette) to work on files in
 `screens/`. Create a screen, select an element in the outline, then add a control, move it among
-its siblings, or edit its label, size, spacing and alignment. Pick a resource value or a declared
-game event without typing its name. Screen Undo and Redo only change the open draft. Save writes
+its siblings, or edit its label, size, spacing and alignment. The searchable binding picker lists
+actual resource fields by compatible setting: caption text, numeric slider/bar, boolean check,
+enabled and visibility. Missing or incompatible resource links show the authored element address;
+plain example/system values can still be supplied separately. Button and editable-control event
+pickers include declared events with payloads that can be initialized. Set payload fields as JSON
+(primitive types are checked before applying), or route a compatible input/check/slider/choice
+value into a payload field. Custom event codecs retain runtime validation. Arbitrary component
+and data-definition field links still require a game-provided value/list; this picker does not
+pretend those are direct resource fields. Screen Undo and Redo only change the open draft. Save writes
 the ordinary `*.screen.json` file atomically and refuses to overwrite a file another editor changed.
 
 The palette includes tables, tabs, choices, charts, diagrams, drawing and scene
