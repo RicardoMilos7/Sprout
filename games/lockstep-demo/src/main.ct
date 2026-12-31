@@ -1,0 +1,363 @@
+//! A deterministic strategy ledger. The authority owns seat zero; the one
+//! authenticated remote connection owns seat one. No packet chooses a seat.
+use json
+use sprout_game.{
+    App,
+    Component,
+    LockstepMessage,
+    LockstepTurn,
+    Part,
+    Phase,
+    Placement,
+    Query,
+    Setup,
+    SlotLimit,
+    SlotNotes,
+    SlotPack,
+    Stage,
+    StateSelection,
+    StateTrace,
+    SystemNote,
+    TurnInputs,
+    Vec3,
+}
+use sprout_net.{
+    CHECKPOINT_CHUNK_BYTES,
+    CheckpointOffer,
+    CheckpointRead,
+    LockstepHost,
+    LockstepOrder,
+    LockstepRules,
+    NetSimConfig,
+    NetworkSimulator,
+    StallAction,
+    TurnPoll,
+    TurnTrail,
+}
+use sprout_net_link.{GameLink, LinkRules, LinkServer, LockstepLane}
+use tls.{ServerConfig, TrustStore}
+use x509
+
+const EARLY_TURNS: u64 = 4
+const LAST_TURN: u64 = 24
+const CHECKPOINT_CAP: usize = 1024 * 1024
+const ACCESS: str = "demo-only remote seat"
+const JOIN: str = "join village"
+const FINISH: str = "village done"
+
+struct Harvest {
+    amount: u8,
+}
+Harvest : LockstepMessage {
+    fn encode(&self): List<u8> {
+        [self.amount].to_list()
+    }
+    fn decode(bytes: [u8]): Option<Harvest> {
+        if bytes.len() == 1 && bytes[0] <= 20 {
+            Option.Some(Harvest { amount: bytes[0] })
+        } else {
+            Option.None
+        }
+    }
+}
+struct County {
+    grain: u64,
+    ledger: u64,
+}
+County : Component {}
+fn farm(turn: TurnInputs, counties: Query<&mut County>) {
+    let tick = turn.tick() orelse return
+    for county in counties.iter() {
+        for seat in 0..turn.seats() {
+            if let Option.Some(crop) = turn.input<Harvest>(seat) {
+                county.grain += crop.amount as u64
+                county.ledger = county.ledger.wrapping_mul(37).wrapping_add(crop.amount as u64 + tick)
+            }
+        }
+    }
+}
+fn game(): App {
+    let mut app = App.for_game("org.sprout.county-ledger")
+    app.component<County>("County")
+    app.keep_component("County")
+    app.campaign_slots(save_limit()).unwrap()
+    app.lockstep_protocol<Harvest>(2, 20_000_000).unwrap()
+    app.bind(SystemNote.new("collect grain", Phase.Fixed), farm)
+    app
+}
+fn save_limit(): SlotLimit {
+    SlotLimit.new(CHECKPOINT_CAP, 128).unwrap()
+}
+fn village(): Stage {
+    let mut counties = List<Placement>.new()
+    for i in 0..32 as u64 {
+        let mut place = Placement
+            .new("Farm", Vec3.zero())
+            .with(Part.new("County").with("grain", (5 + i).to_string().as_str()))
+        place.id = 42 + i
+        counties.push(place)
+    }
+    Stage.new(game(), counties, Setup.new()).unwrap()
+}
+fn path(folder: str, file: str): String {
+    std.path.Path.new(folder).join(file).as_str().to_string()
+}
+fn problem(message: String): IoError {
+    IoError.Os { message, kind: .Other, os_code: .None }
+}
+fn local(tick: u64): Harvest {
+    Harvest { amount: (tick % 17) as u8 }
+}
+fn remote(tick: u64): Harvest {
+    Harvest { amount: ((tick * 5 + 2) % 19) as u8 }
+}
+fn trace(stage: &mut Stage, folder: str, name: str): Result<()> {
+    let tick = stage.fixed_tick()
+    let record = stage.state_trace(tick, &StateSelection.new().component("County")).map_err(problem)?
+    fs.write(path(folder, name).as_str(), json.to_string(&record)?.as_bytes())?
+    println("{name} ticks={tick} digest={record.digest}")
+    Result.Ok(())
+}
+fn mark(history: &mut TurnTrail, stage: &mut Stage, turn: LockstepTurn): Result<()> {
+    history.push(turn.clone())?
+    stage.tick_lockstep(turn)?
+    Result.Ok(())
+}
+fn initial(authority: &mut LockstepHost, history: &mut TurnTrail, stage: &mut Stage): Result<List<u8>> {
+    let mut data = List<u8>.new()
+    for t in 1..EARLY_TURNS + 1 {
+        authority.submit<Harvest>(0, LockstepOrder.typed(t, &local(t))?, |_, _| true)?
+        authority.submit<Harvest>(1, LockstepOrder.typed(t, &remote(t))?, |_, _| true)?
+        let TurnPoll.Ready(turn) = authority.poll(0) else {
+            let failed: Result<List<u8>, IoError> = Result.Err(problem("initial turn unexpectedly stalled".to_string()))
+            return Result.Ok(failed?)
+        }
+        mark(history, stage, turn)?
+        if t == 2 {
+            let hold = stage.freeze_slot().map_err(problem)?
+            data = hold.document().encode(&SlotNotes.empty(), save_limit()).map_err(problem)?
+        }
+    }
+    Result.Ok(data)
+}
+fn serve(folder: str): Result<()> {
+    let mut stage = village()
+    let rules = LockstepRules { seats: 2, warn_ms: 200, expire_ms: 30_000, expiry: StallAction.Stop }
+    let mut authority = LockstepHost.new(rules, 1, 0)?
+    let mut history = TurnTrail.new(1, LAST_TURN as usize)?
+    let checkpoint = initial(&mut authority, &mut history, &mut stage)?
+    let offer = CheckpointOffer.new(1, 3, checkpoint.as_slice())?
+    let (cert, key) = x509.generate_self_signed(["127.0.0.1"], 2)?
+    let pem = cert.to_pem()
+    fs.write(path(folder, "trusted.pem").as_str(), pem.as_bytes())?
+    let config = ServerConfig.from_pem(pem.as_str(), key.to_pem().as_str())?
+    let mut server = LinkServer.open("127.0.0.1:0", config, LinkRules { max_links: 1 }, |pass: str|: bool {
+        pass == ACCESS
+    })?
+    fs.write(path(folder, "port").as_str(), server.port().to_string().as_bytes())?
+    let mut wire = LockstepLane.new()
+    let mut down = NetworkSimulator.new(NetSimConfig.typical_wan(73))
+    let mut id: Option<u64> = Option.None
+    let mut allowed = false
+    let mut sent_offer = false
+    let mut bytes_sent: usize = 0
+    let mut replayed: u64 = 3
+    let mut local_queued = EARLY_TURNS
+    let mut waited = false
+    let start = time.Instant.now()
+    while start.elapsed() < time.Duration.from_secs(42) {
+        let now = start.elapsed().as_millis()
+        for (one, bytes) in server.receive().into_iter() {
+            if id.is_none() {
+                id = Option.Some(one)
+            }
+            if id != Option.Some(one) {
+                server.close(one)
+                continue
+            }
+            for msg in wire.receive(now, bytes.as_slice())?.into_iter() {
+                if msg == JOIN.as_bytes().to_list() && !allowed {
+                    allowed = true
+                } else if msg == FINISH.as_bytes().to_list() && stage.fixed_tick() == LAST_TURN {
+                    trace(&mut stage, folder, "host.json")?
+                    let archive = history.catch_up(1, LAST_TURN as usize)?
+                    fs.write(path(folder, "orders.json").as_str(), json.to_string(&archive)?.as_bytes())?
+                    if !waited || down.dropped_count() == 0 || wire.retransmits() == 0 {
+                        let failed: Result<(), IoError> = Result.Err(
+                            problem("bad network test missed waiting, loss or retry".to_string()),
+                        )
+                        failed?
+                    }
+                    println("host waited={waited} dropped={down.dropped_count()} retransmits={wire.retransmits()}")
+                    return Result.Ok(())
+                } else if allowed {
+                    authority.submit<Harvest>(1, LockstepOrder.decode(msg.as_slice())?, |_, _| true)?
+                }
+            }
+        }
+        if allowed {
+            if !sent_offer && wire.room() {
+                wire.send(offer.encode()?)?
+                sent_offer = true
+            }
+            while sent_offer && bytes_sent < offer.bytes && wire.room() {
+                wire.send(offer.piece(checkpoint.as_slice(), bytes_sent)?)?
+                bytes_sent += CHECKPOINT_CHUNK_BYTES
+            }
+            while bytes_sent >= offer.bytes && replayed <= EARLY_TURNS && wire.room() {
+                let batch = history.catch_up(replayed, 1)?
+                wire.turn(&batch[0])?
+                replayed += 1
+            }
+            let tick = authority.next_tick()
+            if replayed > EARLY_TURNS && tick <= LAST_TURN && wire.room() {
+                if local_queued < tick {
+                    authority.submit<Harvest>(0, LockstepOrder.typed(tick, &local(tick))?, |_, _| true)?
+                    local_queued = tick
+                }
+                match authority.poll(now) {
+                    TurnPoll.Ready(turn) => {
+                        wire.turn(&turn)?
+                        mark(&mut history, &mut stage, turn)?
+                    }
+                    TurnPoll.Waiting(w) => {
+                        if w.stalled && w.missing.contains(&1) {
+                            waited = true
+                        }
+                    }
+                    TurnPoll.Stopped(_) => { break }
+                }
+            }
+            for packet in wire.send_due(now).into_iter() {
+                down.send(now, packet.as_slice())
+            }
+            for packet in down.poll_ready(now).into_iter() {
+                server.send(id.unwrap(), packet)
+            }
+        }
+        time.sleep(time.Duration.from_millis(2))
+    }
+    let failed: Result<(), IoError> = Result.Err(problem("authority timed out".to_string()))
+    failed?
+    Result.Ok(())
+}
+fn join(folder: str): Result<()> {
+    let mut trust = TrustStore.empty()
+    trust.add_pem_file(path(folder, "trusted.pem").as_str())?
+    let port = u16.parse(read_to_string(path(folder, "port").as_str())?.as_str())?
+    let mut link = GameLink.connect("127.0.0.1", port, &trust, ACCESS)?
+    let mut wire = LockstepLane.new()
+    let mut up = NetworkSimulator.new(NetSimConfig.typical_wan(91))
+    wire.send(JOIN.as_bytes().to_list())?
+    let mut stages: List<Stage> = .new()
+    let mut downloads: List<CheckpointRead> = .new()
+    let mut expected: usize = 0
+    let mut last_order = EARLY_TURNS
+    let start = time.Instant.now()
+    let mut finished_at = Option<u64>.None
+    while start.elapsed() < time.Duration.from_secs(40) {
+        let now = start.elapsed().as_millis()
+        for packet in link.receive().into_iter() {
+            for frame in wire.receive(now, packet.as_slice())?.into_iter() {
+                if stages.is_empty() {
+                    if downloads.is_empty() {
+                        let offer = CheckpointOffer.decode(frame.as_slice(), CHECKPOINT_CAP)?
+                        expected = offer.bytes
+                        downloads.push(CheckpointRead.new(offer, CHECKPOINT_CAP)?)
+                    } else {
+                        downloads[0].push(frame.as_slice())?
+                        if downloads[0].received() == expected {
+                            let (tick, bytes) = downloads.pop().unwrap().finish()?
+                            let pack = SlotPack.decode(bytes.as_slice(), save_limit()).map_err(problem)?
+                            let mut loaded = village()
+                            loaded.apply_campaign(pack).map_err(problem)?
+                            if loaded.fixed_tick() + 1 != tick {
+                                let failed: Result<(), IoError> = Result.Err(
+                                    problem("checkpoint missed its replay cursor".to_string()),
+                                )
+                                failed?
+                            }
+                            stages.push(loaded)
+                            println("joined after checkpoint {} ({} bytes)", tick - 1, expected)
+                        }
+                    }
+                } else {
+                    let turn = LockstepTurn.decode(frame.as_slice())?
+                    let _ = stages[0].tick_lockstep(turn)?
+                }
+            }
+        }
+        if !stages.is_empty() {
+            let tick = stages[0].fixed_tick()
+            if tick == LAST_TURN && finished_at.is_none() {
+                trace(&mut stages[0], folder, "peer.json")?
+                wire.send(FINISH.as_bytes().to_list())?
+                finished_at = Option.Some(now)
+            } else if tick >= EARLY_TURNS && tick < LAST_TURN && last_order < tick + 1 {
+                wire.order(&LockstepOrder.typed(tick + 1, &remote(tick + 1))?)?
+                last_order = tick + 1
+            }
+        }
+        for packet in wire.send_due(now).into_iter() {
+            up.send(now, packet.as_slice())
+        }
+        for packet in up.poll_ready(now).into_iter() {
+            link.send(packet)
+        }
+        if finished_at.is_some_and(|t| now - *t > 1300) {
+            return Result.Ok(())
+        }
+        time.sleep(time.Duration.from_millis(2))
+    }
+    let failed: Result<(), IoError> = Result.Err(problem("peer timed out".to_string()))
+    failed?
+    Result.Ok(())
+}
+fn replay(folder: str): Result<()> {
+    let mut stage = village()
+    let file = path(folder, "orders.json")
+    if fs.metadata(file.as_str())?.size > CHECKPOINT_CAP as u64 {
+        let failed: Result<(), IoError> = Result.Err(problem("demo replay exceeds its limit".to_string()))
+        failed?
+    }
+    let text = read_to_string(file.as_str())?
+    let orders = json.from_str<List<LockstepTurn>>(text.as_str())?
+    for turn in orders.into_iter() {
+        stage.tick_lockstep(turn)?
+    }
+    trace(&mut stage, folder, "replay.json")
+}
+fn compare(folder: str): Result<()> {
+    let host = json.from_str<StateTrace>(read_to_string(path(folder, "host.json").as_str())?.as_str())?
+    for observed in ["peer.json", "replay.json"] {
+        let peer = json.from_str<StateTrace>(read_to_string(path(folder, observed).as_str())?.as_str())?
+        if let Option.Some(reason) = host.first_difference(&peer) {
+            let failed: Result<(), IoError> = Result.Err(problem(reason))
+            failed?
+        }
+        if host.digest != peer.digest || peer.tick != LAST_TURN {
+            let failed: Result<(), IoError> = Result.Err(problem("wrong digest or final tick".to_string()))
+            failed?
+        }
+    }
+    println("authority, remote peer and replay agree at tick {} digest {}", host.tick, host.digest)
+    Result.Ok(())
+}
+fn main(): Result<()> {
+    let args = env.args()
+    if args.len() == 3 {
+        let folder = args[2].as_str()
+        match args[1].as_str() {
+            "serve" => return serve(folder),
+            "join" => return join(folder),
+            "replay" => return replay(folder),
+            "compare" => return compare(folder),
+            _ => {}
+        }
+    }
+    let failed: Result<(), IoError> = Result.Err(
+        problem("usage: sprout_lockstep_demo serve|join|replay|compare SESSION_FOLDER".to_string()),
+    )
+    failed?
+    Result.Ok(())
+}

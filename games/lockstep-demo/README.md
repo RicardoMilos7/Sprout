@@ -1,0 +1,28 @@
+# County Ledger: an input-only multiplayer strategy game
+
+Two independently running Sprout games keep one accounting ledger. The server
+simulates seat zero and the authenticated peer owns seat one. The game itself
+registers a typed `Harvest` message and a fixed system that reads `TurnInputs`,
+folding both players' moves in seat order. The server sends only the input
+authority's decisions, never position or resource updates each tick.
+
+```sh
+carrot build games/lockstep-demo --release --locked --offline -j1 -o /tmp/sprout-lockstep
+python3 games/lockstep-demo/run.py /tmp/sprout-lockstep
+```
+
+The local test starts an actual encrypted UDP server and an independent player.
+The server has already applied four turns. The new player gets a bounded, compressed SPS2 campaign save
+from tick two, restores its own Stage, catches up using the recorded turns, then
+contributes inputs to each new simulation tick. A seeded impairment queue models
+150 ms one-way delay, 5% loss and reordering in both directions. The assertion
+requires slow-seat waiting, dropped traffic and a real reliable retry. The demo
+then opens the saved input history in a separate replay process and compares
+its Stage trace to both network peers and an independent arithmetic oracle. Finally it deliberately changes one
+field and checks that the diagnostic gives the first divergent entity and field.
+
+Use the exact same content, simulation build and protocol on all peers. The
+sample credential and temporary certificate are for local testing, not public
+servers. A real lobby binds each authenticated account to its own seat and
+negotiates compatibility before publishing a checkpoint. This is a headless
+loopback test, not a physical two-computer session or a WAN capacity benchmark.
