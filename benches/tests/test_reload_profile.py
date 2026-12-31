@@ -3,7 +3,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from reload_profile import library_phases, phases  # noqa: E402
+from reload_profile import PROBE, library_phases, phases  # noqa: E402
 
 
 BUILD = """sprout reload phase scan-before: 1200000 ns
@@ -22,6 +22,12 @@ sprout reload phase start: 2000000 ns
 
 
 class ReloadProfileTest(unittest.TestCase):
+    def test_authored_probe_formats_as_carrot_source(self):
+        first, next_edit = PROBE.format(0), PROBE.format(12)
+        self.assertIn("priv use sprout_game.{Log, system}\n", first)
+        self.assertIn('log.info("Sprout reload probe 0000")', first)
+        self.assertEqual(next_edit, first.replace("0000", "0012"))
+
     def test_native_trace_units_and_library_costs(self):
         got = phases(BUILD, "start")
         self.assertEqual(got, {"scan-before": 1.2, "scan-after": 1.15,

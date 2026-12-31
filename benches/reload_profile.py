@@ -28,7 +28,7 @@ from toolchain import compiler  # noqa: E402
 
 DEFAULT_GAMES = ("hop-demo", "realm-demo")
 PROBE = """//! Generated for this temporary benchmark game only.
-priv use sprout_game.{Log, system}
+priv use sprout_game.{{Log, system}}
 
 #[system]
 fn sprout_reload_probe(log: Log) {{
@@ -103,6 +103,8 @@ def sample(binary: Path, game: Path, count: int, env: dict) -> dict:
                 recorded = build_receipt(began, trace, "swap")
                 recorded["detectedToSwap"] = int(swapped["detail"].split()[0])
                 collected.append(recorded)
+        except (AssertionError, ValueError) as why:
+            raise ValueError(f"{game.name}: {why}\n{trace.read()[-4000:]}") from why
         finally:
             watcher.close()
     return {"firstRunningFrame": first, "editMedian": statistics.median(x["wall"] for x in collected),
