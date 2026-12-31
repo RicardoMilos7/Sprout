@@ -51,3 +51,32 @@ read/write capabilities, not an atomic multi-key catalog rename: ordinary
 native slot menu operations require a custom host-backed store that can
 supply those semantics. Large browser campaign storage needs a bounded bulk
 transfer and transactional storage design; see Carrot #2320.
+
+**Portable runtime receipt.** Release browser Wasm at exact Carrot
+`21d84931de7f` also passed the full verifier in Node with an isolated,
+Storage-shaped in-memory host: fresh instances restored both the original
+legacy saves and the readable campaign, its publication date, title and
+RGBA preview. Missing, cross-game, quota and payload/index corruption
+were rejected and all fixture keys were removed. This executes the actual
+Wasm guest and host-call bridge; it does not certify real browser origin
+storage. The Chromium command above remains the physical-browser gate.
+
+To run just that portable runtime check:
+
+```sh
+mkdir -p save-web-check
+carrot build spikes/save-web --locked --offline --target wasm32-browser --release -j1 -o save-web-check/saves.wasm
+cp spikes/save-web/verify.mjs packages/game/browser/save-slots.mjs save-web-check/
+cp "$CARROT_PACKAGES/javascript/browser/interop.mjs" save-web-check/
+cd save-web-check
+node --input-type=module <<'JS'
+const keys = new Map();
+globalThis.localStorage = {
+  getItem: key => keys.get(String(key)) ?? null,
+  setItem: (key, value) => keys.set(String(key), String(value)),
+  removeItem: key => keys.delete(String(key)),
+};
+console.log(await (await import("./verify.mjs")).verify());
+if (keys.size) throw new Error("fixture left data behind");
+JS
+```
