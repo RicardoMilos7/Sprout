@@ -226,3 +226,17 @@ or a point captured by a control. An ordinary miss has no hits and no error.
 - A presented pick is external input, not deterministic simulation state.
   Save/network the object decision or independently checked game command,
   not a renderer-specific screen query.
+
+Imported animated models are picked at their current skinned and morphed pose.
+The host shares model streams between instances and samples candidate corners
+against the same palette as the graphics card; it does not read GPU buffers
+while answering a game system. Check the deformation against mapped GPU
+vertices and rendered silhouettes with
+`carrot run games/skin-demo --locked --release -j1`. On Linux x86-64 Vulkan
+(llvmpipe), the actual GPU positions matched CPU picking within 0.00002 across
+10 valid poses and a rejected input frame; the before/after raster coverage was
+267 and 374 pixels with zero overlap. The point, polygon, camera
+and Stage handoff regressions are in
+`carrot test packages/player --locked --lib 'screen query'`. Reference-PC
+point and box timing is separate; use the ignored 10,000-object host benchmark
+under the same package and report the prepared query times and buildup time.
