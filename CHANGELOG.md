@@ -18,18 +18,101 @@ qualification.
 - Context menus can open submenus or choice lists, stay in the picture at its edges, and restore
   focus one level at a time with the keyboard or controller (#175).
 
-- Editing part of a made mesh updates only the affected triangles in its existing 2D or 3D
-  GPU buffer. Shared corners keep their adjoining flat normals and bounds correct (#186). A WGSL
-  `// sprout: cutout` header makes its holes match the sun and lamp shadows and contact depth.
-
-- `Exclusive.give(entity, component)` applies required game components immediately without
-  changing the behavior of direct, raw ECS access. Camera smoothing in Studio Play keeps
-  presentation time during a pause, like the exported player.
-- Desktop scene exports can preview unreferenced media with `--list-media`
-  and leave it out with `--omit-unreferenced-media`. Files used at runtime
-  by name can be kept with `--file`; the default still ships all media (#192).
-
-- Studio can edit several tile levels at once, with separate undo and recovery.
-  Double-click a TileMap in the hierarchy to open its file. The Tile map pane can
-  open, create, copy, rename and delete levels, and Play offers to save first.
-  Headless level loading accepts the named project file. See [the guide](editor/LEVELS.md).
+- New games made with a packaged Studio SDK can reuse shipped engine
+  libraries for the SDK's native dev and release builds. The compiler still
+  builds your game's code and can rebuild incompatible libraries from source.
+- Games can have windows that the player moves, resizes, stacks and closes with Escape in order, and
+  that are where they were the next time. Dialogs that must be answered, menus on a right click,
+  choices and tabs work with pointer, keyboard and controller. Things are dragged between lists,
+  windows and the world, and a place that does not take them says why. Buttons have shortcuts that
+  the player can change, and a key that does two things is reported. `games/realm-demo` commands
+  armies this way, and `games/atlas-demo` gives lands away.
+  See [the guide](docs/game-screens.md#windows-and-dialogs).
+- Everything in a screen can have a tooltip: elements, words of a text, cells and titles of a table,
+  and places in the world. Views or files make them, only when the player looks, and their values
+  change while they are open. A tooltip is pinned after a second or with T, and its words can have
+  tooltips too. Keyboard and controller reach them, and `TipRules` lets the player choose the delay.
+  `games/realm-demo` explains its books this way, and `games/atlas-demo` its map.
+  See [the guide](docs/game-screens.md#tooltips).
+- Texts of a game can have colours, bold and larger words, icons and links, from markup or from
+  code. They wrap, end with "…", and run from right to left where the language does. Names of
+  players are never read as markup, and a mistake is told in the log. Rows of a table can be as tall
+  as their text, and a log stays at its end. `Language` writes numbers, money and dates as the
+  player's language does. `games/realm-demo` has a chronicle of 5,000 such lines. Letters of
+  Chinese, Japanese and Arabic are still missing on Windows.
+  See [the guide](docs/game-screens.md#text-with-colours-icons-and-links).
+- Screens of a game can have tables, lists and trees with thousands of rows. The player sorts by
+  several columns, searches, makes columns wider or hides them, selects rows and folds branches,
+  with the pointer or the keyboard. Cells hold numbers, bars, pictures and buttons. Selection and
+  place stay when the data changes. `games/realm-demo` has 10,000 provinces in twelve columns.
+  See [the guide](docs/game-screens.md#tables-lists-and-trees).
+- A resource with thousands of values costs far less in each frame: what changed is found out
+  without writing it as text (130 ms became 1.5 ms for 10,000 provinces).
+- Games can keep items, units, prices and the like in data files. A struct marked `#[data]` has its
+  entries in `data/**/*.data.json`, and systems get them with `Data<Item>` by a typed `DataId<Item>`.
+  Every mistake is told at once with its file and line, and a changed file is taken over while the
+  game runs. Studio's new **Data** panel lists, searches, makes and changes entries, several at once,
+  and shows where one is used. `Files` reads text, tables and pictures for formats of a game's own.
+  `games/data-demo` is made this way. See [the guide](docs/game-data.md).
+- Games can draw what the engine did not foresee. Systems make textures, buffers and meshes
+  with `Graphics`, change parts of them and use them on objects in 2D and 3D, and the component
+  `ShaderMaterial` draws an object with a WGSL file of the project. The Inspector shows the values
+  that the file declares. A mistake is told with its file and line and keeps the shader that worked,
+  and everything stays through a live reload and in exported games.
+  `games/atlas-demo` shows a map this way. See [the guide](docs/game-drawing.md).
+- Games can have whole screens: lists, tables, forms and menus with text, pictures, buttons,
+  inputs, checks, sliders and scroll areas. A function marked `#[view]` makes one from the
+  game's data, or a file `screens/NAME.screen.json` holds it, and systems open, close and fill
+  it with `Screens`. A screen is made again only when something it shows changed, and what the
+  player typed, focused and scrolled to stays, also when the code is swapped.
+  `games/screens-demo` has both kinds. See [the guide](docs/game-screens.md).
+- Exported 3D games and Studio's game window have smooth edges that stay steady while
+  things move, for less time than before. Under **File → Project settings… → Picture** a project
+  can choose another way (`supersampled`, `msaa`, `smaa`, `fxaa`, `off`), draw 3D smaller than the
+  window, and draw smaller only while the graphics card is too slow for 60 frames a second.
+- 3D games can have soft shadows, bounced light and reflections that are followed by rays:
+  **File → Project settings… → Picture → Traced light** with low, medium or high. No ray
+  tracing hardware is needed.
+- Bounced light also comes without rays from every pixel, for slower cards: `Probes` and
+  `Screen` in the same place. A card that cannot do one way gets the next cheaper one.
+- `sprout_clusters` draws meshes of hundreds of thousands of triangles: the graphics card chooses the
+  detail of every part of them, without gaps, and only what is needed is read from the disk.
+  `games/clusters-demo` shows 96 rocks with 50 million triangles.
+- **View → Reference picture** shows the 3D view with all light followed, to compare with.
+- `CrispSprites` draws turned and scaled pixel art with smooth outlines and sharp texels.
+- Games for several players over the network: `sprout_net` has a server that decides
+  everything and a client that shows a player's own steps at once (`NetServer`,
+  `NetClient`), and `sprout_net_link` connects them over encrypted UDP or secure
+  WebSockets. A lost player can return to the same place. `games/net-demo` is a game of
+  tag to start from.
+- Large worlds can read meshes, pictures, animation and sound from disk while the game
+  runs (`DiskSource`, `StreamSink`). Files are read and checked on other threads, and
+  memory stays under the budget of each platform. What nobody sees goes first.
+- Bulbs and torches (`OmniLight3D`, `SpotLight3D`) can cast shadows: turn on their
+  Shadows setting. Up to eight lights of a scene do, the sun included. The shadows of
+  a light are drawn again only when it or something near it changes.
+- 3D scenes with many lamps are drawn faster: each pixel looks only at those near it.
+  Scenes with thousands of objects need less of the processor.
+- Without a graphics card, 3D is drawn at half the size and scaled up, so games run
+  more than twice as fast there. Text and menus keep their full size.
+- Systems go through many entities more than twice as fast, and scenes with very many
+  objects spend about a third less time on each frame outside the systems.
+- `Model3D` plays the animations of a GLB file: skeletons, skins and morph targets,
+  fading from one to the next. Studio lists the animations of the chosen file, and the
+  third-person starter has a plant that sways, waves and hops.
+- Screen readers can read and use the menus of a game in Studio's window and in an
+  exported Windows game. The export also puts the library for it into macOS and
+  Linux games, where no screen reader has been tried yet.
+- An exported game started with `--software` draws without the graphics card, to check
+  what such a computer shows.
+- Sprout is now licensed under MIT; bundled third-party notices remain separate.
+- Exported games carry Carrot's MIT notice, and the notices page says what a game
+  has to include.
+- Native Studio with a dark, tabbed workspace, scene hierarchy, Inspector,
+  tile editing, code editor, project recovery and isolated Play window.
+- Annotated Carrot components, systems, resources and events, typed queries,
+  relations, named input actions, scene catalogs, game saves and settings.
+- Native Jolt physics components, runtime rendering, audio and game UI.
+- Transactional desktop game-code reload and a runtime inspection model.
+- Desktop game export and a second-machine export/play CI gate for supported
+  desktop platforms. The browser and mobile targets have separate gates.

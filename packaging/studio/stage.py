@@ -15,6 +15,7 @@ import sys
 import tempfile
 import tomllib
 
+from archives import PORTABLE_ENGINE, finalize
 from notices import first_party
 import windows_runtime
 
@@ -100,7 +101,7 @@ def receipt(compiler, pin):
     return fields
 
 
-def stage(args):
+def stage(args, native_env=None):
     family, arch, graphics = PLATFORMS[args.platform]
     actual = platform.machine().lower()
     if actual == 'aarch64': actual = 'arm64'
@@ -145,8 +146,19 @@ def stage(args):
         info={'schema':1,'product':'Sprout Studio','installed':True,'version':release,'platform':args.platform,
               'engineCommit':engine_rev,'compilerCommit':pin['commit'],
               'compilerVersion':pin['version'],'llvmVersion':details['llvm']}
+        if args.seed_libraries:
+            # Keep source SDK paths working for old projects. The launcher
+            # selects this copy for new games so Carrot's checked source keys
+            # are identical after installing the SDK anywhere.
+            tracked(root, out / PORTABLE_ENGINE, ["packages", "games", "carrot.toml", "carrot.lock", "LICENSE"],
+                    revision=engine_rev)
+            info["seedEngineLibraryArchives"] = True
         first_party(out, strict=True)
         (out/'sprout-install.json').write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')
+        # macOS relocation and Authenticode change the compiler executable.
+        # Their packagers finalize against those exact bytes.
+        if args.seed_libraries and family == "linux":
+            finalize(out, native_env)
         out.rename(args.output)
     return args.output
 
@@ -159,6 +171,7 @@ def parser():
         p.add_argument('--'+arg,type=Path,required=True)
     p.add_argument('--llvm-dll',type=Path)
     p.add_argument('--runtime-dll',type=Path)
+    p.add_argument('--seed-libraries', action='store_true', help='prepare exact dev/release archives for new games')
     return p
 
 

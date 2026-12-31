@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import tempfile
 
+from archives import qualify, verify
+
 
 def run(cmd,cwd,env):
     p=subprocess.run(cmd,cwd=cwd,env=env,capture_output=True,text=True,timeout=900)
@@ -54,6 +56,10 @@ def check(root,windows=False,allow_dev_llvm=False,gpu=False,require_notices=Fals
     root=root.resolve()
     marker=json.loads((root/'sprout-install.json').read_text())
     if require_notices: verify_notices(root)
+    if require_notices and not marker.get('engineLibraryArchives'):
+        raise ValueError('release installer did not include checked engine libraries')
+    if marker.get('engineLibraryArchives'):
+        verify(root, marker)
     if marker.get('schema')!=1 or marker.get('installed') is not True: raise ValueError('not an installed SDK')
     ext='.exe' if os.name=='nt' else ''
     cli=root/'bin'/('sprout'+ext);studio=root/'bin'/('sprout-studio'+ext)
@@ -75,10 +81,19 @@ def check(root,windows=False,allow_dev_llvm=False,gpu=False,require_notices=Fals
         project=json.loads((temp/'sample/sprout.project.json').read_text(encoding='utf-8'))
         if (project.get('name'), project.get('version'), project.get('template')) != ('sample', marker['version'], 'mover'):
             raise ValueError(f'new game selected the wrong installed engine: {project}')
+        if marker.get("engineLibraryArchives"):
+            qualify(root, marker, temp / "sample", temp, env)
         played=run([cli,'game','run','sample','--frames','2','--json'],temp,env)
         endings=[json.loads(l)['end'] for l in played.splitlines() if l.startswith('{"end"')]
         if len(endings)!=1 or endings[0].get('frame')!=2 or len(endings[0].get('bodies',[]))<1:
             raise ValueError('no complete two-frame game receipt')
+        if marker.get('engineLibraryArchives'):
+            source_env = dict(env, CARROT_HOME=str(temp / 'source-play-home'),
+                              CARROT_TARGET_DIR=str(temp / 'source-play-target'),
+                              CARROT_NO_STD_ROUND='1', CARROT_NO_LIBRARY_CODE='1')
+            source = run([cli, 'game', 'run', 'sample', '--frames', '2', '--json'], temp, source_env)
+            if [json.loads(l)['end'] for l in source.splitlines() if l.startswith('{"end"')] != endings:
+                raise ValueError('the precompiled installed game behaved differently from the source build')
         print('New game: compiled, loaded, and executed two frames',flush=True)
         receipts={'crash':'Four crashes of the game left Studio open, with its unsaved scene and code.',
                   'play':r'Studio played [1-9]\d* objects in process [1-9]\d*, paused, stepped one frame, resumed, restarted and stopped it; the edit scene is unchanged\.'}

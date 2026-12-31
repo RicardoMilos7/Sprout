@@ -12,6 +12,7 @@ import subprocess as sp
 import tempfile
 
 from stage import version
+from archives import finalize
 from notices import homebrew_notices, overview
 
 
@@ -138,6 +139,7 @@ def make(payload,out_dir,unsigned=False):
         for binary in closed:
             extra=['--entitlements',ent] if binary.parent==root/'programs' else []
             run([*sign,*extra,binary]);run(['codesign','--verify','--strict',binary])
+        finalize(root)
         run([*sign,app]);run(['codesign','--verify','--deep','--strict',app])
         (image/'Applications').symlink_to('/Applications',target_is_directory=True)
         dmg=work/'candidate.dmg'

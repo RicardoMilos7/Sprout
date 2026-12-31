@@ -40,6 +40,15 @@ editor and game window frames (it means *window suite*, not Windows OS).
 A developer build depending on a local shared libLLVM is not a distributable
 release; `--allow-dev-llvm` is only a local engineering check.
 
+`build.py` stages the default game engine dependency chain as dev/release
+compiled packages. If running `stage.py` manually, pass `--seed-libraries` to
+do the same. Linux prepares these at staging time; macOS and Windows prepare
+them against the finalized compiler inside their native packager. The
+[archive layout and fallback rules](../../docs/development.md#installed-engine-archives)
+explain what is cached. The installer check names reused archives and compares
+the cold build with an all-source build; dev and release packages with notices
+must carry the compiler-matched archive receipt.
+
 Extraction is not an OS installation, and checksum generation is not signing.
 No installer, signature, signing identity, notarization ticket or tag is implied
 by a source commit. Sprout itself is MIT; so is Carrot. This does not cover LLVM or

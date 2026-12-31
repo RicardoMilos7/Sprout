@@ -13,6 +13,8 @@ if ($Unsigned) {
   New-Item -ItemType Directory -Force $Out | Out-Null
   $outPath=(Resolve-Path $Out).Path
   if (Test-Path (Join-Path $outPath "sprout-studio-$v-windows-x64-unsigned.exe")) {throw 'Will not overwrite an installer'}
+  python (Join-Path $PSScriptRoot 'archives.py') $root
+  if ($LASTEXITCODE -ne 0) {throw 'Library archive preparation failed'}
   & $iscc "/DPayload=$root" "/DOutput=$outPath" "/DSproutVersion=$v" /DUnsigned (Join-Path $PSScriptRoot 'windows.iss')
   if ($LASTEXITCODE -ne 0) {throw 'Inno compilation failed'}
   return
@@ -42,6 +44,8 @@ foreach ($file in @('bin\sprout.exe','bin\sprout-studio.exe','programs\sprout-st
   if ($LASTEXITCODE -ne 0) {throw "Signing failed: $file"}
   Verify $target
 }
+python (Join-Path $PSScriptRoot 'archives.py') $root
+if ($LASTEXITCODE -ne 0) {throw 'Library archive preparation failed'}
 $signer='/Ssproutpublisher=$q'+$tool.FullName+'$q sign /fd SHA256 /sha1 '+$thumb+' /tr '+$tsa+' /td SHA256 $f'
 & $iscc "/DPayload=$root" "/DOutput=$outPath" "/DSproutVersion=$v" $signer (Join-Path $PSScriptRoot 'windows.iss')
 if ($LASTEXITCODE -ne 0) {throw 'Inno compilation/signing failed'}

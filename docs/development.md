@@ -71,6 +71,40 @@ spikes live under `spikes/` and have their own acceptance criteria; a green core
 test is not a GPU, device, scripting or physics verification. Keep real
 device and native execution evidence separate from cross-compilation.
 
+## Installed engine archives
+
+An SDK built by [the Studio packager](../packaging/studio/README.md) includes
+checked engine packages and native libraries for a fresh `sprout game new`
+project's dependency chain. The installed launcher points new projects at the
+tracked engine mirror, `toolchain/packages/sprout-sdk`, inside the compiler's
+package directory. Carrot uses portable source names there, so the resulting
+archives still work after an SDK is moved or installed in a path with spaces.
+Existing projects using the SDK's original `packages/` paths still build.
+
+The read-only `toolchain/bin/lib/carrot` directory holds Carrot's ordinary
+`.ctlib`, `.code`, and native archive files for the exact shipped binary, host
+triple, and dev/release profiles. `sprout-archives.json` there records the
+engine commit and version, compiler binary hash and pin, target, profiles,
+and file sizes and digests. macOS and Windows finalize this cache **after**
+relocating/signing the compiler but before packaging it. No archive is
+compiled with a different compiler and rebranded.
+
+Builds outside that profile (for example browser/mobile, debugger symbols,
+sanitizers, or locally changed engine code) keep normal Carrot source
+resolution. Missing or invalid cached artifacts fall back to source; the
+installed receipt check reports a damaged package rather than treating it as
+qualified. The shipped cache is never a user write location; remove a game
+project's ordinary target directory or the user `CARROT_HOME` cache to reset
+that game's builds. `carrot build --offline -v` shows library-code work; it
+never needs to download a Sprout engine dependency. To deliberately make a
+source comparison use `CARROT_NO_STD_ROUND=1 CARROT_NO_LIBRARY_CODE=1`.
+
+The clean-installer check builds a Mover game in empty caches both ways,
+checks the shipped-file digests, records cold times and the Unix link inputs,
+and compares the game's two-frame output. It does not imply a native cache
+for WebAssembly, Android, iOS or every optional plugin. Source workspaces
+and their tests do not require an installed archive cache.
+
 ## CI and unsafe code
 
 `python3 scripts/check.py --profile debug` (or `release`) runs the pinned
