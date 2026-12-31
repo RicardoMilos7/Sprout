@@ -52,3 +52,12 @@ replacement at turn 12 before checking the same final digest and mismatch
 oracle. This exercise runs the existing wire and save protocol, not a local
 simulation of reconnect. Production games must bind a distinct credential to
 each seat; the sample only authorizes its one designated remote seat.
+
+The actual native Debug executable at Carrot `21d84931de7f` passed that
+replacement scenario on Linux x86-64: two independent 882-byte SPS2 restores,
+a new authenticated link at tick 12, 2 modeled packet drops plus the forced
+first loss, and 11 reliable retransmissions. The final state digest was still
+`4320371132915387250` at tick 24 and the independent replay and arithmetic
+oracle agreed. The mismatch checker still named `tick 24 entity 42 County.grain`.
+The native CI lane runs the full scenario on Linux x64, Windows x64, and
+Apple Silicon. Physical multi-computer behavior remains a separate test.
