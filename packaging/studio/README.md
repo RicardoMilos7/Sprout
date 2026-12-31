@@ -51,6 +51,16 @@ rehearsal jobs require the archive receipt with `--require-archives`,
 independently of `--require-notices`. An older source-only installation can
 still be checked with the notices option alone.
 
+[Linux dev smoke receipt](evidence/engine-archives-linux-dev.json): with the
+exact `21d84931de7f` compiler, the installed-layout launcher made a Mover game
+using an SDK in a relocated folder with spaces. The cold offline build took
+1.600 seconds with the SDK's archives and 20.102 seconds from source, with
+separate clean caches. The linker used 20 named installed archives and no
+engine archive was regenerated. The two native builds ran two frames and
+produced the same game output. This is one dev-profile pair using the debug
+compiler from the pin, not a signed installer, a release-profile comparison,
+or a result from another OS or the reference PC.
+
 Extraction is not an OS installation, and checksum generation is not signing.
 No installer, signature, signing identity, notarization ticket or tag is implied
 by a source commit. Sprout itself is MIT; so is Carrot. This does not cover LLVM or
