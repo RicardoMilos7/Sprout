@@ -1,0 +1,230 @@
+//! Browser client for the ordinary sample authority. The JavaScript bridge
+//! owns only WebSocket admission, clocks and presentation. Replication, input,
+//! reliability and RPC validation are the real Carrot NetClient inside Wasm.
+use std.browser_host
+use std.int.to_le_bytes
+
+use sprout_net.{
+    ClientState,
+    InputCommand,
+    MAX_PACKET_BYTES,
+    NetClient,
+    NetEntityState,
+    NetRules,
+    RpcArg,
+    RpcArgKind,
+    RpcDescriptor,
+    RpcRegistry,
+    step_entity_state,
+}
+
+const LIMIT: usize = 256
+const PING: u16 = 1
+const PONG: u16 = 2
+
+priv struct Guest {
+    client: NetClient,
+    seen: bool,
+    pong: bool,
+    bad: bool,
+}
+priv static mut OWNER: usize = 0
+
+fn main() {}
+priv fn walk(state: NetEntityState, command: InputCommand): NetEntityState {
+    step_entity_state(state, command, 60)
+}
+priv fn registry(): RpcRegistry {
+    let mut r = RpcRegistry.new()
+    r.register(RpcDescriptor {
+            id: PING,
+            name: "ask".to_string(),
+            direction: .ClientToServer,
+            reliability: .ReliableOrdered,
+            arg_types: [RpcArgKind.Int].to_list(),
+        }).unwrap()
+    r.register(RpcDescriptor {
+            id: PONG,
+            name: "answer".to_string(),
+            direction: .ServerToClient,
+            reliability: .ReliableOrdered,
+            arg_types: [RpcArgKind.Int].to_list(),
+        }).unwrap()
+    r
+}
+/// Browser requests return immediately for these two synchronous, bounded
+/// callbacks. A pending promise is not a successful packet and is dropped.
+priv fn call(name: str, data: [u8]): Result<List<u8>, browser_host.JsError> {
+    let mut request = browser_host.request_bytes(name, data)?
+    request.poll_bytes()?.ok_or(browser_host.JsError.Protocol)
+}
+/// Read a little-endian 16-bit packet length from the host batch.
+priv fn extent(data: [u8], at: usize): Option<usize> {
+    if at > data.len() || data.len() - at < 2 {
+        return Option.None
+    }
+    let n = data[at] as usize | ((data[at + 1] as usize) << 8)
+    if n == 0 || n > MAX_PACKET_BYTES || n > data.len() - at - 2 {
+        return Option.None
+    }
+    Option.Some(n)
+}
+priv fn valid(data: [u8]): bool {
+    if data.len() > LIMIT * (MAX_PACKET_BYTES + 2) {
+        return false
+    }
+    let mut at: usize = 0
+    let mut count: usize = 0
+    while at < data.len() {
+        let n = extent(data, at) orelse return false
+        at += 2 + n
+        count += 1
+        if count > LIMIT {
+            return false
+        }
+    }
+    true
+}
+priv fn drive(g: &mut Guest, now: u64, x: i8, y: i8, ask: bool, leave: bool): bool {
+    let data = call("game.take", List<u8>.new().as_slice()) orelse return false
+    if !valid(data.as_slice()) {
+        return false
+    }
+    let mut at: usize = 0
+    while at < data.len() {
+        let n = extent(data.as_slice(), at).unwrap()
+        g.client.receive(now, data[at + 2..at + 2 + n])
+        at += n + 2
+    }
+    if leave {
+        g.client.leave(now)
+    } else {
+        g.client.input(now, x, y)
+        if ask && g.client.state() == ClientState.Playing {
+            let _ = g.client.call(now, PING, [RpcArg.Int(41)].to_list().as_slice())
+            g.bad = g.client.call(now, 99, List<RpcArg>.new().as_slice()).is_err()
+        }
+    }
+    for rpc in g.client.calls().into_iter() {
+        if rpc.id == PONG && rpc.args.len() == 1 {
+            if let RpcArg.Int(42) = rpc.args[0] {
+                g.pong = true
+            }
+        }
+    }
+    let mut out = List<u8>.new()
+    let packets = g.client.outgoing()
+    if packets.len() > LIMIT {
+        return false
+    }
+    for p in packets.iter() {
+        if p.is_empty() || p.len() > MAX_PACKET_BYTES {
+            return false
+        }
+        let n = p.len()
+        out.push(n as u8)
+        out.push((n >> 8) as u8)
+        out.extend_from_slice(p.as_slice())
+    }
+    if !out.is_empty() && call("game.send", out.as_slice()).is_err() {
+        return false
+    }
+    publish(g, now)
+}
+// One bounded copied view per step, rather than a separate Wasm export call
+// per coordinate. Signed positions retain their exact little-endian bits.
+priv fn publish(g: &mut Guest, now: u64): bool {
+    let own = g.client.own()
+    let others = g.client.others(now)
+    if others.len() > 128 {
+        return false
+    }
+    g.seen = g.seen || !others.is_empty()
+    let state: u8 = match g.client.state() {
+        ClientState.Joining => 0,
+        ClientState.Playing => 1,
+        ClientState.Lost => 2,
+        ClientState.Refused => 3,
+        ClientState.Left => 4,
+    }
+    let flags = (g.pong as u8) | ((g.bad as u8) << 1) | ((g.seen as u8) << 2)
+    let mut view = List<u8>.with_capacity(12 + others.len() * 8)
+    view.push(state)
+    view.push(flags)
+    view.push(others.len() as u8)
+    view.push(0)
+    put_position(&mut view, own.map(|n| n.x) orelse 0, own.map(|n| n.y) orelse 0)
+    for peer in others.iter() {
+        put_position(&mut view, peer.x, peer.y)
+    }
+    call("game.view", view.as_slice()).is_ok()
+}
+priv fn put_position(out: &mut List<u8>, x: i32, y: i32) {
+    let a = (x as u32).to_le_bytes()
+    let b = (y as u32).to_le_bytes()
+    out.extend_from_slice(a[0..4])
+    out.extend_from_slice(b[0..4])
+}
+js fn start(seed: u64) {
+    stop()
+    // SAFETY: this guest runs on one JS event loop. start/advance/stop are
+    // synchronous and the host callbacks only copy bytes, never re-enter it.
+    unsafe {
+        let p = __alloc(Guest.size(), Guest.align()) as CPtr<Guest>
+        assert(!p.is_null())
+        let mut client = NetClient.new(NetRules.standard(0), registry(), "Browser", walk)
+        client.connect(0, seed)
+        __write(p, Guest { client, seen: false, pong: false, bad: false })
+        OWNER = p as usize
+    }
+}
+js fn advance(now: u64, x: i32, y: i32, flags: i32): i32 {
+    if x < -1 || x > 1 || y < -1 || y > 1 {
+        return 0
+    }
+    // SAFETY: move the single owned guest out, then restore it exactly once.
+    unsafe {
+        if OWNER == 0 {
+            return 0
+        }
+        let p = OWNER as CPtr<Guest>
+        let mut g = __read(p)
+        let worked = drive(&mut g, now, x as i8, y as i8, (flags & 1) != 0, (flags & 2) != 0)
+        __write(p, g)
+        if worked {
+            1
+        } else {
+            0
+        }
+    }
+}
+js fn stop() {
+    // SAFETY: clear OWNER before dropping its initialized object exactly once.
+    unsafe {
+        if OWNER != 0 {
+            let p = OWNER as CPtr<Guest>
+            OWNER = 0
+            drop(__read(p))
+            __dealloc(p as CPtr<u8>, Guest.size(), Guest.align())
+        }
+    }
+}
+
+test "batch validation fails before reading or mutating any packet" {
+    assert(valid(List<u8>.new().as_slice()))?
+    let packet: [u8; 7] = [2, 0, 1, 2, 1, 0, 42]
+    assert(valid(packet[0..7]))?
+    for i in [1, 2, 3, 5, 6] {
+        assert(!valid(packet[0..i as usize]))?
+    }
+    let empty: [u8; 2] = [0, 0]
+    let oversized: [u8; 3] = [255, 255, 1]
+    assert(!valid(empty[0..2]))?
+    assert(!valid(oversized[0..3]))?
+    let mut many = List<u8>.new()
+    for _ in 0..LIMIT + 1 {
+        let one: [u8; 3] = [1, 0, 42]
+        many.extend_from_slice(one[0..3])
+    }
+    assert(!valid(many.as_slice()))?
+}
