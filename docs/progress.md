@@ -403,17 +403,21 @@ frame path, not a graphics measurement or a claim about unsupported targets.
 `Commands.spawn_data` creates named simulation entities that do not enter
 window frame deltas until they gain a transform. Hierarchical rendering
 only composes chains with pictured descendants; the World inspector caches
-its stable ID index across repeated page requests. The shared scene/live/save
+its stable ID index across repeated page requests. Search for an exact
+component type (including sparse types) or enter `name:substring` for
+case-insensitive object names. A name-only edit invalidates name results;
+unrelated payload writes do not. The shared scene/live/save
 content limit is 300,000; typical games keep their 16,384 default and larger
 games call `App.set_entity_capacity` before starting.
 
 ```sh
-carrot test packages/game --locked -j1 "transformless entities stay" "world browser pages"
+carrot test packages/game --locked -j1 "transformless entities stay" "world browser pages" "world name searches"
 ```
 
-Both native tests passed on Linux x86-64 at compiler `21d84931de7f`. They
-exercise render deltas, an invisible ancestor, exact component filtering,
-same-filter page invalidation after edits, and a real Stage save/restore.
+All three native tests passed on Linux x86-64 at compiler `21d84931de7f`.
+They exercise render deltas, an invisible ancestor, dense and sparse component
+filters, a paged Unicode name search and invalidation after an in-place rename,
+and a real Stage save/restore.
 This does not certify reference-PC timing or a 300,000-entity save.
 
 ## Evidence conventions
