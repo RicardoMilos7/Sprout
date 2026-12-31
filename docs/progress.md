@@ -476,6 +476,23 @@ received the new transform exactly once. This measures a headless CPU
 path, not display latency. Ordinary Cell-based systems still run serially;
 the pre-existing access-checked row-kernel pool is a separate path.
 
+Normal native exports use the background Stage owner. While it runs, input
+edges are retained until a job is accepted, the existing last frame is
+available to draw, and the window keeps processing input and smoothing.
+Startup waits before opening the window; restart never blocks its loop.
+Fixed-frame export checks retain the old synchronous path for exact output
+unless given `--background-sim`. To inspect the asynchronous export path
+and its last worker receipt, run a native export as follows:
+
+```sh
+./YourGame --frames 120 --software --background-sim
+carrot test packages/player --locked -j1 "linked native player keeps presenting"
+```
+
+The pinned compiler checked the Player targets, and the separate Stage
+example above ran on the native thread. Physical input-to-screen timings
+still require a real desktop.
+
 ## Evidence conventions
 
 Report the precise commands, compiler identity and target, debug/release profile, test totals, and any unverified platforms. Keep measurements separate from performance goals.

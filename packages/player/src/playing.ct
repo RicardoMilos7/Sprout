@@ -4,6 +4,8 @@ priv use sprout_commands.NodeUse
 priv use sprout_game.{
     App,
     Controls,
+    FrameLane,
+    FrameSource,
     HudEdit,
     LogLevel,
     LogLine,
@@ -30,12 +32,70 @@ priv const MOST_NS: u64 = 100000000
 /// Requests of the game for the player's devices, kept between two pictures.
 priv const MOST_REQUESTS: usize = 128
 
+priv enum MoveStage {
+    Restart(List<Placement>, Setup),
+    Tick(u32, Controls),
+}
+priv struct SeatReply {
+    news: StageNews,
+    started: Option<String>,
+    problem: String,
+    frame: u64,
+    stopped: bool,
+}
+priv struct Simulation {
+    offer: Fn(): App + Send + Sync,
+    stage: Option<Stage>,
+    disk: DiskSlots,
+    frame: u64,
+}
+Simulation : FrameSource<MoveStage, SeatReply> {
+    fn step(&mut self, step: MoveStage): SeatReply {
+        let mut reply = SeatReply {
+            news: StageNews.empty(),
+            started: Option.None,
+            problem: String.new(),
+            frame: self.frame,
+            stopped: false,
+        }
+        match step {
+            MoveStage.Restart(start, setup) => {
+                self.stage = Option.None
+                self.frame = 0
+                reply.frame = 0
+                match Stage.new((self.offer)(), start, setup) {
+                    Result.Ok(stage) => {
+                        let game = stage.save_game_id()
+                        self.disk = DiskSlots.new(game.as_str())
+                        self.stage = Option.Some(stage)
+                        reply.started = Option.Some(game)
+                    }
+                    Result.Err(e) => { reply.problem = format("{}", e) }
+                }
+            }
+            MoveStage.Tick(due, input) => {
+                let mut sample = input
+                for _ in 0..due {
+                    if let Result.Err(why) = self.advance(sample.clone(), &mut reply.news) {
+                        reply.problem = why
+                        break
+                    }
+                    sample.heard()
+                }
+                reply.frame = self.frame
+            }
+        }
+        reply.stopped = self.stage.is_none()
+        reply
+    }
+}
+
 struct Playing {
-    priv offer: Fn(): App,
     priv start: List<Placement>,
     priv setup: Setup,
-    priv stage: Option<Stage>,
-    priv disk: DiskSlots,
+    priv lane: FrameLane<MoveStage, SeatReply>,
+    priv restarting: bool,
+    priv stopped: bool,
     /// The name of the game's saves; empty for a game without code.
     game: String,
     scene: GameScene,
@@ -49,6 +109,8 @@ struct Playing {
     frame: u64,
     /// Why the game stopped.
     problem: String,
+    /// Last completed native wait and compute durations for the host profile.
+    simulation_ns: (u64, u64),
     priv debt_ns: f64,
 }
 
@@ -65,7 +127,10 @@ fn flat(nodes: [(u64, NodeUse)]): bool {
 Playing {
     /// The start scene of the game whose files are in `data`, with the code
     /// that `offer` gives. Equal seeds give equal random numbers.
-    fn open(data: str, offer: Fn(): App, seed: u64): Result<(Playing, bool), String> {
+    fn open(data: str, offer: Fn(): App + Send + Sync, seed: u64, background: bool = false): Result<
+        (Playing, bool),
+        String,
+    > {
         let book = SceneBook.open(data)?
         let first = book.document(book.start())?
         let start = placements(&first).map_err(|e| e.message)?
@@ -86,14 +151,20 @@ Playing {
         )
         scene.stepped = true
         let level = flat(nodes.as_slice())
-        let mut out = Playing {
+        let build: FnOnce(): Simulation + Send = || Simulation {
             offer,
+            stage: Option.None,
+            disk: DiskSlots.new(""),
+            frame: 0,
+        }
+        let mut out = Playing {
             band: Band.new(nodes.as_slice()),
             scene,
             start,
             setup: settings,
-            stage: Option.None,
-            disk: DiskSlots.new(""),
+            lane: FrameLane<MoveStage, SeatReply>.open(build, background),
+            restarting: false,
+            stopped: true,
             game: String.new(),
             screens: .new(),
             hud_edits: .new(),
@@ -102,67 +173,58 @@ Playing {
             runs: 0,
             frame: 0,
             problem: String.new(),
+            simulation_ns: (0, 0),
             debt_ns: 0.0,
         }
         out.restart()
+        // The window has not opened yet. Initial scene construction is the
+        // only host operation that waits for the actor.
+        if out.lane.is_busy() {
+            match out.lane.wait(time.Duration.from_secs(60)) {
+                Result.Ok(Option.Some(first)) => { out.complete(first) }
+                Result.Ok(Option.None) => {
+                    return Result.Err("the simulation did not start in 60 seconds".to_string())
+                }
+                Result.Err(_) => { return Result.Err("the simulation stopped before its first frame".to_string()) }
+            }
+        }
         if out.stopped() {
             return Result.Err(out.problem)
         }
         Result.Ok((out, level))
     }
     fn stopped(&self): bool {
-        self.stage.is_none()
+        self.stopped
     }
-    /// Ask the installed game to use a different local language without
-    /// restarting the scene or initializing its simulation again.
-    fn select_language(&mut self, tag: str): Result<(), String> {
-        self.scene.select_language(tag)
-    }
-    /// Begin again from the start scene.
+    /// Begin again. The old picture stays up until the worker has rebuilt the
+    /// scene. Old completions are discarded once a restart has been requested.
     fn restart(&mut self) {
-        self.stage = Option.None
-        self.problem.clear()
+        self.restarting = true
         self.debt_ns = 0.0
-        self.frame = 0
-        self.runs += 1
-        let offer = &self.offer
-        match Stage.new(offer(), self.start.clone(), self.setup.clone()) {
-            Result.Ok(stage) => {
-                self.game = stage.save_game_id()
-                self.disk = DiskSlots.new(self.game.as_str())
-                self.stage = Option.Some(stage)
-            }
-            Result.Err(e) => self.problem = format("{}", e),
-        }
-        if self.runs > 1 {
-            self.scene.reset(self.start.as_slice())
-            self.band.restart()
-            self.hud_edits.clear()
-            self.screens.clear()
-            self.requests.clear()
-        }
+        self.follow()
     }
-    /// Let real time pass. Returns the frames simulated.
-    fn update(&mut self, elapsed_ns: u64, input: Controls): u32 {
-        if self.stopped() {
-            return 0
+    priv fn complete(&mut self, finished: sprout_game.FrameReceipt<SeatReply>) {
+        if self.restarting {
+            return
         }
-        self.debt_ns += elapsed_ns.min(MOST_NS) as f64
-        // The nudge keeps rounding from losing a frame that is due.
-        let due = (self.debt_ns / STEP_NS + 0.000001).floor() as u32
-        if due == 0 {
-            return 0
-        }
-        self.debt_ns = (self.debt_ns - due as f64 * STEP_NS).max(0.0)
-        let mut news = StageNews.empty()
-        let mut sample = input
-        for _ in 0..due {
-            if let Result.Err(why) = self.step(sample.clone(), &mut news) {
-                self.problem = why
-                break
+        self.simulation_ns = (finished.queue_ns, finished.work_ns)
+        let answer = finished.result
+        self.frame = answer.frame
+        self.stopped = answer.stopped
+        self.problem = answer.problem
+        if let Option.Some(game) = answer.started {
+            self.debt_ns = 0.0
+            self.game = game
+            self.runs += 1
+            if self.runs > 1 {
+                self.scene.reset(self.start.as_slice())
+                self.band.restart()
+                self.hud_edits.clear()
+                self.screens.clear()
+                self.requests.clear()
             }
-            sample.heard()
         }
+        let news = answer.news
         self.scene.absorb(&news)
         self.band.absorb(&news)
         self.hud_edits.extend(news.hud_edits)
@@ -173,9 +235,66 @@ Playing {
             }
         }
         self.logs.extend(news.logs)
+    }
+    priv fn collect(&mut self) {
+        match self.lane.poll() {
+            Result.Ok(Option.Some(result)) => self.complete(result),
+            Result.Ok(Option.None) => {}
+            Result.Err(_) => {
+                self.restarting = false
+                self.stopped = true
+                self.problem = "the simulation worker stopped".to_string()
+            }
+        }
+    }
+    priv fn follow(&mut self) {
+        self.collect()
+        if self.restarting && !self.lane.is_busy() {
+            if self.lane.try_submit(MoveStage.Restart(self.start.clone(), self.setup.clone())).is_ok() {
+                self.restarting = false
+                self.collect()
+            }
+        }
+    }
+    /// Let real time pass. Returns the accepted tick count: consume input
+    /// edges only on acceptance. While busy, keep the last drawing and retain
+    /// at most 100 ms of missed wall time, as with a suspended host.
+    fn update(&mut self, elapsed_ns: u64, input: Controls): u32 {
+        self.follow()
+        if self.stopped() || self.restarting {
+            return 0
+        }
+        self.debt_ns += elapsed_ns.min(MOST_NS) as f64
+        if self.lane.is_busy() {
+            self.debt_ns = self.debt_ns.min(MOST_NS as f64)
+            return 0
+        }
+        // The nudge keeps rounding from losing a frame that is due.
+        let budget = (MOST_NS as f64 / STEP_NS + 0.000001).floor() as u32
+        let due = ((self.debt_ns / STEP_NS + 0.000001).floor() as u32).min(budget)
+        if due == 0 {
+            return 0
+        }
+        if self.lane.try_submit(MoveStage.Tick(due, input)).is_err() {
+            return 0
+        }
+        self.debt_ns = (self.debt_ns - due as f64 * STEP_NS).max(0.0)
+        self.collect()
         due
     }
-    priv fn step(&mut self, input: Controls, news: &mut StageNews): Result<(), String> {
+    /// A line about the game as a whole.
+    fn complain(&mut self, why: str) {
+        self.logs.push(LogLine {
+            level: LogLevel.Warning,
+            frame: self.frame,
+            system: String.new(),
+            text: why.to_string(),
+        })
+    }
+}
+
+Simulation {
+    priv fn advance(&mut self, input: Controls, news: &mut StageNews): Result<(), String> {
         // A stage that fails is not put back.
         let mut stage = self.stage.take() orelse return Result.Ok(())
         let disk = &mut self.disk
@@ -232,15 +351,6 @@ Playing {
         self.stage = Option.Some(stage)
         Result.Ok(())
     }
-    /// A line about the game as a whole.
-    fn complain(&mut self, why: str) {
-        self.logs.push(LogLine {
-            level: LogLevel.Warning,
-            frame: self.frame,
-            system: String.new(),
-            text: why.to_string(),
-        })
-    }
 }
 
 priv use sprout_game.{Commands, Component, Entity, Input, Name, Query, Res, SystemNote, Time, Transform}
@@ -263,9 +373,9 @@ priv fn seek(_lost: Res<Lost>) {}
 
 priv const LONE: str = r#"{"version":2,"world":"0000000000000001","entities":[{"id":"0000000000000001","name":"Hero","parent":null,"position":{"x":0,"y":0,"z":0}}],"components":[]}"#
 
-priv fn begin(offer: Fn(): App): Result<Playing, String> {
+priv fn begin(offer: Fn(): App + Send + Sync, background: bool = false): Result<Playing, String> {
     fs.write("scene.sprout.json", LONE.as_bytes()).unwrap()
-    Playing.open(".", offer, 1).map(|both| both.0)
+    Playing.open(".", offer, 1, background).map(|both| both.0)
 }
 
 test "a linked game steps at its own pace, drops a stall and begins again" {
@@ -411,4 +521,49 @@ test "native player camera smoothing uses real time during a game pause" {
     assert((deep.unwrap().at.x - x).abs() < 0.00001)?
     assert(follow.follow(&mut deep, &mut flat, &game.scene, Option.Some(dt)))?
     assert(x < flat.unwrap().x && flat.unwrap().x < target)?
+}
+
+test "linked native player keeps presenting the last completed Stage while a 100 ms tick is running" {
+    if target.os != target.Os.Browser && target.os != target.Os.Wasi {
+        let entered = std.channel.Channel<()>.bounded(1)
+        let release = std.channel.Channel<()>.bounded(1)
+        let announce = entered.clone()
+        let permit = release.clone()
+        let offer: Fn(): App + Send + Sync = || {
+            let tx = announce.clone()
+            let rx = permit.clone()
+            let slow: FnMut(Query<&mut Transform>) = |rows| {
+                let _ = tx.try_send(())
+                let _ = rx.recv_timeout(time.Duration.from_secs(4))
+                time.sleep(time.Duration.from_millis(100))
+                for pose in rows.iter() {
+                    pose.position.x += 2.0
+                }
+            }
+            let mut app = App.new()
+            app.system1(SystemNote.new("slow"), slow)
+            app
+        }
+        let mut game = begin(offer, true).unwrap()
+        let accepted = game.update(17_000_000, Controls.none())
+        let running = match entered.recv_timeout(time.Duration.from_secs(4)) {
+            std.channel.TryRecv.Value(_) => true,
+            _ => false,
+        }
+        let mut last_sum: f32 = 0.0
+        let mut accepted_while_busy: u32 = 0
+        for _ in 0..10 {
+            accepted_while_busy += game.update(1_000_000, Controls.none())
+            last_sum += game.scene.place(1).unwrap().x
+        }
+        let held = game.frame
+        release.close()
+        let complete = game.lane.wait(time.Duration.from_secs(4)).unwrap().unwrap()
+        let work_ns = complete.work_ns
+        game.complete(complete)
+        assert(running)?
+        assert_eq((accepted, accepted_while_busy, held, last_sum), (1 as u32, 0 as u32, 0 as u64, 0.0))?
+        assert_eq((game.frame, game.scene.place(1).unwrap().x), (1 as u64, 2.0))?
+        assert(work_ns >= 100_000_000)?
+    }
 }
