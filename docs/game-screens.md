@@ -391,6 +391,10 @@ screens.spot(
 ```
 
 [games/atlas-demo](../games/atlas-demo/README.md) gives lands away with it, in 2D and in 3D.
+To let players work without a pointer, have the game track a selected world place and render
+a focusable screen element for it. In Atlas, Previous/Next updates that selection and Selected
+land carries the same tooltip, menu and drag/drop actions as the map. A real screen element
+also gives the place a stable focus target and name for assistive technology.
 
 ## Shortcuts
 
