@@ -109,13 +109,42 @@ such as `shaders/map.wgsl:12: no definition in scope for identifier: \`land\``, 
 version without one stays. All shaders of a project are compiled before the first picture, so
 nothing stutters when one is first used.
 
+### Cutout surfaces
+
+Put `// sprout: cutout` at the first nonblank line of your WGSL file if the
+shader describes an opaque surface with holes (leaves, fences or map borders).
+Return alpha below 0.5 from `paint` in the holes and otherwise at least 0.5.
+For example:
+
+```wgsl
+// sprout: cutout
+fn paint(at: Surface) -> Paint {
+    var p = painted(at);
+    p.color.a = select(0.0, 1.0, fract(at.uv.x * 6.0) < 0.45);
+    return p;
+}
+```
+
+The same cutoff, including a WGSL `discard`, applies to the picture, sun and
+local-light shadows, and contact-depth image. The normal/depth and motion
+inputs to the screen-space tracer also honor it; this does not put a made mesh
+into the ray-tracing acceleration structure. Without the directive, the shader
+keeps its existing solid or blended behavior. Use world position, UV and
+material values to define holes; `Surface.pixel` is relative to each view and
+may differ between the camera and a light's shadow atlas. Animated cutouts
+refresh only local lights that can reach them.
+
+Run `SPROUT_SHADER_CUTOUT_ONLY=1 carrot run games/mesh-demo --locked --release`
+with a native GPU provider to compare the shader's coverage to a genuinely
+cut mesh in sun light, a spot light and contact shading.
+
 ## Limits
 
 - A texture has up to 8192 values a side, a texture or buffer up to 16 million values, all of
   them together 32 million, and a mesh up to 200,000 triangles. A game can have 4096 of them.
 - A shader has up to 8 textures and 4 buffers, a file up to 256 KB, a project 256 shaders.
-- A shader decides the surface and not its outline: shadows and contact shading are those of
-  the whole mesh, even where `paint` discards or is transparent.
+- Ordinary blended project shaders do not cast cutout shadows. Opt into the binary coverage
+  above for a shadow- and depth-writing surface with holes.
 - Made meshes are not in ray traced light, and are picked by the box around them.
 - Once a mesh is resident, `set_corners` sends only the affected triangles to its existing 2D
   or 3D vertex buffer. Every triangle sharing an edited corner is refreshed, including its

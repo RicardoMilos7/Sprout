@@ -51,7 +51,7 @@ priv use pipeline.{EdgeSamples, ExposureSettings, Render3dConfig, STAGE_A_WGSL, 
 priv use post.{BloomConfig, HdrMemory, HdrPost, radiance_target}
 priv use scene.{INSTANCE_STRIDE_BYTES, OpaqueBatch, RenderQueue, RetainedCommands, TransparentDraw}
 priv use scene.DrawInstance
-priv use shadows.{ShadowStats, SunShadows, sample_layout, tile_layout}
+priv use shadows.{ShadowStats, SunShadows, caster_pipeline, sample_layout, tile_layout}
 priv use skin.SkinPipeline
 priv use skybox.SkyBackground
 priv use surface.{SurfaceImages, SurfacePass, TracedImages}
@@ -817,9 +817,9 @@ ForwardRenderer {
     }
     /// Build a shader that says itself what a surface is like: `own_shader_text`
     /// followed by an `own_look`. `group` is what its bind group holds, number
-    /// `OWN_GROUP`. After `set_traced_light` it has to be built again. Shadows, the
-    /// motion of things and what darkens corners know nothing of it.
-    fn own_shader(&self, d: &Device, text: str, group: [Binding]): Result<OwnShader, GpuError> {
+    /// `OWN_GROUP`. After `set_traced_light` it has to be built again. Compile
+    /// the coverage passes only when the project shader opts into cutouts.
+    fn own_shader(&self, d: &Device, text: str, group: [Binding], cutout: bool = false): Result<OwnShader, GpuError> {
         let shader = d.shader(text)?
         // A layout like another one fits wherever that does.
         let all = [world_layout(d)?, sample_layout(d)?, d.bind_group_layout(group)?, cluster_layout(d)?]
@@ -827,10 +827,30 @@ ForwardRenderer {
         let color = scene_format(&self.settings)
         let four = self.samples.is_some()
         let entry = if self.traced() { "fs_own_traced" } else { "fs_own" }
+        let mut shadow: Option<RenderPipeline> = Option.None
+        let mut depth: Option<RenderPipeline> = Option.None
+        let mut surface: Option<RenderPipeline> = Option.None
+        let mut motion: Option<RenderPipeline> = Option.None
+        if cutout {
+            let caster = [world_layout(d)?, sample_layout(d)?, d.bind_group_layout(group)?, tile_layout(d)?]
+            shadow = Option.Some(caster_pipeline(d, &shader, &d.pipeline_layout(caster[0..4])?, custom: true)?)
+            let camera = d.pipeline_layout(all[0..3])?
+            depth = Option.Some(build_pipe(d, &shader, &camera, color, "fs_own_depth", false, false)?)
+            if self.traced() {
+                surface = Option.Some(build_pipe(d, &shader, &layout, .Rgba16Float, "fs_own_surface", false)?)
+            }
+            if self.motion.is_some() {
+                motion = Option.Some(build_pipe(d, &shader, &layout, .Rgba8Unorm, "fs_own_motion", false)?)
+            }
+        }
         Result.Ok(
             OwnShader {
                 solid: build_pipe(d, &shader, &layout, color, entry, false, true, four)?,
                 blend: build_pipe(d, &shader, &layout, color, entry, true, true, four)?,
+                shadow,
+                depth,
+                surface,
+                motion,
             },
         )
     }
@@ -1110,8 +1130,23 @@ ForwardRenderer {
         p.set_bind_group(0, &self.group)?
         p.set_bind_group(1, shadow_group)?
         p.set_bind_group(3, cluster_group)?
+        let mut previous_own = false
         for (i, b) in q.batches().iter().enumerate() {
-            p.set_bind_group(2, self.maps.get(b.material_id))?
+            let mut custom = false
+            if let Option.Some(look) = self.own.get(&b.material_id) {
+                if let Option.Some(pipe) = look.shader.get().surface_pipe() {
+                    p.set_pipeline(pipe)?
+                    p.set_bind_group(2, look.group.get())?
+                    custom = true
+                }
+            }
+            if !custom {
+                if previous_own {
+                    p.set_pipeline(&to.pipe)?
+                }
+                p.set_bind_group(2, self.maps.get(b.material_id))?
+            }
+            previous_own = custom
             draw_batch(&mut p, &self.meshes[b.mesh_id as usize], &b, &self.cuts, i)?
         }
         submit_stage(device, &self.queue, &self.timer, .Surface, p.end()?.finish()?)?
@@ -1263,6 +1298,7 @@ ForwardRenderer {
             &self.shader,
             &self.group,
             &self.maps,
+            &self.own,
             q.batches(),
             &self.meshes,
             &self.cuts,
@@ -1302,6 +1338,7 @@ ForwardRenderer {
             rows: &self.instances,
             capacity: self.max_instances,
             maps: &self.maps,
+            own: &self.own,
             meshes: self.meshes.as_slice(),
             cuts: &self.cuts,
             mesh_edits: self.mesh_edits.as_slice(),
@@ -1371,10 +1408,25 @@ ForwardRenderer {
             p.set_bind_group(1, sun)?
         }
         let mut last: Option<bool> = Option.None
+        let mut previous_own = false
         for i in 0..batches.len() {
             let b = batches[i]
             if cutout {
-                p.set_bind_group(2, self.maps.get(b.material_id))?
+                let mut custom = false
+                if let Option.Some(look) = self.own.get(&b.material_id) {
+                    if let Option.Some(depth) = look.shader.get().depth_pipe() {
+                        p.set_pipeline(depth)?
+                        p.set_bind_group(2, look.group.get())?
+                        custom = true
+                    }
+                }
+                if !custom {
+                    if previous_own {
+                        p.set_pipeline(&pipe.cutout)?
+                    }
+                    p.set_bind_group(2, self.maps.get(b.material_id))?
+                }
+                previous_own = custom
             } else {
                 let both = self.two_sided[b.material_id as usize]
                 if last != Option.Some(both) {
@@ -1411,13 +1463,19 @@ ForwardRenderer {
     }
     // Set the pipeline and the third group of a material with its own shader.
     priv fn use_own(&self, p: &mut RenderPass, id: u32, lit: bool, blend: bool): Result<bool, GpuError> {
-        if !lit || self.own.is_empty() {
+        if self.own.is_empty() {
             return Result.Ok(false)
         }
         match self.own.get(&id) {
             Option.Some(look) => {
                 let pipes = look.shader.get()
-                p.set_pipeline(if blend { &pipes.blend } else { &pipes.solid })?
+                if lit {
+                    p.set_pipeline(if blend { &pipes.blend } else { &pipes.solid })?
+                } else if let Option.Some(motion) = pipes.motion_pipe() {
+                    p.set_pipeline(motion)?
+                } else {
+                    return Result.Ok(false)
+                }
                 p.set_bind_group(2, look.group.get())?
                 Result.Ok(true)
             }

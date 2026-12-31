@@ -16,7 +16,8 @@ qualification.
 ### Added
 
 - Editing part of a made mesh updates only the affected triangles in its existing 2D or 3D
-  GPU buffer. Shared corners keep their adjoining flat normals and bounds correct (#186).
+  GPU buffer. Shared corners keep their adjoining flat normals and bounds correct (#186). A WGSL
+  `// sprout: cutout` header makes its holes match the sun and lamp shadows and contact depth.
 
 - `Exclusive.give(entity, component)` applies required game components immediately without
   changing the behavior of direct, raw ECS access. Camera smoothing in Studio Play keeps
