@@ -52,3 +52,7 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   interpreter's List/Map default values materialize as raw tuples. Omitted
   serde default collections hit this on campaign decoding; use actual native
   tests until repaired, not synthetic interpreter success.
+- [carrot#2339](https://github.com/RicardoMilos7/carrot/issues/2339): opt-level
+  cannot be overridden per package under BP7. Fast live reload needs a
+  consistent optimized engine / minimally compiled game profile; this is a
+  decision request, not a measured paired performance claim.

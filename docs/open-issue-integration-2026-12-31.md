@@ -89,7 +89,9 @@ pushed to this branch while their remaining hosted/native gates run.
   8kHz mono silence files, 8192 interpolated frames: peak RSS KiB WAV
   1320/1320, FLAC 1320/1320, MP3 1320/1320, Vorbis 1576/1572. Hot-path
   allocation run 1 vs 1000 mixer blocks: both 30 allocations/15240 bytes
-  (setup). No physical playback or worst-case disk claim.
+  (setup). No physical playback or worst-case disk claim. Linked and dynamic
+  Studio callback-receipt save/restore paths now source-checked, ABI 15;
+  native DSO/save tests and gapless active seek remain pending.
 - #165/#193: atomic no-replace and descriptor-bound bounded reads source-check
   with native save and project code; game_data 7/7 and competing native
   no-clobber 2/2. Node storage adapter roundtripped 2,097,153 UTF-8 bytes
@@ -124,14 +126,23 @@ pushed to this branch while their remaining hosted/native gates run.
   receipts, including 24 exact serial/parallel Stage saves, two distinct
   workers rendezvousing, and pre-start alias rejection. TSan and throughput
   measurements pending.
+- #185: optional authenticated Vulkan forward pipeline cache, bounded private
+  path and config-key validation, ordinary fallback. Actual 20 fresh software
+  Vulkan processes byte-identical (16,384 channels), 5/5 trusted imports and
+  tampered/foreign/symlink records refused. Two timing sessions disagree;
+  cache is opt-in. Native Windows DX12/Metal persistence remains unavailable.
 - #195: typed one-pass compatible-value restoration and diagnostics source
-  checks pass; no performance gain claimed until compared against same pin.
+  checks pass. Same-pin Linux Release Realm C-boundary baseline: 7,792,326
+  byte quoted save, four checked byte-identical restores 166.6–219.3ms.
+  Candidate and end-to-end native development reload remain unmeasured.
 - #169: portable screen suite **25/25**, Studio visual authoring path source
   checked. Mounted native gesture regression pending.
 - #192: native Linux Draco runtime stage and original LICENSE/NOTICE bytes
   verified; launcher source checks Linux/Windows/Apple Silicon. Hosted
   codec gates require actual pinned native Draco rather than silently skipping.
-  Publisher signatures and hardware remain unverified.
+  Publisher signatures and hardware remain unverified. Mobile sample source
+  checks 8/8 (two apps × Android arm64/x64, iOS device/simulator arm64),
+  no actual mobile execution on this host.
 - Media provenance and notice checks pass with upstream repaired packages.
   All 62 Python tooling tests passed before subsequent source changes; latest integrated Studio packaging 38 enumerated (34 pass, 4 skipped), benchmark gate tests 18/18; the
   media inventory suite was rerun on each new fixture checkpoint. Latest
