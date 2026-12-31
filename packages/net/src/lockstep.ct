@@ -1,0 +1,518 @@
+//! Input-only simulation turns. The host chooses one seat order, a wait
+//! policy and the turn boundary. No peer can announce its own seat.
+priv use channel.MAX_RELIABLE_PAYLOAD_BYTES
+
+priv use packet.{PacketError, push_u16_le, push_u64_le, read_u16_le, read_u64_le, read_u8_checked}
+
+const LOCKSTEP_SEATS: usize = 8
+const LOCKSTEP_INPUT_BYTES: usize = 128
+const LOCKSTEP_AHEAD: u64 = 32
+const LOCKSTEP_HISTORY: usize = 4096
+priv const INPUT_TAG: u8 = 0x41
+priv const TURN_TAG: u8 = 0x42
+priv const LOCKSTEP_VERSION: u8 = 1
+
+/// A game's typed input uses its own strict payload parser. Return None for
+/// impossible enum tags, unknown fields, or out-of-range arguments.
+interface LockstepMessage {
+    fn encode(&self): List<u8>
+    fn decode(bytes: [u8]): Option<Self>
+}
+
+/// The wire input does not contain a player ID. Always bind its seat to the
+/// authenticated transport, never to bytes sent by that connection.
+struct LockstepOrder : Clone, Eq, Debug {
+    tick: u64,
+    bytes: List<u8>,
+}
+LockstepOrder {
+    fn typed<M: LockstepMessage>(tick: u64, message: &M): Result<LockstepOrder, PacketError> {
+        let bytes = message.encode()
+        if tick == u64.MAX || bytes.len() > LOCKSTEP_INPUT_BYTES {
+            return Result.Err(PacketError.TooLarge)
+        }
+        Result.Ok(LockstepOrder { tick, bytes })
+    }
+    fn encode(&self): Result<List<u8>, PacketError> {
+        if self.tick == u64.MAX || self.bytes.len() > LOCKSTEP_INPUT_BYTES {
+            return Result.Err(PacketError.TooLarge)
+        }
+        let mut out = prefix(INPUT_TAG, self.tick)
+        push_u16_le(&mut out, self.bytes.len() as u16)
+        out.extend_from_slice(self.bytes.as_slice())
+        Result.Ok(out)
+    }
+    fn decode(bytes: [u8]): Result<LockstepOrder, PacketError> {
+        let (tick, mut at) = head(bytes, INPUT_TAG)?
+        let raw = input(bytes, &mut at)?
+        if at != bytes.len() {
+            return Result.Err(PacketError.LengthMismatch)
+        }
+        Result.Ok(LockstepOrder { tick, bytes: raw })
+    }
+}
+
+/// One record per seat, in ascending seat index. None means that the
+/// authority explicitly supplied the configured neutral input; a zero-byte
+/// Some is still an actual game input.
+struct LockstepTurn : Clone, Eq, Debug {
+    tick: u64,
+    seats: List<Option<List<u8>>>,
+}
+LockstepTurn {
+    fn encode(&self): Result<List<u8>, PacketError> {
+        if self.tick == u64.MAX || self.seats.is_empty() || self.seats.len() > LOCKSTEP_SEATS {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let mut out = prefix(TURN_TAG, self.tick)
+        out.push(self.seats.len() as u8)
+        for offered in self.seats.iter() {
+            if let Option.Some(bytes) = offered {
+                if bytes.len() > LOCKSTEP_INPUT_BYTES {
+                    return Result.Err(PacketError.TooLarge)
+                }
+                out.push(1)
+                push_u16_le(&mut out, bytes.len() as u16)
+                out.extend_from_slice(bytes.as_slice())
+            } else {
+                out.push(0)
+            }
+        }
+        if out.len() > MAX_RELIABLE_PAYLOAD_BYTES {
+            return Result.Err(PacketError.TooLarge)
+        }
+        Result.Ok(out)
+    }
+    fn decode(bytes: [u8]): Result<LockstepTurn, PacketError> {
+        let (tick, mut at) = head(bytes, TURN_TAG)?
+        let n = take_byte(bytes, &mut at)? as usize
+        if n == 0 || n > LOCKSTEP_SEATS {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let mut seats = List<Option<List<u8>>>.with_capacity(n)
+        for _ in 0..n {
+            match take_byte(bytes, &mut at)? {
+                0 => seats.push(Option.None),
+                1 => seats.push(Option.Some(input(bytes, &mut at)?)),
+                _ => return Result.Err(PacketError.MalformedPayload),
+            }
+        }
+        if at != bytes.len() {
+            return Result.Err(PacketError.LengthMismatch)
+        }
+        Result.Ok(LockstepTurn { tick, seats })
+    }
+    fn inputs<M: LockstepMessage>(&self): Result<List<Option<M>>, PacketError> {
+        let mut out = List<Option<M>>.with_capacity(self.seats.len())
+        for offered in self.seats.iter() {
+            match offered {
+                Option.None => out.push(Option.None),
+                Option.Some(bytes) => out.push(
+                    Option.Some(M.decode(bytes.as_slice()).ok_or(PacketError.MalformedPayload)?),
+                ),
+            }
+        }
+        Result.Ok(out)
+    }
+}
+priv fn prefix(tag: u8, tick: u64): List<u8> {
+    let mut out = List<u8>.new()
+    out.push(LOCKSTEP_VERSION)
+    out.push(tag)
+    push_u64_le(&mut out, tick)
+    out
+}
+priv fn head(bytes: [u8], tag: u8): Result<(u64, usize), PacketError> {
+    if bytes.len() > MAX_RELIABLE_PAYLOAD_BYTES {
+        return Result.Err(PacketError.TooLarge)
+    }
+    let mut at: usize = 0
+    if take_byte(bytes, &mut at)? != LOCKSTEP_VERSION {
+        return Result.Err(PacketError.UnsupportedVersion)
+    }
+    if take_byte(bytes, &mut at)? != tag {
+        return Result.Err(PacketError.MalformedPayload)
+    }
+    let tick = read_u64_le(bytes, at).ok_or(PacketError.TooShort)?
+    at += 8
+    if tick == u64.MAX {
+        return Result.Err(PacketError.MalformedPayload)
+    }
+    Result.Ok((tick, at))
+}
+priv fn take_byte(bytes: [u8], at: &mut usize): Result<u8, PacketError> {
+    let byte = read_u8_checked(bytes, *at).ok_or(PacketError.TooShort)?
+    *at += 1
+    Result.Ok(byte)
+}
+priv fn input(bytes: [u8], at: &mut usize): Result<List<u8>, PacketError> {
+    let n = read_u16_le(bytes, *at).ok_or(PacketError.TooShort)? as usize
+    *at += 2
+    if n > LOCKSTEP_INPUT_BYTES {
+        return Result.Err(PacketError.TooLarge)
+    }
+    if n > bytes.len() - *at {
+        return Result.Err(PacketError.TooShort)
+    }
+    let out = bytes[*at..*at + n].to_list()
+    *at += n
+    Result.Ok(out)
+}
+
+enum StallAction : Copy, Clone, Eq, Debug {
+    Stop,
+    Neutral,
+}
+struct LockstepRules : Copy, Clone, Eq, Debug {
+    seats: usize,
+    /// When missing seats count as stalled, for the waiting indicator.
+    warn_ms: u64,
+    /// An expired turn never silently stays open. Choose to stop the session
+    /// or let the authority emit explicit neutral seats.
+    expire_ms: u64,
+    expiry: StallAction,
+}
+struct WaitingTurn : Clone, Eq, Debug {
+    tick: u64,
+    missing: List<usize>,
+    waited_ms: u64,
+    stalled: bool,
+}
+enum TurnPoll {
+    Waiting(WaitingTurn),
+    Ready(LockstepTurn),
+    Stopped(WaitingTurn),
+}
+struct LockstepHost {
+    priv rules: LockstepRules,
+    priv tick: u64,
+    priv opened_ms: u64,
+    priv seen_ms: u64,
+    priv stopped: bool,
+    priv waiting: Map<u64, List<Option<List<u8>>>>,
+}
+LockstepHost {
+    fn new(rules: LockstepRules, tick: u64, now_ms: u64): Result<LockstepHost, PacketError> {
+        if rules.seats == 0
+            || rules.seats > LOCKSTEP_SEATS
+            || rules.warn_ms > rules.expire_ms
+            || rules.expire_ms == 0
+            || rules.expire_ms > 300_000
+            || tick == u64.MAX {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        Result.Ok(LockstepHost { rules, tick, opened_ms: now_ms, seen_ms: now_ms, stopped: false, waiting: .new() })
+    }
+
+    fn next_tick(&self): u64 {
+        self.tick
+    }
+
+    /// Accept an already-authenticated seat, then type-check and validate
+    /// the game input *before* retaining anything in the future window.
+    /// Identical duplicate input is idempotent; competing revisions refuse.
+    fn submit<M: LockstepMessage>(&mut self, seat: usize, order: LockstepOrder, allowed: Fn(usize, &M): bool): Result<
+        bool,
+        PacketError,
+    > {
+        if self.stopped
+            || seat >= self.rules.seats
+            || order.tick < self.tick
+            || order.tick == u64.MAX
+            || order.tick - self.tick > LOCKSTEP_AHEAD {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        if order.bytes.len() > LOCKSTEP_INPUT_BYTES {
+            return Result.Err(PacketError.TooLarge)
+        }
+        let value = M.decode(order.bytes.as_slice()).ok_or(PacketError.MalformedPayload)?
+        if !allowed(seat, &value) {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        if !self.waiting.contains_key(&order.tick) {
+            let mut list = List<Option<List<u8>>>.with_capacity(self.rules.seats)
+            for _ in 0..self.rules.seats {
+                list.push(Option.None)
+            }
+            self.waiting.insert(order.tick, list)
+        }
+        let list = self.waiting.get_mut(&order.tick).unwrap()
+        if let Option.Some(before) = list[seat] {
+            if before == order.bytes {
+                return Result.Ok(false)
+            }
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        list[seat] = Option.Some(order.bytes)
+        Result.Ok(true)
+    }
+
+    fn poll(&mut self, now_ms: u64): TurnPoll {
+        self.seen_ms = self.seen_ms.max(now_ms)
+        let waited_ms = self.seen_ms - self.opened_ms
+        let tick = self.tick
+        let mut missing = List<usize>.new()
+        if let Option.Some(offered) = self.waiting.get(&tick) {
+            for i in 0..self.rules.seats {
+                if offered[i].is_none() {
+                    missing.push(i)
+                }
+            }
+        } else {
+            for i in 0..self.rules.seats {
+                missing.push(i)
+            }
+        }
+        let expired = waited_ms >= self.rules.expire_ms
+        if self.stopped
+            || self.tick == u64.MAX
+            || expired && !missing.is_empty() && self.rules.expiry == StallAction.Stop {
+            self.stopped = true
+            return TurnPoll.Stopped(WaitingTurn { tick, missing, waited_ms, stalled: true })
+        }
+        if !missing.is_empty() && !expired {
+            return TurnPoll.Waiting(WaitingTurn { tick, missing, waited_ms, stalled: waited_ms >= self.rules.warn_ms })
+        }
+        let seats =
+            self.waiting.remove(&tick)
+            orelse {
+                let mut neutral = List<Option<List<u8>>>.with_capacity(self.rules.seats)
+                for _ in 0..self.rules.seats {
+                    neutral.push(Option.None)
+                }
+                neutral
+            }
+        self.opened_ms = self.seen_ms
+        self.tick += 1
+        TurnPoll.Ready(LockstepTurn { tick, seats })
+    }
+}
+
+/// Client authority/replay cursor. Relaying the same bytes more than once
+/// cannot run the same game tick twice; a gap requires a checkpoint or retry.
+struct TurnCursor {
+    priv next: u64,
+    priv seats: usize,
+}
+TurnCursor {
+    fn new(tick: u64, seats: usize): Result<TurnCursor, PacketError> {
+        if tick == u64.MAX || seats == 0 || seats > LOCKSTEP_SEATS {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        Result.Ok(TurnCursor { next: tick, seats })
+    }
+    fn accept<M: LockstepMessage>(&mut self, turn: &LockstepTurn): Result<List<Option<M>>, PacketError> {
+        if turn.tick != self.next || turn.tick == u64.MAX || turn.seats.len() != self.seats {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let items = turn.inputs<M>()?
+        self.next += 1
+        Result.Ok(items)
+    }
+}
+
+/// A rolling catch-up ring. Longer archival replays should stream each
+/// encoded turn to a file rather than retaining the whole match in memory.
+struct TurnTrail {
+    priv slots: List<Option<LockstepTurn>>,
+    priv next: u64,
+    priv oldest: u64,
+}
+TurnTrail {
+    fn new(tick: u64, capacity: usize): Result<TurnTrail, PacketError> {
+        if capacity == 0 || capacity > LOCKSTEP_HISTORY || tick == u64.MAX {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let mut slots = List<Option<LockstepTurn>>.with_capacity(capacity)
+        for _ in 0..capacity {
+            slots.push(Option.None)
+        }
+        Result.Ok(TurnTrail { slots, next: tick, oldest: tick })
+    }
+    fn push(&mut self, one: LockstepTurn): Result<(), PacketError> {
+        if one.tick != self.next || one.tick == u64.MAX {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let i = (self.next % self.slots.len() as u64) as usize
+        self.slots[i] = Option.Some(one)
+        self.next += 1
+        if self.next - self.oldest > self.slots.len() as u64 {
+            self.oldest += 1
+        }
+        Result.Ok(())
+    }
+    fn catch_up(&self, tick: u64, most: usize): Result<List<LockstepTurn>, PacketError> {
+        if tick < self.oldest || tick > self.next || most > LOCKSTEP_HISTORY {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let end = tick.saturating_add(most as u64).min(self.next)
+        let mut out = List<LockstepTurn>.with_capacity((end - tick) as usize)
+        for n in tick..end {
+            let at = (n % self.slots.len() as u64) as usize
+            if let Option.Some(turn) = self.slots[at] {
+                out.push(turn.clone())
+            } else {
+                return Result.Err(PacketError.MalformedPayload)
+            }
+        }
+        Result.Ok(out)
+    }
+}
+
+priv struct Tax : Copy, Clone {
+    value: u8,
+}
+Tax : LockstepMessage {
+    fn encode(&self): List<u8> {
+        [self.value].to_list()
+    }
+    fn decode(bytes: [u8]): Option<Tax> {
+        if bytes.len() == 1 && bytes[0] <= 20 {
+            Option.Some(Tax { value: bytes[0] })
+        } else {
+            Option.None
+        }
+    }
+}
+priv fn rules(policy: StallAction): LockstepRules {
+    LockstepRules { seats: 2, warn_ms: 10, expire_ms: 50, expiry: policy }
+}
+test "turns are canonical under reordering, duplicates, expiry and malicious input" {
+    let mut host = LockstepHost.new(rules(StallAction.Neutral), 1, 0).unwrap()
+    let x = LockstepOrder.typed(1, &Tax { value: 7 }).unwrap()
+    let y = LockstepOrder.typed(1, &Tax { value: 3 }).unwrap()
+    assert(host.submit<Tax>(1, y.clone(), |_, _| true).unwrap())?
+    assert(!host.submit<Tax>(1, y, |_, _| true).unwrap())?
+    assert(host.submit<Tax>(1, x.clone(), |_, _| true).is_err())?
+    assert(host.submit<Tax>(3, x.clone(), |_, _| true).is_err())?
+    assert(host.submit<Tax>(0, x.clone(), |_, _| false).is_err())?
+    assert(host.submit<Tax>(0, LockstepOrder { tick: 1, bytes: [99 as u8].to_list() }, |_, _| true).is_err())?
+    match host.poll(15) {
+        TurnPoll.Waiting(w) => {
+            assert_eq(w.missing, [0 as usize].to_list())?
+            assert(w.stalled)?
+        }
+        _ => assert(false)?,
+    }
+    assert(host.submit<Tax>(0, x, |_, _| true).unwrap())?
+    let one = match host.poll(16) {
+        TurnPoll.Ready(turn) => turn,
+        _ => panic("all seats present"),
+    }
+    assert_eq(one.seats[0], Option.Some([7 as u8].to_list()))?
+    assert_eq(one.seats[1], Option.Some([3 as u8].to_list()))?
+    let wire = one.encode().unwrap()
+    assert_eq(LockstepTurn.decode(wire.as_slice()).unwrap(), one)?
+    for i in 0..wire.len() {
+        assert(LockstepTurn.decode(wire.as_slice()[0..i]).is_err())?
+    }
+    let mut appended = wire
+    appended.push(0)
+    assert(LockstepTurn.decode(appended.as_slice()).is_err())?
+    let mut cursor = TurnCursor.new(1, 2).unwrap()
+    assert_eq(cursor.accept<Tax>(&one).unwrap()[1].unwrap().value, 3 as u8)?
+    assert(cursor.accept<Tax>(&one).is_err())?
+    match host.poll(66) {
+        TurnPoll.Ready(turn) => assert(turn.seats.iter().all(|one| one.is_none()))?,
+        _ => assert(false)?,
+    }
+    let mut strict = LockstepHost.new(rules(StallAction.Stop), 1, 0).unwrap()
+    assert(
+        match strict.poll(100) {
+            TurnPoll.Stopped(w) => w.missing.len() == 2,
+            _ => false,
+        },
+    )?
+}
+
+test "catch-up ring emits only contiguous retained turns in durable order" {
+    let mut turns = TurnTrail.new(40, 3).unwrap()
+    for tick in 40..46 as u64 {
+        let neutral: Option<List<u8>> = Option.None
+        turns.push(LockstepTurn { tick, seats: [neutral].to_list() }).unwrap()
+    }
+    assert(turns.catch_up(42, 3).is_err())?
+    assert_eq(
+        turns.catch_up(43, 4).unwrap().iter().map(|one| one.tick).collect<List<u64>>(),
+        [43 as u64, 44, 45].to_list(),
+    )?
+    assert_eq(turns.catch_up(44, 1).unwrap()[0].tick, 44 as u64)?
+    assert(turns.catch_up(46, 1).unwrap().is_empty())?
+}
+
+priv use channel.ReliableChannel
+
+priv use simulator.{NetSimConfig, NetworkSimulator}
+
+test "a typed lockstep match sends only inputs over reliable packets under seeded 150 ms and 5 percent loss" {
+    let rules = LockstepRules { seats: 2, warn_ms: 100, expire_ms: 8_000, expiry: StallAction.Stop }
+    let mut host = LockstepHost.new(rules, 1, 0).unwrap()
+    let mut left = ReliableChannel.new(330, 32)
+    let mut right = ReliableChannel.new(330, 32)
+    let mut up = NetworkSimulator.new(NetSimConfig.typical_wan(91))
+    let mut down = NetworkSimulator.new(NetSimConfig.typical_wan(73))
+    let mut cursor = TurnCursor.new(1, 2).unwrap()
+    let mut simulated: u64 = 0
+    let mut authoritative: u64 = 0
+    let mut next: u64 = 1
+    let mut finished: u64 = 0
+    let mut saw_stall = false
+    for now in 0..250_000 as u64 {
+        if now % 10 != 0 {
+            continue
+        }
+        if next <= 64 && next <= finished + 1 {
+            let mine = (next % 17) as u8
+            let theirs = ((next * 3) % 19) as u8
+            left.send(LockstepOrder.typed(next, &Tax { value: mine }).unwrap().encode().unwrap()).unwrap()
+            host.submit<Tax>(1, LockstepOrder.typed(next, &Tax { value: theirs }).unwrap(), |_, _| true).unwrap()
+            next += 1
+        }
+        for packet in left.collect_transmissions(now).into_iter() {
+            up.send(now, packet.as_slice())
+        }
+        for packet in right.collect_transmissions(now).into_iter() {
+            down.send(now, packet.as_slice())
+        }
+        for packet in up.poll_ready(now).into_iter() {
+            for msg in right.receive_packet(now, packet.as_slice()).unwrap().into_iter() {
+                host.submit<Tax>(0, LockstepOrder.decode(msg.as_slice()).unwrap(), |_, _| true).unwrap()
+            }
+        }
+        if host.next_tick() <= 64 {
+            match host.poll(now) {
+                TurnPoll.Ready(turn) => {
+                    let kinds = turn.inputs<Tax>().unwrap()
+                    authoritative = authoritative
+                        .wrapping_mul(31)
+                        .wrapping_add(
+                            (kinds[0].unwrap().value as u64) * 55 + kinds[1].unwrap().value as u64,
+                        )
+                    let _ = right.send(turn.encode().unwrap()).unwrap()
+                }
+                TurnPoll.Waiting(wait) => saw_stall = saw_stall || wait.stalled,
+                TurnPoll.Stopped(_) => panic("finite seeded loss must not expire a turn"),
+            }
+        }
+        for packet in down.poll_ready(now).into_iter() {
+            for msg in left.receive_packet(now, packet.as_slice()).unwrap().into_iter() {
+                let turn = LockstepTurn.decode(msg.as_slice()).unwrap()
+                let kinds = cursor.accept<Tax>(&turn).unwrap()
+                assert_eq(turn.tick, finished + 1)?
+                simulated = simulated
+                    .wrapping_mul(31)
+                    .wrapping_add(
+                        (kinds[0].unwrap().value as u64) * 55 + kinds[1].unwrap().value as u64,
+                    )
+                finished += 1
+            }
+        }
+        if finished == 64 {
+            break
+        }
+    }
+    assert_eq(finished, 64 as u64)?
+    assert_eq(simulated, authoritative)?
+    assert(saw_stall && up.dropped_count() + down.dropped_count() > 0)?
+    assert(left.retransmit_count() + right.retransmit_count() > 0)?
+}

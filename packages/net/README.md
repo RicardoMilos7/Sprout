@@ -77,3 +77,37 @@ respawn and update the same ID remains valid and deterministic. Distance and
 interpolation use widened integer intermediates, including opposite i32 world
 extrema and the full u64 timestamp range. No wire protocol change.
 See the [matched offline codec benchmark and exact wire receipts](bench/README.md).
+
+## Input-only lockstep (core)
+
+For games that run the same deterministic world on each peer, send
+LockstepOrder messages instead of replicating entities. Implement
+LockstepMessage with a bounded writer and a parser that rejects impossible
+or out-of-range values. A host maps an authenticated transport connection
+to a seat, then calls LockstepHost.submit; a packet cannot claim a seat.
+The host's TurnPoll identifies the missing seats and elapsed wait, stops a
+session after the explicit configured deadline, or supplies a listed neutral
+input for the missing seats. The authority broadcasts the completed
+LockstepTurn in ascending seat order. A client's TurnCursor rejects gaps,
+duplicates and mismatched seat counts before a game tick.
+
+There are eight seats, at most 128 encoded bytes per input, and a 32-tick
+future-input window. Both orders and completed turns fit in one
+ReliableChannel payload. The golden impairment regression sends actual
+encoded messages over reliable framing with a seeded one-way 150 ms delay,
+5% packet loss and reordering; it does not claim that a real remote device was
+tested. TurnTrail keeps up to 4,096 completed turns in an ordered replay
+ring. Stream each encoded LockstepTurn to an application file for longer
+archival replay; do not make a whole-session in-memory packet list.
+
+A reconnect can download a checked game checkpoint with CheckpointOffer
+and CheckpointRead. Collect at most one advertised chunk per reliable
+packet, using the game's own size cap (absolute maximum 256 MiB). The
+receiver grows only for validated ordered chunks, not from an untrusted
+advertised length. Only after the game validates and restores those bytes
+should it attach a TurnCursor at the returned first replay tick. The
+assembly checksum finds accidental corruption, not peer identity;
+authenticate the transport first.
+
+Run with the pinned compiler:
+carrot test packages/net --locked --offline lockstep checkpoint

@@ -1,0 +1,149 @@
+//! Bounded chunk transport for a checkpoint. Only collect bytes; the game
+//! validates its own save schema, compatibility and world state afterwards.
+priv use channel.MAX_RELIABLE_PAYLOAD_BYTES
+
+priv use packet.{PacketError, push_u32_le, push_u64_le, read_u32_le, read_u64_le}
+
+const CHECKPOINT_CHUNK_BYTES: usize = 1024
+const CHECKPOINT_MAX_BYTES: usize = 256 * 1024 * 1024
+priv const START_TAG: u8 = 0x43
+priv const CHUNK_TAG: u8 = 0x44
+priv const RESUME_VERSION: u8 = 1
+
+/// Snapshot state is taken just before next_tick. Replay starts there, not
+/// one tick before or after. The checksum detects damaged assembly, not
+/// sender identity; only offer checkpoints on an authenticated session.
+struct CheckpointOffer : Copy, Clone, Eq, Debug {
+    id: u64,
+    next_tick: u64,
+    bytes: usize,
+    checksum: u64,
+}
+CheckpointOffer {
+    fn new(id: u64, next_tick: u64, bytes: [u8]): Result<CheckpointOffer, PacketError> {
+        if id == 0 || next_tick == u64.MAX || bytes.is_empty() || bytes.len() > CHECKPOINT_MAX_BYTES {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        Result.Ok(CheckpointOffer { id, next_tick, bytes: bytes.len(), checksum: sum(bytes) })
+    }
+    fn encode(&self): Result<List<u8>, PacketError> {
+        self.check(CHECKPOINT_MAX_BYTES)?
+        let mut out = List<u8>.from([RESUME_VERSION, START_TAG])
+        push_u64_le(&mut out, self.id)
+        push_u64_le(&mut out, self.next_tick)
+        push_u32_le(&mut out, self.bytes as u32)
+        push_u64_le(&mut out, self.checksum)
+        Result.Ok(out)
+    }
+    fn decode(bytes: [u8], limit: usize): Result<CheckpointOffer, PacketError> {
+        if bytes.len() != 30 || bytes[0] != RESUME_VERSION || bytes[1] != START_TAG {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let offer = CheckpointOffer {
+            id: read_u64_le(bytes, 2).unwrap(),
+            next_tick: read_u64_le(bytes, 10).unwrap(),
+            bytes: read_u32_le(bytes, 18).unwrap() as usize,
+            checksum: read_u64_le(bytes, 22).unwrap(),
+        }
+        offer.check(limit)?
+        Result.Ok(offer)
+    }
+    priv fn check(&self, limit: usize): Result<(), PacketError> {
+        if self.id == 0 || self.next_tick == u64.MAX || self.bytes == 0 {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        if self.bytes > limit.min(CHECKPOINT_MAX_BYTES) {
+            return Result.Err(PacketError.TooLarge)
+        }
+        Result.Ok(())
+    }
+    /// Call in offset order, and do not enqueue the next slice until the
+    /// reliable transport has room. No whole-checkpoint packet list.
+    fn piece(&self, checkpoint: [u8], offset: usize): Result<List<u8>, PacketError> {
+        if checkpoint.len() != self.bytes || offset >= self.bytes || offset % CHECKPOINT_CHUNK_BYTES != 0 {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let n = (self.bytes - offset).min(CHECKPOINT_CHUNK_BYTES)
+        let mut out = List<u8>.with_capacity(14 + n)
+        out.push(RESUME_VERSION)
+        out.push(CHUNK_TAG)
+        push_u64_le(&mut out, self.id)
+        push_u32_le(&mut out, offset as u32)
+        out.extend_from_slice(checkpoint[offset..offset + n])
+        Result.Ok(out)
+    }
+}
+
+struct CheckpointRead {
+    priv offer: CheckpointOffer,
+    priv data: List<u8>,
+}
+CheckpointRead {
+    fn new(offer: CheckpointOffer, limit: usize): Result<CheckpointRead, PacketError> {
+        offer.check(limit)?
+        // A length declaration alone does not allocate its requested memory.
+        Result.Ok(CheckpointRead { offer, data: .new() })
+    }
+    fn received(&self): usize {
+        self.data.len()
+    }
+    fn push(&mut self, packet: [u8]): Result<(), PacketError> {
+        if packet.len() <= 14
+            || packet.len() > MAX_RELIABLE_PAYLOAD_BYTES
+            || packet[0] != RESUME_VERSION
+            || packet[1] != CHUNK_TAG
+            || read_u64_le(packet, 2).unwrap() != self.offer.id {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let at = read_u32_le(packet, 10).unwrap() as usize
+        if at != self.data.len() || at >= self.offer.bytes {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        let exact = (self.offer.bytes - at).min(CHECKPOINT_CHUNK_BYTES)
+        if packet.len() - 14 != exact {
+            return Result.Err(PacketError.LengthMismatch)
+        }
+        self.data.extend_from_slice(packet[14..packet.len()])
+        Result.Ok(())
+    }
+    fn finish(self): Result<(u64, List<u8>), PacketError> {
+        if self.data.len() != self.offer.bytes || sum(self.data.as_slice()) != self.offer.checksum {
+            return Result.Err(PacketError.MalformedPayload)
+        }
+        Result.Ok((self.offer.next_tick, self.data))
+    }
+}
+priv fn sum(bytes: [u8]): u64 {
+    let mut total: u64 = 0xcbf29ce484222325
+    for byte in bytes {
+        total = (total ^ byte as u64).wrapping_mul(0x100000001b3)
+    }
+    total
+}
+
+test "join continuation accepts only exact ordered checkpoint chunks and returns the first replay tick" {
+    let data = (0..4099).iter().map(|n| (n % 79) as u8).collect<List<u8>>()
+    let offer = CheckpointOffer.new(7, 61, data.as_slice()).unwrap()
+    assert(CheckpointOffer.decode(offer.encode().unwrap().as_slice(), 4000).is_err())?
+    let wire = CheckpointOffer.decode(offer.encode().unwrap().as_slice(), 4099).unwrap()
+    let mut receiver = CheckpointRead.new(wire, 4099).unwrap()
+    assert(receiver.push(offer.piece(data.as_slice(), CHECKPOINT_CHUNK_BYTES).unwrap().as_slice()).is_err())?
+    let mut at: usize = 0
+    while at < data.len() {
+        let p = offer.piece(data.as_slice(), at).unwrap()
+        assert(p.len() <= MAX_RELIABLE_PAYLOAD_BYTES)?
+        receiver.push(p.as_slice()).unwrap()
+        assert(receiver.push(p.as_slice()).is_err())?
+        at = receiver.received()
+    }
+    let (tick, resumed) = receiver.finish().unwrap()
+    assert_eq(tick, 61 as u64)?
+    assert_eq(resumed, data)?
+    let picture = [1 as u8, 2, 8]
+    let offer = CheckpointOffer.new(9, 64, picture[0..3]).unwrap()
+    let mut p = offer.piece(picture[0..3], 0).unwrap()
+    p[16] = 9
+    let mut bad = CheckpointRead.new(offer, 16).unwrap()
+    bad.push(p.as_slice()).unwrap()
+    assert(bad.finish().is_err())?
+}
