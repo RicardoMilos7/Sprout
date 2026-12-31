@@ -1,0 +1,144 @@
+//! Plan one reversible cleanup across the saved scenes and prefabs of a game.
+//! Source files, data assets and the package manifest are never in this receipt.
+priv use std.path.Path
+
+priv use sprout_commands.{Command, MAX_SCENE_BYTES, Session}
+priv use sprout_editor.plugin_leftovers
+priv use sprout_game_scene.SceneBook
+
+priv use code_lsp.clean_path
+priv use project.read_text
+priv use world_refactor.{Change, Receipt}
+
+priv const BUDGET: usize = 32 * 1024 * 1024
+priv const SHOW: usize = 48
+
+struct Plan : Clone, Eq, Debug {
+    plugin: String,
+    files: Receipt,
+    settings: usize,
+    preview: List<String>,
+    priv membership: List<(bool, String, String)>,
+    priv untouched: List<(String, String)>,
+}
+
+priv fn membership(book: &SceneBook): List<(bool, String, String)> {
+    let mut list = List<(bool, String, String)>.new()
+    for prefab in [false, true] {
+        for entry in book.entries(prefab) {
+            list.push((prefab, entry.name.clone(), entry.key.clone()))
+        }
+    }
+    list
+}
+Plan {
+    /// A preview for one catalog is not permission to change a newer one.
+    fn preflight(&self): Result<(), String> {
+        let book = SceneBook.open(self.files.root.as_str())?
+        if membership(&book) != self.membership {
+            return Result.Err("The scene or prefab catalog changed. Scan the project again.".to_string())
+        }
+        for (path, expected) in self.untouched.iter() {
+            let name = path.as_str()
+            if !fs.metadata(name).is_ok_and(|f| f.is_file() && !f.is_symlink())
+                || !fs.canonicalize(name).is_ok_and(|n| clean_path(n.as_str()) == name)
+                || read_text(name, MAX_SCENE_BYTES)?.as_str() != expected.as_str() {
+                return Result.Err(format("{} changed since preview. Scan the project again.", name))
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+/// The selected package's settings, in scene-index order. Planning performs
+/// the same typed operations as the editor but never changes disk or the game.
+fn plan(root: str, plugin: str): Result<Plan, String> {
+    if plugin.is_empty()
+        || plugin.len() > 80
+        || !plugin.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Result.Err("Choose a known plugin package.".to_string())
+    }
+    let book = SceneBook.open(root)?
+    let root = clean_path(book.root.as_str())
+    let mut changes = List<Change>.new()
+    let mut untouched = List<(String, String)>.new()
+    let mut preview = List<String>.new()
+    let mut bytes = 0 as usize
+    let mut settings = 0 as usize
+    for prefab in [false, true] {
+        for entry in book.entries(prefab) {
+            let name = entry.name.as_str()
+            let home = book.directory(name, prefab)?
+            let path = clean_path(Path.new(home.as_str()).join("scene.sprout.json").as_str())
+            let here = path.as_str()
+            let meta = fs.metadata(here).map_err(|why| format("Read {}: {}", name, why))?
+            if !meta.is_file()
+                || meta.is_symlink()
+                || meta.size > MAX_SCENE_BYTES as u64
+                || !fs.canonicalize(here).is_ok_and(|at| clean_path(at.as_str()) == here) {
+                return Result.Err(format("Use an ordinary saved scene for {}.", name))
+            }
+            if meta.size > (BUDGET - bytes) as u64 {
+                return Result.Err("Project cleanup exceeds its 32 MiB transaction budget.".to_string())
+            }
+            let before = read_text(here, MAX_SCENE_BYTES)?
+            bytes += before.len()
+            if bytes > BUDGET {
+                return Result.Err("Project cleanup exceeds its 32 MiB transaction budget.".to_string())
+            }
+            let mut scene = Session.from_snapshot(before.as_str()).map_err(|why| format("{}: {}", name, why.message))?
+            let left = plugin_leftovers(&scene, plugin)
+            if left.is_empty() {
+                untouched.push((path, before))
+                continue
+            }
+            settings += left.len()
+            for row in left.iter() {
+                if preview.len() < SHOW {
+                    preview.push(format("{} {} · {}", if prefab { "Prefab" } else { "Scene" }, entry.name, row.label))
+                }
+            }
+            let edits = left.into_iter().map(|one| one.edit).collect<List<Command>>()
+            scene.execute_batch(edits).map_err(|why| format("{}: {}", name, why.message))?
+            let after = scene.snapshot().map_err(|why| why.message)?
+            bytes += after.len()
+            if bytes > BUDGET {
+                return Result.Err("Plugin cleanup would exceed the 32 MiB undo budget.".to_string())
+            }
+            changes.push(Change { path, before, after })
+        }
+    }
+    Result.Ok(
+        Plan {
+            plugin: plugin.to_string(),
+            files: Receipt { root, changed: changes },
+            settings,
+            preview,
+            membership: membership(&book),
+            untouched,
+        },
+    )
+}
+
+test "project plugin cleanup covers saved scenes and prefabs and refuses stale receipts" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let scene = r#"{"version":2,"world":"0000000000000001","components":[],"entities":[{"id":"0000000000000002","name":"Watchtower","parent":null,"position":{"x":0,"y":0,"z":0}}],"game_components":[{"entity":"0000000000000002","part":{"name":"weather.Storm","settings":[{"name":"speed","value":"7"}]}},{"entity":"0000000000000002","part":{"name":"other.Storm","settings":[]}}]}"#
+    fs.write(dir.join("scene.sprout.json").as_str(), scene.as_bytes()).unwrap()
+    let mut book = SceneBook.open(dir.path()).unwrap()
+    let other = Session.from_snapshot(scene.replace("0000000000000001", "0000000000000003").as_str()).unwrap()
+    book.add("Watchtower", &other, true).unwrap()
+    let p = plan(dir.path(), "weather").unwrap()
+    assert_eq((p.settings, p.files.changed.len()), (2 as usize, 2 as usize))?
+    assert(p.preview.iter().any(|entry| entry.starts_with("Prefab Watchtower")))?
+    p.preflight().unwrap()
+    p.files.apply(false).unwrap()
+    for file in p.files.changed.iter() {
+        let current = io.read_to_string(file.path.as_str()).unwrap()
+        assert(!current.contains("weather.Storm") && current.contains("other.Storm"))?
+    }
+    p.files.apply(true).unwrap()
+    assert_eq(io.read_to_string(dir.join("scene.sprout.json").as_str()).unwrap().as_str(), scene)?
+    fs.write(p.files.changed[1].path.as_str(), "outside change".as_bytes()).unwrap()
+    assert(p.files.apply(false).unwrap_err().contains("outside change"))?
+    assert_eq(io.read_to_string(dir.join("scene.sprout.json").as_str()).unwrap().as_str(), scene)?
+}

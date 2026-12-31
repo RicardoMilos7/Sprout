@@ -446,8 +446,10 @@ this project. Review the version, then click **Apply reviewed update** to pin it
 reviewing never change the dependency. If the tag has moved, check it again before applying.
 
 **Remove** lists the components, resource settings and disabled systems in the current scene.
-Leave them for later, or remove them in one undoable scene edit. Undo restores the scene's
-settings, not the package dependency. The files of a plugin are never deleted.
+Leave them for later, or remove them in one undoable scene edit. Select **Inspect all saved
+scenes and prefabs** to plan a project-wide cleanup. Finish saving and stop Play before confirming.
+**Undo project plugin cleanup** restores the exact previous documents and refuses to overwrite later
+edits. Neither undo action reinstalls the package. The files of a plugin are never deleted.
 
 Settings of a plugin are its resources: open one under **Resources** to give it first values
 for this scene. [Plugins](../packages/game/README.md#plugins) says how to write one.
