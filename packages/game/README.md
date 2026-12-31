@@ -747,7 +747,7 @@ does not broaden what a game may load. Old saves still follow their original
 membership semantics and do not invent a hierarchy or a clock.
 
 Call `commands.save_with_notes("winter", notes)` to attach bounded title values
-and an optional PNG thumbnail. `SlotMenu.replies()` yields the save result only
+and an optional 64×64-or-smaller RGBA8 thumbnail. `SlotMenu.replies()` yields the save result only
 after publication. `commands.list_slots()`, `rename_slot`, and `delete_slot`
 use the same replies. A native player or script host starts one background
 writer lazily and allows two outstanding writes; attempts to edit a busy slot

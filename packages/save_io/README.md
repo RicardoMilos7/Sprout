@@ -51,9 +51,10 @@ continue to read/write the plain text form. `SlotPack` also reads the original
 
 The slot catalog reads only the bounded `SPS2` prefix and index, not entity
 pages. It includes file size, timestamp, game-supplied values and an optional
-small PNG. Legacy files are listed with size and file date. Renaming never
-replaces an existing slot; if the host stops between adding the new name and
-removing the old one, both paths refer to a complete file. An invalid header
+small RGBA8 thumbnail. Legacy files are listed with size and file date. Renaming never
+replaces an existing slot. Where no-replace atomic rename is unavailable, the
+adapter uses link-and-unlink. A stop in that fallback can keep both complete
+names. An invalid header
 is listed with an error so the user can distinguish damage from a missing save.
 
 The native executable exercises a real Stage, its background writer, a fresh
@@ -68,3 +69,10 @@ Reported `dirty_submit_ns` includes refreshing the changed page and queuing a
 write. `publish_ns` is elapsed through worker completion, not a held frame.
 `reload_verify_ns` includes rebuilding the Stage and verifying all 300,000 rows.
 Measure on your own reference PC before claiming a frame-budget guarantee.
+
+On Linux x86-64, a Release run pinned to Carrot `21d84931de7f` verified a
+3,880,236-byte archive with trace digest `2076524115594857955`. The slowest of
+nine clean freezes was **14.742 µs**, dirty-page refresh and enqueue took
+**868.777 µs**, worker publication completed after **717.869 ms**, and a fresh
+load with the full oracle took **2.308 s**. These measurements do not certify
+16 ms on other hardware or on frames that replace every campaign page.
