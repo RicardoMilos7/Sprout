@@ -89,3 +89,5 @@ Filed against the pinned Carrot compiler and official packages during Sprout imp
 - [carrot#2315](https://github.com/RicardoMilos7/carrot/issues/2315): decision on opt-in compatible C++ Wasm exception linkage. Freestanding exception-free C objects work; Sprout still needs a production browser physics bridge, not the native archive.
 
 - [carrot#2324](https://github.com/RicardoMilos7/carrot/issues/2324): the interpreter cannot resize an initially empty List; minimal native test passes. Use native test evidence for affected Stage/codec paths.
+
+- [carrot#2325](https://github.com/RicardoMilos7/carrot/issues/2325): dynamic skip/assume tries to write a native test-result file on the browser target (E0315). Use static target skips for native-only cases and real portable workload for the rest.
