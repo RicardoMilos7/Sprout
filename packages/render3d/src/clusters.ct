@@ -13,6 +13,12 @@ priv use gpu.{
     GpuError,
     MapMode,
     Queue,
+    SamplerFilter,
+    Texture,
+    TextureAlpha,
+    TextureFormat,
+    TextureUsage,
+    TextureView,
 }
 priv use sprout_lighting_probes.{ProbeGrid, ShCoeffs}
 
@@ -99,8 +105,34 @@ fn cluster_layout(device: &Device): Result<BindGroupLayout, GpuError> {
         Binding.new(6, .Uniform, .Fragment),
         Binding.new(7, .Texture, .Fragment),
         Binding.new(8, .Texture, .Fragment),
+        Binding.new(9, .Texture, .Fragment),
+        Binding.new(10, .Uniform, .Fragment),
     ]
-    device.bind_group_layout(a[0..8])
+    device.bind_group_layout(a[0..10])
+}
+// A retained distant environment, shared by every material. RGBA8 is
+// authoring sRGB, decoded per texel before the roughness-level interpolation.
+priv struct EnvironmentImage {
+    view: TextureView,
+    settings: Buffer,
+}
+EnvironmentImage {
+    priv fn new(d: &Device, image: &Texture, filter: SamplerFilter, enabled: bool): Result<EnvironmentImage, GpuError> {
+        if image.format() != TextureFormat.Rgba8Unorm
+            || image.alpha() != TextureAlpha.Straight
+            || !image.usage().contains(TextureUsage.texture_binding()) {
+            return Result.Err(bad("reflection panorama needs a sampleable straight RGBA8 texture"))
+        }
+        let settings = d.buffer(16, BufferUsage.uniform())?
+        let words: [f32; 4] = [
+            if enabled { 1.0 } else { 0.0 },
+            if filter == SamplerFilter.Linear { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+        ]
+        d.queue()?.write_f32(&settings, 0, words[0..4])?
+        Result.Ok(EnvironmentImage { view: image.view()?, settings })
+    }
 }
 priv fn read_group(
     layout: &BindGroupLayout,
@@ -109,6 +141,7 @@ priv fn read_group(
     volume: &GpuProbes,
     ao: &OcclusionDepth,
     traced: &TracedImages,
+    environment: &EnvironmentImage,
 ): Result<
     BindGroup,
     GpuError,
@@ -122,6 +155,8 @@ priv fn read_group(
     b.buffer(6, &ao.params)?
     b.texture(7, &traced.indirect.view()?)?
     b.texture(8, &traced.reflection.view()?)?
+    b.texture(9, &environment.view)?
+    b.buffer(10, &environment.settings)?
     b.finish()
 }
 priv struct Slots {
@@ -141,11 +176,12 @@ priv fn allocate(
     probes: &GpuProbes,
     ao: &OcclusionDepth,
     traced: &TracedImages,
+    environment: &EnvironmentImage,
 ): Result<Slots, GpuError> {
     let params = device.buffer(144, BufferUsage.uniform())?
     let data = device.buffer(size, BufferUsage.storage())?
     let stats = device.buffer(16, BufferUsage.storage())?
-    let reader = read_group(layout, &params, &data, probes, ao, traced)?
+    let reader = read_group(layout, &params, &data, probes, ao, traced, environment)?
     let mut w = pipe.bind_group_layout(0)?.bindings()?
     w.buffer(0, &params)?
     w.buffer(1, points)?
@@ -171,6 +207,8 @@ struct LightClusters {
     priv empty_probes: GpuProbes,
     priv empty_ao: OcclusionDepth,
     priv empty_traced: TracedImages,
+    priv empty_environment: EnvironmentImage,
+    priv environment: Option<EnvironmentImage>,
     priv traced: Option<TracedImages>,
     priv ao: Option<OcclusionDepth>,
     priv probes: Option<GpuProbes>,
@@ -187,7 +225,10 @@ LightClusters {
         let none = GpuProbes.empty(device)?
         let off = OcclusionDepth.new(device, 1, 1, SsaoConfig.default())?
         let dark = TracedImages.new(device, 1, 1)?
-        let fallback = read_group(layout, &z, &data, &none, &off, &dark)?
+        let black: [u8; 4] = [0, 0, 0, 255]
+        let image = device.rgba_texture(1, 1, black[0..4])?
+        let empty_environment = EnvironmentImage.new(device, &image, .Linear, false)?
+        let fallback = read_group(layout, &z, &data, &none, &off, &dark, &empty_environment)?
         Result.Ok(
             LightClusters {
                 fallback,
@@ -196,6 +237,8 @@ LightClusters {
                 empty_probes: none,
                 empty_ao: off,
                 empty_traced: dark,
+                empty_environment,
+                environment: Option.None,
                 traced: Option.None,
                 ao: Option.None,
                 probes: Option.None,
@@ -223,6 +266,37 @@ LightClusters {
             Option.None => &self.empty_traced,
         }
     }
+    priv fn environment_resource(&self): &EnvironmentImage {
+        match self.environment {
+            Option.Some(image) => &image,
+            Option.None => &self.empty_environment,
+        }
+    }
+    fn set_environment(&mut self, d: &Device, l: &BindGroupLayout, image: &Texture, filter: SamplerFilter): Result<
+        (),
+        GpuError,
+    > {
+        let map = EnvironmentImage.new(d, image, filter, true)?
+        let (blank, active) = self.readers(l, self.volume(), self.ao_resource(), self.traced_resource(), &map)?
+        self.install_readers(blank, active)
+        self.environment = Option.Some(map)
+        Result.Ok(())
+    }
+    fn clear_environment(&mut self, l: &BindGroupLayout): Result<(), GpuError> {
+        if self.environment.is_none() {
+            return Result.Ok(())
+        }
+        let (blank, active) = self.readers(
+            l,
+            self.volume(),
+            self.ao_resource(),
+            self.traced_resource(),
+            &self.empty_environment,
+        )?
+        self.install_readers(blank, active)
+        self.environment = Option.None
+        Result.Ok(())
+    }
     fn traced(&self): Option<&TracedImages> {
         match self.traced {
             Option.Some(v) => Option.Some(&v),
@@ -232,7 +306,7 @@ LightClusters {
     /// Read the light that rays found from new images of this size.
     fn enable_traced(&mut self, d: &Device, l: &BindGroupLayout, w: u32, h: u32): Result<(), GpuError> {
         let images = TracedImages.new(d, w, h)?
-        let (blank, active) = self.readers(l, self.volume(), self.ao_resource(), &images)?
+        let (blank, active) = self.readers(l, self.volume(), self.ao_resource(), &images, self.environment_resource())?
         self.install_readers(blank, active)
         self.traced = Option.Some(images)
         Result.Ok(())
@@ -241,7 +315,13 @@ LightClusters {
         if self.traced.is_none() {
             return Result.Ok(())
         }
-        let (blank, active) = self.readers(l, self.volume(), self.ao_resource(), &self.empty_traced)?
+        let (blank, active) = self.readers(
+            l,
+            self.volume(),
+            self.ao_resource(),
+            &self.empty_traced,
+            self.environment_resource(),
+        )?
         self.install_readers(blank, active)
         self.traced = Option.None
         Result.Ok(())
@@ -271,7 +351,7 @@ LightClusters {
             }
         }
         let v = OcclusionDepth.new(d, w, h, c)?
-        let (blank, active) = self.readers(l, self.volume(), &v, self.traced_resource())?
+        let (blank, active) = self.readers(l, self.volume(), &v, self.traced_resource(), self.environment_resource())?
         self.install_readers(blank, active)
         self.ao = Option.Some(v)
         Result.Ok(())
@@ -280,7 +360,13 @@ LightClusters {
         if self.ao.is_none() {
             return Result.Ok(())
         }
-        let (blank, active) = self.readers(l, self.volume(), &self.empty_ao, self.traced_resource())?
+        let (blank, active) = self.readers(
+            l,
+            self.volume(),
+            &self.empty_ao,
+            self.traced_resource(),
+            self.environment_resource(),
+        )?
         self.install_readers(blank, active)
         self.ao = Option.None
         Result.Ok(())
@@ -294,13 +380,14 @@ LightClusters {
         v: &GpuProbes,
         ao: &OcclusionDepth,
         traced: &TracedImages,
+        environment: &EnvironmentImage,
     ): Result<
         (BindGroup, Option<BindGroup>),
         GpuError,
     > {
-        let blank = read_group(layout, &self.empty_params, &self.empty_ids, v, ao, traced)?
+        let blank = read_group(layout, &self.empty_params, &self.empty_ids, v, ao, traced, environment)?
         let active = match self.res {
-            Option.Some(r) => Option.Some(read_group(layout, &r.params, &r.data, v, ao, traced)?),
+            Option.Some(r) => Option.Some(read_group(layout, &r.params, &r.data, v, ao, traced, environment)?),
             Option.None => Option.None,
         }
         Result.Ok((blank, active))
@@ -320,7 +407,13 @@ LightClusters {
         let v = GpuProbes.upload(d, g, strength)?
         // Construct both readers before replacing either: a failed upload or
         // bind must leave both the old probes and the light grid usable.
-        let (blank, active) = self.readers(l, &v, self.ao_resource(), self.traced_resource())?
+        let (blank, active) = self.readers(
+            l,
+            &v,
+            self.ao_resource(),
+            self.traced_resource(),
+            self.environment_resource(),
+        )?
         self.install_readers(blank, active)
         self.probes = Option.Some(v)
         Result.Ok(g.probe_count() * 112)
@@ -329,7 +422,13 @@ LightClusters {
         if self.probes.is_none() {
             return Result.Ok(())
         }
-        let (blank, active) = self.readers(l, &self.empty_probes, self.ao_resource(), self.traced_resource())?
+        let (blank, active) = self.readers(
+            l,
+            &self.empty_probes,
+            self.ao_resource(),
+            self.traced_resource(),
+            self.environment_resource(),
+        )?
         self.install_readers(blank, active)
         self.probes = Option.None
         Result.Ok(())
@@ -406,6 +505,7 @@ LightClusters {
                     self.volume(),
                     self.ao_resource(),
                     self.traced_resource(),
+                    self.environment_resource(),
                 )?,
             )
         }
