@@ -79,6 +79,8 @@ Filed against the pinned Carrot compiler and official packages during Sprout imp
 
 - [carrot#2322](https://github.com/RicardoMilos7/carrot/issues/2322): Qualified generic associated function calls fail to resolve (imported calls work).
 
+- [carrot#2323](https://github.com/RicardoMilos7/carrot/issues/2323): System font semibold fallback can lose Arabic coverage; preserve native regular glyphs until weight-specific fallback is fixed.
+
 ### Workaround details
 
 - [carrot#2311](https://github.com/RicardoMilos7/carrot/issues/2311): directly checking or building a Wasm library can include its native-only tests. A small browser consumer still checks and runs; keep that separate from the native test suite.

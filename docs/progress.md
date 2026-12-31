@@ -547,8 +547,8 @@ layer input) remains eligible for exact shared GPU skinning. The exact
 21d84931de7f/LLVM 23.1.9 native Linux Sapling fixture passed the layered
 Hop/Wave and named-bone transform test (one selected, zero failures). Game
 clock and grouped Player source tests are also checked separately. Automatic
-root-motion-to-controller, authored state graphs, and automatic scene
-attachment remain separate acceptance work. The character API now includes
+root-motion-to-controller and authored state graphs remain separate
+acceptance work. The character API now includes
 world-space named two-bone aiming (the imported Sapling tip reaches the
 translated target and its attached hat follows), plus an explicit signed
 multi-loop root displacement and in-place visual pose API. Model3D now exposes named world-space aims as fields in Studio and via
@@ -556,7 +556,7 @@ multi-loop root displacement and in-place visual pose API. Model3D now exposes n
 the nearby walker. Rendering and picking share the owner basis, and
 arbitrary aimed poses get a conservative palette/morph envelope rather than
 the sampled clip-only envelope. Ordinary un-aimed models keep shared GPU
-streams. Root motion has not yet been wired to controller movement. The native
+streams. A rigid carried GLB now follows a uniquely named bone via Model3D.attach(model, bone, local_offset, scale), with matching render/pick matrices and a Studio bone picker. The ordinary model path has no additional draw allocation; the opted-in prop uses shared mesh/material buffers and updates its matrix without reupload. An unknown bone or animated prop model is ignored; the collider stays with the owner. Native attachment receipt pending. Root motion has not yet been wired to controller movement. The native
 Linux exact-pin animation limb, root-delta and imported named-limb tests
 passed. Player scene WAV streaming also passed the selected long-WAV test
 on the same pin; compressed-stream and persistent playback cursors remain
