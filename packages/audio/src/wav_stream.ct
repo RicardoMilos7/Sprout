@@ -1,0 +1,323 @@
+//! Seekable, bounded-memory RIFF PCM reader. Run I/O on a producer thread,
+//! never in GameMixer.mix. A 32 KiB cache serves even non-integral resampling
+//! and the sample immediately across a loop boundary.
+priv use std.fs.File
+priv use std.rw.SeekFrom
+
+priv use mix_types.{MixError, Stereo}
+
+priv const BLOCK_BYTES: usize = 32768
+priv const MAX_CHUNKS: usize = 4096
+
+priv fn le16(b: [u8], i: usize): u16 {
+    b[i] as u16 | (b[i + 1] as u16) << 8
+}
+priv fn le32(b: [u8], i: usize): u32 {
+    le16(b, i) as u32 | (le16(b, i + 2) as u32) << 16
+}
+priv fn read_at(file: &mut File, at: u64, buf: &mut List<u8>, count: usize): Result<(), MixError> {
+    let _ = file.seek(SeekFrom.Start(at)).map_err(|e| MixError.Backend(format("WAV seek: {}", e)))?
+    buf.clear()
+    file.read_exact(buf, count).map_err(|e| MixError.Backend(format("WAV read: {}", e)))
+}
+priv fn tag(data: [u8], at: usize, label: str): bool {
+    for i in 0 as usize..4 {
+        if data[at + i] != label.as_bytes()[i] {
+            return false
+        }
+    }
+    true
+}
+priv fn invalid(why: str): MixError {
+    MixError.Invalid(format("streaming WAV: {}", why))
+}
+
+/// Streaming 16-bit mono or stereo WAV. The position is a fixed-point source
+/// sample numerator with denominator output_rate(); retaining it preserves
+/// fractional resampling phase. Unsupported formats fail before streaming.
+struct WavStream {
+    priv file: File,
+    priv data: u64,
+    priv frames: u64,
+    priv stride: usize,
+    priv rate: u32,
+    priv out_rate: u32,
+    priv phase: u64,
+    priv repeat: bool,
+    priv first: u64,
+    priv bytes: List<u8>,
+}
+WavStream {
+    /// Opens a regular RIFF/WAVE PCM16 file. Scans only bounded headers,
+    /// seeking over data and unrelated chunks instead of loading them.
+    fn open(path: str, output_rate: u32, repeat: bool = false): Result<WavStream, MixError> {
+        if output_rate < 1000 || output_rate > 384000 {
+            return Result.Err(invalid("output rate must be 1000..384000 Hz"))
+        }
+        let mut file = File.open(path).map_err(|e| MixError.Backend(format("WAV open: {}", e)))?
+        let len = file.seek(SeekFrom.End(0)).map_err(|e| MixError.Backend(format("WAV size: {}", e)))?
+        let mut bytes = List<u8>.with_capacity(BLOCK_BYTES)
+        read_at(&mut file, 0, &mut bytes, 12)?
+        if !tag(bytes.as_slice(), 0, "RIFF") || !tag(bytes.as_slice(), 8, "WAVE") {
+            return Result.Err(invalid("missing RIFF/WAVE header; convert to PCM16 WAV"))
+        }
+        let end = le32(bytes.as_slice(), 4) as u64 + 8
+        if end < 12 || end > len {
+            return Result.Err(invalid("truncated RIFF"))
+        }
+        let mut pos: u64 = 12
+        let mut fmt = false
+        let mut found = false
+        let mut data: u64 = 0
+        let mut data_len: u64 = 0
+        let mut rate: u32 = 0
+        let mut stride: usize = 0
+        let mut chunks: usize = 0
+        while pos < end {
+            if end - pos < 8 || chunks == MAX_CHUNKS {
+                return Result.Err(invalid("truncated or excessive chunks"))
+            }
+            chunks += 1
+            read_at(&mut file, pos, &mut bytes, 8)?
+            let size = le32(bytes.as_slice(), 4) as u64
+            let body = pos + 8
+            if size > end - body || (size & 1) > end - body - size {
+                return Result.Err(invalid("chunk extends outside RIFF"))
+            }
+            if tag(bytes.as_slice(), 0, "fmt ") {
+                if fmt || size < 16 {
+                    return Result.Err(invalid("duplicate or truncated format"))
+                }
+                read_at(&mut file, body, &mut bytes, 16)?
+                let b = bytes.as_slice()
+                let channels = le16(b, 2)
+                rate = le32(b, 4)
+                stride = channels as usize * 2
+                if le16(b, 0) != 1
+                    || le16(b, 14) != 16
+                    || channels < 1
+                    || channels > 2
+                    || rate < 1000
+                    || rate > 384000
+                    || le16(b, 12) as usize != stride
+                    || le32(b, 8) != rate * stride as u32 {
+                    return Result.Err(invalid("convert to mono/stereo PCM16 at 1000..384000 Hz"))
+                }
+                fmt = true
+            } else if tag(bytes.as_slice(), 0, "data") {
+                if found {
+                    return Result.Err(invalid("duplicate data chunk"))
+                }
+                found = true
+                data = body
+                data_len = size
+            }
+            pos = body + size + (size & 1)
+        }
+        if !fmt || !found || data_len == 0 || data_len % stride as u64 != 0 {
+            return Result.Err(invalid("missing format, empty or partial sample"))
+        }
+        bytes.clear()
+        Result.Ok(
+            WavStream {
+                file,
+                data,
+                frames: data_len / stride as u64,
+                stride,
+                rate,
+                out_rate: output_rate,
+                phase: 0,
+                repeat,
+                first: 0,
+                bytes,
+            },
+        )
+    }
+    fn source_frames(&self): u64 {
+        self.frames
+    }
+    fn source_rate(&self): u32 {
+        self.rate
+    }
+    fn output_rate(&self): u32 {
+        self.out_rate
+    }
+    /// Save this value to restore the next sample exactly, including its
+    /// position between source frames. It is valid only for the same file,
+    /// output rate and looping policy.
+    fn position(&self): u64 {
+        self.phase
+    }
+    fn restore(&mut self, phase: u64): Result<(), MixError> {
+        let end = self.frames * self.out_rate as u64
+        if phase > end || (self.repeat && phase == end) {
+            return Result.Err(invalid("position outside source"))
+        }
+        self.phase = phase
+        Result.Ok(())
+    }
+    fn seek_frame(&mut self, frame: u64): Result<(), MixError> {
+        if frame > self.frames {
+            return Result.Err(invalid("frame outside source"))
+        }
+        let phase = frame * self.out_rate as u64
+        self.restore(phase)
+    }
+    priv fn sample(&mut self, frame: u64): Result<Stereo, MixError> {
+        if frame < self.first || frame - self.first >= (self.bytes.len() / self.stride) as u64 {
+            self.first = frame
+            let count = (self.frames - frame).min((BLOCK_BYTES / self.stride) as u64)
+            read_at(
+                &mut self.file,
+                self.data + frame * self.stride as u64,
+                &mut self.bytes,
+                count as usize * self.stride,
+            )?
+        }
+        let at = (frame - self.first) as usize * self.stride
+        let b = self.bytes.as_slice()
+        let left = (le16(b, at) as i16) as f32 / 32768.0
+        let right = if self.stride == 2 { left } else { (le16(b, at + 2) as i16) as f32 / 32768.0 }
+        Result.Ok(Stereo { left, right })
+    }
+    /// One normalized stereo frame, with linear interpolation and a
+    /// continuous loop across the last/first sample. EOF is distinct from I/O
+    /// failure; callers must report errors instead of replaying stale samples.
+    fn next(&mut self): Result<Option<Stereo>, MixError> {
+        let end = self.frames * self.out_rate as u64
+        if self.phase >= end {
+            return Result.Ok(Option.None)
+        }
+        let denom = self.out_rate as u64
+        let index = self.phase / denom
+        let frac = (self.phase % denom) as f32 / self.out_rate as f32
+        let mut value = self.sample(index)?
+        if frac != 0.0 {
+            let other = if index + 1 < self.frames {
+                self.sample(index + 1)?
+            } else if self.repeat {
+                self.sample(0)?
+            } else {
+                Stereo.silence()
+            }
+            value.left += (other.left - value.left) * frac
+            value.right += (other.right - value.right) * frac
+        }
+        self.phase += self.rate as u64
+        self.phase = if self.repeat { self.phase % end } else { self.phase.min(end) }
+        Result.Ok(Option.Some(value))
+    }
+}
+
+priv fn word(bytes: &mut List<u8>, value: u32, length: usize) {
+    for i in 0..length {
+        bytes.push((value >> ((i as u32) * 8)) as u8)
+    }
+}
+priv fn header(rate: u32, channels: u16, frames: u32): List<u8> {
+    let stride = channels as u32 * 2
+    let size = frames * stride
+    let mut b = List<u8>.new()
+    b.extend("RIFF".as_bytes().to_list())
+    word(&mut b, size + 36, 4)
+    b.extend("WAVEfmt ".as_bytes().to_list())
+    word(&mut b, 16, 4)
+    word(&mut b, 1, 2)
+    word(&mut b, channels as u32, 2)
+    word(&mut b, rate, 4)
+    word(&mut b, rate * stride, 4)
+    word(&mut b, stride, 2)
+    word(&mut b, 16, 2)
+    b.extend("data".as_bytes().to_list())
+    word(&mut b, size, 4)
+    b
+}
+#[skip_if(arch: "wasm32")]
+test "WAV stream resamples, loops at fractional phases and restores the exact next sample" {
+    let mut b = header(1000, 1, 2)
+    word(&mut b, 8192, 2)
+    word(&mut b, 16384, 2)
+    fs.write("loop.wav", b.as_slice())?
+    let mut wav = WavStream.open("loop.wav", 2000, true)?
+    assert_eq(wav.next()?.unwrap().left, 0.25)?
+    let saved = wav.position()
+    assert_eq(wav.next()?.unwrap().left, 0.375)?
+    assert_eq(wav.next()?.unwrap().left, 0.5)?
+    assert_eq(wav.next()?.unwrap().left, 0.375)?
+    assert_eq(wav.next()?.unwrap().left, 0.25)?
+    wav.restore(saved)?
+    assert_eq(wav.next()?.unwrap().right, 0.375)?
+    assert(wav.restore(4000).is_err())?
+    let mut one = WavStream.open("loop.wav", 2000)?
+    one.seek_frame(1)?
+    assert_eq(one.next()?.unwrap().left, 0.5)?
+    assert_eq(one.next()?.unwrap().left, 0.25)?
+    assert(one.next()?.is_none())?
+}
+#[skip_if(arch: "wasm32")]
+test "hour-long WAV seeks and loops using a fixed buffer" {
+    let frames: u32 = 172800000
+    let b = header(48000, 2, frames)
+    let mut f = File.create("hour.wav")?
+    f.write_all(b.as_slice())?
+    // Sparse regular file: the test exercises the actual 691 MB logical
+    // extent without writing hundreds of MB of zeros to temporary storage.
+    let _ = f.seek(SeekFrom.Start(44 + (frames as u64 - 1) * 4))?
+    f.write_all([0 as u8, 64, 0, 192].to_list().as_slice())?
+    f.close()?
+    let mut wav = WavStream.open("hour.wav", 48000, true)?
+    assert_eq(wav.source_frames(), frames as u64)?
+    wav.seek_frame(frames as u64 - 1)?
+    let last = wav.next()?.unwrap()
+    assert_eq((last.left, last.right), (0.5, -0.5))?
+    assert_eq(wav.position(), 0)?
+    assert_eq(wav.next()?.unwrap().left, 0.0)?
+    assert(wav.bytes.capacity() <= BLOCK_BYTES)?
+    drop(wav)
+    fs.remove_file("hour.wav")?
+}
+#[skip_if(arch: "wasm32")]
+test "WAV stream rejects invalid sizes, format and truncation" {
+    let b = header(48000, 2, 12)
+    fs.write("bad.wav", b.as_slice())?
+    assert(WavStream.open("bad.wav", 48000).is_err())?
+    let mut b = header(48000, 3, 1)
+    b.extend([0 as u8, 0, 0, 0, 0, 0].to_list())
+    fs.write("bad.wav", b.as_slice())?
+    assert(WavStream.open("bad.wav", 48000).is_err())?
+}
+
+#[skip_if(arch: "wasm32")]
+test "WAV stream background decoder delivers real mixer frames and reports I/O errors" {
+    let mut b = header(48000, 2, 2)
+    for n in [8192 as u32, 57344, 16384, 49152] {
+        word(&mut b, n, 2)
+    }
+    fs.write("worker.wav", b.as_slice())?
+    let (mut mixer, mut ctl) = mixer.GameMixer.new(48000, 1, 16)?
+    let feed = mixer.add_stream(4)?
+    let id = feed.id()
+    let mut task = refill.RefillWorker.start_wav(feed, "worker.wav", 48000)
+    let start = time.Instant.now()
+    while !task.finished() && start.elapsed().as_millis() < 3000 {
+        time.sleep(time.Duration.from_millis(1))
+    }
+    assert(task.finished() && !task.invalid_sample() && task.take_error().is_none())?
+    task.stop()
+    let _ = ctl.play_stream(id, mix_types.Bus.Music, mix_types.VoiceSettings.normal())?
+    let mut out = audio.RtBuffer.new(48000, 2, 4)
+    mixer.mix(&mut out)
+    assert_eq((out.get_frame(0, 0), out.get_frame(0, 1)), (0.25, -0.25))?
+    assert_eq((out.get_frame(1, 0), out.get_frame(1, 1)), (0.5, -0.5))?
+    assert_eq(out.get_frame(2, 0), 0.0)?
+    assert_eq(ctl.stats().stream_underrun_frames, 0)?
+    let feed = mixer.add_stream(4)?
+    let mut failed = refill.RefillWorker.start_wav(feed, "missing-file.wav", 48000)
+    let start = time.Instant.now()
+    while !failed.finished() && start.elapsed().as_millis() < 3000 {
+        time.sleep(time.Duration.from_millis(1))
+    }
+    assert(failed.finished())?
+    assert(failed.take_error().is_some() && failed.take_error().is_none())?
+    failed.stop()
+}

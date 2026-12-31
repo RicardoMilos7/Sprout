@@ -86,3 +86,37 @@ per block into a fixed stack array rather than scanning dormant slots for each
 sample. It preserves exact summation order, processes finishing voices and
 stateful bus tails, and fully overwrites valid stereo buffers. See the [matched
 CPU measurements and full-occupancy caveat](bench/README.md).
+
+### Long PCM WAV streams
+
+`WavStream.open(path, output_rate, repeat: true)` reads mono/stereo PCM16
+RIFF/WAVE files with a reusable 32 KiB cache, linearly resamples to the output
+rate and loops across the final sample. It exposes `seek_frame` and an exact
+fractional decoder `position`/`restore`. Use the same input bytes, output rate
+and repeat mode when restoring. Unsupported encodings and invalid/truncated
+chunks return errors rather than guessing.
+
+For real-time playback, register a bounded ring before starting the mixer,
+then start the refill worker. File open, seek and PCM reads happen on that
+worker; the callback only consumes already-decoded samples:
+
+```carrot
+use sprout_audio.{Bus, GameMixer, RefillWorker, VoiceSettings}
+
+fn open_music() {
+    let (mut mixer, mut ctl) = GameMixer.new(48000, 8, 64).unwrap()
+    let feed = mixer.add_stream(16384).unwrap()
+    let id = feed.id()
+    let mut worker = RefillWorker.start_wav(feed, "music/theme.wav", 48000, repeat: true)
+    let _ = ctl.play_stream(id, Bus.Music, VoiceSettings.normal()).unwrap()
+    // Drive mixer.mix on a callback/device. Poll worker.take_error on the
+    // owner thread and keep worker alive until playback finishes.
+    worker.stop()
+}
+```
+
+Holding a stream voice keeps its consumer position. Seeking/restoring a
+stopped decoder uses a fresh stream lane; a saved decoder position is not the
+playback cursor because the worker buffers ahead. Compressed Ogg/MP3/FLAC
+streaming, automatic scene-player selection, and seamless seek on an active
+voice are not yet provided by this reader.

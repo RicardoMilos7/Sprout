@@ -1,17 +1,27 @@
 //! Optional background producer for decoders or procedural inputs. It does
 //! no work and never sleeps on the sound callback thread.
 priv use std.atomic.AtomicBool
+priv use std.channel.{Channel, TryRecv}
 priv use std.sync.Shared
 priv use std.thread
 priv use std.time.{Duration, sleep}
 
-priv use mix_types.Stereo
+priv use mix_types.{MixError, Stereo}
 priv use stream.StreamFeed
+priv use wav_stream.WavStream
 
+priv struct WavStart {
+    path: String,
+    rate: u32,
+    repeat: bool,
+    position: u64,
+    wav: Option<WavStream>,
+}
 struct RefillWorker {
     priv cancel: Shared<AtomicBool>,
     priv done: Shared<AtomicBool>,
     priv invalid: Shared<AtomicBool>,
+    priv failed: Channel<String>,
     priv worker: Option<thread.Thread<()>>,
 }
 
@@ -20,9 +30,21 @@ RefillWorker {
     /// Supplied decoder state moves with the worker; no borrowed callback captures.
     /// The provided worker, not the mixer callback, handles backpressure.
     fn start<S: Send, F: FnMut(&mut S): Option<Stereo> + Send>(source: StreamFeed, state: S, next: F): RefillWorker {
+        RefillWorker.start_fallible(source, (state, next), |pair: &mut (S, F)| Result.Ok(pair.1(&mut pair.0)))
+    }
+
+    /// Like start, but distinguish a decoder or I/O error from an ordinary EOF.
+    /// The error message is transferred once to the owner, never the callback.
+    fn start_fallible<S: Send, F: FnMut(&mut S): Result<Option<Stereo>, MixError> + Send>(
+        source: StreamFeed,
+        state: S,
+        next: F,
+    ): RefillWorker {
         let cancel = Shared.new(AtomicBool.new(false))
         let done = Shared.new(AtomicBool.new(false))
         let invalid = Shared.new(AtomicBool.new(false))
+        let failed = Channel<String>.unbounded()
+        let report = failed.clone()
         let stop = cancel.clone()
         let ended = done.clone()
         let bad = invalid.clone()
@@ -35,7 +57,14 @@ RefillWorker {
                     sleep(Duration.from_millis(1))
                     continue
                 }
-                let s = produce(&mut source_state) orelse break
+                let s = match produce(&mut source_state) {
+                    Result.Ok(Option.Some(s)) => s,
+                    Result.Ok(Option.None) => break,
+                    Result.Err(why) => {
+                        let _ = report.send(format("{}", why))
+                        break
+                    }
+                }
                 if !writer.push(s) {
                     bad.get().store(true)
                     break
@@ -44,8 +73,34 @@ RefillWorker {
             writer.finish()
             ended.get().store(true)
         })
-        RefillWorker { cancel, done, invalid, worker: Option.Some(worker) }
+        RefillWorker { cancel, done, invalid, failed, worker: Option.Some(worker) }
     }
+    /// Open and decode on the worker, not the caller's frame. The saved
+    /// numerator is a decoder position, not the mixer cursor (the ring buffers
+    /// ahead). Create a fresh lane to restore or seek a stopped stream.
+    fn start_wav(source: StreamFeed, path: str, rate: u32, repeat: bool = false, position: u64 = 0): RefillWorker {
+        let state = WavStart { path: path.to_string(), rate, repeat, position, wav: Option.None }
+        RefillWorker.start_fallible(source, state, |s: &mut WavStart| {
+            if s.wav.is_none() {
+                let mut wav = WavStream.open(s.path.as_str(), s.rate, s.repeat)?
+                wav.restore(s.position)?
+                s.wav = Option.Some(wav)
+            }
+            let mut wav = s.wav.take() orelse return Result.Err(MixError.Invalid("WAV decoder is not open".to_string()))
+            let result = wav.next()
+            s.wav = Option.Some(wav)
+            result
+        })
+    }
+
+    /// A decoder error is available at most once.
+    fn take_error(&self): Option<String> {
+        match self.failed.try_recv() {
+            TryRecv.Value(message) => Option.Some(message),
+            _ => Option.None,
+        }
+    }
+
     fn finished(&self): bool {
         self.done.get().load()
     }
