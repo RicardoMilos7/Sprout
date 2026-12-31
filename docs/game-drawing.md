@@ -280,3 +280,28 @@ To exercise both capture paths and prove that idle captures are reused, run
 `carrot run packages/player --example screen_cameras --locked -O0 -j1` with a
 working WGPU provider. The example changes one visible scene object and checks
 that both camera images update; it does not open a window or measure GPU speed.
+
+
+## Curved world labels
+
+```carrot,ignore
+use sprout_game.Label
+
+let marker = Label.new("Northern valley", 0.8).curved(90.0, 0.15)
+```
+
+A signed `bend` in degrees (-150 to 150) bends each shaped line along a circular
+arc; positive lifts its center relative to its ends. `tracking` (-0.15 to 1 em)
+adds space between shaped glyph clusters, preserving their visual order and the
+shared transform of ligatures and combining marks. These fields are also present
+in Studio's Label inspector. Zero values preserve the ordinary label. The label
+keeps the height of its letters rather than squeezing them into a curved card.
+Use `WorldMarker` for fixed projected size, facing, distance and overlap rules.
+
+The native picture cache retains unchanged curved masks and invalidates only
+styles or text that change. To bound pathological inputs, curved labels accept
+up to 512 shaped glyphs, four million mask/output pixels and a 32 MiB retained
+curve cache; a rejected label has a visible checker and diagnostic. This is a
+circular-arc raster path (not an arbitrary spline, vector/SDF renderer, or a
+reference-PC throughput claim). System-font shaping is used where available;
+provider-free script limitations follow Carrot's fonts package.

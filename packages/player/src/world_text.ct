@@ -1,0 +1,227 @@
+//! Bounded rasterization of shaped world labels along a game-authored arc.
+//! Shape a whole line first: transform clusters in visual order, never shape
+//! or reverse individual characters. The resulting alpha mask is a world card.
+priv use fonts.{Bitmap, Font, GlyphRun}
+priv use images.{ColorType, Image}
+
+priv const PX: f64 = 72.0
+priv const PI: f64 = 3.141592653589793
+priv const MAX_GLYPHS: usize = 512
+priv const MAX_PIXELS: usize = 4 * 1024 * 1024
+priv const MAX_MASKS: usize = 4 * 1024 * 1024
+
+struct TextPaint {
+    image: Image,
+    /// Total mask height in normal line heights; retain glyph size on a curve.
+    lines: f32,
+}
+priv struct CurvePoint : Copy, Clone {
+    x: f64,
+    y: f64,
+    cos: f64,
+    sin: f64,
+}
+/// A signed circular arc of `span` pixels. Its center lies at the original
+/// line's center and its midpoint tangent is horizontal.
+priv fn along(u: f64, span: f64, angle: f64): CurvePoint {
+    let centered = u - span * 0.5
+    if angle.abs() < 0.000001 {
+        return CurvePoint { x: centered, y: 0.0, cos: 1.0, sin: 0.0 }
+    }
+    let radius = span / angle
+    let theta = centered / span * angle
+    let (sin, cos) = (theta.sin(), theta.cos())
+    CurvePoint { x: radius * sin, y: radius * (1.0 - cos), cos, sin }
+}
+priv fn points(run: &GlyphRun, bend: f64, gap: f64): List<(f64, CurvePoint)> {
+    let mut groups = 0 as usize
+    let mut at = 0 as usize
+    while at < run.glyphs.len() {
+        let cluster = run.glyphs[at].cluster
+        groups += 1
+        at += 1
+        while at < run.glyphs.len() && run.glyphs[at].cluster == cluster {
+            at += 1
+        }
+    }
+    let span = (run.width + groups.saturating_sub(1) as f64 * gap).max(1.0)
+    let mut result = List<(f64, CurvePoint)>.with_capacity(run.glyphs.len())
+    at = 0
+    let mut n = 0 as usize
+    while at < run.glyphs.len() {
+        let first = at
+        let g = run.glyphs[at]
+        let mut advance = g.advance
+        at += 1
+        while at < run.glyphs.len() && run.glyphs[at].cluster == g.cluster {
+            advance += run.glyphs[at].advance
+            at += 1
+        }
+        // Marks and multi-glyph ligatures share the cluster's exact transform.
+        let anchor = g.x + advance * 0.5
+        let place = along(anchor + n as f64 * gap, span, bend)
+        for _ in first..at {
+            result.push((anchor, place))
+        }
+        n += 1
+    }
+    result
+}
+priv struct Ink {
+    bitmap: Bitmap,
+    left: f64,
+    top: f64,
+    pose: CurvePoint,
+    bounds: (f64, f64, f64, f64),
+}
+priv fn mark(bitmap: Bitmap, left: f64, top: f64, pose: CurvePoint): Ink {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64.MAX, f64.MAX, -f64.MAX, -f64.MAX)
+    for (x, y) in [
+        (0.0, 0.0),
+        (bitmap.width as f64, 0.0),
+        (0.0, bitmap.height as f64),
+        (bitmap.width as f64, bitmap.height as f64),
+    ] {
+        let px = pose.x + (left + x) * pose.cos - (top + y) * pose.sin
+        let py = pose.y + (left + x) * pose.sin + (top + y) * pose.cos
+        x0 = x0.min(px)
+        x1 = x1.max(px)
+        y0 = y0.min(py)
+        y1 = y1.max(py)
+    }
+    Ink { bitmap, left, top, pose, bounds: (x0, y0, x1, y1) }
+}
+priv fn tap(bitmap: &Bitmap, x: i32, y: i32): f64 {
+    if x < 0 || y < 0 || x as usize >= bitmap.width || y as usize >= bitmap.height {
+        0.0
+    } else {
+        bitmap.coverage[y as usize * bitmap.width + x as usize] as f64
+    }
+}
+/// Bilinear inverse sampling avoids holes in a rotated glyph; no forward
+/// scatter/rounding of independently moved bitmap pixels.
+priv fn stamp(mark: &Ink, width: usize, height: usize, ox: f64, oy: f64, rgba: &mut List<u8>) {
+    let (x0, y0, x1, y1) = mark.bounds
+    let left = (x0 + ox - 1.0).floor().clamp(0.0, width as f64) as usize
+    let right = (x1 + ox + 1.0).ceil().clamp(0.0, width as f64) as usize
+    let top = (y0 + oy - 1.0).floor().clamp(0.0, height as f64) as usize
+    let bottom = (y1 + oy + 1.0).ceil().clamp(0.0, height as f64) as usize
+    for y in top..bottom {
+        for x in left..right {
+            let rx = x as f64 + 0.5 - ox - mark.pose.x
+            let ry = y as f64 + 0.5 - oy - mark.pose.y
+            let px = rx * mark.pose.cos + ry * mark.pose.sin - mark.left - 0.5
+            let py = -rx * mark.pose.sin + ry * mark.pose.cos - mark.top - 0.5
+            let ix = px.floor() as i32
+            let iy = py.floor() as i32
+            let (fx, fy) = (px - ix as f64, py - iy as f64)
+            let a = tap(&mark.bitmap, ix, iy) * (1.0 - fx) + tap(&mark.bitmap, ix + 1, iy) * fx
+            let b = tap(&mark.bitmap, ix, iy + 1) * (1.0 - fx) + tap(&mark.bitmap, ix + 1, iy + 1) * fx
+            let at = (y * width + x) * 4 + 3
+            rgba[at] = rgba[at].max((a * (1.0 - fy) + b * fy).round() as u8)
+        }
+    }
+}
+fn curved_label(words: str, degrees: f32, tracking: f32): Option<TextPaint> {
+    if words.len() > 4096 || !degrees.is_finite() || !tracking.is_finite() {
+        return Option.None
+    }
+    let angle = degrees.clamp(-150.0, 150.0) as f64 * PI / 180.0
+    let gap = tracking.clamp(-0.15, 1.0) as f64 * PX
+    let font = Font.system(PX)
+    let step = font.line_height().ceil().max(1.0)
+    let mut ink = List<Ink>.new()
+    let mut pixels = 0 as usize
+    let mut glyphs = 0 as usize
+    let (mut left, mut right, mut y) = (0.0 as f64, 0.0 as f64, 0.0 as f64)
+    for line in words.split("|") {
+        let run = font.shape(line)
+        glyphs += run.glyphs.len()
+        if glyphs > MAX_GLYPHS {
+            return Option.None
+        }
+        let put = points(&run, angle, gap)
+        let (mut top, mut bottom) = (-run.ascent, run.descent)
+        let begin = ink.len()
+        for (i, glyph) in run.glyphs.iter().enumerate() {
+            let bitmap = font.rasterize(glyph.id)
+            if bitmap.width == 0 || bitmap.height == 0 {
+                continue
+            }
+            pixels += bitmap.coverage.len()
+            if pixels > MAX_MASKS {
+                return Option.None
+            }
+            let (anchor, place) = put[i]
+            let l = glyph.x - anchor + bitmap.left as f64
+            let t = glyph.y - bitmap.top as f64
+            let mark = mark(bitmap, l, t, place)
+            left = left.min(mark.bounds.0)
+            right = right.max(mark.bounds.2)
+            top = top.min(mark.bounds.1)
+            bottom = bottom.max(mark.bounds.3)
+            ink.push(mark)
+        }
+        let shift = y - top
+        for i in begin..ink.len() {
+            ink[i].pose.y += shift
+            ink[i].bounds.1 += shift
+            ink[i].bounds.3 += shift
+        }
+        y += (bottom - top).max(step)
+        if y > 8190.0 || right - left > 8190.0 {
+            return Option.None
+        }
+    }
+    let width = ((right - left).ceil() + 4.0).max(4.0) as usize
+    let height = (y.ceil() + 4.0).max(4.0) as usize
+    if width > 8192 || height > 8192 || width * height > MAX_PIXELS {
+        return Option.None
+    }
+    let mut rgba = List<u8>.with_capacity(width * height * 4)
+    for _ in 0..width * height {
+        rgba.push(255)
+        rgba.push(255)
+        rgba.push(255)
+        rgba.push(0)
+    }
+    for one in ink.iter() {
+        stamp(&one, width, height, 2.0 - left, 2.0, &mut rgba)
+    }
+    let image = Image.from_raw(width as u32, height as u32, ColorType.Rgba8, rgba).ok()?
+    Option.Some(TextPaint { image, lines: height as f32 / step as f32 })
+}
+
+test "curved text keeps the shaped cluster together and follows both arc signs" {
+    let font = Font.system(PX)
+    let run = font.shape("e\u{301} — שלום مرحبا")
+    let poses = points(&run, PI * 0.7, PX * 0.2)
+    assert_eq(poses.len(), run.glyphs.len())?
+    for i in 1..poses.len() {
+        if run.glyphs[i - 1].cluster == run.glyphs[i].cluster {
+            assert_eq((poses[i].0, poses[i].1.x, poses[i].1.y), (poses[i - 1].0, poses[i - 1].1.x, poses[i - 1].1.y))?
+        }
+    }
+    let p = along(0.0, 100.0, PI * 0.5)
+    let q = along(0.0, 100.0, -PI * 0.5)
+    assert(p.y > 0.0 && p.sin < 0.0 && q.y < 0.0 && q.sin > 0.0)?
+    assert_eq(along(0.0, 100.0, 0.0).x, -50.0)?
+}
+
+test "rotated world text produces real nonempty coverage and preserves letter scale" {
+    let straight = curved_label("Valley north", 0.0, 0.0).unwrap()
+    let spaced = curved_label("Valley north", 0.0, 0.3).unwrap()
+    let bent = curved_label("Valley north", 120.0, 0.2).unwrap()
+    assert(spaced.image.width() > straight.image.width())?
+    assert(bent.lines > straight.lines && bent.image.height() > straight.image.height())?
+    let mut opaque = 0 as usize
+    for y in 0..bent.image.height() {
+        for x in 0..bent.image.width() {
+            if bent.image.get_pixel(x, y).unwrap().a > 0 {
+                opaque += 1
+            }
+        }
+    }
+    assert(opaque > 100)?
+    assert(curved_label("invalid", f32.NAN, 0.0).is_none())?
+}
