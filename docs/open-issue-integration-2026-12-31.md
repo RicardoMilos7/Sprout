@@ -61,13 +61,15 @@ The compiler and package migration is still in progress. Coherent changes are
 pushed to this branch while their remaining hosted/native gates run.
 
 - #178: project reading now preserves supported Meshopt, Draco and Basis
-  extensions and HDR emissive strength. Native asset_import **27/27** with
-  actual configured codecs, strict lint. Backward-compatible SMH3 retains
+  extensions and HDR emissive strength. Native asset_import **33/33** with
+  actual configured Meshopt/Draco/Basis decodes, strict lint and exact required
+  material metadata, 200001 indexed triangles split into two render parts,
+  and rejected lower budgets. Backward-compatible SMH3 retains
   vertex RGBA, including alpha. SMH4 retains independent per-map UV affine
   transforms/effective set, unlit and HDR emission; native asset serialization
   **4/4** across SMH2/3/4, source and strict lint checks passed. Distinct
-  underlying UV streams on a primitive are still refused; actual importer and
-  rendered pixel qualification remain pending.
+  underlying UV streams on a primitive are still refused; rendered pixel
+  qualification and coverage-guided fuzz runs remain pending.
 - #197: child-only lazy row retention and independent roving cell/Tab focus.
   Actual native Player Driver **10/10** with the corrected compiler, including
   direct focus of previously non-Tab cells and moving stripe/identity. Mounted
