@@ -450,6 +450,32 @@ freeze took 14.7 µs, one dirty page refresh plus worker submission took
 2.308 s. These are Linux x86-64 Release receipts, not physical-device or
 cross-platform timings.
 
+## Simulation off the drawing thread (#157)
+
+`sprout_jobs.FrameLane` (also available from `sprout_game`) builds the live
+Stage in its owning actor. The presentation side submits owned controls and
+polls completed receipts while retaining the last finished state. A second
+submission is rejected without consuming the caller's input; a worker
+never writes into the renderer's copy. `TickWork` uses that mailbox to
+publish a long calculation at an explicitly named fixed tick, not earlier
+on a fast machine or later on a slow one.
+
+```sh
+carrot test packages/jobs --locked -j1
+carrot test packages/jobs --locked -j1 --sanitize thread "inline simulation" "presentation polling"
+carrot run packages/game --example off_drawing --locked -j1
+```
+
+All 19 jobs tests passed on Linux x86-64 at compiler `21d84931de7f`, and the
+two original mailbox regressions passed under ThreadSanitizer. Browser-target
+Wasm under Node exercised the inline path and matched the expected result
+18. The real Stage smoke on this host took **100.921 ms** to compute once
+(0.717 ms queued), while the owner completed 1,000 nonblocking polls in
+**0.490 ms** and drew only the last committed logical state. It then
+received the new transform exactly once. This measures a headless CPU
+path, not display latency. Ordinary Cell-based systems still run serially;
+the pre-existing access-checked row-kernel pool is a separate path.
+
 ## Evidence conventions
 
 Report the precise commands, compiler identity and target, debug/release profile, test totals, and any unverified platforms. Keep measurements separate from performance goals.
