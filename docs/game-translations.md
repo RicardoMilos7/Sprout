@@ -30,6 +30,12 @@ lookup falls back to the project default; an unknown key shows
 building, the exporter reports missing scene keys or translations whose keys
 or template placeholders don't match the default text.
 
+Offer `Playing.languages()` in a native player's language settings. The
+selection reaches the game's `Res<Language>` before the next submitted frame,
+and the host's captions update as soon as the selection is made. An unknown
+language leaves both unchanged. Treat the language as a local presentation
+preference; don't derive lockstep simulation decisions from translated text.
+
 For native game screens, put the same caption key on a text, button, check,
 window title, tab title, choice answer, input hint, or spoken label. The
 **Screens** workspace uses the same controls: select a preview language to
@@ -67,6 +73,24 @@ fn greeting(texts: &mut GameTexts): Result<String, String> {
 Pass keys to catalog lookup as plain names; the `@text:` marker is for
 authored captions. `number`, `money`, and `date` use the selected language's
 Carrot `i18n` rules.
+
+In a game system, read the project catalog through its `Files` parameter. This
+uses the same approved overlays as the rest of the game's data. A real game
+should keep the parsed catalog in a resource and reload it when `files.changed()`
+is true, rather than parse it on every update. Apply `language.value.tag` again
+when the player's selection changes.
+
+```carrot
+priv use sprout_game.{Files, Language, Res}
+priv use sprout_l10n.GameTexts
+
+fn market_caption(files: Files, language: Res<Language>): Result<String, String> {
+    let mut texts = GameTexts.load_with(|path: str| files.text(path))?
+    texts.select(language.value.tag.as_str())?
+    let values = Map.from([("name".to_string(), "Ari".to_string())])
+    Result.Ok(texts.text("market.greeting", &values).text)
+}
+```
 
 The `text_load` example in `packages/l10n` measures loading a real
 50,000-key catalog, including reading and validating its language files:
