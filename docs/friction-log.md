@@ -39,3 +39,16 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   Metal, D3D12 or Vulkan; windows and event dispatch remain on the host. A
   guard joins before any dormant resources are destroyed. It does not declare
   generic GPU handles thread-safe, and does not migrate GL contexts.
+
+### Development pin 46770beb526b (December 31)
+
+- [carrot#2336](https://github.com/RicardoMilos7/carrot/issues/2336): missing
+  safe `Option.as_mut`; owned resource projections take and reinsert instead.
+- [carrot#2337](https://github.com/RicardoMilos7/carrot/issues/2337): exact
+  one-hour compressed MP3 tail seek replays history for ~30.6 seconds.
+  Keep decoder work cancellable/off the mixer thread; progress may starve
+  while seeking, and memory is bounded.
+- [carrot#2338](https://github.com/RicardoMilos7/carrot/issues/2338): the
+  interpreter's List/Map default values materialize as raw tuples. Omitted
+  serde default collections hit this on campaign decoding; use actual native
+  tests until repaired, not synthetic interpreter success.

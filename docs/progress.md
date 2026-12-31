@@ -561,3 +561,19 @@ Linux exact-pin animation limb, root-delta and imported named-limb tests
 passed. Player scene WAV streaming also passed the selected long-WAV test
 on the same pin; compressed-stream and persistent playback cursors remain
 separate work.
+
+### December 31: upstream-first migration
+
+Carrot [PR #2335](https://github.com/RicardoMilos7/carrot/pull/2335) is open
+with 43 issue closure references. This development branch is using its exact
+unmerged compiler source pin 46770beb526b; it is not a new Carrot release.
+Native importer 33/33, audio 34/34, parallel-resource native 3/3, Player
+Driver tables 10/10, weighted multilingual 1/1 and full Stage Chromium
+save/load passed, as did actual Chromium WebTransport and WSS against the
+same native UDP authority. The material transform/unlit oracle passed on
+Mesa software Vulkan. Mounted table opening and sorted-edit worst-case still
+miss 16.67ms. Full CLI browser archive, native Studio gesture, typed reload
+benchmark, actual saved audio cursor, shader cache and remaining device
+gates are still in progress. See [December 31 integration status](open-issue-integration-2026-12-31.md)
+for exact receipts and current limitations; see [blocked work](blocked.md)
+for new upstream issues #2336–#2338.

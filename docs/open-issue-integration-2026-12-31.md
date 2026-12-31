@@ -74,8 +74,11 @@ pushed to this branch while their remaining hosted/native gates run.
   under bright/dark lighting. Physical GPU and long fuzz runs pending.
 - #197: child-only lazy row retention and independent roving cell/Tab focus.
   Actual native Player Driver **10/10** with the corrected compiler, including
-  direct focus of previously non-Tab cells and moving stripe/identity. Mounted
-  10k table latency/reference-PC acceptance still requires measurement.
+  direct focus of previously non-Tab cells and moving stripe/identity. Actual
+  llvmpipe 10k×12 report-only: same 4,754,725 wire bytes, 35 mounted rows,
+  1,363 retained elements vs 1,398. Fenced open median/worst 20.14/83.39ms;
+  400 unsorted edits fenced 3.90/13.08ms, sorted 10.22/19.72ms. Opening
+  and sorted worst miss the budget; no controlled gain or reference-PC pass.
 - #144: weighted rich text now requests and measures the native face it paints.
   Source check and native multilingual oracle **1/1** pass across six scripts
   at 1.25 scale (advance parity, native regular-covered glyph coverage/shape
@@ -125,7 +128,9 @@ pushed to this branch while their remaining hosted/native gates run.
   Publisher signatures and hardware remain unverified.
 - Media provenance and notice checks pass with upstream repaired packages.
   All 62 Python tooling tests passed before subsequent source changes; latest integrated Studio packaging 38 enumerated (34 pass, 4 skipped), benchmark gate tests 18/18; the
-  media inventory suite was rerun on each new fixture checkpoint.
+  media inventory suite was rerun on each new fixture checkpoint. Latest
+  integrated scripting suite ran 62 tests (61 passed, 1 skipped) after
+  fuzz corpus provenance was recorded.
 
 ## Upstream reports
 
