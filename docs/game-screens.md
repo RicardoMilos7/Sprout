@@ -404,6 +404,23 @@ about another three quarters of a second to switch from the menu to the tooltip.
 after a hold does not click the original widget. Sliding vertically scrolls a table; begin
 a table row drag sideways, then move toward its destination and lift. Touch can move a
 window at its title and resize it at a wider, 14-logical-pixel edge.
+## Charts
+
+```carrot,ignore
+use sprout_game.{Plot, PlotKind, PlotSeries, Ui}
+
+let income = Plot.new(PlotKind.Line, "Treasury", "Month", "Coins")
+    .with_series(PlotSeries.new("Duties", 0x52d99bff, [120.0, 118.0, 150.0].to_list()))
+    .with_series(PlotSeries.new("Rents", 0xf2ba73ff, [83.0, 89.0, 90.0].to_list()))
+Ui.chart(income).key("income")
+```
+
+A chart can be a line, area, bar, stacked bar or pie. Give each pie series one nonnegative
+weight. Other series share an evenly spaced axis. Up to 20 series of 4,800 samples can
+be drawn with a bounded set of points that preserves peaks. Move over the chart or
+focus it and use Left and Right to read the original values. Home and End go to the
+ends; Page Up and Page Down go 12 samples at a time. Values are both written and
+exposed to accessibility tools, not only drawn in color.
 
 ## Shortcuts
 
