@@ -46,5 +46,48 @@ ties. On exact-pin Linux x86-64, a release build of the layout module accepted
 all 10,000 non-overlapping candidate rectangles in **1.121 ms median /
 1.483 ms worst** over eleven runs. That measures screen occupancy only. It
 does not measure text shaping, texture preparation, rendering or a full 60 FPS
-scene on a reference machine. Curved text, styled outline/shadow glyphs and
-the complete 5,000-label plus 5,000-icon rendering target are separate work.
+scene on a reference machine. The complete 5,000-label plus 5,000-icon
+rendering target is separate from this occupancy measurement. See
+[Curved world labels](game-drawing.md#curved-world-labels) for the circular
+arc path.
+
+## Outlines and shadows for map text
+
+```carrot,ignore
+use sprout_game.Label
+
+let name = Label.new("Northern valley", 0.8)
+    .curved(90.0, 0.15)
+    .styled(0.06, 0.09)
+```
+
+`Label.outline` sets a dark stroke width (0–0.2 em), and `Label.shadow`
+sets an offset down and right (0–0.3 em). The shadow uses a fixed soft-opacity
+black; the outline remains black and entity color tints the original white
+letters. Both are inspector fields and ordinary typed game fields. Defaults
+are zero, so existing scenes do not change. The effect works for flat and
+curved text, retaining the original world glyph size by expanding the card
+symmetrically with its coverage. A `WorldMarker.pixels` fixed screen-height
+setting describes the whole marker envelope, including its style padding.
+
+The cached RGBA mask includes arc, tracking, text, outline and shadow in its
+identity. The outline uses a bounded separable sliding maximum over alpha;
+sharing the same RGBA texture/coverage for native 2D and 3D avoids separate
+shader opinions of what a styled label is. Sharpness throughout every zoom
+level still needs an adaptive atlas or distance-field renderer. This is a
+bounded raster path, not a claim that arbitrary zoom and reference-PC 10k
+labels/icons run at 60 FPS.
+
+```sh
+carrot test packages/player --locked --release 'label max filter'
+carrot test packages/player --locked --release 'label styling'
+carrot run packages/player --example curved_world --locked -O0 -j1
+```
+
+The exact-pin native isolated world-text module passed 4/4 tests, including
+brute-force agreement of the sliding alpha maximum over five radii and a
+pixel-exact black outline/shadow oracle. Player all-target source check and
+strict lint passed. The tracked Stage example also exercises a live
+outline/shadow-only edit after the preceding circular arc edit, in both
+camera renderers. Pending the native mounted run, this is a source-checked
+example rather than a measured frame receipt.
