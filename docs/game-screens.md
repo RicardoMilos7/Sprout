@@ -606,3 +606,16 @@ the root; a move's destination is relative to the tree before the move.
 `preview` takes any `Values` provider, such as a tool's example rows and
 strings, and returns both the runtime view and unresolved binding names
 without changing the original document. This API is headless.
+
+The CLI can apply an array of serialized `AuthorEdit` commands to an existing
+screen without building the game or opening Studio:
+
+```sh
+sprout game edit-screen ./my-game --screen front --screen-edits edits.json --json
+sprout game edit-screen ./my-game --screen front --screen-edits edits.json --apply
+```
+
+The first command returns a preview without writing. Use `--apply` to replace
+`screens/front.screen.json` only after the edits validate against the saved
+file. To create the command input from Carrot, serialize a list of
+`AuthorEdit`s with `json.to_string`.
