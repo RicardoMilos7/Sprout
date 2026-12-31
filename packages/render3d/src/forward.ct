@@ -29,6 +29,7 @@ priv use gpu.{
     TextureUsage,
     TimestampQueries,
     VertexAttribute,
+    VertexBufferLayout,
     VertexFormat,
 }
 priv use sprout_lighting_probes.{ProbeGrid, ShCoeffs}
@@ -129,6 +130,32 @@ priv fn build_pipe(
     }
     device.render_pipeline_with_layout(shader, &cfg, layout)
 }
+// Keep the original mesh stream for every other pass. Only deformation
+// motion binds the independent 16-byte previous-position stream.
+priv fn skin_motion_pipe(
+    d: &Device,
+    shader: &ShaderModule,
+    layout: &PipelineLayout,
+    fragment: str,
+): Result<RenderPipeline, GpuError> {
+    let mut cfg = RenderConfig.new()
+    cfg.vertex_entry = "vs_motion_skin".to_string()
+    cfg.fragment_entry = fragment.to_string()
+    cfg.color = .Rgba8Unorm
+    cfg.depth = Option.Some(.Depth24Plus)
+    cfg.depth_write = true
+    cfg.compare = .Less
+    let mut attrs = List<VertexAttribute>.new()
+    for i in 0..3 as u32 {
+        attrs.push(VertexAttribute.new(i, .Float32x4, i as u64 * 16))
+    }
+    let streams = [
+        VertexBufferLayout.new(48, attrs),
+        VertexBufferLayout.new(16, List.from([VertexAttribute.new(3, .Float32x4, 0)])),
+    ]
+    d.render_pipeline_with_layout_streams(shader, &cfg, layout, streams[0..2])
+}
+
 priv fn opaque_depth_pipeline(d: &Device, shader: &ShaderModule, layout: &PipelineLayout, sided: bool): Result<
     RenderPipeline,
     GpuError,
@@ -241,6 +268,7 @@ struct ForwardRenderer {
     // All forward variants use the same validated, device-local WGSL module.
     priv shader: ShaderModule,
     priv flow: Option<RenderPipeline>,
+    priv skin_flow: Mutex<Option<Shared<RenderPipeline>>>,
     priv feature_pipes: [Option<Shared<ColorPipelines>>; 5],
     priv surface: Option<SurfacePass>,
     priv ao_prepass: Option<AmbientDepthPipes>,
@@ -370,6 +398,7 @@ ForwardRenderer {
             layouts: Shared.new(layouts),
             shader,
             flow,
+            skin_flow: Mutex.new(Option.None),
             feature_pipes: [Option.None, Option.None, Option.None, Option.None, Option.None],
             surface: Option.None,
             ao_prepass: Option.None,
@@ -579,6 +608,9 @@ ForwardRenderer {
         let mut meshes: u64 = 0
         for m in self.meshes.iter() {
             meshes += m.buffer().size()
+            if let Option.Some(before) = m.previous_positions() {
+                meshes += before.size()
+            }
         }
         let mut tables = self.instances.size() + self.materials.size() + self.environment.size()
         tables += self.sunlight.size() + self.points.size() + self.spots.size()
@@ -749,6 +781,27 @@ ForwardRenderer {
         }
         Result.Ok(())
     }
+    /// Update geometry and motion with an explicit prior pose shared by these
+    /// instances. New/reassigned poses do not inherit another object's motion.
+    fn deform_mesh_from(
+        &mut self,
+        d: &Device,
+        id: u32,
+        pipeline: &SkinPipeline,
+        palette: [Transform3],
+        morphs: [f32],
+        prior_palette: [Transform3],
+        prior_morphs: [f32],
+    ): Result<(), GpuError> {
+        if id as usize >= self.meshes.len() {
+            return Result.Err(reject("unknown mesh"))
+        }
+        if self.meshes[id as usize].deform_from(d, pipeline, palette, morphs, prior_palette, prior_morphs)? {
+            self.sun.invalidate()
+            self.mesh_edits[id as usize] += 1
+        }
+        Result.Ok(())
+    }
     /// Draw another mesh wherever `id` is used from now on. The old one is freed.
     fn set_mesh(&mut self, id: u32, mesh: GpuMesh): Result<(), GpuError> {
         if id as usize >= self.meshes.len() {
@@ -831,6 +884,7 @@ ForwardRenderer {
         let mut depth: Option<RenderPipeline> = Option.None
         let mut surface: Option<RenderPipeline> = Option.None
         let mut motion: Option<RenderPipeline> = Option.None
+        let mut skin_motion: Option<RenderPipeline> = Option.None
         if cutout {
             let caster = [world_layout(d)?, sample_layout(d)?, d.bind_group_layout(group)?, tile_layout(d)?]
             shadow = Option.Some(caster_pipeline(d, &shader, &d.pipeline_layout(caster[0..4])?, custom: true)?)
@@ -841,6 +895,7 @@ ForwardRenderer {
             }
             if self.motion.is_some() {
                 motion = Option.Some(build_pipe(d, &shader, &layout, .Rgba8Unorm, "fs_own_motion", false)?)
+                skin_motion = Option.Some(skin_motion_pipe(d, &shader, &layout, "fs_own_motion")?)
             }
         }
         Result.Ok(
@@ -851,6 +906,7 @@ ForwardRenderer {
                 depth,
                 surface,
                 motion,
+                skin_motion,
             },
         )
     }
@@ -1174,18 +1230,83 @@ ForwardRenderer {
             Option.Some(m) => &m,
             Option.None => return Result.Ok(()),
         }
-        self.submit(
-            device,
-            device.command_encoder()?.begin_render_depth(&img.encoded, &img.depth, 0)?,
-            batches,
-            transparent,
-            group,
-            shadow_group,
-            cluster_group,
-            Option.None,
-            gpu,
-        )
+        let mut p = device.command_encoder()?.begin_render_depth(&img.encoded, &img.depth, 0)?
+        let rigid = match self.flow {
+            Option.Some(v) => &v,
+            Option.None => return Result.Err(reject("motion pipeline not enabled")),
+        }
+        // One lazily built variant for all skinned batches (including indirect
+        // instances). Rigid-only scenes pay no shader compilation or slot cost.
+        let mut skin = List<Shared<RenderPipeline>>.new()
+        for (i, b) in batches.iter().enumerate() {
+            let mesh = &self.meshes[b.mesh_id as usize]
+            let previous = mesh.previous_positions()
+            let custom = self.own.get(&b.material_id)
+            let mut custom_motion = false
+            if let Option.Some(look) = custom {
+                let pipes = look.shader.get()
+                let own = if previous.is_some() { pipes.skin_motion_pipe() } else { pipes.motion_pipe() }
+                if let Option.Some(pipe) = own {
+                    p.set_pipeline(pipe)?
+                    p.set_bind_group(2, look.group.get())?
+                    custom_motion = true
+                }
+            }
+            if !custom_motion {
+                if previous.is_some() {
+                    if skin.is_empty() {
+                        skin.push(self.skin_motion(device)?)
+                    }
+                    p.set_pipeline(skin[0].get())?
+                } else {
+                    p.set_pipeline(rigid)?
+                }
+                p.set_bind_group(2, self.maps.get(b.material_id))?
+            }
+            p.set_bind_group(1, shadow_group)?
+            p.set_bind_group(3, cluster_group)?
+            if let Option.Some(before) = previous {
+                p.set_vertex_buffer_slot(1, before)?
+            }
+            if let Option.Some(scene) = gpu {
+                let row = &scene.batches[i]
+                p.set_bind_group(0, &row.color)?
+                p.set_vertex_buffer(mesh.buffer())?
+                p.draw_indirect(&row.args)?
+            } else {
+                p.set_bind_group(0, group)?
+                draw_batch(&mut p, mesh, &b, &self.cuts, i)?
+            }
+        }
+        // Alpha-blended surfaces intentionally write invalid motion wherever
+        // their opacity is nonzero. No particle/sprite history is invented.
+        for item in transparent {
+            if !self.use_own(&mut p, item.material_id, false, false)? {
+                p.set_pipeline(rigid)?
+                p.set_bind_group(2, self.maps.get(item.material_id))?
+            }
+            p.set_bind_group(0, group)?
+            p.set_bind_group(1, shadow_group)?
+            p.set_bind_group(3, cluster_group)?
+            let mesh = &self.meshes[item.mesh_id as usize]
+            p.set_vertex_buffer(mesh.buffer())?
+            p.draw(mesh.vertices(), 1, 0, item.instance_index)?
+        }
+        submit_stage(device, &self.queue, &self.timer, .Motion, p.end()?.finish()?)
     }
+    priv fn skin_motion(&self, d: &Device): Result<Shared<RenderPipeline>, GpuError> {
+        self.skin_flow.lock(|slot|: Result<Shared<RenderPipeline>, GpuError> {
+            if let Option.Some(value) = *slot {
+                return Result.Ok(value.clone())
+            }
+            let kinds = self.layouts.get()
+            let layout = d.pipeline_layout(kinds[0..4])?
+            let pipe = Shared.new(skin_motion_pipe(d, &self.shader, &layout, "fs_motion")?)
+            *slot = Option.Some(pipe.clone())
+            Result.Ok(pipe)
+        })
+    }
+
     /// Release the depth target and remove the extra prepass and all samples.
     fn clear_ssao(&mut self): Result<(), GpuError> {
         let kinds = self.layouts.clone()

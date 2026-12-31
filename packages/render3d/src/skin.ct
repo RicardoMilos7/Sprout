@@ -105,6 +105,7 @@ priv struct SkinState {
     morphs: usize,
     vertices: usize,
     frame: Buffer,
+    previous: Buffer,
     group: BindGroup,
     staging: List<f32>,
     // Swap only after a successful submit. Rejected frames never overwrite the
@@ -119,8 +120,12 @@ priv fn sizes(v: usize, joints: usize, morphs: usize, limit: u64): Result<(u64, 
     }
     let source = v as u64 * 80
     let deltas = (v as u64 * morphs as u64 * 32).max(32)
-    let frame = (4 + 16 * joints + morphs) as u64 * 4
-    if source > limit || deltas > limit || frame > limit || source + deltas + frame + v as u64 * 48 > 64 * 1024 * 1024 {
+    let frame = (4 + 2 * (16 * joints + morphs)) as u64 * 4
+    let history = v as u64 * 16
+    if source > limit
+        || deltas > limit
+        || frame > limit
+        || source + deltas + frame + history + v as u64 * 48 > 64 * 1024 * 1024 {
         return Result.Err(invalid("per-binding or 64 MiB total deformation budget exceeded"))
     }
     Result.Ok((source, deltas, frame))
@@ -201,6 +206,7 @@ SkinPipeline {
         let source = d.buffer(s.0, BufferUsage.storage())?
         let deltas = d.buffer(s.1, BufferUsage.storage())?
         let frame = d.buffer(s.2, BufferUsage.storage())?
+        let previous = d.buffer(v as u64 * 16, BufferUsage.storage().combine(BufferUsage.vertex()))?
         let q = d.queue()?
         q.write_u32(&source, 0, words.as_slice())?
         if !shapes.is_empty() {
@@ -211,6 +217,7 @@ SkinPipeline {
         builder.buffer(1, &deltas)?
         builder.buffer(2, &frame)?
         builder.buffer(3, out)?
+        builder.buffer(4, &previous)?
         let mut staging = List<f32>.new()
         staging.resize(s.2 as usize / 4, 0.0)
         staging[0] = v as f32
@@ -222,6 +229,7 @@ SkinPipeline {
                 morphs: layout.morphs,
                 vertices: v,
                 frame,
+                previous,
                 group: builder.finish()?,
                 last: staging.clone(),
                 known: false,
@@ -230,34 +238,49 @@ SkinPipeline {
         )
     }
 
-    priv fn dispatch(&self, d: &Device, state: &mut SkinState, palette: [Transform3], morphs: [f32]): Result<
-        bool,
-        GpuError,
-    > {
+    /// The two poses are validated before any queue write. If a caller owns
+    /// the relationship between instances and live pose slots, give its
+    /// actual prior pose rather than trusting a recycled GPU slot's history.
+    priv fn dispatch(
+        &self,
+        d: &Device,
+        state: &mut SkinState,
+        palette: [Transform3],
+        morphs: [f32],
+        prior_palette: [Transform3],
+        prior_morphs: [f32],
+        use_last: bool,
+    ): Result<bool, GpuError> {
         if palette.len() != state.joints || morphs.len() != state.morphs {
             return Result.Err(invalid("frame palette or morph count changed"))
         }
-        let mut changed = !state.known
-        for i in 0..palette.len() {
-            let mat = palette[i].matrix()
-            let columns = mat.column_major()
-            for j in 0..16 as usize {
-                let x = columns[j]
-                if !bounded(x) {
-                    return Result.Err(invalid("joint matrix outside the finite skin range"))
-                }
-                let offset = 4 + i * 16 + j
-                changed = changed || x.to_bits() != state.last[offset].to_bits()
-                state.staging[offset] = x
+        let span = 16 * state.joints + state.morphs
+        write_pose(&mut state.staging, 4, palette, morphs)?
+        if !prior_palette.is_empty() {
+            if prior_palette.len() != state.joints || prior_morphs.len() != state.morphs {
+                return Result.Err(invalid("previous palette or morph count changed"))
+            }
+            write_pose(&mut state.staging, 4 + span, prior_palette, prior_morphs)?
+            state.staging[3] = 1.0
+        } else {
+            if !prior_morphs.is_empty() {
+                return Result.Err(invalid("previous morphs without a palette"))
+            }
+            let valid = use_last && state.known
+            state.staging[3] = if valid { 1.0 } else { 0.0 }
+            for i in 0..span {
+                state.staging[4 + span + i] = if valid { state.last[4 + i] } else { state.staging[4 + i] }
             }
         }
-        for i in 0..morphs.len() {
-            if !bounded(morphs[i]) {
-                return Result.Err(invalid("invalid morph coefficient"))
-            }
-            let offset = 4 + palette.len() * 16 + i
-            changed = changed || morphs[i].to_bits() != state.last[offset].to_bits()
-            state.staging[offset] = morphs[i]
+        let mut changed = !state.known
+        let mut picture_changed = changed
+        for i in 4..4 + span {
+            changed = changed || state.staging[i].to_bits() != state.last[i].to_bits()
+        }
+        picture_changed = picture_changed || changed
+        changed = changed || state.staging[3] != state.last[3]
+        for i in 4 + span..4 + span * 2 {
+            changed = changed || state.staging[i].to_bits() != state.last[i].to_bits()
         }
         if !changed {
             return Result.Ok(false)
@@ -273,8 +296,30 @@ SkinPipeline {
         q.submit(pass.end()?.finish()?)?
         std.mem.swap(&mut state.last, &mut state.staging)
         state.known = true
-        Result.Ok(true)
+        // Previous-only updates do not invalidate persistent shadow maps.
+        Result.Ok(picture_changed)
     }
+}
+
+priv fn write_pose(out: &mut List<f32>, base: usize, palette: [Transform3], morphs: [f32]): Result<(), GpuError> {
+    for i in 0..palette.len() {
+        let mat = palette[i].matrix()
+        let columns = mat.column_major()
+        for j in 0..16 as usize {
+            let x = columns[j]
+            if !bounded(x) {
+                return Result.Err(invalid("joint matrix outside the finite skin range"))
+            }
+            out[base + i * 16 + j] = x
+        }
+    }
+    for i in 0..morphs.len() {
+        if !bounded(morphs[i]) {
+            return Result.Err(invalid("invalid morph coefficient"))
+        }
+        out[base + palette.len() * 16 + i] = morphs[i]
+    }
+    Result.Ok(())
 }
 
 test "skin budgets check counts, oversized morph products and device limits before allocation" {
