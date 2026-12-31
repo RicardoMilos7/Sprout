@@ -29,6 +29,11 @@ paths they replace. Dependencies name an `id` and exact `version`. Dependencies
 mount first; the last valid provider wins a conflict. The overlay records
 both providers. Broken selections do not discard independent working mods.
 
+A mod can instead be `mods/autumn.zip`. Put `mod.sprout.json` and the
+`content/` folder at the root of the archive. Sprout validates the directory,
+declared paths, sizes and checksums, and does not extract files to the project.
+Install either the folder or the ZIP, not both.
+
 Native code, scripts, links, escaping paths and oversized files are
 ineligible. A host can retain `ModPlan.mounted` in a save and call
 `differences` before loading the save. That compares actual byte receipts

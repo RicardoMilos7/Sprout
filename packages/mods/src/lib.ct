@@ -1,8 +1,9 @@
-//! Resolve a project-selected set of loose content mods into a bounded,
+//! Resolve a project-selected set of content mods into a bounded,
 //! immutable overlay. This layer never builds or loads native code.
 priv use std.path.Path
 priv use std.serialize.deny_unknown_fields
 
+priv use archive.{ZipArchive, ZipWriter}
 priv use crypto
 priv use json
 priv use semver
@@ -218,7 +219,23 @@ Scan {
             return Result.Err("The mod dependency graph exceeds its limit.".to_string())
         }
         let config_path = format("mods/{}/mod.sprout.json", id)
-        let body = read_text(self.root, config_path.as_str())?
+        let zip_path = format("mods/{}.zip", id)
+        let mut packed = List<ZipArchive<fs.File>>.new()
+        if fs.exists(Path.new(self.root).join(zip_path.as_str()).as_str()) {
+            if fs.exists(Path.new(self.root).join(config_path.as_str()).as_str()) {
+                return Result.Err(format("{} is installed as both a folder and a ZIP.", id))
+            }
+            let (file, _) = bounded_file(self.root, zip_path.as_str(), MAX_TOTAL)?
+            let zip = ZipArchive.new(file).map_err(|why| format("{}: {}", id, why))?
+            check_zip(&zip)?
+            packed.push(zip)
+        }
+        let body = if packed.is_empty() {
+            read_text(self.root, config_path.as_str())?
+        } else {
+            let raw = zip_file(&mut packed[0], "mod.sprout.json", MAX_MANIFEST)?
+            encoding.from_utf8(raw.as_slice()).map_err(|_| format("{} has a non-UTF-8 manifest.", id))?
+        }
         let label = config_path.as_str()
         let config = json.from_str<Manifest>(body.as_str()).map_err(|why| format("{}: {}", label, why))?
         if config.id.as_str() != id
@@ -243,6 +260,16 @@ Scan {
         let mut unique = Set<String>.new()
         let mut names = config.files
         names.sort()
+        if !packed.is_empty() {
+            for entry in packed[0].entries().iter() {
+                if !entry.is_dir && entry.name.as_str() != "mod.sprout.json" {
+                    let name = entry.name.strip_prefix("content/") orelse ""
+                    if !names.iter().any(|file| file.as_str() == name) {
+                        return Result.Err(format("{} contains undeclared payload {}.", id, entry.name))
+                    }
+                }
+            }
+        }
         for file in names.into_iter() {
             let kind = content(file.as_str()).ok_or(format("{}: unsupported content {}", id, file))?
             if !self.allowed.contains(&kind) || !unique.insert(file.to_lowercase()) {
@@ -253,7 +280,11 @@ Scan {
             }
             let path = format("mods/{}/content/{}", id, file)
             let max = MAX_FILE.min(MAX_TOTAL - *self.bytes)
-            let data = read_short(self.root, path.as_str(), max)?
+            let data = if packed.is_empty() {
+                read_short(self.root, path.as_str(), max)?
+            } else {
+                zip_file(&mut packed[0], format("content/{}", file).as_str(), max)?
+            }
             *self.bytes += data.len()
             *self.files += 1
             digest.update(crypto.sha256(data.as_slice()).as_slice())
@@ -284,19 +315,23 @@ priv fn valid_id(id: str): bool {
         && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-priv fn content(file: str): Option<ContentKind> {
-    if file.len() > 512
-        || file.contains("\\")
-        || file.contains(":")
-        || file.split("/").count() > 16
-        || file
+priv fn safe_path(file: str): bool {
+    file.len() <= 512
+        && !file.contains("\\")
+        && !file.contains(":")
+        && file.split("/").count() <= 16
+        && !file
             .split("/")
             .any(|part|
                 part.is_empty()
                 || part.starts_with(".")
                 || part.ends_with(".")
                 || part.ends_with(" ")
-                || part.chars().any(|c| c < ' ' || c == '\u{7f}')) {
+                || part.chars().any(|c| c < ' ' || c == '\u{7f}'))
+}
+
+priv fn content(file: str): Option<ContentKind> {
+    if !safe_path(file) {
         return Option.None
     }
     let end = file.rsplit(".").next() orelse ""
@@ -324,7 +359,7 @@ priv fn read_text(root: str, file: str): Result<String, String> {
     encoding.from_utf8(bytes.as_slice()).map_err(|_| format("{} is not UTF-8.", file))
 }
 
-priv fn read_short(root: str, file: str, max: usize): Result<List<u8>, String> {
+priv fn bounded_file(root: str, file: str, max: usize): Result<(fs.File, usize), String> {
     let at = Path.new(root).join(file)
     let info = fs.metadata(at.as_str()).map_err(|why| format("{}: {}", file, why))?
     let exact = fs.canonicalize(at.as_str()).map_err(|why| format("{}: {}", file, why))?
@@ -334,8 +369,13 @@ priv fn read_short(root: str, file: str, max: usize): Result<List<u8>, String> {
         || exact.replace("\\", "/") != at.as_str().replace("\\", "/") {
         return Result.Err(format("{} is not a bounded ordinary mod file.", file))
     }
-    let mut source = fs.File.open(at.as_str()).map_err(|why| format("{}: {}", file, why))?
-    let mut data = List<u8>.with_capacity(info.size as usize)
+    let source = fs.File.open(at.as_str()).map_err(|why| format("{}: {}", file, why))?
+    Result.Ok((source, info.size as usize))
+}
+
+priv fn read_short(root: str, file: str, max: usize): Result<List<u8>, String> {
+    let (mut source, size) = bounded_file(root, file, max)?
+    let mut data = List<u8>.with_capacity(size)
     loop {
         let room = (max + 1 - data.len()).min(65536)
         let n = source.read(&mut data, room).map_err(|why| format("{}: {}", file, why))?
@@ -347,6 +387,93 @@ priv fn read_short(root: str, file: str, max: usize): Result<List<u8>, String> {
         }
     }
     Result.Ok(data)
+}
+
+// Inspect the whole directory before allocating decompressed bytes. Keep all
+// payloads in the overlay, so the ZIP never extracts a path to disk.
+priv fn check_zip(zip: &ZipArchive<fs.File>): Result<(), String> {
+    if zip.entries().len() > MAX_FILES + 128 {
+        return Result.Err("Too many entries in a mod ZIP.".to_string())
+    }
+    let mut bytes = 0 as u64
+    let mut seen = Set<String>.new()
+    for entry in zip.entries().iter() {
+        let name = entry.name.strip_suffix("/") orelse entry.name.as_str()
+        let kind = (entry.unix_mode orelse 0) & 0o170000
+        let directory = entry.is_dir && (kind == 0 || kind == 0o040000)
+        let file = !entry.is_dir && (kind == 0 || kind == 0o100000)
+        if entry.encrypted
+            || !safe_path(name)
+            || !seen.insert(name.to_lowercase())
+            || (!file && !directory)
+            || entry.size > MAX_FILE as u64
+            || entry.size > MAX_TOTAL as u64 - bytes {
+            return Result.Err(format("Invalid or oversized mod ZIP entry {}.", name))
+        }
+        if directory {
+            if name != "content" && !name.starts_with("content/") {
+                return Result.Err(format("Unexpected mod ZIP directory {}.", name))
+            }
+        } else if name != "mod.sprout.json" {
+            let path = name.strip_prefix("content/") orelse ""
+            if content(path).is_none() {
+                return Result.Err(format("Unexpected mod ZIP file {}.", name))
+            }
+        }
+        bytes += entry.size
+    }
+    Result.Ok(())
+}
+
+priv fn zip_file(zip: &mut ZipArchive<fs.File>, file: str, max: usize): Result<List<u8>, String> {
+    let i = zip.find(file).ok_or(format("No {} in the mod ZIP.", file))?
+    if zip.entries()[i].is_dir || zip.entries()[i].size > max as u64 {
+        return Result.Err(format("Invalid or oversized mod ZIP file {}.", file))
+    }
+    zip.read(i).map_err(|why| format("{}: {}", file, why))
+}
+
+test "mod ZIPs never extract files and damaged archives cannot block another mod" {
+    let dir = TempDir.new().unwrap()
+    fs.create_dir(dir.join("mods").as_str()).unwrap()
+    fs
+        .write(dir.join(MODS_CONFIG).as_str(), r#"{"allowed":["Data"],"enabled":["broken","market"]}"#.as_bytes())
+        .unwrap()
+    fs.write(dir.join("mods/broken.zip").as_str(), "not a zip".as_bytes()).unwrap()
+    let mut zip = ZipWriter.new(Cursor.empty())
+    zip
+        .add_file(
+            "mod.sprout.json",
+            r#"{"id":"market","name":"Market","version":"1.0.0","requires":[],"files":["data/shop.json"]}"#.as_bytes(),
+        )
+        .unwrap()
+    zip.add_file("content/data/shop.json", "33".as_bytes()).unwrap()
+    fs.write(dir.join("mods/market.zip").as_str(), zip.finish().unwrap().into_inner().as_slice()).unwrap()
+    let plan = open_mods(dir.path()).unwrap()
+    assert_eq(plan.mounted.len(), 1)?
+    assert_eq(plan.faults[0].mod_id.as_str(), "broken")?
+    assert_eq(plan.mounted[0].id.as_str(), "market")?
+    assert(plan.file("data/shop.json").is_some())?
+    assert(!fs.exists(dir.join("data/shop.json").as_str()))?
+}
+
+test "a mod ZIP with an undeclared ordinary file publishes nothing" {
+    let dir = TempDir.new().unwrap()
+    fs.create_dir(dir.join("mods").as_str()).unwrap()
+    fs.write(dir.join(MODS_CONFIG).as_str(), r#"{"allowed":["Data"],"enabled":["market"]}"#.as_bytes()).unwrap()
+    let mut zip = ZipWriter.new(Cursor.empty())
+    zip
+        .add_file(
+            "mod.sprout.json",
+            r#"{"id":"market","name":"Market","version":"1.0.0","requires":[],"files":["data/shop.json"]}"#.as_bytes(),
+        )
+        .unwrap()
+    zip.add_file("content/data/shop.json", "33".as_bytes()).unwrap()
+    zip.add_file("content/data/unlisted.json", "44".as_bytes()).unwrap()
+    fs.write(dir.join("mods/market.zip").as_str(), zip.finish().unwrap().into_inner().as_slice()).unwrap()
+    let plan = open_mods(dir.path()).unwrap()
+    assert(plan.mounted.is_empty() && plan.names().is_empty())?
+    assert(plan.faults[0].message.contains("undeclared payload"))?
 }
 
 test "loose mods enforce permissions, load dependency order and preserve healthy roots" {
