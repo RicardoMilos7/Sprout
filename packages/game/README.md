@@ -768,6 +768,27 @@ explicitly. Large compressed file reads replace the stage only after typed
 content and its parent graph pass validation. For the native round-trip and
 performance command see [the save adapter](../save_io/).
 
+### Configure the generated Studio App
+
+Use one `#[app_setup]` function if the game's generated App needs a larger
+entity budget, campaign slots, or a deterministic networking protocol. Sprout
+calls the function after registering the game's annotated types. A setup error
+appears in the host instead of panicking. Do not edit the generated `lib.ct`.
+
+```carrot
+use sprout_game.{App, SlotLimit, app_setup}
+
+#[app_setup]
+fn configure(app: &mut App): Result<(), String> {
+    app.set_entity_capacity(300_000).map_err(|why| format("{}", why))?
+    app.campaign_slots(SlotLimit.new(128 * 1024 * 1024, 300_000)?)
+}
+```
+
+A multiplayer game can call `app.lockstep_protocol<Orders>(2, 20_000_000)`
+from the same hook. This chooses the game's typed input and clock, not the
+network address or credentials, which stay with the host.
+
 ## Player controls
 
 In a system with `input: Res<Input>`, `input.value.player(0)` is the keyboard,
