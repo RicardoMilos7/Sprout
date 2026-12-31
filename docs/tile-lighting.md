@@ -97,9 +97,13 @@ carrot run packages/player --example tile_depth --locked --release -j1
 The exact-pin native Level2D suite passed 14/14, including the independent
 negative/zero/positive layer and depth order assertions; its strict lint and
 Player/Studio test source checks passed. The tracked GPU oracle checks six
-exact colored interior pixels through the real Flat painter on three layers.
-Its source check passed; no native full Player executable or physical display
-run was obtained on this constrained build host.
+exact colored interior pixels through the real Flat painter on three layers,
+and then switches an authored tile lamp and an occluding wall from daylight
+to 12.5% ambient night. It checks full blue on both sides by day, preserved
+blue under the lamp and ambient-only blue behind the wall by night. The
+expanded example passed the exact compiler all-target source check; its
+native run could not acquire the shared build lock before timeout. These
+mounted pixel assertions and physical display behavior are not yet verified.
 
 ## Same illumination in the software scene and map previews
 
