@@ -470,7 +470,7 @@ carrot test packages/jobs --locked -j1 --sanitize thread "inline simulation" "pr
 carrot run packages/game --example off_drawing --locked -j1
 ```
 
-All 19 jobs tests passed on Linux x86-64 at compiler `21d84931de7f`, and the
+All 20 jobs tests passed on Linux x86-64 at compiler `21d84931de7f`, and the
 two original mailbox regressions passed under ThreadSanitizer. Browser-target Wasm under Node matched both the expected inline mailbox
 result 18 and the named-tick result 9. The real Stage smoke on this host took **100.921 ms** to compute once
 (0.717 ms queued), while the owner completed 1,000 nonblocking polls in
@@ -504,6 +504,19 @@ system. Profiles do not take part in simulation state or hashes.
 The native exact-pin Game tests verified two independently active workers,
 serial/parallel replay parity and zero additional warmed heap requests.
 All three mailbox and named-tick checks also passed under ThreadSanitizer.
+
+For parallel work within a normal system, `OrderedWork` lets the owner
+project a typed query and read-only resources, then apply command, event
+and reduction results in submission order. It does not expose a borrowed
+world to a worker. The exact native example ran over 321 rows with 0, 1, 2
+and 4 configured workers. Each run matched the independent first-tick
+ledger and produced an identical complete Stage save. The ordered-work
+regression also passed TSan, and the actual browser Wasm fallback produced
+the expected ordered-slot receipt `91625`.
+
+```sh
+carrot run packages/game --example ordered_query --locked -j1
+```
 
 ## Evidence conventions
 

@@ -148,3 +148,17 @@ At `due`, observe `TickWait.Ready` exactly once. If it is `Pending`, keep
 the simulation at that tick or explicitly fail the match, rather than choosing
 different fallback data on a slower machine. A late request reports
 `TickWait.Missed`. The presentation thread need not wait for any of these.
+
+## Parallel work inside one game system
+
+`OrderedWork` reserves a batch and its worker pool once. Project query
+rows and the read-only resource values the calculation needs into owned
+inputs. Call `run` on the simulation owner, then `take` by submission
+index. Publish changes, events, commands and reductions in that order.
+The pool never gets mutable access to the game world. Worker counts 0
+and 1, Browser and WASI take the same inline path.
+
+See [the Stage example](../game/examples/ordered_query.ct) for a query,
+resource, reduction, event writer and deferred despawn in one normal
+system. The example verifies the first-tick ledger with an independent sum
+and checks identical saved states across the four worker counts.
