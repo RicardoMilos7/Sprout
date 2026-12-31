@@ -117,15 +117,23 @@ nothing stutters when one is first used.
 - A shader decides the surface and not its outline: shadows and contact shading are those of
   the whole mesh, even where `paint` discards or is transparent.
 - Made meshes are not in ray traced light, and are picked by the box around them.
-- When a mesh changes, its corners are sent again as a whole.
+- Once a mesh is resident, `set_corners` sends only the affected triangles to its existing 2D
+  or 3D vertex buffer. Every triangle sharing an edited corner is refreshed, including its
+  derived flat normal. A new mesh, expired change history or changed index array needs a full
+  upload; changing a corner that no triangle uses needs none.
 - Pictures of a [screen](game-screens.md) are files of the project.
 - `arrayLength` of a very small buffer can be larger than what was made; the rest is 0.
 - **Compile time:** a shader costs about 1 s for 3D and 0.05 s for 2D on DirectX 12, once
   at the start.
 - **Web:** a game with a scene cannot be exported to the web yet. Shaders use nothing that
   WebGPU does not have: at most 8 textures and 4 buffers.
-- A `Whole` or `Number` texture takes its size twice on the graphics card, because changes are
-  gathered in a buffer there. It cannot be shown as a picture: that is a checkerboard.
+- A `Whole` or `Number` texture keeps its sampled R32 image **and** a row-padded storage buffer
+  so scattered changes can be sent without re-uploading the whole image. In the pinned GPU API
+  those formats are sample-and-copy only, whole-texture writes cannot specify a rectangle,
+  and the buffer-to-texture copy covers the whole mip. A shader gathers scattered changes
+  in the buffer, then the GPU copies it to the image. Budget `4 * width * height` bytes for
+  the image plus `4 * ceil(width/64) * 64 * height` for the buffer (at least 1024 bytes),
+  before any backend alignment. It cannot be shown as a picture: that is a checkerboard.
 - A texture of another kind than the shader declares is not read, and the reason is told.
 
 Check it on this machine, with pixels compared and times measured:

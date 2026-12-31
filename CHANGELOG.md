@@ -10,6 +10,9 @@ qualification.
 
 ### Added
 
+- Editing part of a made mesh updates only the affected triangles in its existing 2D or 3D
+  GPU buffer. Shared corners keep their adjoining flat normals and bounds correct (#186).
+
 - Games can have windows that the player moves, resizes, stacks and closes with Escape in order, and
   that are where they were the next time. Dialogs that must be answered, menus on a right click,
   choices and tabs work with pointer, keyboard and controller. Things are dragged between lists,

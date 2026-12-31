@@ -14,6 +14,8 @@ priv static BIRTHS: AtomicU64 = AtomicU64.new(1)
 /// One change, in the order it came.
 enum Change : Clone {
     Area { x: u32, y: u32, w: u32, h: u32 },
+    /// A mesh index range changed; a cached corner-to-triangle map is stale.
+    Indices(u32),
     /// Single values by their places, counted row by row.
     Spots(List<u32>),
 }
@@ -22,6 +24,7 @@ Change {
         match *self {
             Change.Area { w, h, .. } => w as usize * h as usize,
             Change.Spots(at) => at.len(),
+            Change.Indices(n) => n as usize,
         }
     }
 }
@@ -156,7 +159,7 @@ Store {
                         }
                     }
                 }
-                thing.note(Change.Area { x, y, w, h })
+                thing.note(if second { Change.Indices(w) } else { Change.Area { x, y, w, h } })
                 thing.kind == MadeKind.Mesh
             }
             MadeNews.Spots { id, at, data } => {
@@ -190,6 +193,48 @@ struct MadeSurface {
     lo: [f32; 3],
     hi: [f32; 3],
 }
+
+/// Compact reverse incidence map. A position edit can also change the flat
+/// normal of every other corner of each incident triangle.
+struct MeshLinks {
+    priv offsets: List<usize>,
+    priv triangles: List<u32>,
+}
+
+/// A decision made with one lock on the host's current mesh; reusing the
+/// serial from a different lock would permit clipping or stale vertex bytes.
+enum SurfaceWork {
+    Missing,
+    Same,
+    Patch(u64, SurfacePatch),
+    Full(u64, u64, MadeSurface, MeshLinks),
+}
+
+/// One checked update to the existing expanded vertex stream.
+struct SurfacePatch {
+    writes: List<sprout_render3d.MeshWrite>,
+    lo: [f32; 3],
+    hi: [f32; 3],
+}
+
+MeshLinks {
+    priv fn add_corner(&self, corner: usize, seen: &mut List<u64>, selected: &mut List<u32>) {
+        if corner + 1 >= self.offsets.len() {
+            return
+        }
+        let from = self.offsets[corner]
+        let end = self.offsets[corner + 1]
+        for t in self.triangles.as_slice()[from..end] {
+            let at = t as usize / 64
+            let bit = 1 as u64 << (t % 64)
+            if (seen[at] & bit) == 0 {
+                seen[at] |= bit
+                selected.push(t)
+            }
+        }
+    }
+}
+
 priv fn channel(c: u32): f32 {
     let c = (c & 255) as f32 / 255.0
     if c <= 0.04045 {
@@ -220,62 +265,182 @@ Thing {
         }
         Option.Some((lo, hi))
     }
-    /// Nothing for what is no mesh, or holds a number that is none.
-    fn surface(&self): Option<MadeSurface> {
-        if self.kind != MadeKind.Mesh || self.second.is_empty() {
+    /// Build a forward and reverse-compatible map using precisely this
+    /// mesh's index array. A bad or incomplete index is not uploaded.
+    fn links(&self): Option<MeshLinks> {
+        let count = self.words.len() / sprout_game.CORNER_WORDS
+        if self.kind != MadeKind.Mesh || self.second.is_empty() || self.second.len() % 3 != 0 || count == 0 {
             return Option.None
         }
-        let step = sprout_game.CORNER_WORDS
-        let count = self.words.len() / step
-        let mut out = MadeSurface {
-            corners: List<f32>.with_capacity(self.second.len() * 12),
-            lo: [f32.MAX; 3],
-            hi: [-f32.MAX; 3],
-        }
-        let number = |corner: u32, i: usize|: f32 { f32.from_bits(self.words[corner as usize * step + i]) }
-        let mut t: usize = 0
-        while t + 2 < self.second.len() {
-            let ids = [self.second[t], self.second[t + 1], self.second[t + 2]]
-            t += 3
-            if ids[0] as usize >= count || ids[1] as usize >= count || ids[2] as usize >= count {
+        let mut offsets = List<usize>.with_capacity(count + 1)
+        offsets.resize(count + 1, 0)
+        for corner in self.second.iter() {
+            let i = corner as usize
+            if i >= count {
                 return Option.None
             }
-            let mut p: [[f32; 3]; 3] = [[0.0; 3]; 3]
-            for k in 0..3 as usize {
-                for i in 0..3 as usize {
-                    p[k][i] = number(ids[k], i)
-                    if !p[k][i].is_finite() {
-                        return Option.None
-                    }
-                    out.lo[i] = out.lo[i].min(p[k][i])
-                    out.hi[i] = out.hi[i].max(p[k][i])
-                }
+            offsets[i + 1] += 1
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1]
+        }
+        let mut end = offsets.clone()
+        let mut triangles = List<u32>.with_capacity(self.second.len())
+        triangles.resize(self.second.len(), 0)
+        for (i, corner) in self.second.iter().enumerate() {
+            let c = corner as usize
+            triangles[end[c]] = (i / 3) as u32
+            end[c] += 1
+        }
+        Option.Some(MeshLinks { offsets, triangles })
+    }
+    fn work(&self, birth: u64, seen: u64, links: Option<&MeshLinks>): SurfaceWork {
+        if self.birth == birth {
+            if self.serial == seen {
+                return SurfaceWork.Same
             }
-            let (u, v) = (minus(p[1], p[0]), minus(p[2], p[0]))
-            let flat = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
-            for k in 0..3 as usize {
-                let c = ids[k]
-                let mut n = [number(c, 3), number(c, 4), number(c, 5)]
-                // A corner without a normal is lit as its triangle lies.
-                if n[0] == 0.0 && n[1] == 0.0 && n[2] == 0.0 {
-                    n = flat
+            if let Option.Some(map) = links {
+                if let Option.Some(change) = self.patch(map, seen) {
+                    return SurfaceWork.Patch(self.serial, change)
                 }
-                for i in 0..3 as usize {
-                    out.corners.push(p[k][i])
-                }
-                out.corners.push(number(c, 6))
-                for i in 0..3 as usize {
-                    out.corners.push(if n[i].is_finite() { n[i] } else { 0.0 })
-                }
-                out.corners.push(number(c, 7))
-                let color = self.words[c as usize * step + 8]
-                for shift in [24 as u32, 16, 8] {
-                    out.corners.push(channel(color >> shift))
-                }
-                out.corners.push((color & 255) as f32 / 255.0)
             }
         }
-        Option.Some(out)
+        let bounds = self.surface() orelse return SurfaceWork.Missing
+        let map = self.links() orelse return SurfaceWork.Missing
+        SurfaceWork.Full(self.birth, self.serial, bounds, map)
+    }
+    /// Nothing for what is no mesh, or holds a number that is none.
+    fn surface(&self): Option<MadeSurface> {
+        if self.kind != MadeKind.Mesh || self.second.is_empty() || self.second.len() % 3 != 0 {
+            return Option.None
+        }
+        let mut corners = List<f32>.with_capacity(self.second.len() * 12)
+        let mut lo: [f32; 3] = [f32.MAX; 3]
+        let mut hi: [f32; 3] = [-f32.MAX; 3]
+        for t in 0..self.second.len() / 3 {
+            self.expand(t, &mut corners, &mut lo, &mut hi)?
+        }
+        Option.Some(MadeSurface { corners, lo, hi })
+    }
+    /// Rebuild only the triangles touched by changed corner words. Expired
+    /// histories and topology edits deliberately take the full-upload path.
+    fn patch(&self, links: &MeshLinks, since: u64): Option<SurfacePatch> {
+        let step = sprout_game.CORNER_WORDS
+        if self.kind != MadeKind.Mesh
+            || self.second.is_empty()
+            || since < self.base
+            || since > self.serial
+            || links.offsets.len() != self.words.len() / step + 1
+            || links.triangles.len() != self.second.len() {
+            return Option.None
+        }
+        let mut seen = List<u64>.new()
+        seen.resize((self.second.len() / 3 + 63) / 64, 0)
+        let mut selected = List<u32>.new()
+        for i in (since - self.base) as usize..self.changes.len() {
+            match self.changes[i] {
+                Change.Indices(_) => return Option.None,
+                Change.Area { x, y, w, h } => {
+                    if y != 0 || h != 1 || w == 0 {
+                        return Option.None
+                    }
+                    for corner in x as usize / step..=(x as usize + w as usize - 1) / step {
+                        links.add_corner(corner, &mut seen, &mut selected)
+                    }
+                }
+                Change.Spots(at) => {
+                    for word in at.iter() {
+                        links.add_corner(word as usize / step, &mut seen, &mut selected)
+                    }
+                }
+            }
+        }
+        // A whole-surface edit is cheaper without storing both a selected list
+        // and a patch. An edit to unreferenced corners yields zero transfers.
+        if selected.len() == self.second.len() / 3 {
+            return Option.None
+        }
+        selected.sort()
+        let mut writes = List<sprout_render3d.MeshWrite>.new()
+        let mut at: usize = 0
+        let mut scratch_lo: [f32; 3] = [f32.MAX; 3]
+        let mut scratch_hi: [f32; 3] = [-f32.MAX; 3]
+        while at < selected.len() {
+            let first = selected[at] as usize
+            let mut end = at + 1
+            while end < selected.len() && selected[end] as usize == first + end - at {
+                end += 1
+            }
+            let mut corners = List<f32>.with_capacity((end - at) * 36)
+            for i in first..first + end - at {
+                self.expand(i, &mut corners, &mut scratch_lo, &mut scratch_hi)?
+            }
+            writes.push(sprout_render3d.MeshWrite { first: first * 36, corners })
+            at = end
+        }
+        // Recompute the exact referenced bounds when an old extremum moved
+        // inward. Do not copy or expand unchanged corners just to measure it.
+        let mut lo: [f32; 3] = [f32.MAX; 3]
+        let mut hi: [f32; 3] = [-f32.MAX; 3]
+        for j in 0..links.offsets.len() - 1 {
+            if links.offsets[j] == links.offsets[j + 1] {
+                continue
+            }
+            for k in 0..3 as usize {
+                let v = f32.from_bits(self.words[j * step + k])
+                if !v.is_finite() {
+                    return Option.None
+                }
+                lo[k] = lo[k].min(v)
+                hi[k] = hi[k].max(v)
+            }
+        }
+        Option.Some(SurfacePatch { writes, lo, hi })
+    }
+    priv fn expand(&self, triangle: usize, out: &mut List<f32>, lo: &mut [f32; 3], hi: &mut [f32; 3]): Option<()> {
+        let t = triangle * 3
+        let ids = [self.second[t], self.second[t + 1], self.second[t + 2]]
+        let step = sprout_game.CORNER_WORDS
+        let count = self.words.len() / step
+        if ids[0] as usize >= count || ids[1] as usize >= count || ids[2] as usize >= count {
+            return Option.None
+        }
+        let number = |corner: u32, i: usize|: f32 { f32.from_bits(self.words[corner as usize * step + i]) }
+        let mut p: [[f32; 3]; 3] = [[0.0; 3]; 3]
+        for k in 0..3 as usize {
+            for i in 0..3 as usize {
+                p[k][i] = number(ids[k], i)
+                if !p[k][i].is_finite() {
+                    return Option.None
+                }
+                lo[i] = lo[i].min(p[k][i])
+                hi[i] = hi[i].max(p[k][i])
+            }
+        }
+        let (u, v) = (minus(p[1], p[0]), minus(p[2], p[0]))
+        let flat = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+        for k in 0..3 as usize {
+            let c = ids[k]
+            let mut n = [number(c, 3), number(c, 4), number(c, 5)]
+            // A corner without a normal is lit as its triangle lies.
+            if n[0] == 0.0 && n[1] == 0.0 && n[2] == 0.0 {
+                n = flat
+            }
+            for i in 0..3 as usize {
+                out.push(p[k][i])
+            }
+            out.push(number(c, 6))
+            for i in 0..3 as usize {
+                out.push(if n[i].is_finite() { n[i] } else { 0.0 })
+            }
+            out.push(number(c, 7))
+            let color = self.words[c as usize * step + 8]
+            for shift in [24 as u32, 16, 8] {
+                out.push(channel(color >> shift))
+            }
+            out.push((color & 255) as f32 / 255.0)
+        }
+        Option.Some(())
     }
 }
 priv fn minus(a: [f32; 3], b: [f32; 3]): [f32; 3] {
@@ -320,4 +485,132 @@ test "changes are remembered until they cost more than the whole" {
     assert_eq(made.look(1, |t: &Thing| t.serial), Option.Some(2 as u64))?
     let gone = [MadeNews.Gone(1)]
     assert(made.absorb(gone[0..1]) && made.sheet(1).is_none())?
+}
+
+priv fn test_mesh(corners: [[f32; 3]], triangles: [u32]): Thing {
+    let mut words = List<u32>.with_capacity(corners.len() * sprout_game.CORNER_WORDS)
+    for p in corners {
+        for v in p {
+            words.push(v.to_bits())
+        }
+        for _ in 0..5 as usize {
+            words.push(0)
+        }
+        words.push(0xffffffff)
+    }
+    Thing {
+        birth: 1,
+        kind: MadeKind.Mesh,
+        w: words.len() as u32,
+        h: 1,
+        words,
+        second: triangles.to_list(),
+        serial: 0,
+        base: 0,
+        changes: .new(),
+    }
+}
+
+test "partial mesh uploads expand exactly every incident triangle including flat normals" {
+    let p: [[f32; 3]; 9] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [3.0, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+        [3.0, 1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [-4.0, 0.0, 0.0],
+        [99.0, 99.0, 99.0],
+    ]
+    // The first and third triangles use corner 0. The middle triangle does
+    // not; corner 8 is not drawn, even though its position is extreme.
+    let indices: [u32; 9] = [0, 1, 2, 3, 4, 5, 0, 6, 7]
+    let mut t = test_mesh(p[0..9], indices[0..9])
+    let map = t.links().unwrap()
+    let mut copies = t.surface().unwrap().corners
+    let mut seen = t.serial
+    t.words[2] = (2.0 as f32).to_bits()
+    t.note(Change.Spots([2 as u32, 2, 8 * 9].to_list()))
+    t.words[1] = (0.25 as f32).to_bits()
+    t.note(Change.Area { x: 1, y: 0, w: 1, h: 1 })
+    let work = t.patch(&map, seen).unwrap()
+    assert_eq(work.writes.len(), 2)?
+    assert_eq((work.writes[0].first, work.writes[1].first), (0 as usize, 72 as usize))?
+    for w in work.writes.iter() {
+        for i in 0..w.corners.len() {
+            copies[w.first + i] = w.corners[i]
+        }
+    }
+    let full = t.surface().unwrap()
+    assert_eq(copies, full.corners)?
+    assert_eq((work.lo, work.hi), (full.lo, full.hi))?
+    assert_eq(work.hi[0].to_bits(), (4.0 as f32).to_bits())?
+    seen = t.serial
+    t.second[0] = 4
+    t.note(Change.Indices(1))
+    assert(t.patch(&map, seen).is_none())?
+    for _ in 0..MOST_CHANGES + 1 {
+        t.note(Change.Area { x: 1, y: 0, w: 1, h: 1 })
+    }
+    assert(t.patch(&map, 0).is_none())?
+    t.birth = 2
+    assert(
+        match t.work(1, seen, Option.Some(&map)) {
+            SurfaceWork.Full(_, _, _, _) => true,
+            _ => false,
+        },
+    )?
+}
+
+#[ignore("large release benchmark, run explicitly for #186")]
+test "200000 triangle mesh 1 percent edit before and after" {
+    let count: usize = 200000
+    let mut corners = List<[f32; 3]>.with_capacity(count * 3)
+    let mut indices = List<u32>.with_capacity(count * 3)
+    for t in 0..count {
+        let x = (t % 500) as f32
+        let y = (t / 500) as f32
+        corners.push([x, y, 0.0])
+        corners.push([x + 0.5, y, 0.0])
+        corners.push([x, y + 0.5, 0.0])
+        for k in 0..3 as usize {
+            indices.push((t * 3 + k) as u32)
+        }
+    }
+    let mut mesh = test_mesh(corners.as_slice(), indices.as_slice())
+    let links = mesh.links().unwrap()
+    let first = 125000 * 3 * sprout_game.CORNER_WORDS
+    let words = count / 100 * 3 * sprout_game.CORNER_WORDS
+    for sample in 0..9 as usize {
+        let saw = mesh.serial
+        for word in first..first + words {
+            if word % sprout_game.CORNER_WORDS == 2 {
+                mesh.words[word] = (sample as f32 + 1.0).to_bits()
+            }
+        }
+        mesh.note(Change.Area { x: first as u32, y: 0, w: words as u32, h: 1 })
+        let t1 = time.Instant.now()
+        let full = mesh.surface().unwrap()
+        let full_us = t1.elapsed().as_micros()
+        let t2 = time.Instant.now()
+        let part = mesh.patch(&links, saw).unwrap()
+        let part_us = t2.elapsed().as_micros()
+        assert_eq(part.writes.len(), 1)?
+        let w = &part.writes[0]
+        let bytes = full.corners.as_slice()
+        for (i, v) in w.corners.iter().enumerate() {
+            assert_eq(v.to_bits(), bytes[w.first + i].to_bits())?
+        }
+        assert_eq((part.lo, part.hi), (full.lo, full.hi))?
+        assert_eq((w.corners.len() * 4, bytes.len() * 4), (288000 as usize, 28800000 as usize))?
+        println(
+            "mesh delta sample={} full_bytes={} partial_bytes={} full_cpu_us={} partial_cpu_us={}",
+            sample,
+            bytes.len() * 4,
+            w.corners.len() * 4,
+            full_us,
+            part_us,
+        )
+    }
 }
