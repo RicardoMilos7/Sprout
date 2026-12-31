@@ -9,8 +9,8 @@ class LicenseListTests(unittest.TestCase):
     def test_every_part_has_a_license_and_a_text_that_exists(self):
         import json, re, tempfile
         from pathlib import Path
-        from notices import NATIVE, TERMS, first_party, overview
-        self.assertEqual(set(TERMS),{'sprout-engine',*NATIVE})
+        from notices import NATIVE, TERMS, DXC_NOTICES, first_party, overview
+        self.assertEqual(set(TERMS),{'sprout-engine',*NATIVE,*DXC_NOTICES})
         with tempfile.TemporaryDirectory() as t:
             root=Path(t)
             for f in ['LICENSE',*NATIVE.values()]:
@@ -24,7 +24,7 @@ class LicenseListTests(unittest.TestCase):
             self.assertIn('| Jolt Physics | MIT | [Jolt-MIT.txt](jolt-mit/Jolt-MIT.txt) |',text)
             self.assertIn('| some 1.0 | ISC |',text)
             links=[x for x in re.findall(r'\]\(([^)]+)\)',text) if not x.startswith('../')]
-            self.assertEqual(len(links),len(TERMS)+1)
+            self.assertEqual(len(links),len(NATIVE)+2)
             for link in links: self.assertTrue((root/'licenses'/link).is_file(),link)
 
 

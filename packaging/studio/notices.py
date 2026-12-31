@@ -33,6 +33,10 @@ TERMS={'sprout-engine':('Sprout: engine, Studio, command line and templates','MI
        'carrot-sans':('Inter, the font Carrot Sans','OFL-1.1'),
        'carrot-mono':('DejaVu, the font Carrot Mono','Bitstream-Vera'),
        'unicode-data':('Unicode tables','Unicode-3.0')}
+DXC_NOTICES={'dxc-ms':'LICENSE-MS.txt','dxc-llvm':'LICENSE-LLVM.txt','dxc-mit':'LICENSE-MIT.txt'}
+TERMS.update({'dxc-ms':('Microsoft DirectX Shader Compiler and validator, official binaries','Microsoft binary distribution terms'),
+              'dxc-llvm':('DirectX Shader Compiler LLVM components','UIUC'),
+              'dxc-mit':('DirectX Shader Compiler MIT components','MIT')})
 TRIPLES={'linux-x64':'x86_64-unknown-linux-gnu','macos-arm64':'aarch64-apple-darwin','windows-x64':'x86_64-pc-windows-msvc'}
 
 
@@ -67,7 +71,13 @@ def copy_notice(source,dest):
 def first_party(root,strict=False):
     inventory=[]
     existing=[('sprout-engine','LICENSE')] if strict or (root/'LICENSE').exists() else []
-    for key,path in [*existing,*NATIVE.items()]:
+    dxc = root/'programs'
+    extra = []
+    if (dxc/'dxcompiler.dll').exists() or (dxc/'dxil.dll').exists():
+        for dll in ('dxcompiler.dll', 'dxil.dll'):
+            required(dxc/dll)
+        extra = [(key, 'programs/'+name) for key, name in DXC_NOTICES.items()]
+    for key,path in [*existing,*NATIVE.items(),*extra]:
         source=required(root/path);dest=root/'licenses'/key/source.name
         copy_notice(source,dest)
         inventory.append({'component':key,'source':path,'file':dest.relative_to(root).as_posix(),'sha256':digest(dest)})

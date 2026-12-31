@@ -8,6 +8,16 @@ $m=Get-Content -Raw -LiteralPath (Join-Path $root 'sprout-install.json') | Conve
 $v=$m.version
 if ($m.platform -ne 'windows-x64' -or $v -cnotmatch '^([0-9]+\.){2}[0-9]+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$') {throw 'Expected a versioned Windows x64 SDK'}
 $iscc=Join-Path "${env:ProgramFiles(x86)}" 'Inno Setup 6\ISCC.exe'
+# Display the original Microsoft terms when this *reviewed* optional package
+# includes DXC. Do not silently accept the terms for the end user.
+$dxcArgs=@()
+if (Test-Path -LiteralPath (Join-Path $root 'programs\dxcompiler.dll')) {
+  foreach ($file in @('dxil.dll','LICENSE-MS.txt','LICENSE-LLVM.txt','LICENSE-MIT.txt')) {
+    if (!(Test-Path -LiteralPath (Join-Path $root "programs\$file"))) {throw 'Incomplete DXC redistributable'}
+  }
+  $dxcArgs += '/DDxcTerms'
+}
+
 if ($Unsigned) {
   if (!(Test-Path $iscc)) {throw 'Inno Setup 6 is required'}
   New-Item -ItemType Directory -Force $Out | Out-Null
@@ -15,7 +25,7 @@ if ($Unsigned) {
   if (Test-Path (Join-Path $outPath "sprout-studio-$v-windows-x64-unsigned.exe")) {throw 'Will not overwrite an installer'}
   python (Join-Path $PSScriptRoot 'archives.py') $root
   if ($LASTEXITCODE -ne 0) {throw 'Library archive preparation failed'}
-  & $iscc "/DPayload=$root" "/DOutput=$outPath" "/DSproutVersion=$v" /DUnsigned (Join-Path $PSScriptRoot 'windows.iss')
+  & $iscc "/DPayload=$root" "/DOutput=$outPath" "/DSproutVersion=$v" /DUnsigned @dxcArgs (Join-Path $PSScriptRoot 'windows.iss')
   if ($LASTEXITCODE -ne 0) {throw 'Inno compilation failed'}
   return
 }
@@ -47,6 +57,6 @@ foreach ($file in @('bin\sprout.exe','bin\sprout-studio.exe','programs\sprout-st
 python (Join-Path $PSScriptRoot 'archives.py') $root
 if ($LASTEXITCODE -ne 0) {throw 'Library archive preparation failed'}
 $signer='/Ssproutpublisher=$q'+$tool.FullName+'$q sign /fd SHA256 /sha1 '+$thumb+' /tr '+$tsa+' /td SHA256 $f'
-& $iscc "/DPayload=$root" "/DOutput=$outPath" "/DSproutVersion=$v" $signer (Join-Path $PSScriptRoot 'windows.iss')
+& $iscc "/DPayload=$root" "/DOutput=$outPath" "/DSproutVersion=$v" $signer @dxcArgs (Join-Path $PSScriptRoot 'windows.iss')
 if ($LASTEXITCODE -ne 0) {throw 'Inno compilation/signing failed'}
 Verify $installer

@@ -22,6 +22,9 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\bin\sprout-studio.exe
 DisableProgramGroupPage=yes
+#ifdef DxcTerms
+LicenseFile={#Payload}\programs\LICENSE-MS.txt
+#endif
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

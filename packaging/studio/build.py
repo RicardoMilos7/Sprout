@@ -50,6 +50,8 @@ def build(v, output, scratch):
     args=['--engine',str(ROOT),'--version',v,'--platform',target,'--output',str(output),
           '--carrot-source',str(src),'--studio',str(app),'--cli',str(cli),'--launcher',str(launcher),
           '--compiler',str(compiler),'--graphics',gpu,'--reader',reader,'--physics',str(libs),'--seed-libraries']
+    if win and env.get('SPROUT_DXC_REDIST_DIR'):
+        args += ['--dxc-redist', str(Path(env['SPROUT_DXC_REDIST_DIR']).resolve())]
     if win: args+=['--llvm-dll',str(Path(env['LLVM_SYS_231_PREFIX'])/'bin/LLVM-C.dll'),'--runtime-dll',str(find())]
     stage(parser().parse_args(args), native_env=env)
     first_party(output,strict=True)

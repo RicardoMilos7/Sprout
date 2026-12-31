@@ -18,6 +18,7 @@ import tomllib
 from archives import PORTABLE_ENGINE, finalize
 from notices import first_party
 import windows_runtime
+import dxc
 
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = {"linux-x64": ("linux", "x86_64", "libwgpu_native.so"),
@@ -123,6 +124,9 @@ def stage(args, native_env=None):
     if manifest['package']['version'] != release:
         raise ValueError("release version must match Studio's package version")
     details = receipt(args.compiler, pin)
+    dxc_dir = getattr(args, "dxc_redist", None)
+    if dxc_dir is not None and family != "win32":
+        raise ValueError("DXC redistribution applies only to a Windows SDK")
     if args.graphics.name != graphics: raise ValueError(f"expected {graphics}")
     if args.reader.name != READERS[args.platform]: raise ValueError(f"expected {READERS[args.platform]}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -142,6 +146,12 @@ def stage(args, native_env=None):
             checked_copy(args.llvm_dll, out/'toolchain/bin/LLVM-C.dll')
             if args.runtime_dll is None or args.runtime_dll.name != windows_runtime.NAME: raise ValueError(f"{windows_runtime.NAME} is required for Windows")
             for place in windows_runtime.PLACES: checked_copy(args.runtime_dll, out/place/windows_runtime.NAME)
+            if dxc_dir is not None:
+                # Load the pin from the same immutable engine tree as the
+                # staged exporter. The publisher explicitly requested this.
+                pin_dxc = json.loads(git(root, "show", f"{engine_rev}:packages/export/src/dxc-pin.json"))
+                for row, data in dxc.verified(dxc_dir, pin_dxc, "x64"):
+                    (out/'programs'/row['name']).write_bytes(data)
             windows_runtime.check(out)
         info={'schema':1,'product':'Sprout Studio','installed':True,'version':release,'platform':args.platform,
               'engineCommit':engine_rev,'compilerCommit':pin['commit'],
@@ -172,6 +182,7 @@ def parser():
         p.add_argument('--'+arg,type=Path,required=True)
     p.add_argument('--llvm-dll',type=Path)
     p.add_argument('--runtime-dll',type=Path)
+    p.add_argument('--dxc-redist', type=Path, help='publisher-reviewed pinned DXC directory (Windows only)')
     p.add_argument('--seed-libraries', action='store_true', help='prepare exact dev/release archives for new games')
     return p
 
