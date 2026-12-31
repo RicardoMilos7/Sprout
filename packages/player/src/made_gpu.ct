@@ -35,9 +35,11 @@ priv const SCATTER: str = r#"
 priv enum Held {
     Sheet(Shared<Texture>),
     Rows(Shared<Buffer>),
-    /// A texture of numbers, which cannot be drawn into. The buffer has the same
-    /// numbers, each row as long as the graphics card wants it for a copy.
-    Data(Shared<Texture>, Shared<Buffer>),
+    /// A numeric texture starts with only its sampled image. A sparse edit or
+    /// explicit storage-buffer binding obtains a row-padded backing buffer.
+    /// Keep that buffer thereafter so sparse edits and existing bind groups
+    /// retain their old cost and identity.
+    Data(Shared<Texture>, Option<Shared<Buffer>>),
 }
 priv struct Copy {
     birth: u64,
@@ -54,9 +56,32 @@ Copy {
     }
     priv fn rows(&self): Option<Shared<Buffer>> {
         match self.what {
-            Held.Rows(buffer) | Held.Data(_, buffer) => Option.Some(buffer.clone()),
+            Held.Rows(buffer) => Option.Some(buffer.clone()),
+            Held.Data(_, buffer) => buffer.clone(),
             Held.Sheet(_) => Option.None,
         }
+    }
+    priv fn needs_rows(&self): bool {
+        if let Held.Data(_, Option.None) = self.what {
+            return true
+        }
+        false
+    }
+    /// Seed the lazy backing from the existing image on the same queue. This
+    /// avoids a full CPU re-upload on the first sparse edit. The copy pitch is
+    /// exactly the one used by subsequent row writes; padding stays zero.
+    priv fn ensure_rows(&mut self, d: &Device): Result<(), GpuError> {
+        if let Held.Data(texture, Option.None) = self.what {
+            let texture = texture.clone()
+            let t = texture.get()
+            let size = (t.row_pitch() as u64 * t.height() as u64).max(LEAST_BUFFER)
+            let buffer = d.buffer(size, BufferUsage.storage())?
+            let mut encoder = d.command_encoder()?
+            encoder.copy_texture_to_buffer(t, &buffer)?
+            d.queue()?.submit(encoder.finish()?)?
+            self.what = Held.Data(texture, Option.Some(Shared.new(buffer)))
+        }
+        Result.Ok(())
     }
 }
 /// What works them, once something changed bit by bit.
@@ -129,19 +154,39 @@ MadeGpu {
         Result.Ok(gone)
     }
     priv fn renew(&mut self, d: &Device, made: &Made, id: u64): Result<(), GpuError> {
-        self.ready(d)?
         let mut copy = self.all.remove(&id).unwrap()
-        let seen = copy.seen
-        let work = made.look(id, |t: &Thing| work_of(t, seen)) orelse return Result.Ok(())
-        if let Option.Some(mut tools) = self.tools {
-            tools.carry(d, &copy, &work)?
-        }
-        copy.seen = work.serial
+        let result = self.refresh(d, made, id, &mut copy)
+        // A failed upload must not strand existing material bind groups on a
+        // different texture or falsely advance the change-history cursor.
         let _ = self.all.insert(id, copy)
+        result
+    }
+    priv fn refresh(&mut self, d: &Device, made: &Made, id: u64, copy: &mut Copy): Result<(), GpuError> {
+        let seen = copy.seen
+        let single = copy.needs_rows()
+        let update = made.look(id, |t: &Thing| update_of(t, seen, single)) orelse return Result.Ok(())
+        match update {
+            Update.Image(serial, bytes) => {
+                let texture = copy.sheet().unwrap()
+                d.queue()?.write_texture(texture.get(), bytes.as_slice())?
+                copy.seen = serial
+            }
+            Update.Delta(work) => {
+                copy.ensure_rows(d)?
+                self.ready(d)?
+                if let Option.Some(mut tools) = self.tools {
+                    tools.carry(d, &*copy, &work)?
+                }
+                copy.seen = work.serial
+            }
+        }
         Result.Ok(())
     }
     priv fn have(&mut self, d: &Device, made: &Made, id: u64): Result<bool, GpuError> {
-        if self.all.contains_key(&id) {
+        if let Option.Some(copy) = self.all.get(&id) {
+            if copy.seen == u64.MAX {
+                self.renew(d, made, id)?
+            }
             return Result.Ok(true)
         }
         let Option.Some((birth, kind, w, h)) = made.look(id, |t: &Thing| (t.birth, t.kind, t.w, t.h)) else {
@@ -154,11 +199,7 @@ MadeGpu {
             ),
             MadeKind.Whole | MadeKind.Number => {
                 let format: TextureFormat = if kind == MadeKind.Whole { .R32Uint } else { .R32Float }
-                let bytes = (row_words(w) * h) as u64 * 4
-                Held.Data(
-                    Shared.new(d.texture(w, h, format)?),
-                    Shared.new(d.buffer(bytes.max(LEAST_BUFFER), BufferUsage.storage())?),
-                )
+                Held.Data(Shared.new(d.texture(w, h, format)?), Option.None)
             }
             MadeKind.Color => {
                 let usage = TextureUsage
@@ -186,13 +227,46 @@ MadeGpu {
         if !self.have(d, made, id)? {
             return Result.Ok(Option.None)
         }
-        Result.Ok(self.all.get(&id).and_then(|c: &Copy| c.rows()))
+        let copy = self.all.get_mut(&id).unwrap()
+        copy.ensure_rows(d)?
+        Result.Ok(copy.rows())
     }
 }
 
 /// How long a row of numbers is in a buffer that is copied into a texture.
 priv fn row_words(wide: u32): u32 {
     (wide + 63) / 64 * 64
+}
+
+/// A complete numeric image has a tight byte layout and does not need the
+/// scatter pipeline. The fallback keeps the old partial-write algorithm.
+priv enum Update {
+    Image(u64, List<u8>),
+    Delta(Work),
+}
+priv fn complete_image(t: &Thing, seen: u64): bool {
+    if seen == u64.MAX || seen < t.base {
+        return true
+    }
+    for i in (seen - t.base) as usize..t.changes.len() {
+        if let Change.Area { x, y, w, h } = t.changes[i] {
+            if x == 0 && y == 0 && w == t.w && h == t.h {
+                return true
+            }
+        }
+    }
+    false
+}
+priv fn update_of(t: &Thing, seen: u64, single: bool): Update {
+    if single && complete_image(t, seen) {
+        let mut bytes = List<u8>.with_capacity(t.words.len() * 4)
+        for word in t.words.iter() {
+            let raw = word.to_le_bytes()
+            bytes.extend_from_slice(raw[0..4])
+        }
+        return Update.Image(t.serial, bytes)
+    }
+    Update.Delta(work_of(t, seen))
 }
 
 /// What a copy lacks, as the graphics card is told of it.
@@ -388,5 +462,181 @@ Tools {
             return queue.submit(pass.end()?.finish()?)
         }
         Result.Ok(())
+    }
+}
+
+// A full update has no padded upload or retained storage requirement. An
+// expired history is another full update, not an attempt to apply stale deltas.
+test "numeric image plan preserves exact words and sparse row pitches" {
+    let mut t = Thing {
+        birth: 1,
+        kind: MadeKind.Whole,
+        w: 3,
+        h: 2,
+        words: List.from([0x12345678 as u32, 0, 0xffffffff, 7, 0x80000000, 0x3f800000]),
+        second: .new(),
+        serial: 3,
+        base: 1,
+        changes: List.from([
+            Change.Area { x: 0, y: 0, w: 3, h: 2 },
+            Change.Spots(List.from([4 as u32])),
+        ]),
+    }
+    let expected = [
+        0x78 as u8,
+        0x56,
+        0x34,
+        0x12,
+        0,
+        0,
+        0,
+        0,
+        255,
+        255,
+        255,
+        255,
+        7,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x80,
+        0,
+        0,
+        0x80,
+        0x3f,
+    ]
+    for seen in [u64.MAX, 0, 1] {
+        let Update.Image(serial, bytes) = update_of(&t, seen, true) else {
+            panic("a complete current image was not planned as a tight upload")
+        }
+        assert_eq(serial, 3 as u64)?
+        assert_eq(bytes.as_slice().to_list(), expected.to_list())?
+    }
+    let Update.Delta(work) = update_of(&t, 2, true) else {
+        panic("a sparse update must retain the old scattered update path")
+    }
+    assert_eq(work.spots, List.from([65 as u32, 0x80000000]))?
+    assert(work.pieces.is_empty())?
+    let Update.Delta(buffered) = update_of(&t, 1, false) else {
+        panic("an already buffered image must preserve its storage binding")
+    }
+    assert_eq(buffered.pieces, List.from([(0 as usize, 0 as usize, 128 as usize)]))?
+    assert_eq(buffered.values.len(), 128 as usize)?
+    assert_eq(buffered.values[64], 7 as u32)?
+    assert_eq(buffered.values[67], 0 as u32)?
+    // As soon as a complete refresh is no longer in the live history, direct
+    // refreshes only if the caller's cursor expired or the image is new.
+    t.base = 2
+    t.changes = List.from([Change.Spots(List.from([4 as u32]))])
+    assert(complete_image(&t, 1))?
+    assert(!complete_image(&t, 2))?
+}
+
+priv fn check_numeric_pixels(device: &Device, texture: &Texture, expected: [u32]): Result<()> {
+    let pitch = texture.row_pitch() as usize
+    let width = texture.width() as usize
+    let height = texture.height() as usize
+    let mut read = device.buffer((pitch * height) as u64, BufferUsage.readback())?
+    let mut encoder = device.command_encoder()?
+    encoder.copy_texture_to_buffer(texture, &read)?
+    device.queue()?.submit(encoder.finish()?)?
+    read.map_async(gpu.MapMode.Read)?
+    let map = read.mapped_range()
+    assert_eq(expected.len(), width * height)?
+    for y in 0..height {
+        for x in 0..width {
+            let raw = expected[y * width + x].to_le_bytes()
+            let at = y * pitch + x * 4
+            for b in 0..4 as usize {
+                assert_eq(map[at + b], raw[b])?
+            }
+        }
+    }
+    read.unmap()?
+    Result.Ok(())
+}
+
+#[
+    ignore("requires an actual GPU adapter; run explicitly for #186"),
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("VK_ICD_FILENAMES"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("EGL_PLATFORM"),
+]
+test "numeric textures are single-resident until sparse edits or buffer bindings" {
+    let d = Device.open().or_else(|_| Device.open(gpu.Backend.GL))?
+    let made = Made.new()
+    let mut goods = MadeGpu.new()
+    for (id, kind) in [(7 as u64, MadeKind.Whole), (8 as u64, MadeKind.Number)] {
+        let mut words = List<u32>.with_capacity(65 * 3)
+        for i in 0..195 as u32 {
+            words.push(if kind == MadeKind.Whole { i * 8243 + 0xff0000 } else { (i as f32 * -0.5).to_bits() })
+        }
+        let news = [
+            sprout_game.MadeNews.New { id, kind, w: 65, h: 3, second: 0 },
+            sprout_game.MadeNews.Piece {
+                id,
+                second: false,
+                x: 0,
+                y: 0,
+                w: 65,
+                h: 3,
+                data: sprout_game.Words { list: words.clone() },
+            },
+        ]
+        assert(made.absorb(news[0..2]))?
+        let image = goods.sheet(&d, &made, id)?.unwrap()
+        assert(goods.all.get(&id).unwrap().rows().is_none())?
+        check_numeric_pixels(&d, image.get(), words.as_slice())?
+        // A second full replacement still owns only the image.
+        words[65] = if kind == MadeKind.Whole { u32.MAX } else { (1.25 as f32).to_bits() }
+        let full = [
+            sprout_game.MadeNews.Piece {
+                id,
+                second: false,
+                x: 0,
+                y: 0,
+                w: 65,
+                h: 3,
+                data: sprout_game.Words { list: words.clone() },
+            },
+        ]
+        let _ = made.absorb(full[0..1])
+        let _ = goods.follow(&d, &made)?
+        assert(goods.all.get(&id).unwrap().rows().is_none())?
+        assert(Shared.ptr_eq(&image, &goods.sheet(&d, &made, id)?.unwrap()))?
+        check_numeric_pixels(&d, image.get(), words.as_slice())?
+        // Preserve the historic storage-buffer binding on demand. The other
+        // image obtains its backing on the first sparse update instead.
+        if kind == MadeKind.Number {
+            assert_eq(goods.rows(&d, &made, id)?.unwrap().get().size(), (512 * 3) as u64)?
+        }
+        words[0] = 0
+        words[194] = if kind == MadeKind.Whole { 0x10203040 } else { (-7.25 as f32).to_bits() }
+        let spots = [
+            sprout_game.MadeNews.Spots {
+                id,
+                at: sprout_game.Words { list: List.from([0 as u32, 194]) },
+                data: sprout_game.Words { list: List.from([words[0], words[194]]) },
+            },
+        ]
+        let _ = made.absorb(spots[0..1])
+        let _ = goods.follow(&d, &made)?
+        let rows = goods.rows(&d, &made, id)?.unwrap()
+        assert_eq(rows.get().size(), (512 * 3) as u64)?
+        assert(Shared.ptr_eq(&image, &goods.sheet(&d, &made, id)?.unwrap()))?
+        check_numeric_pixels(&d, image.get(), words.as_slice())?
+        // Subsequent replacements cannot invalidate the previously bound rows.
+        let _ = made.absorb(full[0..1])
+        let _ = goods.follow(&d, &made)?
+        assert(Shared.ptr_eq(&rows, &goods.rows(&d, &made, id)?.unwrap()))?
+        let bytes = made.look(id, |t| t.words.clone()).unwrap()
+        check_numeric_pixels(&d, image.get(), bytes.as_slice())?
     }
 }

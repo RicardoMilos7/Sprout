@@ -157,19 +157,27 @@ cut mesh in sun light, a spot light and contact shading.
   at the start.
 - **Web:** a game with a scene cannot be exported to the web yet. Shaders use nothing that
   WebGPU does not have: at most 8 textures and 4 buffers.
-- A `Whole` or `Number` texture keeps its sampled R32 image **and** a row-padded storage buffer
-  so scattered changes can be sent without re-uploading the whole image. In the pinned GPU API
-  those formats are sample-and-copy only, whole-texture writes cannot specify a rectangle,
-  and the buffer-to-texture copy covers the whole mip. A shader gathers scattered changes
-  in the buffer, then the GPU copies it to the image. Budget `4 * width * height` bytes for
-  the image plus `4 * ceil(width/64) * 64 * height` for the buffer (at least 1024 bytes),
-  before any backend alignment. It cannot be shown as a picture: that is a checkerboard.
+- A `Whole` or `Number` texture initially owns only its sampled R32 image. Complete
+  replacements, including a refresh after missed change history, write tight texels directly
+  until the first sparse update or explicit binding of its backing as storage. Then the
+  existing image seeds a row-padded storage buffer on the GPU; subsequent scattered changes
+  use the old sparse upload and full-mip copy path, retaining both image and buffer identity.
+  The pinned GPU API only supports sample-and-copy formats here; there is no public rectangular
+  numeric texture write or storage-texture binding yet. Budget `4 * width * height` bytes
+  for the image, and **only after backing is needed** add `4 * ceil(width/64) * 64 * height`
+  bytes (at least 1024 bytes) for storage, before backend alignment. For a 65×3 texture,
+  these are 780 and 1536 bytes respectively; a 2048×2048 texture avoids a persistent
+  16 MiB buffer when only updated in full. These sizes count requested residency, not
+  actual driver RSS or transfer time. Numeric textures cannot be shown as pictures:
+  they produce a checkerboard.
 - A texture of another kind than the shader declares is not read, and the reason is told.
 
 Check it on this machine, with pixels compared and times measured:
 
 ```sh
 carrot run packages/player --example own_drawing --release
+carrot test packages/player --lib "numeric image plan preserves exact words" -j1
+carrot test packages/player --lib "numeric textures are single-resident" --include-ignored -j1
 ```
 
 ## Pick an object from the game's picture
