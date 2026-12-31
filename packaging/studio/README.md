@@ -61,6 +61,14 @@ produced the same game output. This is one dev-profile pair using the debug
 compiler from the pin, not a signed installer, a release-profile comparison,
 or a result from another OS or the reference PC.
 
+[Exact-pin damaged-archive rehearsal](evidence/engine-archives-linux-corrupt-dev.json):
+the installed receipt rejected a same-size modification of its 28,933,778-byte
+game archive. With a fresh writable cache, the compiler did not link the
+damaged copy and linked an archive rebuilt from source instead. The Linux Mover
+CLI produced the same two-frame result and one live body. The healthy cold
+build took 1.168 seconds and the deliberately damaged build took 12.354 seconds
+in that separate local dev run. No installed system package was modified.
+
 Extraction is not an OS installation, and checksum generation is not signing.
 No installer, signature, signing identity, notarization ticket or tag is implied
 by a source commit. Sprout itself is MIT; so is Carrot. This does not cover LLVM or
