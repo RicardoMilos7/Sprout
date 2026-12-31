@@ -46,8 +46,10 @@ do the same. Linux prepares these at staging time; macOS and Windows prepare
 them against the finalized compiler inside their native packager. The
 [archive layout and fallback rules](../../docs/development.md#installed-engine-archives)
 explain what is cached. The installer check names reused archives and compares
-the cold build with an all-source build; dev and release packages with notices
-must carry the compiler-matched archive receipt.
+the cold build with an all-source build. The native release and unsigned
+rehearsal jobs require the archive receipt with `--require-archives`,
+independently of `--require-notices`. An older source-only installation can
+still be checked with the notices option alone.
 
 Extraction is not an OS installation, and checksum generation is not signing.
 No installer, signature, signing identity, notarization ticket or tag is implied

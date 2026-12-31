@@ -52,11 +52,11 @@ def verify_notices(root):
         if hashlib.sha256((root/f).read_bytes()).hexdigest()!=row.get('sha256'): raise ValueError(f'changed {f}')
 
 
-def check(root,windows=False,allow_dev_llvm=False,gpu=False,require_notices=False):
+def check(root,windows=False,allow_dev_llvm=False,gpu=False,require_notices=False,require_archives=False):
     root=root.resolve()
     marker=json.loads((root/'sprout-install.json').read_text())
     if require_notices: verify_notices(root)
-    if require_notices and not marker.get('engineLibraryArchives'):
+    if require_archives and not marker.get('engineLibraryArchives'):
         raise ValueError('release installer did not include checked engine libraries')
     if marker.get('engineLibraryArchives'):
         verify(root, marker)
@@ -123,4 +123,5 @@ if __name__=='__main__':
     p.add_argument('--allow-dev-llvm',action='store_true',help='local dev only: permit an externally built libLLVM')
     p.add_argument('--gpu',action='store_true',help='require native 2D/3D offscreen GPU pixel oracles')
     p.add_argument('--require-notices',action='store_true',help='check original provider/compiler notices after installation')
-    a=p.parse_args();check(a.root,a.windows,a.allow_dev_llvm,a.gpu,a.require_notices)
+    p.add_argument('--require-archives',action='store_true',help='require installed compiler-matched engine archives')
+    a=p.parse_args();check(a.root,a.windows,a.allow_dev_llvm,a.gpu,a.require_notices,a.require_archives)

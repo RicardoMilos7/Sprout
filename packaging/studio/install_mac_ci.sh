@@ -31,7 +31,7 @@ if [[ -z "$unsigned" ]]; then
 fi
 # Exercise the real .app entry, not only its SDK relative launcher.
 "$dest/Contents/MacOS/SproutStudio" --help > /dev/null
-python3 "$(dirname "$0")/check_install.py" "$dest/Contents/Resources/engine" --windows --gpu --require-notices
+python3 "$(dirname "$0")/check_install.py" "$dest/Contents/Resources/engine" --windows --gpu --require-notices --require-archives
 # Only the bundle this fresh runner installed; no saved projects or settings.
 python3 -c 'import shutil,sys;shutil.rmtree(sys.argv[1])' "$dest"
 test ! -e "$dest"
