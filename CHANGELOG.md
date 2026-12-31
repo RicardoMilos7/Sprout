@@ -15,6 +15,9 @@ qualification.
 
 ### Added
 
+- Context menus can open submenus or choice lists, stay in the picture at its edges, and restore
+  focus one level at a time with the keyboard or controller (#175).
+
 - Editing part of a made mesh updates only the affected triangles in its existing 2D or 3D
   GPU buffer. Shared corners keep their adjoining flat normals and bounds correct (#186). A WGSL
   `// sprout: cutout` header makes its holes match the sun and lamp shadows and contact depth.

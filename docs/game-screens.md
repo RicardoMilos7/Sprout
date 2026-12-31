@@ -328,10 +328,14 @@ Ui.tabs([("Regiments", lists), ("Orders", orders)]).key("pages")
 ```
 
 - A **menu** is a view with a `Topic`, like a [tooltip](#tooltips), and any elements can be in it.
-  Pressing one of its buttons closes it. Shift+F10, the menu key and the left button of a
-  controller open the menu of what has the focus.
+  Shift+F10, the menu key and the left button of a controller open the menu of what has the focus.
+  Put `.menu("deeds/history")` on a button in that view to open another menu. A submenu is built on
+  demand, opens beside its button and flips at the edge of the game picture. Open with a press,
+  Right or the controller's Right button on its directional pad. Left, Escape or the controller's
+  East button goes back one level and restores focus. A regular action closes the whole menu.
 - A **choice** shows the chosen text and opens the list. The event gets the key of the answer.
-  `choice_of` takes a list, of up to 1,000 answers.
+  `choice_of` takes a list, of up to 1,000 answers. Choices work inside menus and only close their
+  own list. There can be up to eight open menus and choices together.
 - **Tabs** are turned without the game. With `sends`, the event gets the number of the page, and
   `open:` is the page the game wants.
 
@@ -413,8 +417,8 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
 - A game cannot draw an element of its own or use other widgets of Radish.
 - A place in the world has a tooltip only for a pointer, not for the keyboard or a controller.
-- **Windows and menus:** a menu cannot open another one or have a choice in it. Windows are moved
-  and things are dragged only with a pointer. On a touchscreen there is no way to open a menu yet.
+- **Windows and menus:** windows are moved and things are dragged only with a pointer. On a
+  touchscreen, there is no way to open a context menu yet.
 - **Shortcuts** are single keys or buttons, not chords such as Ctrl+S.
 - A text that is exactly as wide as its box can wrap one word too early
   ([carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286)). A `width` with some room
