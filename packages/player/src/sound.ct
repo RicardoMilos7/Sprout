@@ -13,8 +13,11 @@ priv use sprout_audio.{
     GameMixer,
     MixerControl,
     PreparedClip,
+    RefillWorker,
+    StreamId,
     VoiceId,
     VoiceSettings,
+    WavStream,
 }
 priv use sprout_commands.NodeUse
 priv use sprout_game.{MAX_CUES, NodeNews, SoundCue, SoundLevels, Vec3}
@@ -32,6 +35,9 @@ const PLAYABLE: str = "wav ogg mp3 flac"
 /// is heard at once.
 priv const SHORT_BYTES: u64 = 512 * 1024
 priv const MAX_EARLY: usize = 64
+/// Eight independently refillable long tracks, each with a 64 KiB PCM ring.
+priv const STREAM_COUNT: usize = 8
+priv const STREAM_FRAMES: usize = 8192
 /// More cues than the mixer has voices, so that a long one is not forgotten.
 priv const MAX_LOOSE: usize = 256
 /// A sound that starts this many seconds after its cue would only confuse.
@@ -213,10 +219,15 @@ priv struct Shelf {
     /// Its place in the mixer that is open now.
     place: Option<ClipId>,
     broken: bool,
+    streaming: bool,
+}
+priv enum LoadedSound {
+    Clip(PreparedClip),
+    Stream,
 }
 priv struct Loaded {
     file: String,
-    clip: Result<PreparedClip, String>,
+    clip: Result<LoadedSound, String>,
 }
 
 /// What the mixer plays for one player of the band.
@@ -232,6 +243,11 @@ priv struct Track {
     told: Option<VoiceSettings>,
 }
 /// The open device, if there is one, and the way to its mixer.
+priv struct ActiveStream {
+    id: StreamId,
+    file: String,
+    worker: RefillWorker,
+}
 priv struct Desk {
     device: List<GameAudioDevice>,
     control: MixerControl,
@@ -258,6 +274,7 @@ struct Speaker {
     priv done: Channel<Loaded>,
     priv loader: Option<thread.Thread<()>>,
     priv tracks: List<Track>,
+    priv streams: List<ActiveStream>,
     // Voices that end, until the mixer has taken the order.
     priv leaving: List<(VoiceId, VoiceSettings)>,
     // The last cues that stand still with the game, over or not, and whether they do.
@@ -276,13 +293,35 @@ struct Speaker {
 priv fn load(project: String, ask: Channel<String>, done: Channel<Loaded>) {
     while let Option.Some(file) = ask.recv() {
         let at = path.Path.new(project.as_str()).join(file.as_str()).as_str().to_string()
-        let clip = match decode_file(at.as_str()) {
-            Result.Ok(pcm) => PreparedClip.new(&pcm, RATE).map_err(|e| format("{}", e)),
-            Result.Err(why) => Result.Err(format("{}", why)),
+        let size = fs.metadata(at.as_str()).ok().map(|m| m.size)
+        let large_wav = file.to_lowercase().ends_with(".wav") && size.is_some_and(|n| *n > SHORT_BYTES)
+        let clip: Result<LoadedSound, String> = if large_wav {
+            // Validate and close here, on the loading thread. Each playback
+            // owns a separate bounded decoder cursor on its refill worker.
+            match WavStream.open(at.as_str(), RATE) {
+                Result.Ok(_) => Result.Ok(LoadedSound.Stream),
+                // Preserve previous buffered format support for bounded files
+                // which the PCM16 streaming reader cannot decode.
+                Result.Err(why) => {
+                    if size.is_some_and(|n| *n <= 32 * 1024 * 1024) {
+                        load_clip(at.as_str())
+                    } else {
+                        Result.Err(format("large WAV requires mono/stereo PCM16: {}", why))
+                    }
+                }
+            }
+        } else {
+            load_clip(at.as_str())
         }
         if done.send(Loaded { file, clip }).is_err() {
             return
         }
+    }
+}
+priv fn load_clip(at: str): Result<LoadedSound, String> {
+    match decode_file(at) {
+        Result.Ok(pcm) => PreparedClip.new(&pcm, RATE).map(LoadedSound.Clip).map_err(|e| format("{}", e)),
+        Result.Err(why) => Result.Err(format("{}", why)),
     }
 }
 priv fn settings(level: f32, pan: f32, pitch: f32, looping: bool): VoiceSettings {
@@ -321,6 +360,7 @@ Speaker {
             done: Channel<Loaded>.unbounded(),
             loader: Option.None,
             tracks: .new(),
+            streams: .new(),
             leaving: .new(),
             loose: .new(),
             troubles: .new(),
@@ -354,7 +394,10 @@ Speaker {
             let (project, ask, done) = (self.project.clone(), self.ask.clone(), self.done.clone())
             self.loader = Option.Some(thread.spawn(|| load(project, ask, done)))
         }
-        let _ = self.shelves.insert(file.to_string(), Shelf { clip: Option.None, place: Option.None, broken: false })
+        let _ = self.shelves.insert(
+            file.to_string(),
+            Shelf { clip: Option.None, place: Option.None, broken: false, streaming: false },
+        )
         let _ = self.ask.send(file.to_string())
     }
     priv fn unpack(&mut self) {
@@ -362,9 +405,10 @@ Speaker {
             let TryRecv.Value(new) = self.done.try_recv() else {
                 return
             }
-            let mut shelf = Shelf { clip: Option.None, place: Option.None, broken: false }
+            let mut shelf = Shelf { clip: Option.None, place: Option.None, broken: false, streaming: false }
             match new.clip {
-                Result.Ok(clip) => shelf.clip = Option.Some(clip),
+                Result.Ok(LoadedSound.Clip(clip)) => shelf.clip = Option.Some(clip),
+                Result.Ok(LoadedSound.Stream) => shelf.streaming = true,
                 Result.Err(why) => {
                     self.troubles.push(format("The sound {} cannot be played: {}", new.file, why))
                     shelf.broken = true
@@ -375,12 +419,14 @@ Speaker {
     }
     /// Open a mixer without a device, for a test to listen to.
     priv fn offline(&mut self): GameMixer {
-        let (mixer, control) = GameMixer.new(RATE, VOICES, 1024).unwrap()
+        let (mut mixer, mut control) = GameMixer.new(RATE, VOICES, 1024).unwrap()
+        mixer.reserve_streams(&mut control, STREAM_COUNT, STREAM_FRAMES).unwrap()
         self.desk.push(Desk { device: .new(), control, levels: SoundLevels.default() })
         mixer
     }
     priv fn open(&mut self): Result<(), String> {
-        let (mixer, control) = GameMixer.new(RATE, VOICES, 1024).map_err(|e| format("{}", e))?
+        let (mut mixer, mut control) = GameMixer.new(RATE, VOICES, 1024).map_err(|e| format("{}", e))?
+        mixer.reserve_streams(&mut control, STREAM_COUNT, STREAM_FRAMES).map_err(|e| format("{}", e))?
         let device = GameAudioDevice.open(mixer, StreamConfig.new(RATE, 2, 256)).map_err(|e| format("{}", e))?
         let mut opened = List<GameAudioDevice>.new()
         opened.push(device)
@@ -389,6 +435,7 @@ Speaker {
     }
     // Everything has to be handed to the next mixer again.
     priv fn forget(&mut self) {
+        self.cancel_streams()
         self.desk.clear()
         self.leaving.clear()
         self.loose.clear()
@@ -413,6 +460,59 @@ Speaker {
         self.shelves.get_mut(&file.to_string())?.place = place
         place
     }
+    priv fn streaming(&self, file: str): bool {
+        self.shelves.get(&file.to_string()).is_some_and(|s| s.streaming)
+    }
+
+    priv fn play_source(&mut self, file: str, bus: Bus, set: VoiceSettings): Option<VoiceId> {
+        if !self.streaming(file) {
+            let clip = self.clip(file)?
+            return self.desk[0].control.play_clip(clip, bus, set).ok()
+        }
+        // Device loss can leave a slow reader retiring. Bound those workers
+        // too, rather than starting an unbounded thread per new device.
+        if self.streams.len() >= STREAM_COUNT * 2 {
+            return Option.None
+        }
+        let feed = self.desk[0].control.checkout_stream().ok()?
+        let id = feed.id()
+        let voice = self.desk[0].control.play_stream(id, bus, VoiceSettings { looping: false, ..set }).ok()
+        if voice.is_none() {
+            let _ = self.desk[0].control.retire_stream(id)
+            return Option.None
+        }
+        let path = path.Path.new(self.project.as_str()).join(file).as_str().to_string()
+        let worker = RefillWorker.start_wav(feed, path.as_str(), RATE, repeat: set.looping)
+        self.streams.push(ActiveStream { id, file: file.to_string(), worker })
+        voice
+    }
+
+    // The paint thread only requests cancellation. A finished worker can
+    // join immediately; an ongoing disk read never blocks a game frame.
+    priv fn cancel_streams(&mut self) {
+        for active in self.streams.iter() {
+            if !self.desk.is_empty() {
+                let _ = self.desk[0].control.retire_stream(active.id)
+            }
+            active.worker.request_stop()
+        }
+    }
+
+    priv fn poll_streams(&mut self) {
+        let mut i: usize = 0
+        while i < self.streams.len() {
+            if let Option.Some(why) = self.streams[i].worker.take_error() {
+                let message = format("The stream {} cannot be played: {}", self.streams[i].file, why)
+                self.troubles.push(message)
+            }
+            if self.streams[i].worker.reap_ready() {
+                let _ = self.streams.remove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
     /// Keep up with the game: which run it is in, whether it moves, what the band
     /// should play and where it is heard.
     fn follow(&mut self, band: &mut Band, runs: u32, running: bool, seconds: f32, ears: Ears) {
@@ -425,6 +525,7 @@ Speaker {
             self.want(c.what.sound.as_str())
         }
         self.unpack()
+        self.poll_streams()
         if !self.desk.is_empty() && !self.desk[0].device.is_empty() && self.desk[0].device[0].poll_removed() {
             self.forget()
             self.lost = Option.Some(RETRY)
@@ -437,6 +538,7 @@ Speaker {
                 self.runs = Option.Some(runs)
             }
             self.silent = false
+            self.cancel_streams()
             self.tracks.clear()
             self.leaving.clear()
             self.loose.clear()
@@ -484,7 +586,7 @@ Speaker {
     }
     // Open a device once something could be heard.
     priv fn reach(&mut self, band: &Band, running: bool, seconds: f32) {
-        let ready = self.shelves.iter().any(|item| item.1.clip.is_some())
+        let ready = self.shelves.iter().any(|item| item.1.clip.is_some() || item.1.streaming)
         if !running || !ready || self.silent || (band.players.is_empty() && band.cues.is_empty()) {
             return
         }
@@ -589,7 +691,13 @@ Speaker {
     }
     priv fn play_one(&mut self, at: usize, now: Player, seconds: f32, ears: Ears) {
         let before = self.tracks[at].want.clone()
-        if now.playing && (!before.playing || before.starts != now.starts || before.sound != now.sound) {
+        if now.playing
+            && (
+                !before.playing
+                    || before.starts != now.starts
+                    || before.sound != now.sound
+                    || (before.looping != now.looping && self.streaming(now.sound.as_str()))
+            ) {
             let (voice, told) = (self.tracks[at].voice, self.tracks[at].told)
             self.dismiss(voice, &told)
             let track = &mut self.tracks[at]
@@ -626,10 +734,11 @@ Speaker {
                 pan = side
             }
         }
-        let set = settings(gain, pan, now.pitch, now.looping)
+        let streamed = self.streaming(now.sound.as_str())
+        let set = settings(gain, pan, now.pitch, now.looping && !streamed)
         if now.playing && !self.tracks[at].begun {
-            let clip = self.clip(now.sound.as_str()) orelse return
-            if let Result.Ok(voice) = self.desk[0].control.play_clip(clip, bus(now.bus.as_str()), set) {
+            let start = VoiceSettings { looping: now.looping, ..set }
+            if let Option.Some(voice) = self.play_source(now.sound.as_str(), bus(now.bus.as_str()), start) {
                 self.tracks[at].voice = Option.Some(voice)
                 self.tracks[at].told = Option.Some(set)
                 self.tracks[at].begun = true
@@ -672,14 +781,6 @@ Speaker {
         let mut waiting = List<Cue>.new()
         for cue in mem.replace(&mut band.cues, .new()).into_iter() {
             let mut cue = cue
-            let Option.Some(clip) = self.clip(cue.what.sound.as_str()) else {
-                cue.age += seconds
-                let broken = self.shelves.get(&cue.what.sound).is_some_and(|s| s.broken)
-                if cue.age < LATE && !broken {
-                    waiting.push(cue)
-                }
-                continue
-            }
             let mut gain = cue.what.loud
             let mut pan: f32 = 0.0
             if let Option.Some(p) = cue.what.place {
@@ -693,8 +794,8 @@ Speaker {
             } else {
                 base
             }
-            let voice = self.desk[0].control.play_clip(clip, bus(cue.what.bus.as_str()), set)
-            if let Result.Ok(id) = voice {
+            let voice = self.play_source(cue.what.sound.as_str(), bus(cue.what.bus.as_str()), set)
+            if let Option.Some(id) = voice {
                 let stops_with_game = stops(cue.what.bus.as_str())
                 if stops_with_game || cue.what.follow_time {
                     if self.loose.len() >= MAX_LOOSE {
@@ -713,6 +814,12 @@ Speaker {
                         },
                     )
                 }
+            } else {
+                cue.age += seconds
+                let broken = self.shelves.get(&cue.what.sound).is_some_and(|s| s.broken)
+                if cue.age < LATE && !broken {
+                    waiting.push(cue)
+                }
             }
         }
         band.cues = waiting
@@ -723,15 +830,15 @@ Speaker : Drop {
         // The loading thread ends with its file; nobody waits for it.
         self.ask.close()
         self.done.close()
+        self.cancel_streams()
     }
 }
 
 priv use audio.RtBuffer
 
 /// A tenth of a second of one level, as a WAV file.
-priv fn tone(file: str, level: i32) {
-    let frames: u32 = 4800
-    let mut wav = List<u8>.new()
+priv fn tone(file: str, level: i32, frames: u32 = 4800) {
+    let mut wav = List<u8>.with_capacity(44 + frames as usize * 2)
     let words = |out: &mut List<u8>, n: u32, bytes: i32| {
         for i in 0..bytes {
             out.push((n >> (i * 8) as u32 & 255) as u8)
@@ -1015,4 +1122,48 @@ test "a device plays what a scene starts, or the console says why there is none"
     speaker.follow(&mut band, 2, true, 0.01, Ears.origin())
     assert(speaker.troubles[1].contains("sound device again") && speaker.tracks[0].begun)?
     await_loader(&mut speaker)
+}
+
+test "long scene WAV uses a bounded stream and can pause restart and release its decoder" {
+    let mut booth = Booth.new(.new())
+    tone("game/long.wav", 12288, 300000)
+    booth.change("sound=long.wav volume=1 bus=music loop=true")
+    let mut heard = false
+    for _ in 0..500 {
+        time.sleep(time.Duration.from_millis(5))
+        if booth.listen() == (12288, 12288) {
+            heard = true
+            break
+        }
+    }
+    assert(heard)?
+    assert(booth.speaker.streaming("long.wav"))?
+    assert(booth.speaker.shelves.get(&"long.wav".to_string()).unwrap().clip.is_none())?
+    assert_eq(booth.speaker.streams.len(), 1)?
+    booth.change("sound=long.wav volume=1 bus=music loop=true paused=true")
+    assert_eq(booth.listen(), (0, 0))?
+    booth.change("sound=long.wav volume=1 bus=music loop=true")
+    time.sleep(time.Duration.from_millis(5))
+    assert_eq(booth.listen(), (12288, 12288))?
+    booth.change("sound=long.wav volume=1 bus=music loop=true playing=false")
+    let _ = booth.listen()
+    for _ in 0..500 {
+        let _ = booth.listen()
+        if booth.speaker.streams.is_empty() {
+            break
+        }
+        time.sleep(time.Duration.from_millis(5))
+    }
+    assert(booth.speaker.streams.is_empty())?
+    booth.change("sound=long.wav volume=1 bus=music loop=true starts=2")
+    let mut replayed = false
+    for _ in 0..500 {
+        time.sleep(time.Duration.from_millis(5))
+        if booth.listen() == (12288, 12288) {
+            replayed = true
+            break
+        }
+    }
+    assert(replayed)?
+    assert(booth.speaker.troubles.is_empty())?
 }

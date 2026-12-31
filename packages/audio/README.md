@@ -124,6 +124,14 @@ Release audio suite includes reusable-lane cancellation, stale command refusal
 and finite/held stream tests. A second allocation probe checks 1 versus 1,000
 checkout/play/finish generations: both incurred exactly 30 heap requests and
 12,176 bytes including initial mixer and ring allocation. Seeking/restoring a stopped decoder uses a fresh stream lane; a saved decoder position is not the
-playback cursor because the worker buffers ahead. Compressed Ogg/MP3/FLAC
-streaming, automatic scene-player selection, and seamless seek on an active
-voice are not yet provided by this reader.
+playback cursor because the worker buffers ahead. The native player automatically selects this decoder for PCM16 WAV assets
+larger than 512 KiB, in both AudioPlayer nodes and one-shot SoundCue calls.
+Eight reusable 8,192-frame stereo rings occupy 512 KiB in total, plus one
+32 KiB cache per active decoder. The loader validates metadata asynchronously;
+the refill worker alone opens and reads the audio. Pause holds the consumer,
+and restarting an authored track opens a new decoder. The native player also
+retains buffered decoding for unsupported WAV encodings within the ordinary
+clip-size guard. The normal control path reports unreadable files and keeps
+a cap on concurrent retiring workers. Compressed Ogg/MP3/FLAC streaming,
+automatic campaign-save cursor persistence, and seamless seek on an active
+voice are still outstanding.
