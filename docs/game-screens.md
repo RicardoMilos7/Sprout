@@ -496,7 +496,15 @@ inherited skin at 1280×720 and 3840×2160, at both 75% and 200% scale. It check
 that themed controls fit and keep their accessibility roles, sends a real
 keyboard activation, and checks that a missing icon uses the checkerboard and
 is reported once. The test records the Radish frame without opening a monitor
-window or requiring a GPU.
+window or requiring a GPU. It also checks a selected content mod carrying the
+entry theme and atlas, live re-reading its project parent, and refusing to mount
+when the project denies the required data permission.
+
+A selected mod with `Data` permission may supply or override `data/ui/game-theme.json`
+or one of its `extends` files. Its atlas should be a normal `art/...` picture with
+`Picture` permission, and UI cues can come from the approved sound overlay. Inherited
+paths stay project-relative; a theme never enables mods itself. Apply a changed mod
+selection through the player's normal mod switch so files and saved receipts agree.
 
 ## Touchscreen
 
