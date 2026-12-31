@@ -6,7 +6,7 @@ priv use std.sync.Mutex
 
 priv use images.{Limits, decode_with_limits}
 priv use math.Mat4f
-priv use sprout_asset_import.{Character, CharacterPose, import_character, import_model}
+priv use sprout_asset_import.{Character, CharacterPose, ModelSource, model_reference_names}
 priv use sprout_assets.{ModelAlpha, ModelData, ModelMap, ModelWrap}
 priv use sprout_commands.NodeUse
 priv use sprout_math.{Transform3, Vec3f}
@@ -213,6 +213,8 @@ priv struct Slot {
     busy: bool,
     /// The version of the file that was read last, or is being read.
     seen: String,
+    /// Sidecar buffers and images, including missing files that may arrive later.
+    dependencies: List<String>,
 }
 priv struct Job {
     key: String,
@@ -239,6 +241,19 @@ priv fn stamp_of(root: str, file: str): String {
         Result.Ok(m) => format("{}|{}", m.modified, m.size),
         Result.Err(_) => String.new(),
     }
+}
+
+/// Preserve the stamp taken before the read; changes during a worker's read
+/// must still be noticed by the next sweep.
+priv fn stamp_with(root: str, primary: String, dependencies: [String]): String {
+    if primary.is_empty() {
+        return primary
+    }
+    let mut stamp = primary
+    for name in dependencies.iter() {
+        stamp.push_str(format("|{}:{}|{}", name.len(), name, stamp_of(root, name.as_str())).as_str())
+    }
+    stamp
 }
 
 priv fn options(map: &ModelMap): MapOptions {
@@ -394,17 +409,19 @@ priv fn bend(
         },
     )
 }
-/// Read a GLB, with its joints and animations if it has any.
-priv fn model_of(bytes: [u8], key: str): Result<ModelGoods, String> {
-    let why = match import_model(bytes, MAX_PIXELS) {
+/// Read a project model, with its joints and animations if it has any.
+priv fn model_of(source: &ModelSource, key: str): Result<ModelGoods, String> {
+    let why = match source.model(MAX_PIXELS) {
         Result.Ok(data) => return prepare(&data, key, Option.None),
         Result.Err(why) => why,
     }
-    let mut whole = match import_character(bytes, MAX_PIXELS) {
+    let mut whole = match source.character(MAX_PIXELS) {
         Result.Ok(whole) => whole,
         Result.Err(more) => {
             // The reason that is about what the file wants to be.
-            let moves = [r#""animations""#, r#""skins""#, r#""targets""#].iter().any(|w| holds(bytes, w.as_bytes()))
+            let moves = [r#""animations""#, r#""skins""#, r#""targets""#]
+                .iter()
+                .any(|w| holds(source.bytes(), w.as_bytes()))
             return Result.Err(if moves { more } else { why })
         }
     }
@@ -420,17 +437,18 @@ priv fn holds(data: [u8], word: [u8]): bool {
         && (0..data.len() - word.len() + 1).any(|i| (0..word.len()).all(|k| data[i + k] == word[k]))
 }
 
-priv fn fetch(root: str, job: &Job): Result<Goods, String> {
+priv fn fetch(root: str, job: &Job, read_seen: str): Result<Goods, String> {
     let at = path.Path.new(root).join(job.file.as_str()).as_str().to_string()
     let about = fs.metadata(at.as_str()).map_err(|_| "there is no such file".to_string())?
     if about.size > MAX_FILE {
         return Result.Err("it is larger than 64 MB".to_string())
     }
-    let bytes = fs.read(at.as_str()).map_err(|e| format("{}", e))?
     if job.kind == Kind.Model {
-        let key = format("{}|{}", job.file, job.seen)
-        return Result.Ok(Goods.Model(Shared.new(model_of(bytes.as_slice(), key.as_str())?)))
+        let source = ModelSource.read(root, job.file.as_str())?
+        let key = format("{}|{}", job.file, read_seen)
+        return Result.Ok(Goods.Model(Shared.new(model_of(&source, key.as_str())?)))
     }
+    let bytes = fs.read(at.as_str()).map_err(|e| format("{}", e))?
     let limits = Limits { max_width: MAX_SIDE, max_height: MAX_SIDE, max_decoded_bytes: MAX_PIXELS }
     let rgba = decode_with_limits(bytes.as_slice(), limits).map_err(|e| format("{}", e))?.to_rgba8()
     let chain =
@@ -452,13 +470,20 @@ priv fn work(shelves: Shared<Mutex<Shelves>>) {
         let Option.Some((root, job)) = next else {
             return
         }
-        let found = fetch(root.as_str(), &job)
-        shelves.get().lock(|all| all.arrive(&job, found))
+        let first = stamp_of(root.as_str(), job.file.as_str())
+        let dependencies = if job.kind == Kind.Model {
+            model_reference_names(root.as_str(), job.file.as_str()) orelse List<String>.new()
+        } else {
+            List<String>.new()
+        }
+        let read_seen = stamp_with(root.as_str(), first, dependencies.as_slice())
+        let found = fetch(root.as_str(), &job, read_seen.as_str())
+        shelves.get().lock(|all| all.arrive(&job, found, dependencies, read_seen))
     }
 }
 
 Shelves {
-    priv fn arrive(&mut self, job: &Job, found: Result<Goods, String>) {
+    priv fn arrive(&mut self, job: &Job, found: Result<Goods, String>, dependencies: List<String>, read_seen: String) {
         let stamp = self.next
         let mut line = String.new()
         if let Option.Some(slot) = self.slots.get_mut(&job.key) {
@@ -468,6 +493,8 @@ Shelves {
             }
             slot.busy = false
             slot.stamp = stamp
+            slot.dependencies = dependencies
+            slot.seen = read_seen
             match found {
                 Result.Ok(goods) => {
                     slot.goods = Option.Some(goods)
@@ -493,7 +520,7 @@ Shelves {
     priv fn renew(&mut self, key: String) {
         let root = self.root.clone()
         let slot = self.slots.get_mut(&key) orelse return
-        let seen = stamp_of(root.as_str(), slot.file.as_str())
+        let seen = stamp_with(root.as_str(), stamp_of(root.as_str(), slot.file.as_str()), slot.dependencies.as_slice())
         if seen == slot.seen && slot.stamp > 0 {
             return
         }
@@ -572,6 +599,7 @@ Stock {
                         why: String.new(),
                         busy: false,
                         seen: String.new(),
+                        dependencies: .new(),
                     }
                     let _ = all.slots.insert(key.clone(), fresh)
                     all.renew(key.clone())
@@ -736,6 +764,6 @@ test "a character stands in the pose that its settings and the time say" {
 test "a damaged character says why" {
     let mut data = SAPLING[0..SAPLING.len()].to_list()
     data.truncate(9000)
-    assert(model_of(data.as_slice(), "x").is_err())?
-    assert(model_of("no model".as_bytes(), "x").is_err())?
+    assert(model_of(&ModelSource.from_bytes(data.as_slice()), "x").is_err())?
+    assert(model_of(&ModelSource.from_bytes("no model".as_bytes()), "x").is_err())?
 }

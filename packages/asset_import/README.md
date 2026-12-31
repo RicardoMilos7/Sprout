@@ -31,6 +31,31 @@ images:
   artifact, *including decoded pixels*. A 1024×1024 image is 4 MiB, so larger
   textures need to be separate `rgba8` assets for now.
 
+## Project model files
+
+For a project model, use `ModelSource.read(project, "art/tree.gltf")`. This
+opens a GLB or JSON glTF and its declared local buffer and image files. No
+network fetching, absolute paths, parent traversal or paths resolving
+outside the project are permitted. The JSON header is limited to 1 MiB,
+the source to 34 MiB, and at most 128 external files totaling 64 MiB can
+be read. Use `source.model(room)` or `source.character(room)`.
+The existing byte-only APIs remain usable for embedded models.
+
+```carrot
+use sprout_asset_import.ModelSource
+
+let source = ModelSource.read("my-project", "art/tree.gltf")?
+let model = source.model(16 * 1024 * 1024)?
+```
+
+`model_dependencies` reads only the bounded JSON header and validates the
+referenced local files for packaging; it does not decode images or load
+binary geometry. The live model loader watches each sidecar's size and
+modification time and reloads the model when a sidecar changes or appears.
+For the existing standalone cooked asset recipe, embedded GLB remains the
+supported format. Imported formats/extensions must be supported by the
+official glTF decoder; this is not a Draco or KTX2 transcoder.
+
 ## Characters
 
 `import_character(data, room)` reads a GLB with skins, morph targets and

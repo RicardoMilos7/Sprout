@@ -1,0 +1,270 @@
+//! Project-scoped file adapter for the official glTF loader. It resolves only
+//! declared local buffer/image URIs, never an arbitrary path or network URL.
+//! The bytes-only import APIs are deliberately still filesystem-independent.
+priv use std.path.Path
+
+priv use gltf.Asset
+priv use json
+priv use sprout_assets.ModelData
+
+priv use animated.{Character, import_character_assets}
+priv use rich.import_model_assets
+
+priv const HEADER_LIMIT: usize = 1024 * 1024
+priv const MODEL_LIMIT: usize = 34 * 1024 * 1024
+priv const ASSET_LIMIT: usize = 64 * 1024 * 1024
+priv const MAX_ASSETS: usize = 128
+
+priv fn relative(file: str): bool {
+    !file.is_empty()
+        && file.len() <= 1024
+        && !file.contains("\\")
+        && !file.contains(":")
+        && !file.contains("\0")
+        && file.split("/").all(|part: str| !part.is_empty() && part != "." && part != "..")
+}
+priv fn uri_allowed(uri: str): bool {
+    relative(uri)
+        && uri
+            .as_bytes()
+            .iter()
+            .all(|b|
+                b >= 65 && b <= 90
+                || b >= 97 && b <= 122
+                || b >= 48 && b <= 57
+                || b == 45
+                || b == 95
+                || b == 46
+                || b == 47)
+}
+priv fn path_in(root: str, file: str): Result<String, String> {
+    if !relative(file) {
+        return Result.Err("model path must be relative to the project".to_string())
+    }
+    let at = Path.new(root).join(file)
+    let actual = fs.canonicalize(at.as_str()).map_err(|why| format("Read model file {}: {}", file, why))?
+    if !Path.new(actual.as_str()).starts_with(root) {
+        return Result.Err(format("Model file {} points outside the project", file))
+    }
+    let meta = fs.metadata(actual.as_str()).map_err(|why| format("Inspect {}: {}", file, why))?
+    if !meta.is_file() {
+        return Result.Err(format("Model file {} is not a regular file", file))
+    }
+    Result.Ok(actual)
+}
+priv fn bounded(root: str, file: str, limit: usize): Result<List<u8>, String> {
+    let at = path_in(root, file)?
+    let about = fs.metadata(at.as_str()).map_err(|why| format("Inspect {}: {}", file, why))?
+    if about.size > limit as u64 {
+        return Result.Err(format("Model file {} exceeds the byte limit", file))
+    }
+    let mut source = fs.File.open(at.as_str()).map_err(|why| format("Open {}: {}", file, why))?
+    let mut bytes = List<u8>.with_capacity(about.size as usize)
+    loop {
+        let remaining = (limit + 1 - bytes.len()).min(65536)
+        let count = source.read(&mut bytes, remaining).map_err(|why| format("Read {}: {}", file, why))?
+        if bytes.len() > limit {
+            return Result.Err(format("Model file {} grew beyond its limit", file))
+        }
+        if count == 0 {
+            break
+        }
+    }
+    Result.Ok(bytes)
+}
+priv fn u32le(b: [u8], at: usize): u32 {
+    b[at] as u32 | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24)
+}
+priv fn header(data: [u8]): Result<str, String> {
+    if data.len() >= 4 && u32le(data, 0) == 0x46546c67 {
+        if data.len() < 20
+            || u32le(data, 4) != 2
+            || u32le(data, 8) as usize != data.len()
+            || u32le(data, 16) != 0x4e4f534a {
+            return Result.Err("Invalid GLB header".to_string())
+        }
+        let length = u32le(data, 12) as usize
+        if length == 0 || length % 4 != 0 || length > data.len() - 20 || length > HEADER_LIMIT {
+            return Result.Err("Invalid or oversized GLB JSON chunk".to_string())
+        }
+        return str.from_utf8(data[20..20 + length]).map_err(|_| "GLB JSON is not UTF-8".to_string())
+    }
+    if data.len() > HEADER_LIMIT {
+        return Result.Err("glTF JSON exceeds 1 MiB".to_string())
+    }
+    str.from_utf8(data).map_err(|_| "glTF JSON is not UTF-8".to_string())
+}
+priv fn uris(data: [u8]): Result<List<String>, String> {
+    uris_text(header(data)?)
+}
+priv fn uris_text(text: str): Result<List<String>, String> {
+    let parsed = json.parse_document(text).map_err(|why| format("Invalid glTF JSON: {}", why))?
+    let mut out = List<String>.new()
+    for key in ["buffers", "images"] {
+        let root = parsed.root()
+        if let Option.Some(list) = root.get(key) {
+            let entries = list.as_array().ok_or(format("glTF {} must be an array", key))?
+            if entries.len() > MAX_ASSETS {
+                return Result.Err("Too many glTF buffers or images".to_string())
+            }
+            for item in entries.iter() {
+                if let Option.Some(field) = item.get("uri") {
+                    let uri = field.as_str().ok_or("glTF URI must be text".to_string())?
+                    if !uri_allowed(uri) {
+                        return Result.Err(format("Unsupported glTF URI {}: use a local relative path", uri))
+                    }
+                    if !out.iter().any(|old| old.as_str() == uri) {
+                        if out.len() == MAX_ASSETS {
+                            return Result.Err("Too many glTF external files".to_string())
+                        }
+                        out.push(uri.to_string())
+                    }
+                }
+            }
+        }
+    }
+    Result.Ok(out)
+}
+priv fn joined(file: str, uri: str): String {
+    let parent = Path.unix(file).parent().unwrap()
+    Path.unix(parent.as_str()).join(uri).as_str().to_string()
+}
+
+/// Bounded, validated bytes and external assets for one project model.
+struct ModelSource {
+    priv bytes: List<u8>,
+    priv assets: List<Asset>,
+    priv files: List<String>,
+}
+ModelSource {
+    /// Use self-contained model bytes without reading the filesystem.
+    fn from_bytes(data: [u8]): ModelSource {
+        ModelSource { bytes: data.to_list(), assets: .new(), files: .new() }
+    }
+    /// Resolve .gltf or .glb plus declared buffers/images inside the project.
+    /// No more than 128 external files and 64 MiB total external bytes.
+    fn read(project: str, file: str): Result<ModelSource, String> {
+        let root = fs.canonicalize(project).map_err(|why| format("Open project: {}", why))?
+        let data = bounded(root.as_str(), file, MODEL_LIMIT)?
+        let needs = uris(data.as_slice())?
+        let mut files = List<String>.new()
+        let mut assets = List<Asset>.new()
+        let mut used: usize = 0
+        for uri in needs.into_iter() {
+            let name = joined(file, uri.as_str())
+            let bytes = bounded(root.as_str(), name.as_str(), ASSET_LIMIT - used)?
+            used += bytes.len()
+            files.push(name)
+            assets.push(Asset { uri, bytes })
+        }
+        Result.Ok(ModelSource { bytes: data, assets, files })
+    }
+    fn bytes(&self): [u8] {
+        self.bytes.as_slice()
+    }
+    fn model(&self, room: usize): Result<ModelData, String> {
+        import_model_assets(self.bytes.as_slice(), &self.assets, room)
+    }
+    fn character(&self, room: usize): Result<Character, String> {
+        import_character_assets(self.bytes.as_slice(), &self.assets, room)
+    }
+    /// Project-relative names for packaging and dependency tracking.
+    fn dependencies(&self): [String] {
+        self.files.as_slice()
+    }
+}
+
+/// Read just the bounded JSON header; a GLB's potentially large binary chunk
+/// is not needed to find its referenced files.
+priv fn reference_names(root: str, file: str): Result<List<String>, String> {
+    let at = path_in(root, file)?
+    let size = fs.metadata(at.as_str()).map_err(|why| format("Inspect {}: {}", file, why))?.size
+    if size < 4 || size > MODEL_LIMIT as u64 {
+        return Result.Err("Invalid or oversized model".to_string())
+    }
+    let mut source = fs.File.open(at.as_str()).map_err(|why| format("Open {}: {}", file, why))?
+    let mut prefix = List<u8>.new()
+    source.read_exact(&mut prefix, 4).map_err(|why| format("Read {}: {}", file, why))?
+    let mut data = List<u8>.new()
+    if u32le(prefix.as_slice(), 0) == 0x46546c67 {
+        source.read_exact(&mut prefix, 16).map_err(|why| format("Read {}: {}", file, why))?
+        let b = prefix.as_slice()
+        let n = u32le(b, 12) as usize
+        if u32le(b, 4) != 2
+            || u32le(b, 8) as u64 != size
+            || u32le(b, 16) != 0x4e4f534a
+            || n == 0
+            || n % 4 != 0
+            || n > HEADER_LIMIT
+            || n as u64 + 20 > size {
+            return Result.Err("Invalid or oversized GLB JSON chunk".to_string())
+        }
+        source.read_exact(&mut data, n).map_err(|why| format("Read {}: {}", file, why))?
+    } else {
+        if size > HEADER_LIMIT as u64 {
+            return Result.Err("glTF JSON exceeds 1 MiB".to_string())
+        }
+        data = prefix
+        source.read_exact(&mut data, size as usize - 4).map_err(|why| format("Read {}: {}", file, why))?
+    }
+    let text = str.from_utf8(data.as_slice()).map_err(|_| "glTF JSON is not UTF-8".to_string())?
+    let mut out = List<String>.new()
+    for uri in uris_text(text)?.into_iter() {
+        out.push(joined(file, uri.as_str()))
+    }
+    Result.Ok(out)
+}
+
+/// All syntactically safe local names in a model header, even if they do not
+/// yet exist (for file watching). This never opens an external dependency.
+fn model_reference_names(project: str, file: str): Result<List<String>, String> {
+    let root = fs.canonicalize(project).map_err(|why| format("Open project: {}", why))?
+    reference_names(root.as_str(), file)
+}
+
+/// Validate referenced files without reading their content or the GLB bin chunk.
+fn model_dependencies(project: str, file: str): Result<List<String>, String> {
+    let root = fs.canonicalize(project).map_err(|why| format("Open project: {}", why))?
+    let names = reference_names(root.as_str(), file)?
+    for name in names.iter() {
+        let _ = path_in(root.as_str(), name.as_str())?
+    }
+    Result.Ok(names)
+}
+
+priv const TRIANGLE: str = r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"bufferViews":[{"buffer":0,"byteLength":36}],"buffers":[{"byteLength":36,"uri":"mesh.bin"}]}"#
+#[skip_if(arch: "wasm32")]
+test "external glTF loads local declared geometry and reports dependencies" {
+    fs.create_dir_all("project/art")?
+    fs.write("project/art/model.gltf", TRIANGLE.as_bytes())?
+    let mut bytes = List<u8>.new()
+    for f in [0.0 as f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        let v = f.to_bits()
+        for i in 0..4 {
+            bytes.push((v >> ((i as u32) * 8)) as u8)
+        }
+    }
+    fs.write("project/art/mesh.bin", bytes.as_slice())?
+    let model = ModelSource.read("project", "art/model.gltf").unwrap()
+    assert_eq(model.dependencies().len(), 1)?
+    assert_eq(model.dependencies()[0].as_str(), "art/mesh.bin")?
+    let loaded = model.model(1024 * 1024).unwrap()
+    assert_eq(loaded.indices.len(), 3)?
+    assert_eq(loaded.vertices[1].position, [1.0, 0.0, 0.0])?
+    let names = model_dependencies("project", "art/model.gltf").unwrap()
+    assert_eq(names[0].as_str(), "art/mesh.bin")?
+    fs.remove_file("project/art/mesh.bin")?
+    assert_eq(model_reference_names("project", "art/model.gltf").unwrap()[0].as_str(), "art/mesh.bin")?
+    assert(model_dependencies("project", "art/model.gltf").is_err())?
+    assert(ModelSource.read("project", "art/model.gltf").is_err())?
+}
+#[skip_if(arch: "wasm32")]
+test "external glTF refuses all nonlocal URI syntax and traversal" {
+    fs.create_dir_all("project/art")?
+    for path in ["../other.bin", "/tmp/file", "file:outside", "https://x/y", "x%2fy", "a\\b", "a//b"] {
+        let doc = TRIANGLE.replace("mesh.bin", path)
+        fs.write("project/art/model.gltf", doc.as_bytes())?
+        assert(ModelSource.read("project", "art/model.gltf").is_err())?
+    }
+    assert(ModelSource.read("project", "../outside.gltf").is_err())?
+}
