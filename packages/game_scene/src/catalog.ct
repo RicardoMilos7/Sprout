@@ -11,6 +11,7 @@ priv use filelock.{FileLock, LockMode}
 priv use json
 priv use sprout_commands.{MAX_SCENE_BYTES, Session, load_scene}
 priv use sprout_game.{NamedScene, SceneLibrary, valid_scene_name}
+priv use sprout_mods.{ContentKind, ModPlan}
 priv use tempfile.TempFile
 priv use uuid.Uuid
 
@@ -42,6 +43,7 @@ struct SceneBook : Clone {
     root: String,
     priv data: Index,
     priv before: Option<String>,
+    priv overlay: bool,
 }
 priv fn join(dir: str, file: str): String {
     Path.new(dir).join(file).as_str().to_string()
@@ -131,17 +133,36 @@ SceneBook {
     /// A legacy project is read-only on open. Its one unnamed file is exposed
     /// as Main; the first real catalog edit publishes its name into the index.
     fn open(root: str): Result<SceneBook, String> {
+        Self.open_with(root, Option.None)
+    }
+    /// A read-only catalog may add names through a validated scene index.
+    fn open_with(root: str, mods: Option<&ModPlan>): Result<SceneBook, String> {
         let dir = fs.canonicalize(root).map_err(|e| format("Open scene library: {}", e))?
         if !inspect(dir.as_str(), true)? {
             return Result.Err("Missing scene project.".to_string())
         }
-        let before = read_index(dir.as_str())?
+        let from = if let Option.Some(mounted) = mods {
+            if let Option.Some(file) = mounted.file(INDEX) {
+                if file.bytes.len() > MAX_INDEX {
+                    return Result.Err("A mod's scene index exceeds its byte budget.".to_string())
+                }
+                Option.Some(
+                    encoding.from_utf8(file.bytes.as_slice()).map_err(|why| format("Read mod scene index: {}", why))?,
+                )
+            } else {
+                Option.None
+            }
+        } else {
+            Option.None
+        }
+        let overlay = from.is_some()
+        let before = if overlay { from } else { read_index(dir.as_str())? }
         let data = match before.clone() {
             Option.Some(text) => json.from_str<Index>(text.as_str()).map_err(|e| format("Read scene index: {}", e))?,
             Option.None => initial(),
         }
         valid(&data)?
-        Result.Ok(SceneBook { root: dir, data, before })
+        Result.Ok(SceneBook { root: dir, data, before, overlay })
     }
     /// Independent authored world namespace for each new scene.
     fn blank(): Result<Session, String> {
@@ -184,6 +205,32 @@ SceneBook {
         Result.Ok(path)
     }
     fn document(&self, name: str, prefab: bool = false): Result<Session, String> {
+        self.document_with(name, prefab, Option.None)
+    }
+    priv fn key_for(&self, item: &SceneFile, prefab: bool): String {
+        if item.key.is_empty() {
+            FILE.to_string()
+        } else {
+            format("{}/{}/{}", if prefab { "prefabs" } else { "scenes" }, item.key, FILE)
+        }
+    }
+    /// Remain inside the existing, validated scene index. Mounted documents
+    /// can replace authored entries but cannot add native code or alter paths.
+    fn document_with(&self, name: str, prefab: bool, mods: Option<&ModPlan>): Result<Session, String> {
+        if let Option.Some(mounted) = mods {
+            let item = self.entry(name, prefab)?
+            let path = self.key_for(&item, prefab)
+            if let Option.Some(file) = mounted.file(path.as_str()) {
+                if file.kind == ContentKind.Scene {
+                    let text = encoding
+                        .from_utf8(file.bytes.as_slice())
+                        .map_err(|why| format("Read mod {} scene {}: {}", file.mod_id, name, why))?
+                    return Session
+                        .from_snapshot(text.as_str())
+                        .map_err(|why| format("Read mod {} scene {}: {}", file.mod_id, name, why.message))
+                }
+            }
+        }
         let dir = self.directory(name, prefab)?
         let path = join(dir.as_str(), FILE)
         if !inspect(path.as_str(), false)? {
@@ -195,6 +242,9 @@ SceneBook {
     /// Serialize every named graph into one portable catalog. `current` is the
     /// unsaved Studio scene, when supplied. Packaged games use `startup`.
     fn library(&self, current: Option<&Session>, name: str): Result<SceneLibrary, String> {
+        self.library_with(current, name, Option.None)
+    }
+    fn library_with(&self, current: Option<&Session>, name: str, mods: Option<&ModPlan>): Result<SceneLibrary, String> {
         let mut out = SceneLibrary.new()
         out.start = if current.is_some() { name.to_string() } else { self.data.start.clone() }
         let mut bytes: usize = 0
@@ -203,17 +253,28 @@ SceneBook {
                 let rows = if !prefab && current.is_some() && name == item.name.as_str() {
                     placements(current.unwrap()).map_err(|e| e.message)?
                 } else {
-                    let dir = self.directory(item.name.as_str(), prefab)?
-                    let path = join(dir.as_str(), FILE)
-                    if !inspect(path.as_str(), false)? {
-                        return Result.Err(format("Save {} before playing the project.", item.name))
+                    let key = self.key_for(&item, prefab)
+                    let path = key.as_str()
+                    let mounted_size = mods.and_then(|m| m.file(path).map(|file| file.bytes.len()))
+                    if let Option.Some(n) = mounted_size {
+                        if n > MAX_SCENE_BYTES || n > MAX_LIBRARY_BYTES - bytes {
+                            return Result.Err("Scene library exceeds the mod read budget.".to_string())
+                        }
+                        bytes += n
+                        placements(&self.document_with(item.name.as_str(), prefab, mods)?).map_err(|e| e.message)?
+                    } else {
+                        let dir = self.directory(item.name.as_str(), prefab)?
+                        let path = join(dir.as_str(), FILE)
+                        if !inspect(path.as_str(), false)? {
+                            return Result.Err(format("Save {} before playing the project.", item.name))
+                        }
+                        let n = fs.metadata(path.as_str()).map_err(|e| format("Inspect scene file: {}", e))?.size
+                        if n > MAX_SCENE_BYTES as u64 || n > (MAX_LIBRARY_BYTES - bytes) as u64 {
+                            return Result.Err("Scene library exceeds the read budget.".to_string())
+                        }
+                        bytes += n as usize
+                        placements(&self.document(item.name.as_str(), prefab)?).map_err(|e| e.message)?
                     }
-                    let n = fs.metadata(path.as_str()).map_err(|e| format("Inspect scene file: {}", e))?.size
-                    if n > MAX_SCENE_BYTES as u64 || n > (MAX_LIBRARY_BYTES - bytes) as u64 {
-                        return Result.Err("Scene library exceeds the read budget.".to_string())
-                    }
-                    bytes += n as usize
-                    placements(&self.document(item.name.as_str(), prefab)?).map_err(|e| e.message)?
                 }
                 let asset = NamedScene.new(item.name.as_str(), rows)
                 if prefab {
@@ -227,6 +288,9 @@ SceneBook {
         Result.Ok(out)
     }
     priv fn lock(&self): Result<FileLock, String> {
+        if self.overlay {
+            return Result.Err("A player mod catalog is a read-only overlay.".to_string())
+        }
         let path = join(self.root.as_str(), ".sprout-scenes.lock")
         let _ = inspect(path.as_str(), false)?
         let lock = FileLock

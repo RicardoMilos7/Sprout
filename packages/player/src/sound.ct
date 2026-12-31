@@ -4,7 +4,7 @@
 //! the console says why it is silent.
 priv use std.channel.{Channel, TryRecv}
 
-priv use audio.{StreamConfig, decode_file}
+priv use audio.{AudioBuffer, StreamConfig, decode_file, decode_wave_pcm16}
 priv use sprout_audio.{
     Bus,
     BusSettings,
@@ -23,6 +23,7 @@ priv use sprout_commands.NodeUse
 priv use sprout_game.{MAX_CUES, NodeNews, SoundCue, SoundLevels, Vec3}
 priv use sprout_game_scene.{StageNews, node_part, part_node}
 priv use sprout_math.Vec3f
+priv use sprout_mods.{ContentKind, ModPlan, ModStamp}
 
 priv use files.matching_files
 priv use scene.GameScene
@@ -88,6 +89,7 @@ priv struct Cue {
 
 /// What should be heard.
 struct Band {
+    priv mods: Option<Shared<ModPlan>>,
     // The players that the scene starts with.
     priv first: List<Player>,
     priv players: List<Player>,
@@ -106,6 +108,7 @@ Band {
             }
         }
         Band {
+            mods: Option.None,
             players: first.clone(),
             first,
             cues: .new(),
@@ -113,6 +116,11 @@ Band {
             hush: false,
             sound_rate: 1.0,
         }
+    }
+    fn with_mods(self, plan: Shared<ModPlan>): Band {
+        let mut next = self
+        next.mods = Option.Some(plan)
+        next
     }
     /// A new run starts with the players of the scene.
     fn restart(&mut self) {
@@ -267,6 +275,7 @@ priv struct LooseVoice : Copy, Clone {
 }
 
 struct Speaker {
+    priv mods: Option<Shared<ModPlan>>,
     priv project: String,
     priv desk: List<Desk>,
     priv shelves: Map<String, Shelf>,
@@ -290,8 +299,20 @@ struct Speaker {
     priv lost: Option<f32>,
 }
 
-priv fn load(project: String, ask: Channel<String>, done: Channel<Loaded>) {
+priv fn load(project: String, ask: Channel<String>, done: Channel<Loaded>, mods: Option<Shared<ModPlan>>) {
     while let Option.Some(file) = ask.recv() {
+        if let Option.Some(source) = mods.clone() {
+            if let Option.Some(modified) = source.get().file(file.as_str()) {
+                if modified.kind == ContentKind.Sound {
+                    if let Result.Ok(clip) = mod_clip(modified.bytes.as_slice()) {
+                        if done.send(Loaded { file, clip: Result.Ok(clip) }).is_err() {
+                            return
+                        }
+                        continue
+                    }
+                }
+            }
+        }
         let at = path.Path.new(project.as_str()).join(file.as_str()).as_str().to_string()
         let size = fs.metadata(at.as_str()).ok().map(|m| m.size)
         let large_wav = file.to_lowercase().ends_with(".wav") && size.is_some_and(|n| *n > SHORT_BYTES)
@@ -317,6 +338,22 @@ priv fn load(project: String, ask: Channel<String>, done: Channel<Loaded>) {
             return
         }
     }
+}
+// Mods use a bounded, provider-free PCM path. Unlike a raw compressed
+// decoder, input bytes constrain both allocation and playback duration.
+priv fn mod_clip(data: [u8]): Result<LoadedSound, String> {
+    let wave = decode_wave_pcm16(data).map_err(|why| format("{}", why))?
+    let spec = wave.spec()
+    let hz = spec.sample_rate()
+    if (hz < 8000 || hz > 192000) || (wave.frame_count() as u64) * RATE as u64 / hz as u64 > 4_000_000 {
+        return Result.Err("Mod sound exceeds its playback budget.".to_string())
+    }
+    let samples = wave.samples().iter().map(|one| one as f32 / 32768.0).collect<List<f32>>()
+    let pcm = AudioBuffer.from_samples(hz, spec.channels() as u16, samples).map_err(|why| format("{}", why))?
+    PreparedClip.new(&pcm, RATE).map(LoadedSound.Clip).map_err(|why| format("{}", why))
+}
+priv fn sound_receipts(mods: &Option<Shared<ModPlan>>): List<ModStamp> {
+    (*mods).clone().map(|one| one.get().mounted.clone()) orelse List<ModStamp>.new()
 }
 priv fn load_clip(at: str): Result<LoadedSound, String> {
     match decode_file(at) {
@@ -353,6 +390,7 @@ Speaker {
     /// opens nothing.
     fn new(project: str, band: &Band): Speaker {
         let mut out = Speaker {
+            mods: band.mods.clone(),
             project: project.to_string(),
             desk: .new(),
             shelves: .new(),
@@ -392,7 +430,8 @@ Speaker {
         }
         if self.loader.is_none() {
             let (project, ask, done) = (self.project.clone(), self.ask.clone(), self.done.clone())
-            self.loader = Option.Some(thread.spawn(|| load(project, ask, done)))
+            let mods = self.mods.clone()
+            self.loader = Option.Some(thread.spawn(|| load(project, ask, done, mods)))
         }
         let _ = self.shelves.insert(
             file.to_string(),
@@ -516,6 +555,9 @@ Speaker {
     /// Keep up with the game: which run it is in, whether it moves, what the band
     /// should play and where it is heard.
     fn follow(&mut self, band: &mut Band, runs: u32, running: bool, seconds: f32, ears: Ears) {
+        if self.runs != Option.Some(runs) && sound_receipts(&self.mods) != sound_receipts(&band.mods) {
+            *self = Self.new(self.project.as_str(), &*band)
+        }
         for p in band.players.iter() {
             if p.playing {
                 self.want(p.sound.as_str())
@@ -1166,4 +1208,16 @@ test "long scene WAV uses a bounded stream and can pause restart and release its
     }
     assert(replayed)?
     assert(booth.speaker.troubles.is_empty())?
+}
+
+test "a mod PCM16 clip reaches normal stereo preparation without opening a device" {
+    let format = audio.PcmSpec.new(RATE, 1).unwrap()
+    let wave = audio.encode_wave_pcm16(format, [16384 as i16, -16384 as i16, 0 as i16].to_list().as_slice()).unwrap()
+    let Result.Ok(LoadedSound.Clip(clip)) = mod_clip(wave.as_slice()) else {
+        panic("PCM mod did not decode")
+    }
+    assert_eq((clip.frames(), clip.sample_rate()), (3 as usize, RATE))?
+    assert_eq(clip.samples()[0], 0.5)?
+    assert_eq(clip.samples()[3], -0.5)?
+    assert(mod_clip("corrupt".as_bytes()).is_err())?
 }

@@ -3,6 +3,7 @@
 priv use std.channel.{Channel, TryRecv}
 
 priv use sprout_commands.NodeUse
+priv use sprout_data.DataText
 priv use sprout_game.{
     App,
     Controls,
@@ -21,7 +22,8 @@ priv use sprout_game.{
     SlotReply,
     Stage,
 }
-priv use sprout_game_scene.{SceneBook, StageNews, add_files, placements, setup}
+priv use sprout_game_scene.{SceneBook, StageNews, add_files, modded_data, placements, setup}
+priv use sprout_mods.{ContentKind, ModPlan, ModStamp, choose_mods, open_mods}
 priv use sprout_save_io.DiskSlots
 
 priv use art.Art
@@ -36,7 +38,7 @@ priv const MOST_NS: u64 = 100000000
 priv const MOST_REQUESTS: usize = 128
 
 priv enum MoveStage {
-    Restart(List<Placement>, Setup),
+    Restart(List<Placement>, Setup, Option<List<DataText>>, Shared<ModPlan>),
     Tick(u32, Controls),
 }
 priv struct SeatReply {
@@ -50,6 +52,7 @@ priv struct Simulation {
     offer: Fn(): App + Send + Sync,
     stage: Option<Stage>,
     disk: DiskSlots,
+    mods: Shared<ModPlan>,
     frame: u64,
 }
 Simulation : FrameSource<MoveStage, SeatReply> {
@@ -62,15 +65,28 @@ Simulation : FrameSource<MoveStage, SeatReply> {
             stopped: false,
         }
         match step {
-            MoveStage.Restart(start, setup) => {
-                self.stage = Option.None
-                self.frame = 0
-                reply.frame = 0
+            MoveStage.Restart(start, setup, data, mods) => {
                 match Stage.new((self.offer)(), start, setup) {
-                    Result.Ok(stage) => {
+                    Result.Ok(mut stage) => {
+                        if let Option.Some(data) = data {
+                            let faults = stage.change_data(data)
+                            if !faults.is_empty() {
+                                reply.problem = format("Mod data was rejected: {}", faults[0])
+                                reply.stopped = self.stage.is_none()
+                                return reply
+                            }
+                        }
+                        if let Result.Err(why) = stage.set_files(mounted_files(mods.get())) {
+                            reply.problem = why
+                            reply.stopped = self.stage.is_none()
+                            return reply
+                        }
                         let game = stage.save_game_id()
                         self.disk = DiskSlots.new(game.as_str())
+                        self.mods = mods
                         self.stage = Option.Some(stage)
+                        self.frame = 0
+                        reply.frame = 0
                         reply.started = Option.Some(game)
                     }
                     Result.Err(e) => { reply.problem = format("{}", e) }
@@ -93,9 +109,84 @@ Simulation : FrameSource<MoveStage, SeatReply> {
     }
 }
 
+priv struct Mounted {
+    start: List<Placement>,
+    setup: Setup,
+    data: Option<List<DataText>>,
+    scene: GameScene,
+    band: Band,
+    flat: bool,
+}
+priv fn prepare(root: str, seed: u64, mods: &Shared<ModPlan>): Result<Mounted, String> {
+    let book = SceneBook.open_with(root, Option.Some(mods.get()))?
+    let first = book.document_with(book.start(), false, Option.Some(mods.get()))?
+    let start = placements(&first).map_err(|why| why.message)?
+    let mut settings = setup(&first, seed)
+    if book.enabled() {
+        settings.library = Option.Some(book.library_with(Option.None, book.start(), Option.Some(mods.get()))?)
+    }
+    add_files(&mut settings, root, start.as_slice())
+    let data: Option<List<DataText>> = if mods.get().mounted.is_empty() {
+        Option.None
+    } else {
+        let updated = modded_data(settings.data.as_slice(), mods.get())?
+        if updated == settings.data {
+            Option.None
+        } else {
+            Option.Some(updated)
+        }
+    }
+    let mut nodes = List<(u64, NodeUse)>.new()
+    for row in first.node_rows() {
+        let id = first.world_id(row.entity.as_str()).map_err(|why| why.message)?.object()
+        nodes.push((id, row.node.clone()))
+    }
+    let mut scene = GameScene.new(
+        start.as_slice(),
+        nodes.as_slice(),
+        Art.new_with(root, Option.Some((*mods).clone())).playing(settings.levels.as_slice()),
+    )
+    scene.stepped = true
+    Result.Ok(
+        Mounted {
+            start,
+            setup: settings,
+            data,
+            scene,
+            band: Band.new(nodes.as_slice()).with_mods((*mods).clone()),
+            flat: flat(nodes.as_slice()),
+        },
+    )
+}
+
+priv fn mounted_files(mods: &ModPlan): Map<String, List<u8>> {
+    let mut files = Map<String, List<u8>>.new()
+    for key in mods.names().into_iter() {
+        let file = mods.file(key.as_str()).unwrap()
+        if file.kind == ContentKind.Data || file.kind == ContentKind.Text {
+            let bytes = file.bytes.clone()
+            files.insert(key, bytes)
+        }
+    }
+    files
+}
+
+priv fn mod_messages(mods: &ModPlan): List<String> {
+    let mut lines = mods.faults.iter().map(|one| format("Mod {}: {}", one.mod_id, one.message)).collect<List<String>>()
+    for one in mods.conflicts.iter() {
+        lines.push(format("Mod {} overrides {} from {}.", one.winner, one.path, one.previous))
+    }
+    lines
+}
+
 struct Playing {
     priv start: List<Placement>,
     priv setup: Setup,
+    priv root: String,
+    priv seed: u64,
+    priv mods: Shared<ModPlan>,
+    priv mounted_data: Option<List<DataText>>,
+    priv selecting: Option<(Mounted, Shared<ModPlan>)>,
     priv lane: FrameLane<MoveStage, SeatReply>,
     priv restarting: bool,
     priv stopped: bool,
@@ -134,37 +225,44 @@ Playing {
         (Playing, bool),
         String,
     > {
-        let book = SceneBook.open(data)?
-        let first = book.document(book.start())?
-        let start = placements(&first).map_err(|e| e.message)?
-        let mut settings = setup(&first, seed)
-        if book.enabled() {
-            settings.library = Option.Some(book.library(Option.None, book.start())?)
-        }
-        add_files(&mut settings, data, start.as_slice())
-        let mut nodes = List<(u64, NodeUse)>.new()
-        for row in first.node_rows() {
-            let id = first.world_id(row.entity.as_str()).map_err(|e| e.message)?.object()
-            nodes.push((id, row.node.clone()))
-        }
-        let mut scene = GameScene.new(
-            start.as_slice(),
-            nodes.as_slice(),
-            Art.new(data).playing(settings.levels.as_slice()),
+        let mut lines = List<String>.new()
+        let mut mods = Shared.new(
+            match open_mods(data) {
+                Result.Ok(plan) => plan,
+                Result.Err(why) => {
+                    lines.push(format("Mods could not be opened: {}", why))
+                    ModPlan.empty()
+                }
+            },
         )
-        scene.stepped = true
-        let level = flat(nodes.as_slice())
+        lines.extend(mod_messages(mods.get()))
+        let mounted = match prepare(data, seed, &mods) {
+            Result.Ok(mounted) => mounted,
+            Result.Err(why) if !mods.get().mounted.is_empty() => {
+                lines.push(format("Mod content was not started: {}", why))
+                mods = Shared.new(ModPlan.empty())
+                prepare(data, seed, &mods)?
+            }
+            Result.Err(why) => return Result.Err(why),
+        }
+        let mut level = mounted.flat
         let build: FnOnce(): Simulation + Send = || Simulation {
             offer,
             stage: Option.None,
             disk: DiskSlots.new(""),
+            mods: Shared.new(ModPlan.empty()),
             frame: 0,
         }
         let mut out = Playing {
-            band: Band.new(nodes.as_slice()),
-            scene,
-            start,
-            setup: settings,
+            band: mounted.band,
+            scene: mounted.scene,
+            start: mounted.start,
+            setup: mounted.setup,
+            root: data.to_string(),
+            seed,
+            mods,
+            mounted_data: mounted.data,
+            selecting: Option.None,
             lane: FrameLane<MoveStage, SeatReply>.open(build, background),
             restarting: false,
             stopped: true,
@@ -179,22 +277,58 @@ Playing {
             simulation_ns: (0, 0),
             debt_ns: 0.0,
         }
-        out.restart()
-        // The window has not opened yet. Initial scene construction is the
-        // only host operation that waits for the actor.
-        if out.lane.is_busy() {
-            match out.lane.wait(time.Duration.from_secs(60)) {
-                Result.Ok(Option.Some(first)) => { out.complete(first) }
-                Result.Ok(Option.None) => {
-                    return Result.Err("the simulation did not start in 60 seconds".to_string())
-                }
-                Result.Err(_) => { return Result.Err("the simulation stopped before its first frame".to_string()) }
-            }
+        out.wait_start()?
+        if out.stopped() && !out.mods.get().mounted.is_empty() {
+            lines.push(format("Mod content was not started: {}", out.problem))
+            out.mods = Shared.new(ModPlan.empty())
+            let base = prepare(data, seed, &out.mods)?
+            level = base.flat
+            out.scene = base.scene
+            out.band = base.band
+            out.start = base.start
+            out.setup = base.setup
+            out.mounted_data = base.data
+            out.wait_start()?
         }
         if out.stopped() {
             return Result.Err(out.problem)
         }
+        for line in lines.iter() {
+            out.complain(line.as_str())
+        }
         Result.Ok((out, level))
+    }
+    priv fn wait_start(&mut self): Result<(), String> {
+        self.restart()
+        if self.lane.is_busy() {
+            match self.lane.wait(time.Duration.from_secs(60)) {
+                Result.Ok(Option.Some(first)) => { self.complete(first) }
+                Result.Ok(Option.None) => return Result.Err("the simulation did not start in 60 seconds".to_string()),
+                Result.Err(_) => return Result.Err("the simulation stopped before its first frame".to_string()),
+            }
+        }
+        Result.Ok(())
+    }
+    /// Immutable content receipts in dependency/mount order.
+    fn mounted_mods(&self): List<ModStamp> {
+        self.mods.get().mounted.clone()
+    }
+    /// Queue a validated-content restart from an explicit off-frame host action.
+    /// A failed selection leaves the running simulation and picture untouched.
+    fn switch_mods(&mut self, enabled: List<String>): Result<(), String> {
+        self.collect()
+        if self.restarting || self.lane.is_busy() || self.selecting.is_some() {
+            return Result.Err("The simulation is still busy. Retry when the frame ends.".to_string())
+        }
+        let plan = Shared.new(choose_mods(self.root.as_str(), enabled)?)
+        let next = prepare(self.root.as_str(), self.seed, &plan)?
+        let start = MoveStage.Restart(next.start.clone(), next.setup.clone(), next.data.clone(), plan.clone())
+        if self.lane.try_submit(start).is_err() {
+            return Result.Err("The simulation cannot take a mod selection now.".to_string())
+        }
+        self.selecting = Option.Some((next, plan))
+        self.collect()
+        Result.Ok(())
     }
     fn stopped(&self): bool {
         self.stopped
@@ -202,6 +336,9 @@ Playing {
     /// Begin again. The old picture stays up until the worker has rebuilt the
     /// scene. Old completions are discarded once a restart has been requested.
     fn restart(&mut self) {
+        if self.selecting.is_some() {
+            return
+        }
         self.restarting = true
         self.debt_ns = 0.0
         self.follow()
@@ -212,6 +349,21 @@ Playing {
         }
         self.simulation_ns = (finished.queue_ns, finished.work_ns)
         let answer = finished.result
+        if let Option.Some((next, plan)) = self.selecting.take() {
+            if answer.started.is_none() {
+                self.complain(answer.problem.as_str())
+                return
+            }
+            self.mods = plan
+            self.start = next.start
+            self.setup = next.setup
+            self.mounted_data = next.data
+            self.scene = next.scene
+            self.band = next.band
+            for line in mod_messages(self.mods.get()).iter() {
+                self.complain(line.as_str())
+            }
+        }
         self.frame = answer.frame
         self.stopped = answer.stopped
         self.problem = answer.problem
@@ -253,7 +405,16 @@ Playing {
     priv fn follow(&mut self) {
         self.collect()
         if self.restarting && !self.lane.is_busy() {
-            if self.lane.try_submit(MoveStage.Restart(self.start.clone(), self.setup.clone())).is_ok() {
+            if self.lane
+                .try_submit(
+                    MoveStage.Restart(
+                        self.start.clone(),
+                        self.setup.clone(),
+                        self.mounted_data.clone(),
+                        self.mods.clone(),
+                    ),
+                )
+                .is_ok() {
                 self.restarting = false
                 self.collect()
             }
@@ -313,6 +474,9 @@ Simulation {
                 Result.Err("slot is still saving".to_string())
             } else {
                 match wish.op {
+                    SlotOp.Save if campaign.is_some() && !self.mods.get().mounted.is_empty() => {
+                        Result.Err("Campaign-format saves do not yet carry mod receipts.".to_string())
+                    }
                     SlotOp.Save if campaign.is_some() => {
                         let outcome = match disk.save_target(wish.area, wish.name.as_str()) {
                             Result.Ok(path) => stage.queue_campaign(wish.clone(), path.as_str()),
@@ -324,14 +488,31 @@ Simulation {
                         outcome
                     }
                     SlotOp.Save => match stage.encode_slot(wish.area) {
+                        Result.Ok(text) if wish.area == SaveArea.Progress => {
+                            match self.mods.get().save_payload(text.as_str()) {
+                                Result.Ok(saved) => disk.write(wish.area, wish.name.as_str(), saved.as_str()),
+                                Result.Err(why) => Result.Err(why),
+                            }
+                        }
                         Result.Ok(text) => disk.write(wish.area, wish.name.as_str(), text.as_str()),
                         Result.Err(why) => Result.Err(why),
+                    }
+                    SlotOp.Load if campaign.is_some() && !self.mods.get().mounted.is_empty() => {
+                        Result.Err(
+                            "Disable mods before loading a campaign-format save without mod receipts.".to_string(),
+                        )
                     }
                     SlotOp.Load if campaign.is_some() => match disk.read_pack(wish.name.as_str(), campaign.unwrap()) {
                         Result.Ok(pack) => stage.apply_pending_campaign(pack),
                         Result.Err(why) => Result.Err(why),
                     }
                     SlotOp.Load => match disk.read(wish.area, wish.name.as_str()) {
+                        Result.Ok(text) if wish.area == SaveArea.Progress => {
+                            match self.mods.get().load_payload(text.as_str()) {
+                                Result.Ok(saved) => stage.apply_pending_slot(wish.area, saved),
+                                Result.Err(why) => Result.Err(why),
+                            }
+                        }
                         Result.Ok(text) => stage.apply_pending_slot(wish.area, text.as_str()),
                         Result.Err(why) => Result.Err(why),
                     }
@@ -356,7 +537,22 @@ Simulation {
     }
 }
 
-priv use sprout_game.{Commands, Component, Entity, Input, Name, Query, Res, SystemNote, Time, Transform}
+priv use sprout_game.{
+    Commands,
+    Component,
+    Data,
+    DataId,
+    Entity,
+    Files,
+    Input,
+    Log,
+    Name,
+    Query,
+    Res,
+    SystemNote,
+    Time,
+    Transform,
+}
 
 priv struct Lost {
     points: i32,
@@ -569,4 +765,78 @@ test "linked native player keeps presenting the last completed Stage while a 100
         assert_eq((game.frame, game.scene.place(1).unwrap().x), (1 as u64, 2.0))?
         assert(work_ns >= 100_000_000)?
     }
+}
+
+priv struct ModPrice {
+    price: u32,
+}
+ModPrice : Component {}
+priv fn mod_demo(data: Data<ModPrice>, files: Files, log: Log) {
+    let id = DataId<ModPrice>.new("wheel")
+    let price = data.get(id).map(|p| p.price) orelse 0
+    let caption = files.text("data/market.txt") orelse String.new()
+    log.info(format("{}:{}", caption, price).as_str())
+}
+
+test "a physical-file mod feeds a linked Stage and switches back without changing its project" {
+    let here = tempfile.TempDir.new().unwrap()
+    for folder in ["data/locales", "mods/autumn/content/data/locales", "mods/damaged"] {
+        fs.create_dir_all(here.join(folder).as_str()).unwrap()
+    }
+    fs.write(here.join("scene.sprout.json").as_str(), LONE.as_bytes()).unwrap()
+    fs
+        .write(
+            here.join("data/items.data.json").as_str(),
+            r#"{"type":"ModPrice","entries":{"wheel":{"price":7}}}"#.as_bytes(),
+        )
+        .unwrap()
+    fs.write(here.join("data/market.txt").as_str(), "summer".as_bytes()).unwrap()
+    fs
+        .write(here.join("data/locales/index.json").as_str(), r#"{"default":"en","languages":["en"]}"#.as_bytes())
+        .unwrap()
+    fs.write(here.join("data/locales/en.json").as_str(), r#"{"market":"Main Market"}"#.as_bytes()).unwrap()
+    let config = r#"{"allowed":["Scene","Data","Text"],"enabled":["damaged","autumn"]}"#
+    fs.write(here.join("sprout.mods.json").as_str(), config.as_bytes()).unwrap()
+    fs.write(here.join("mods/damaged/mod.sprout.json").as_str(), "not valid".as_bytes()).unwrap()
+    let spec = r#"{"id":"autumn","name":"Autumn","version":"1.0.0","files":["scene.sprout.json","data/items.data.json","data/market.txt","data/locales/en.json"],"requires":[]}"#
+    fs.write(here.join("mods/autumn/mod.sprout.json").as_str(), spec.as_bytes()).unwrap()
+    let replaced = LONE.replace("Hero", "Gardener")
+    fs.write(here.join("mods/autumn/content/scene.sprout.json").as_str(), replaced.as_bytes()).unwrap()
+    fs
+        .write(
+            here.join("mods/autumn/content/data/items.data.json").as_str(),
+            r#"{"type":"ModPrice","entries":{"wheel":{"price":25}}}"#.as_bytes(),
+        )
+        .unwrap()
+    fs.write(here.join("mods/autumn/content/data/market.txt").as_str(), "autumn".as_bytes()).unwrap()
+    fs
+        .write(
+            here.join("mods/autumn/content/data/locales/en.json").as_str(),
+            r#"{"market":"Autumn Market"}"#.as_bytes(),
+        )
+        .unwrap()
+    let (mut game, _) = Playing
+        .open(
+            here.path(),
+            || {
+                let mut app = App.new()
+                app.data<ModPrice>("ModPrice")
+                app.bind(SystemNote.new("market"), mod_demo)
+                app
+            },
+            7,
+        )
+        .unwrap()
+    assert_eq(game.mounted_mods()[0].id.as_str(), "autumn")?
+    assert(game.logs.iter().any(|line| line.text.contains("damaged")))?
+    assert_eq(game.scene.art().caption("@text:market").as_str(), "Autumn Market")?
+    game.update(17_000_000, Controls.axes(0.0, 0.0))
+    assert(game.logs.iter().any(|line| line.text.as_str() == "autumn:25"))?
+    game.switch_mods(List<String>.new()).unwrap()
+    assert(game.mounted_mods().is_empty())?
+    assert_eq(game.scene.art().caption("@text:market").as_str(), "Main Market")?
+    game.update(17_000_000, Controls.axes(0.0, 0.0))
+    assert(game.logs.iter().any(|line| line.text.as_str() == "summer:7"))?
+    assert_eq(io.read_to_string(here.join("scene.sprout.json").as_str()).unwrap().as_str(), LONE)?
+    assert_eq(io.read_to_string(here.join("sprout.mods.json").as_str()).unwrap().as_str(), config)?
 }

@@ -178,3 +178,34 @@ Reading takes time: do it when `changed()` says so and keep what you made of it 
 - Files other than entries can be up to 256 MiB each.
 - Games in a browser have no `data/` folder yet.
 - The game cannot write to `data/`.
+
+## Allow player content mods
+
+A linked native player reads `sprout.mods.json` from the project's root. If it is absent, all
+mod types are disabled. The project author chooses exactly which kinds are allowed, for example:
+
+```json
+{"allowed":["Data","Text","Picture","Model","Sound","Scene"],"enabled":["autumn"]}
+```
+
+A mod is `mods/autumn/` with `mod.sprout.json` and a `content/` folder, or `mods/autumn.zip`
+with those entries. The manifest declares its name, exact version, requirements and every file:
+
+```json
+{
+  "id":"autumn", "name":"Autumn Market", "version":"1.0.0",
+  "requires":[{"id":"market-base","version":"1.0.0"}],
+  "files":["data/items.data.json","data/locales/en.json","art/market.png"]
+}
+```
+
+Dependencies mount before their dependents. For the same path the last valid provider wins.
+Mod data is read from memory without writing the project or extracting ZIP files to disk.
+Use regular image assets, self-contained GLB models, and bounded mono/stereo PCM16 WAV clips.
+The allowlist does not include scripts, executables, shaders, symlinks or paths outside the project.
+Malformed plans are reported; the original project can still start. The native `Playing` host
+can query `mounted_mods()` and queue a selection with `switch_mods()`. That selection restarts
+play only if the new scene and typed data validate; it does not rewrite `sprout.mods.json`.
+
+Ordinary progress saves remember the exact mod versions and content in mount order. A mismatch
+is reported before loading the save. Campaign-format saves do not yet support mounted mods.
