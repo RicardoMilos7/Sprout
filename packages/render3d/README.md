@@ -456,8 +456,22 @@ skips incident illumination and occlusion. It uses the same scene color
 management as other material results. Secondary traced base-map sampling
 uses the transform; unlit hits return their visual color without a lit BRDF
 (this is a visual approximation, not physical emissive material authoring).
-Different underlying UV streams on a primitive are not yet supported; equal
-streams with different authored IDs are allowed by the importer.
+SMH5 retains genuinely distinct raw charts of the five maps, including
+different per-face UV islands. Only a mesh with differing map coordinates
+uploads an immutable extra 32 bytes per emitted corner. Its base 48-byte
+vertex stream is unchanged, so motion, alpha-tested shadows and skin/morph
+positions keep their existing layouts. The forward renderer lazily builds
+the corresponding material shader with two packed UV varyings, reads each
+map's own UV and derivatives, and keeps independent mesh/material bind
+groups (bounded retained cache, invalidated when texture or mesh changes).
+Ordinary/equal-stream meshes keep their old shader and buffer paths. The
+surface normal/roughness pass uses the same per-map shader; alpha coverage
+and motion still read base UV. Directly authored meshes can use
+`MeshData.set_secondary_uvs` with four coordinate pairs in metal/roughness,
+normal, occlusion, emission order per emitted nondegenerate corner.
+`secondary_vertex_bytes()` reports this additional storage. The standalone
+ray-scene material consumes the base-color texture, as before, not every
+raster-only map.
 
 Run the portable shader oracle with the actual GPU provider:
 
@@ -467,3 +481,18 @@ carrot run packages/render3d --example material_extensions --release
 
 It compares the transformed base map with independent, explicitly baked UVs,
 and checks an unlit surface under dark and bright lighting.
+
+The full independent-coordinate GPU oracle uses a cooked SMH5 asset with
+different charts on adjacent triangles and all five maps, and compares
+against two ordinary meshes with independent material transforms:
+
+```sh
+carrot run packages/render3d --example uv_channels --locked -O0
+SPROUT_TEST_GL=1 carrot run packages/render3d --example uv_channels --locked -O0
+```
+
+Actual native Mesa llvmpipe Vulkan and OpenGL, both single sample and 4x
+MSAA, each matched all 16,384 RGBA channels exactly against the independent
+reference. Shared-UV rendering changed 9,993 / 9,989 channels respectively;
+the repeated real draw matched byte-for-byte. These are software-rendered
+correctness checks, not physical GPU timing claims.

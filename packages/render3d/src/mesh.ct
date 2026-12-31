@@ -32,6 +32,7 @@ priv fn crossed(a: [f64; 3], b: [f64; 3]): [f64; 3] {
 }
 struct MeshData {
     priv stream: List<f32>,
+    priv secondary: List<f32>,
     priv bounds: Bounds3,
     priv degenerate: usize,
 }
@@ -143,7 +144,7 @@ Builder {
         let b = Bounds3
             .new(Vec3f.new(self.lo[0], self.lo[1], self.lo[2]), Vec3f.new(self.hi[0], self.hi[1], self.hi[2]))
             .unwrap()
-        Result.Ok(MeshData { stream: self.stream, bounds: b, degenerate: self.skip })
+        Result.Ok(MeshData { stream: self.stream, secondary: .new(), bounds: b, degenerate: self.skip })
     }
 }
 MeshData {
@@ -180,6 +181,41 @@ MeshData {
         }
         Result.Ok((b.finish()?, kept))
     }
+    /// Attach raw material UVs to the emitted (nondegenerate) corner order:
+    /// metal/roughness, normal, occlusion, emission. No second GPU buffer is
+    /// allocated when all rows match the existing main UVs.
+    fn set_secondary_uvs(&mut self, values: [[[f32; 2]; 4]]): Result<(), MeshError> {
+        if values.len() != self.vertices() {
+            return Result.Err(.Invalid)
+        }
+        let mut distinct = false
+        for (i, row) in values.iter().enumerate() {
+            let primary = [self.stream[i * 12 + 3], self.stream[i * 12 + 7]]
+            for uv in row {
+                if !uv[0].is_finite() || !uv[1].is_finite() {
+                    return Result.Err(.Invalid)
+                }
+                distinct = distinct || uv != primary
+            }
+        }
+        if !distinct {
+            self.secondary = .new()
+            return Result.Ok(())
+        }
+        let mut made = List<f32>.try_with_capacity(values.len() * 8).map_err(|_| MeshError.Limit)?
+        for row in values {
+            for uv in row {
+                made.push(uv[0])
+                made.push(uv[1])
+            }
+        }
+        self.secondary = made
+        Result.Ok(())
+    }
+    /// Empty for ordinary shared-UV meshes, otherwise eight floats per corner.
+    fn secondary_uvs(&self): [f32] {
+        self.secondary.as_slice()
+    }
     /// Indexed triangle-list input retains independent per-corner attributes
     /// via split source vertices at seams. The portable GPU stream is expanded.
     fn from_indexed(vertices: [MeshVertex], indices: [u32]): Result<MeshData, MeshError> {
@@ -211,15 +247,17 @@ MeshData {
     /// One part of a cooked model, with its authored normals and UVs. Vertex
     /// color retains the model's linear tint, multiplying its material.
     fn from_model(view: &ModelView, part: usize): Result<MeshData, MeshError> {
-        if view.has_secondary_uvs() {
-            return Result.Err(MeshError.Invalid)
-        }
         let p = view.part(part).ok_or(MeshError.Invalid)?
         let mut b = Builder.new(p.index_count as usize / 3)?
         let first = p.first_index as usize
+        let mut extra = List<[[f32; 2]; 4]>.new()
+        if view.has_secondary_uvs() {
+            extra.reserve(p.index_count as usize)
+        }
         for tri in 0..p.index_count as usize / 3 {
             let seed = MeshVertex { position: [0.0; 3], normal: [0.0; 3], color: [1.0; 4], uv: [0.0; 2] }
             let mut corners = [seed; 3]
+            let mut rows: [[[f32; 2]; 4]; 3] = [[[0.0; 2]; 4]; 3]
             for k in 0..3 as usize {
                 let id = view.index(first + tri * 3 + k).ok_or(MeshError.Invalid)?
                 let v = view.vertex(id as usize) orelse return Result.Err(MeshError.Invalid)
@@ -227,10 +265,21 @@ MeshData {
                 corners[k].normal = v.normal
                 corners[k].uv = v.uv
                 corners[k].color = v.color
+                if view.has_secondary_uvs() {
+                    rows[k] = view.secondary_uvs(id as usize).ok_or(MeshError.Invalid)?
+                }
             }
+            let before = b.stream.len()
             b.add_corners(corners[0..3], [0, 1, 2])?
+            if view.has_secondary_uvs() && b.stream.len() > before {
+                extra.extend_from_slice(rows[0..3])
+            }
         }
-        b.finish()
+        let mut made = b.finish()?
+        if !extra.is_empty() {
+            made.set_secondary_uvs(extra.as_slice())?
+        }
+        Result.Ok(made)
     }
     fn bounds(&self): Bounds3 {
         self.bounds
@@ -266,15 +315,21 @@ MeshData {
     fn skipped_faces(&self): usize {
         self.degenerate
     }
+    /// Bytes in the original 48-byte corner stream.
     fn vertex_bytes(&self): usize {
         self.stream.len() * 4
+    }
+    /// Additional material UV bytes; zero for shared-coordinate meshes.
+    fn secondary_vertex_bytes(&self): usize {
+        self.secondary.len() * 4
     }
     /// Twelve numbers for each corner: place, u, normal, v, colour.
     fn corners(&self): [f32] {
         self.stream.as_slice()
     }
-    /// The corners as they lie in GPU memory, little endian, to keep in a file
-    /// and give to `GpuMesh.from_vertices` without decoding them again.
+    /// The primary 48-byte corners as they lie in GPU memory, little endian.
+    /// For an independently mapped mesh preserve `secondary_uvs` separately;
+    /// the SMH5 asset is the portable representation of both streams.
     fn vertices_le(&self): List<u8> {
         let mut out = List<u8>.with_capacity(self.vertex_bytes())
         for x in self.stream.iter() {
@@ -290,9 +345,22 @@ MeshData {
             return Result.Err(MeshError.Limit)
         }
         let buf = device.buffer(bytes, BufferUsage.storage().combine(BufferUsage.vertex())).map_err(gpu_problem)?
-        device.queue().map_err(gpu_problem)?.write_f32(&buf, 0, self.stream.as_slice()).map_err(gpu_problem)?
+        let queue = device.queue().map_err(gpu_problem)?
+        queue.write_f32(&buf, 0, self.stream.as_slice()).map_err(gpu_problem)?
+        let secondary: Option<Shared<Buffer>> = if self.secondary.is_empty() {
+            Option.None
+        } else {
+            let size = self.secondary.len() as u64 * 4
+            if size > device.limits().max_storage_buffer_binding_size {
+                return Result.Err(MeshError.Limit)
+            }
+            let data = device.buffer(size, BufferUsage.storage()).map_err(gpu_problem)?
+            queue.write_f32(&data, 0, self.secondary.as_slice()).map_err(gpu_problem)?
+            Option.Some(Shared.new(data))
+        }
         Result.Ok(GpuMesh {
             payload: Shared.new(buf),
+            secondary,
             count: self.vertices() as u32,
             bounds: self.bounds,
             skin: Option.None,
@@ -336,6 +404,7 @@ struct MeshWrite {
 
 struct GpuMesh {
     priv payload: Shared<Buffer>,
+    priv secondary: Option<Shared<Buffer>>,
     priv count: u32,
     priv bounds: Bounds3,
     priv skin: Option<SkinState>,
@@ -357,6 +426,7 @@ GpuMesh {
         device.queue().map_err(gpu_problem)?.write_buffer(&buf, 0, vertices).map_err(gpu_problem)?
         Result.Ok(GpuMesh {
             payload: Shared.new(buf),
+            secondary: Option.None,
             count: (vertices.len() / 48) as u32,
             bounds,
             skin: Option.None,
@@ -378,6 +448,7 @@ GpuMesh {
         Result.Ok(
             GpuMesh {
                 payload: Shared.new(buf),
+                secondary: Option.None,
                 count: (corners.len() / 12) as u32,
                 bounds,
                 skin: Option.None,
@@ -389,7 +460,7 @@ GpuMesh {
     /// each frame. `corners` is laid out as `MeshData.vertices_le` says.
     /// `ForwardRenderer.enable_cuts` has to come before it is added.
     fn from_cut(corners: Shared<Buffer>, cut: MeshCut, bounds: Bounds3): GpuMesh {
-        GpuMesh { payload: corners, count: 0, bounds, skin: Option.None, cut: Option.Some(cut) }
+        GpuMesh { payload: corners, secondary: Option.None, count: 0, bounds, skin: Option.None, cut: Option.Some(cut) }
     }
     /// Its corners are about to be written again, with as many numbers.
     fn reshape(&mut self, numbers: usize, bounds: Bounds3): Result<(), GpuError> {
@@ -460,6 +531,14 @@ GpuMesh {
     fn invalidate_deformation(&mut self) {
         if let Option.Some(mut state) = self.skin {
             state.known = false
+        }
+    }
+    /// Optional immutable per-corner coordinates consumed by the secondary
+    /// material shader variant. Deformation changes no corner order.
+    fn secondary_buffer(&self): Option<&Buffer> {
+        match self.secondary {
+            Option.Some(extra) => Option.Some(extra.get()),
+            Option.None => Option.None,
         }
     }
     fn buffer(&self): &Buffer {

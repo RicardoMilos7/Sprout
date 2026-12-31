@@ -39,7 +39,7 @@ This is a working branch, not a release or a claim that every open issue is clos
 | [#166 Lockstep networking: send inputs instead of the world](https://github.com/RicardoMilos7/Sprout/issues/166) | Implemented, real native two-process test | WAN-conditioned encrypted UDP, exact state/replay and reconnect at tick12, second SPS2 restore; no separate physical network claim. |
 | [#165 Large saves in the background](https://github.com/RicardoMilos7/Sprout/issues/165) | Partial | Actual 300k background save/load with exact digest and bounded foreground swap; Readable JSON, bounded checksummed metadata, background save commands and atomic no-clobber slot moves implemented; Native exact-pin 7/7 including linked real Stage/background worker, catalog/header-only and competing atomic rename plus legacy restore; actual wasm32-browser readable and legacy fresh-instance verifier passed under Node and full Stage Chromium, including >2 MiB bounded UTF-8 saves. |
 | [#164 Translate games made with `sprout_game`](https://github.com/RicardoMilos7/Sprout/issues/164) | Partial | Native text keys, typed args and live locale/export validation, 50k-key median22.7ms; native translation catalog author/audit 12/12 and exact export key preflight 1/1; retained Player/Studio localized captions, native Playing language API and shadowed key preview source-checked; Studio side-by-side locale workspace/preview source type-check passed; full mounted Studio, required font bundling/reference-PC gate remain. |
-| [#163 Load extra content from players: mod folders](https://github.com/RicardoMilos7/Sprout/issues/163) | Partial | Bounded local/ZIP data-only mods, dependency conflicts and save identity; mounted Stage/Player ordinary progress receipt paths source-checked. Campaign saves now record and match mounted mod receipts; focused native format tests 3/3, Player source checked; full linked Stage integration pending. |
+| [#163 Load extra content from players: mod folders](https://github.com/RicardoMilos7/Sprout/issues/163) | Partial | Bounded local/ZIP data-only mods, dependency conflicts and save identity; mounted Stage/Player ordinary progress receipt paths source-checked. Campaign saves now record and match mounted mod receipts; focused native format tests 3/3, Player source checked; full linked Stage native integration now verified (see receipts below). |
 | [#158 The same game on every computer: fixed-point numbers, random streams and state checks](https://github.com/RicardoMilos7/Sprout/issues/158) | Native Linux oracle passed | 100k exact ticks digest, fixed-point/named RNG, diff; same-current-pin hosted Windows/Linux ARM/Apple proof pending. |
 | [#157 Run whole game systems in parallel and off the drawing thread](https://github.com/RicardoMilos7/Sprout/issues/157) | Partial | Owned Stage off drawing, ordered parallel query/commands, deterministic deferred tick work, profiler; opt-in ordinary owned resource projections run on real workers, native 3/3 including exact serial/parallel Stage saves; reference/TSan whole-engine gate pending. |
 | [#156 Simulate a whole world of entities within the frame budget](https://github.com/RicardoMilos7/Sprout/issues/156) | Implemented, local budget | 300k real authored/Stage rows, fixed tick p50 1.499ms, paged index and relation reverse lookup; reference hardware and hosted slowdown gate pending. |
@@ -67,8 +67,8 @@ pushed to this branch while their remaining hosted/native gates run.
   and rejected lower budgets. Backward-compatible SMH3 retains
   vertex RGBA, including alpha. SMH4 retains independent per-map UV affine
   transforms/effective set, unlit and HDR emission; native asset serialization
-  **4/4** across SMH2/3/4, source and strict lint checks passed. Distinct
-  underlying UV streams on a primitive are still refused. Actual Mesa
+  **4/4** across SMH2/3/4, source and strict lint checks passed. SMH5 now also preserves independent underlying UV streams on a primitive;
+  see the subsequent GPU receipts. Actual Mesa
   llvmpipe/Vulkan GPU oracle: 16,384 RGBA channels exact vs independent
   baked-UV reference, 2,640 changed vs identity; unlit full-frame exact
   under bright/dark lighting. Physical GPU and long fuzz runs pending.
@@ -155,7 +155,7 @@ pushed to this branch while their remaining hosted/native gates run.
 
 ## Upstream reports
 
-See [Blocked work](blocked.md#december-31-open-issue-integration-additional-upstream-reports) for 35 distinct compiler, standard library, Radish, GPU, audio, glTF and networking follow-ups discovered with this pin.
+See [Blocked work](blocked.md#december-31-open-issue-integration-additional-upstream-reports) for the compiler, standard library, Radish, GPU, audio, glTF and networking follow-ups discovered with this pin.
 
 ## Upstream-first handoff
 
@@ -183,7 +183,9 @@ Upstream repairs are open in [Carrot PR #2335](https://github.com/RicardoMilos7/
   an accepted generation to the mixer and fading the old voice. Native Release
   primitive tests **8/8** passed. Full audio suite **41/41**, actual linked
   Player audio actor and active-seek tests **5/5**, Game campaign pack/COW
-  **2/2** passed. Native DSO host/guest test remains pending. Upstream #2337
+  **2/2** passed. Native DSO host/guest test passed: real compiled ABI15 image, real
+  ScriptLibrary host, exact campaign callback receipt, corrupt load refusal
+  and deliberate ABI14-only old image negotiation refusal. Upstream #2337
   still tracks compressed seek latency.
 - #181: real software GL packed-depth shadows/SSAO and Vulkan forced/direct
   paths each matched 101,376 analytic pixels, 8,256 contact probes and 3,072
@@ -200,3 +202,18 @@ Integrated root CLI `carrot check cli --offline --locked -j1` passed with
 new workspace texture lock. The full Python tooling suite passed **62/62**
 with `CARROT_PACKAGES` bound to the exact development pin; media inventory
 checks include the new original gardener texture.
+
+Further source-checked authoring work adds independent theme/scale preview,
+searchable typed resource bindings/event payloads, and stable keyed repeated
+widget/list table generation; native mounted gates still pending. Custom
+editor extensions now have a bounded typed v2 panel protocol over the existing
+trusted v1 child transaction, with source-checked field/choice/action/stale
+revision regressions; mounted tool panel integration is underway.
+
+Distinct material UV verification: actual llvmpipe Vulkan **and** OpenGL
+single-sample and 4x MSAA rendered one SMH5 material with five authored map
+coordinate streams identically to an independently transformed two-material
+reference (16,384 RGBA channels per frame, delta zero, repeat exact). Wrong
+shared coordinates changed 9,993 / 9,989 channels; the ordinary 48-byte
+vertex path is unchanged, and distinct meshes add 32 immutable bytes per
+corner. Windows x64, Apple Silicon and browser source checks passed.

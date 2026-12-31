@@ -50,7 +50,15 @@ priv use material.{AlphaMode, PbrMaterial}
 priv use mesh.{GpuMesh, MeshWrite}
 priv use occlusion.SsaoConfig
 priv use own.{OwnLook, OwnShader}
-priv use pipeline.{EdgeSamples, ExposureSettings, Render3dConfig, STAGE_A_WGSL, ToneMapMode, packed_ao_shader}
+priv use pipeline.{
+    EdgeSamples,
+    ExposureSettings,
+    Render3dConfig,
+    STAGE_A_WGSL,
+    ToneMapMode,
+    packed_ao_shader,
+    secondary_uv_shader,
+}
 priv use post.{BloomConfig, HdrMemory, HdrPost, radiance_target}
 priv use scene.{INSTANCE_STRIDE_BYTES, OpaqueBatch, RenderQueue, RetainedCommands, TransparentDraw}
 priv use scene.DrawInstance
@@ -256,6 +264,33 @@ priv struct ColorPipelines {
     cutout: Option<RenderPipeline>,
     blend: RenderPipeline,
 }
+// A lazy shader/layout family used only by meshes with distinct map UVs.
+// Its shared groups 0, 1 and 3 have the ordinary renderer's identical layouts.
+priv struct SecondaryPipes {
+    shader: ShaderModule,
+    layouts: Shared<[BindGroupLayout; 4]>,
+    pipeline_layout: PipelineLayout,
+    color: [Option<Shared<ColorPipelines>>; 6],
+    surface: Option<Shared<RenderPipeline>>,
+}
+priv struct SecondaryColor {
+    layouts: Shared<[BindGroupLayout; 4]>,
+    pipelines: Shared<ColorPipelines>,
+}
+priv struct SecondarySurface {
+    layouts: Shared<[BindGroupLayout; 4]>,
+    pipeline: Shared<RenderPipeline>,
+}
+priv fn feature_entry(mask: usize): str {
+    match mask {
+        0 => "fs_color",
+        1 => "fs_clustered_color",
+        2 => "fs_probes_color",
+        3 => "fs_clustered_probes_color",
+        4 => "fs_ssao_color",
+        _ => "fs_traced_color",
+    }
+}
 priv struct HdrTargets {
     radiance: Texture,
     post: HdrPost,
@@ -285,6 +320,9 @@ struct ForwardRenderer {
     // Shading without clusters, probes or occlusion, built by the first frame that
     // uses it. A renderer with SSAO never does, and it costs a second on Direct3D.
     priv plain: Mutex<Option<Shared<ColorPipelines>>>,
+    priv secondary: Mutex<Option<SecondaryPipes>>,
+    priv secondary_groups: Mutex<Map<u64, Shared<BindGroup>>>,
+    priv secondary_meshes: usize,
     priv layouts: Shared<[BindGroupLayout; 4]>,
     // All forward variants use the same validated, device-local WGSL module.
     priv shader: ShaderModule,
@@ -433,6 +471,9 @@ ForwardRenderer {
             samples,
             motion,
             plain: Mutex.new(Option.None),
+            secondary: Mutex.new(Option.None),
+            secondary_groups: Mutex.new(Map.new()),
+            secondary_meshes: 0,
             layouts: Shared.new(layouts),
             shader,
             flow,
@@ -675,6 +716,9 @@ ForwardRenderer {
         let mut meshes: u64 = 0
         for m in self.meshes.iter() {
             meshes += m.buffer().size()
+            if let Option.Some(extra) = m.secondary_buffer() {
+                meshes += extra.size()
+            }
             if let Option.Some(before) = m.previous_positions() {
                 meshes += before.size()
             }
@@ -825,6 +869,9 @@ ForwardRenderer {
         }
         self.check_cut(&mesh)?
         let id = self.meshes.len() as u32
+        if mesh.secondary_buffer().is_some() {
+            self.secondary_meshes += 1
+        }
         self.meshes.push(mesh)
         self.mesh_edits.push(0)
         Result.Ok(id)
@@ -885,6 +932,17 @@ ForwardRenderer {
         }
         self.check_cut(&mesh)?
         self.gpu_scene = Option.None // indirect vertex count belongs to the old mesh
+        let had_secondary = self.meshes[id as usize].secondary_buffer().is_some()
+        let new_secondary = mesh.secondary_buffer().is_some()
+        if had_secondary {
+            self.secondary_meshes -= 1
+        }
+        if new_secondary {
+            self.secondary_meshes += 1
+        }
+        if had_secondary || new_secondary {
+            self.clear_secondary_groups()
+        }
         self.meshes[id as usize] = mesh
         self.resident = Option.None
         self.sun.invalidate()
@@ -930,6 +988,9 @@ ForwardRenderer {
         let kinds = self.layouts.clone()
         let layout = &kinds.get()[2]
         self.maps.set(device, layout, id, kind, tex, opts, strength)?
+        if self.secondary_meshes != 0 {
+            self.clear_secondary_groups()
+        }
         self.map_changed(id, kind)
         Result.Ok(())
     }
@@ -937,6 +998,9 @@ ForwardRenderer {
     /// until the material's last map is cleared or another map is set.
     fn clear_material_map(&mut self, id: u32, kind: MaterialMap): Result<(), GpuError> {
         self.maps.clear(&self.queue, id, kind)?
+        if self.secondary_meshes != 0 {
+            self.clear_secondary_groups()
+        }
         self.map_changed(id, kind)
         Result.Ok(())
     }
@@ -1165,28 +1229,133 @@ ForwardRenderer {
         }
         Result.Ok(())
     }
-    priv fn color_pipes(&self, d: &Device, entry: str): Result<ColorPipelines, GpuError> {
-        let kinds = self.layouts.clone()
-        let layout = d.pipeline_layout(kinds.get()[0..4])?
+    priv fn make_colors(
+        &self,
+        d: &Device,
+        shader: &ShaderModule,
+        layout: &PipelineLayout,
+        entry: str,
+        cache: Option<&PipelineCache> = Option.None,
+    ): Result<ColorPipelines, GpuError> {
         let color = scene_format(&self.settings)
         let four = self.samples.is_some()
         // BLOCKED: carrot#2264, a driver for Vulkan crashes on a sample mask.
         let cutout = if self.settings.samples == EdgeSamples.Cutouts && d.info().backend != Backend.Vulkan {
             let own = format("{entry}_sampled")
-            Option.Some(build_pipe(d, &self.shader, &layout, color, own.as_str(), false, true, true)?)
+            Option.Some(build_pipe(d, shader, layout, color, own.as_str(), false, true, true)?)
         } else {
             Option.None
         }
-        let cache = self.driver_cache.value()
-        let pipes = ColorPipelines {
-            solid: build_pipe(d, &self.shader, &layout, color, entry, false, true, four, cache)?,
+        Result.Ok(ColorPipelines {
+            solid: build_pipe(d, shader, layout, color, entry, false, true, four, cache)?,
             cutout,
-            blend: build_pipe(d, &self.shader, &layout, color, entry, true, true, four, cache)?,
-        }
-        if !four && cache.is_some() {
+            blend: build_pipe(d, shader, layout, color, entry, true, true, four, cache)?,
+        })
+    }
+    priv fn color_pipes(&self, d: &Device, entry: str): Result<ColorPipelines, GpuError> {
+        let kinds = self.layouts.clone()
+        let layout = d.pipeline_layout(kinds.get()[0..4])?
+        let cache = self.driver_cache.value()
+        let pipes = self.make_colors(d, &self.shader, &layout, entry, cache)?
+        if self.samples.is_none() && cache.is_some() {
             self.driver_cache.persist()
         }
         Result.Ok(pipes)
+    }
+    priv fn create_secondary(&self, d: &Device): Result<SecondaryPipes, GpuError> {
+        let packed = if self.packed_ao { packed_ao_shader(STAGE_A_WGSL) } else { String.new() }
+        let source = if self.packed_ao { packed.as_str() } else { STAGE_A_WGSL }
+        let text = secondary_uv_shader(source)
+        let shader = d.shader(text.as_str())?
+        let layouts = [
+            world_layout(d)?,
+            sample_layout(d, self.packed_ao)?,
+            map_layout(d, secondary: true)?,
+            cluster_layout(d, self.packed_ao)?,
+        ]
+        let pipeline_layout = d.pipeline_layout(layouts[0..4])?
+        Result.Ok(SecondaryPipes {
+            shader,
+            layouts: Shared.new(layouts),
+            pipeline_layout,
+            color: [Option.None, Option.None, Option.None, Option.None, Option.None, Option.None],
+            surface: Option.None,
+        })
+    }
+    priv fn secondary_colors(&self, d: &Device, features: usize): Result<SecondaryColor, GpuError> {
+        self.secondary.lock(|slot|: Result<SecondaryColor, GpuError> {
+            let mut ready = match slot.take() {
+                Option.Some(state) => state,
+                Option.None => self.create_secondary(d)?,
+            }
+            if ready.color[features].is_none() {
+                let made = self.make_colors(d, &ready.shader, &ready.pipeline_layout, feature_entry(features))
+                match made {
+                    Result.Ok(pipes) => { ready.color[features] = Option.Some(Shared.new(pipes)) }
+                    Result.Err(e) => {
+                        *slot = Option.Some(ready)
+                        return Result.Err(e)
+                    }
+                }
+            }
+            let out = SecondaryColor {
+                layouts: ready.layouts.clone(),
+                pipelines: (*ready.color[features].as_ref().unwrap()).clone(),
+            }
+            *slot = Option.Some(ready)
+            Result.Ok(out)
+        })
+    }
+    priv fn secondary_surface(&self, d: &Device): Result<SecondarySurface, GpuError> {
+        self.secondary.lock(|slot|: Result<SecondarySurface, GpuError> {
+            let mut ready = match slot.take() {
+                Option.Some(state) => state,
+                Option.None => self.create_secondary(d)?,
+            }
+            if ready.surface.is_none() {
+                let made = build_pipe(d, &ready.shader, &ready.pipeline_layout, .Rgba16Float, "fs_surface", false)
+                match made {
+                    Result.Ok(pipe) => { ready.surface = Option.Some(Shared.new(pipe)) }
+                    Result.Err(e) => {
+                        *slot = Option.Some(ready)
+                        return Result.Err(e)
+                    }
+                }
+            }
+            let out = SecondarySurface {
+                layouts: ready.layouts.clone(),
+                pipeline: (*ready.surface.as_ref().unwrap()).clone(),
+            }
+            *slot = Option.Some(ready)
+            Result.Ok(out)
+        })
+    }
+    priv fn clear_secondary_groups(&self) {
+        self.secondary_groups.lock(|groups| { groups.clear() })
+    }
+    priv fn secondary_group(&self, layout: &BindGroupLayout, mesh: u32, material: u32): Result<
+        Shared<BindGroup>,
+        GpuError,
+    > {
+        let key = (mesh as u64) << 32 | material as u64
+        self.secondary_groups.lock(|groups|: Result<Shared<BindGroup>, GpuError> {
+            if let Option.Some(group) = groups.get(&key) {
+                return Result.Ok((*group).clone())
+            }
+            let extra = self.meshes[mesh as usize].secondary_buffer().ok_or(reject("secondary coordinates missing"))?
+            let made = Shared.new(self.maps.for_secondary(layout, material, extra)?)
+            // Bound retained combinations while still drawing large unique
+            // mesh/material scenes correctly with a transient group.
+            if groups.len() < 4096 {
+                let _ = groups.insert(key, made.clone())
+            }
+            Result.Ok(made)
+        })
+    }
+    priv fn uses_secondary(&self, mesh: u32, material: u32): bool {
+        self.secondary_meshes != 0
+            && self.meshes[mesh as usize].secondary_buffer().is_some()
+            && self.own.get(&material).is_none()
     }
     priv fn plain_pipes(&self, d: &Device): Result<Shared<ColorPipelines>, GpuError> {
         self.plain.lock(|slot|: Result<Shared<ColorPipelines>, GpuError> {
@@ -1294,12 +1463,19 @@ ForwardRenderer {
         let shadow_group = self.sun.sampled(camera)
         let cluster_group = self.clusters.blank()
         self.ready_cuts(device, q.batches())?
+        let alternate = if self.secondary_meshes != 0
+            && q.batches().iter().any(|b| self.meshes[b.mesh_id as usize].secondary_buffer().is_some()) {
+            Option.Some(self.secondary_surface(device)?)
+        } else {
+            Option.None
+        }
         let mut p = device.command_encoder()?.begin_render_depth(&to.images.normal, &to.images.depth, 0)?
         p.set_pipeline(&to.pipe)?
         p.set_bind_group(0, &self.group)?
         p.set_bind_group(1, shadow_group)?
         p.set_bind_group(3, cluster_group)?
         let mut previous_own = false
+        let mut previous_secondary = false
         for (i, b) in q.batches().iter().enumerate() {
             let mut custom = false
             if let Option.Some(look) = self.own.get(&b.material_id) {
@@ -1310,10 +1486,23 @@ ForwardRenderer {
                 }
             }
             if !custom {
-                if previous_own {
-                    p.set_pipeline(&to.pipe)?
+                if self.meshes[b.mesh_id as usize].secondary_buffer().is_some() {
+                    let uv = alternate.as_ref().ok_or(reject("secondary surface pipeline missing"))?
+                    if !previous_secondary || previous_own {
+                        p.set_pipeline(uv.pipeline.get())?
+                    }
+                    let bind = self.secondary_group(&uv.layouts.get()[2], b.mesh_id, b.material_id)?
+                    p.set_bind_group(2, bind.get())?
+                    previous_secondary = true
+                } else {
+                    if previous_own || previous_secondary {
+                        p.set_pipeline(&to.pipe)?
+                    }
+                    p.set_bind_group(2, self.maps.get(b.material_id))?
+                    previous_secondary = false
                 }
-                p.set_bind_group(2, self.maps.get(b.material_id))?
+            } else {
+                previous_secondary = false
             }
             previous_own = custom
             draw_batch(&mut p, &self.meshes[b.mesh_id as usize], &b, &self.cuts, i)?
@@ -1729,6 +1918,7 @@ ForwardRenderer {
         cluster_group: &BindGroup,
         // Colour pipelines; without them the pass writes motion.
         color: Option<&ColorPipelines>,
+        secondary: Option<&SecondaryColor>,
         gpu: Option<&GpuScene>,
     ): Result<(), GpuError> {
         let mut p = pass
@@ -1746,15 +1936,33 @@ ForwardRenderer {
             }
             let mut holes = false
             let mut owned = false
+            let mut extended = false
             for i in 0..batches.len() {
                 let batch = batches[i]
                 if self.use_own(&mut p, batch.material_id, color.is_some(), false)? {
                     owned = true
+                    extended = false
+                } else if secondary.is_some() && self.uses_secondary(batch.mesh_id, batch.material_id) {
+                    let alt = secondary.unwrap()
+                    let pipes = alt.pipelines.get()
+                    let now = pipes.cutout.is_some() && self.modes[batch.material_id as usize] == AlphaMode.Mask
+                    if !extended || owned || holes != now {
+                        match pipes.cutout {
+                            Option.Some(cut) if now => p.set_pipeline(&cut)?,
+                            _ => p.set_pipeline(&pipes.solid)?,
+                        }
+                    }
+                    let bind = self.secondary_group(&alt.layouts.get()[2], batch.mesh_id, batch.material_id)?
+                    p.set_bind_group(2, bind.get())?
+                    owned = false
+                    extended = true
+                    holes = now
                 } else {
                     let now = cutout.is_some() && self.modes[batch.material_id as usize] == AlphaMode.Mask
-                    if now != holes || owned {
+                    if now != holes || owned || extended {
                         holes = now
                         owned = false
+                        extended = false
                         match cutout {
                             Option.Some(own) if holes => p.set_pipeline(own)?,
                             _ => self.choose(&mut p, color, false)?,
@@ -1782,13 +1990,25 @@ ForwardRenderer {
             p.set_bind_group(1, shadow_group)?
             p.set_bind_group(3, cluster_group)?
             let mut owned = false
+            let mut extended = false
             for item in transparent {
                 if self.use_own(&mut p, item.material_id, color.is_some(), true)? {
                     owned = true
+                    extended = false
+                } else if secondary.is_some() && self.uses_secondary(item.mesh_id, item.material_id) {
+                    let alt = secondary.unwrap()
+                    if !extended || owned {
+                        p.set_pipeline(&alt.pipelines.get().blend)?
+                    }
+                    let bind = self.secondary_group(&alt.layouts.get()[2], item.mesh_id, item.material_id)?
+                    p.set_bind_group(2, bind.get())?
+                    extended = true
+                    owned = false
                 } else {
-                    if owned {
+                    if owned || extended {
                         self.choose(&mut p, color, true)?
                         owned = false
+                        extended = false
                     }
                     p.set_bind_group(2, self.maps.get(item.material_id))?
                 }
@@ -2119,6 +2339,15 @@ ForwardRenderer {
                 Option.None => return Result.Err(reject("lighting pipeline missing")),
             }
         }
+        let secondary = if self.secondary_meshes != 0
+            && (
+                batches.iter().any(|b| self.uses_secondary(b.mesh_id, b.material_id))
+                    || transparent.iter().any(|t| self.uses_secondary(t.mesh_id, t.material_id))
+            ) {
+            Option.Some(self.secondary_colors(device, features)?)
+        } else {
+            Option.None
+        }
         let behind: u32 = if self.hdr.is_some() { 0 } else { clear }
         let encoder = device.command_encoder()?
         self.submit(
@@ -2133,6 +2362,7 @@ ForwardRenderer {
             shadow_group,
             cluster_group,
             Option.Some(color.get()),
+            secondary.as_ref(),
             gpu,
         )?
         let calls = batches.len() + transparent.len()

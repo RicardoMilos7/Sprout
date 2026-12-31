@@ -17,7 +17,7 @@ shell converter or URL downloaded by an importer.
   SMH2 (see below). Skins, animations and external URIs are refused; load
   an animated file with `import_character` (see below).
 
-An SMH2/SMH3/SMH4 model keeps indices, normals, tangents, one UV set per material,
+An SMH2/SMH3/SMH4/SMH5 model keeps indices, normals, tangents, independently authored material UVs,
 metallic-roughness factors, alpha modes, sampler settings and decoded RGBA8
 images:
 
@@ -33,10 +33,14 @@ images:
 - **Material extensions:** SMH4 retains an unlit flag and each map's own
   UV transform (scale, rotation, offset) plus its effective authored set.
   A material may share one coordinate stream, including different set indices
-  whose coordinates match exactly. Distinct coordinate streams on the same
-  primitive still fail explicitly rather than being sampled incorrectly.
-  Color, normal, mask, shadow and secondary base-map sampling use the map's
-  transform; the normal-map tangent derivatives use the linear portion.
+  whose coordinates match exactly. SMH5 adds four raw per-vertex map UV
+  pairs for metal/roughness, normal, occlusion and emission; the original UV
+  carries base-color coordinates (or the first present map). Independently
+  authored source sets and transform overrides survive both static placement
+  and rig corner expansion. A shared stream still writes the older format
+  with no additional bytes. Color/material sampling uses each map's own
+  transform and derivatives; the normal-map tangent derives from that map's
+  raw chart. Masks, shadow coverage and motion use the base-color coordinates.
   Earlier SMH2 and SMH3 artifacts have identity transforms and lit materials.
 - **Limits:** 4,096 parts, 1,024 materials, 128 images and 8 MiB for the whole
   artifact, *including decoded pixels*. A 1024×1024 image is 4 MiB, so larger
