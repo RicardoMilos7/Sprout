@@ -31,6 +31,7 @@ def main():
         subprocess.run([args.carrot, "build", str(HERE), "--locked", "--offline", "--target", "wasm32-browser",
                         "-j1", *(["--release"] if args.release else []), "-o", str(site / "saves.wasm")], check=True)
         shutil.copyfile(adapter, site / "interop.mjs")
+        shutil.copyfile(adapter.with_name("bulk.mjs"), site / "bulk.mjs")
         shutil.copyfile(ROOT / "packages/game/browser/save-slots.mjs", site / "save-slots.mjs")
         browser_check(site, args.chromium, args.isolated_container, root, verifier=HERE / "verify.mjs", need_gpu=False)
 

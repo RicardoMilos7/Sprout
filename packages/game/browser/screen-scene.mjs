@@ -5,6 +5,7 @@
  */
 import {browserFunctions, textFunction, MAX_BROWSER_BYTES} from "./sprout-interop.mjs";
 import {gameSaveFunctions} from "./sprout-save-slots.mjs";
+import {bulkFunctions} from "./sprout-bulk.mjs";
 
 const supported = new Set(["Column", "Row", "Grid", "Stack", "Scroll", "Text", "Button", "Input", "Check", "Slider", "Bar", "Space"]);
 const MAX_SCREENS = 32, MAX_NODES = 10000, MAX_EVENTS = 64;
@@ -227,7 +228,7 @@ export async function screenScene({instantiate, source, startup, game, storage, 
     })],
     ["sprout.scene.error", textFunction(why => { problem(why); return "ok"; })],
   ]);
-  const wasm = await instantiate(source, {functions: browserFunctions(calls, gameSaveFunctions(game, storage, textFunction))});
+  const wasm = await instantiate(source, {functions: browserFunctions(calls, gameSaveFunctions(game, storage, textFunction, bulkFunctions))});
   try {
     if (wasm.callExport("start") !== 1) fail(fault || "Could not start browser scene");
   } catch (error) {
