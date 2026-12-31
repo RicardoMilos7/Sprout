@@ -98,6 +98,10 @@ anything is wrong with it, the game keeps the data it had. An export with a mist
   keeps its value, and duplicate keys are refused. Top-level `Set<T>` fields support
   adding and removing members without an order or duplicates. Sprout serializes
   those sets as arrays, even on a compiler whose standard Set has no JSON serializer.
+- Standard Carrot enums with payloads show typed fields for the chosen variant in both panels.
+  Switching back restores the current session’s draft for each selected object or row. Custom
+  serialization (such as `#[tag]`) uses an authored JSON field instead of guessed controls.
+- `#[edit(min: ..., max: ...)]` bounds what Studio writes. Game code can set other values.
 - Every change is written at once, so a playing game shows it. **Undo** takes it back, unless
   another program changed the file since.
 - **Used by** lists what names the entry: other entries, objects and resources of every scene and
