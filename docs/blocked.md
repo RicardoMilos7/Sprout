@@ -34,7 +34,7 @@ There was nothing to undo for [#2265](https://github.com/RicardoMilos7/carrot/is
 
 Unknown hardware/SDK availability is not by itself a compiler defect.
 
-- [carrot#2288](https://github.com/RicardoMilos7/carrot/issues/2288): official audio decoding cannot seek through hour-long compressed files using bounded memory. Sprout #179 has bounded PCM16 WAV reading/refill, but Ogg/MP3/FLAC long-file decode awaits the official streaming API.
+- [carrot#2288](https://github.com/RicardoMilos7/carrot/issues/2288): official audio decoding cannot seek through hour-long compressed files using bounded memory. The earlier engine only had bounded PCM16 WAV refill. The development pin now supplies FileDecoder, and Sprout #179 migrates all four codecs through the producer; native tests and live-cursor save acceptance remain separate.
 
 ## December 31 open-issue integration: additional upstream reports
 
@@ -101,9 +101,9 @@ passes with the new pin. See [integration status](open-issue-integration-2026-12
 
 ### Workaround details
 
-- [carrot#2311](https://github.com/RicardoMilos7/carrot/issues/2311): directly checking or building a Wasm library can include its native-only tests. A small browser consumer still checks and runs; keep that separate from the native test suite.
+- [carrot#2311](https://github.com/RicardoMilos7/carrot/issues/2311): the earlier direct library check included native-only tests. The new production-root option exists; check each package separately. In particular, native-only C ABI declarations are still rejected where reachable.
 - [carrot#2313](https://github.com/RicardoMilos7/carrot/issues/2313): a capturing iterator predicate allocates even when it cannot escape the lookup. Stage's reload schema comparison uses a direct loop instead.
-- [carrot#2314](https://github.com/RicardoMilos7/carrot/issues/2314): a safe `Option.as_ref` is unavailable at the pin. Keep lifetime-safe owned storage for the uncommon filtered migration input.
+- [carrot#2314](https://github.com/RicardoMilos7/carrot/issues/2314): the old pin lacked a safe `Option.as_ref`. The current development pin provides it; the carry path now uses a borrowed Option. Source checks passed; native regression qualification is pending.
 - [carrot#2315](https://github.com/RicardoMilos7/carrot/issues/2315): decision on opt-in compatible C++ Wasm exception linkage. Freestanding exception-free C objects work; Sprout still needs a production browser physics bridge, not the native archive.
 
 - [carrot#2324](https://github.com/RicardoMilos7/carrot/issues/2324): the interpreter cannot resize an initially empty List; minimal native test passes. Use native test evidence for affected Stage/codec paths.
