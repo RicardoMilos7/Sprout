@@ -92,6 +92,12 @@ system: `screens.set("welcome", "wares", "Seeds, Pots")` a value, and
 each row of that list, and the fields of the row are its values. `ValueFrom`, `OnFrom`,
 `EnabledIf` and `VisibleIf` take the name of a value. Open a screen with
 `screens.open("welcome")`; a value is set after that.
+Studio's **Repeat from example lists** creates the same `Each`/table `each`
+settings from actual loaded sample rows. Choose a stable field that has a unique,
+nonempty value in each example row. An authored table has only one template row:
+the game fills and sorts the supplied list, with `NumberFrom` for numeric fields
+and ordinary `{field}` captions for the others. Examples determine the authoring
+schema; the running game's rows must still provide these fields.
 
 The [Screens workspace in Studio](../editor/README.md#author-game-screens-in-studio)
 works directly on these files. Its development **Design** mode uses the actual

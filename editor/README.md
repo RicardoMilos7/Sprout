@@ -792,7 +792,17 @@ blue/orange or purple/gold). Scale and theme choices only affect this isolated
 preview; they never overwrite the authored theme or a running game's settings.
 Use Project scale / Project theme to restore the project's actual choices.
 Supply example bindings such as
-`{"values":{"treasury":"120"},"rows":{"cities":[{"name":"Harbor"}]}}`.
+`{"values":{"treasury":"120"},"rows":{"cities":[{"id":"port","name":"Harbor","gold":"24"}]}}`.
+Under **Repeat from example lists**, select a child widget or table and pick a
+list plus a field that is unique and nonempty across its sample rows (`id`, for
+example). The widget becomes an `Each` template; its key comes from that row.
+A table's **Build table** creates a single bound row template, with sortable
+columns for sample fields common to every row, numeric cells where every sample
+value is a finite number, and the same stable row-key field. This replaces the
+selected table's columns in one undoable edit; choose Undo to recover them.
+The preview and game evaluate their real list values, not copies of sample data.
+Systems can supply that list through `screens.fill`; arbitrary ECS definitions
+are not inferred by this sample-driven picker.
 
 The development **Design** mode selects the real mounted widget when you click
 it. Drag a palette item, an outline row or a visible element into a container

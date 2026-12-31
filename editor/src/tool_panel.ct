@@ -1,0 +1,611 @@
+//! Declarative native editor panels over the explicitly trusted child-tool
+//! boundary. The panel is data; Studio owns its Radish controls and only
+//! applies ordinary undoable scene commands after a separate approval.
+priv use std.serialize.deny_unknown_fields
+
+priv use json
+priv use sprout_commands.CommandError
+
+priv use model.EditorModel
+priv use recovery.recovery_digest
+priv use tool_protocol.{
+    EditorToolEdit,
+    EditorToolReply,
+    EditorToolRequest,
+    MAX_TOOL_REPLY,
+    apply_tool_value,
+    prepare_tool,
+    preview_tool_value,
+    run_trusted_tool,
+}
+
+/// Version of the ordinary custom-panel protocol. The nested scene request
+/// and reply use editor tool protocol 1 unchanged.
+const EDITOR_PANEL_PROTOCOL: u32 = 2
+priv const MAX_FIELDS: usize = 32
+priv const MAX_ACTIONS: usize = 16
+priv const MAX_CHOICES: usize = 16
+priv const MAX_FIELD_TEXT: usize = 1024
+
+/// One stable choice, identified by a short key rather than its display words.
+#[deny_unknown_fields]
+struct EditorPanelChoice : Clone, Debug, Serialize, Deserialize {
+    id: String,
+    label: String,
+}
+
+/// A finite set of ordinary host-rendered controls. No script, callback,
+/// path, shader, URL or native widget handle crosses this protocol.
+#[deny_unknown_fields]
+enum EditorPanelControl : Clone, Debug, Serialize, Deserialize {
+    ReadOnly { text: String },
+    Text { value: String, maximum: usize },
+    Integer { value: i64, minimum: i64, maximum: i64 },
+    Toggle { value: bool },
+    Choice { value: String, choices: List<EditorPanelChoice> },
+}
+
+#[deny_unknown_fields]
+struct EditorPanelField : Clone, Debug, Serialize, Deserialize {
+    id: String,
+    label: String,
+    control: EditorPanelControl,
+}
+
+/// Buttons address actions within the already selected trusted program.
+#[deny_unknown_fields]
+struct EditorPanelAction : Clone, Debug, Serialize, Deserialize {
+    id: String,
+    label: String,
+}
+
+#[deny_unknown_fields]
+struct EditorPanel : Clone, Debug, Serialize, Deserialize {
+    id: String,
+    title: String,
+    description: String,
+    fields: List<EditorPanelField>,
+    actions: List<EditorPanelAction>,
+}
+
+/// A draft belongs to Studio. Invalid partial integer input can be edited
+/// without reaching a child process. Invocation parses and checks it.
+struct EditorPanelDraft : Clone, Debug {
+    id: String,
+    text: String,
+}
+
+/// Values sent to a tool after validation; no UI callbacks or user paths.
+enum EditorPanelValue : Clone, Eq, Debug, Serialize, Deserialize {
+    Text(String),
+    Integer(i64),
+    Toggle(bool),
+    Choice(String),
+}
+
+#[deny_unknown_fields]
+struct EditorPanelInput : Clone, Debug, Serialize, Deserialize {
+    id: String,
+    value: EditorPanelValue,
+}
+
+#[deny_unknown_fields]
+struct EditorPanelRequest : Clone, Serialize, Deserialize {
+    protocol: u32,
+    scene: EditorToolRequest,
+    panel: Option<String>,
+    values: List<EditorPanelInput>,
+}
+EditorPanelRequest {
+    /// Borrow the typed value for an interactive field by stable ID.
+    fn value(&self, id: str): Option<&EditorPanelValue> {
+        self.values.iter().find(|field| field.id.as_str() == id).map(|field| &field.value)
+    }
+}
+
+#[deny_unknown_fields]
+struct EditorPanelReply : Clone, Serialize, Deserialize {
+    protocol: u32,
+    scene: EditorToolReply,
+    panel: EditorPanel,
+}
+
+/// Result of decoding and dry-running a panel reply. A host must still ask
+/// before applying the proposed edits to the real model.
+struct EditorPanelPreview : Clone {
+    panel: EditorPanel,
+    edits: List<EditorToolEdit>,
+}
+
+priv fn panel_error(words: str): CommandError {
+    CommandError {
+        code: "editor_panel".to_string(),
+        location: "/editor-tool/panel".to_string(),
+        message: words.to_string(),
+        suggestion: "Check the selected tool's panel schema, action and current draft.".to_string(),
+    }
+}
+
+priv fn key_ok(key: str): bool {
+    !key.is_empty()
+        && key.len() <= 96
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+priv fn label_ok(label: str): bool {
+    !label.trim().is_empty()
+        && label.len() <= 192
+        && !label.contains("\0")
+        && !label.contains("\n")
+        && !label.contains("\r")
+}
+
+priv fn ordinary_text(text: str, limit: usize): bool {
+    text.len() <= limit && !text.contains("\0")
+}
+
+priv fn one_line(text: str, limit: usize): bool {
+    ordinary_text(text, limit) && !text.contains("\n") && !text.contains("\r")
+}
+
+/// Validate the complete bounded schema before Studio stores a panel.
+fn check_editor_panel(panel: &EditorPanel): Result<(), CommandError> {
+    if !key_ok(panel.id.as_str())
+        || !label_ok(panel.title.as_str())
+        || !ordinary_text(panel.description.as_str(), 4096)
+        || panel.fields.len() > MAX_FIELDS
+        || panel.actions.is_empty()
+        || panel.actions.len() > MAX_ACTIONS {
+        return Result.Err(panel_error("Invalid panel title, description, ID or control count."))
+    }
+    let mut keys = Set<String>.new()
+    for field in panel.fields.iter() {
+        if !key_ok(field.id.as_str()) || !label_ok(field.label.as_str()) || !keys.insert(field.id.clone()) {
+            return Result.Err(panel_error("Invalid or duplicate panel field."))
+        }
+        let good = match field.control {
+            EditorPanelControl.ReadOnly { text } => ordinary_text(text.as_str(), 4096),
+            EditorPanelControl.Text { value, maximum } =>
+                maximum > 0 && maximum <= MAX_FIELD_TEXT && one_line(value.as_str(), maximum),
+            EditorPanelControl.Integer { value, minimum, maximum } => minimum <= value && value <= maximum,
+            EditorPanelControl.Toggle { value: _ } => true,
+            EditorPanelControl.Choice { value, choices } => {
+                let mut ids = Set<String>.new()
+                !choices.is_empty()
+                    && choices.len() <= MAX_CHOICES
+                    && choices
+                        .iter()
+                        .all(|choice|
+                            key_ok(choice.id.as_str())
+                            && label_ok(choice.label.as_str())
+                            && ids.insert(choice.id.clone()))
+                    && choices.iter().any(|choice| choice.id == value)
+            }
+        }
+        if !good {
+            return Result.Err(panel_error(format("Invalid panel field {} or its constraints.", field.id).as_str()))
+        }
+    }
+    for action in panel.actions.iter() {
+        if !key_ok(action.id.as_str()) || !label_ok(action.label.as_str()) || !keys.insert(action.id.clone()) {
+            return Result.Err(panel_error("Invalid or duplicate panel action."))
+        }
+    }
+    Result.Ok(())
+}
+
+/// A checked panel begins with one independently owned draft per interactive
+/// field. Read-only text is never included in the child input.
+fn editor_panel_drafts(panel: &EditorPanel): Result<List<EditorPanelDraft>, CommandError> {
+    check_editor_panel(panel)?
+    let mut drafts = List<EditorPanelDraft>.with_capacity(panel.fields.len())
+    for field in panel.fields.iter() {
+        let text = match field.control {
+            EditorPanelControl.ReadOnly { text: _ } => continue,
+            EditorPanelControl.Text { value, maximum: _ } => value.clone(),
+            EditorPanelControl.Integer { value, minimum: _, maximum: _ } => format("{}", value),
+            EditorPanelControl.Toggle { value } => if value { "true".to_string() } else { "false".to_string() }
+            EditorPanelControl.Choice { value, choices: _ } => value.clone(),
+        }
+        drafts.push(EditorPanelDraft { id: field.id.clone(), text })
+    }
+    Result.Ok(drafts)
+}
+
+priv fn draft_value(field: &EditorPanelField, draft: &EditorPanelDraft): Result<EditorPanelValue, CommandError> {
+    let label = field.label.as_str()
+    let invalid = || panel_error(format("Invalid value for {}.", label).as_str())
+    match field.control {
+        EditorPanelControl.ReadOnly { text: _ } => Result.Err(invalid()),
+        EditorPanelControl.Text { value: _, maximum } => {
+            if !one_line(draft.text.as_str(), maximum) {
+                return Result.Err(invalid())
+            }
+            Result.Ok(EditorPanelValue.Text(draft.text.clone()))
+        }
+        EditorPanelControl.Integer { value: _, minimum, maximum } => {
+            let number = i64
+                .parse(draft.text.as_str())
+                .map_err(
+                    |_| panel_error(format("{} needs a whole number.", label).as_str()),
+                )?
+            if number < minimum || number > maximum {
+                return Result.Err(
+                    panel_error(format("{} must be between {} and {}.", label, minimum, maximum).as_str()),
+                )
+            }
+            Result.Ok(EditorPanelValue.Integer(number))
+        }
+        EditorPanelControl.Toggle { value: _ } => match draft.text.as_str() {
+            "true" => Result.Ok(EditorPanelValue.Toggle(true)),
+            "false" => Result.Ok(EditorPanelValue.Toggle(false)),
+            _ => Result.Err(invalid()),
+        }
+        EditorPanelControl.Choice { value: _, choices } => {
+            if !choices.iter().any(|choice| choice.id == draft.text) {
+                return Result.Err(invalid())
+            }
+            Result.Ok(EditorPanelValue.Choice(draft.text.clone()))
+        }
+    }
+}
+
+priv fn control_tag(control: &EditorPanelControl): u8 {
+    match *control {
+        EditorPanelControl.ReadOnly { text: _ } => 0,
+        EditorPanelControl.Text { value: _, maximum: _ } => 1,
+        EditorPanelControl.Integer { value: _, minimum: _, maximum: _ } => 2,
+        EditorPanelControl.Toggle { value: _ } => 3,
+        EditorPanelControl.Choice { value: _, choices: _ } => 4,
+    }
+}
+
+/// Preserve compatible, valid drafts when the owner explicitly reloads
+/// the same panel from a newly built trusted tool. New or incompatible
+/// controls start from the new definition's defaults.
+fn reload_editor_panel_drafts(
+    next: &EditorPanel,
+    before: &EditorPanel,
+    prior: [EditorPanelDraft],
+): Result<List<EditorPanelDraft>, CommandError> {
+    let mut drafts = editor_panel_drafts(next)?
+    if next.id != before.id {
+        return Result.Ok(drafts)
+    }
+    for draft in drafts.iter_mut() {
+        let id = draft.id.as_str()
+        let field = next.fields.iter().find(|field| field.id.as_str() == id) orelse continue
+        let old_field = before.fields.iter().find(|field| field.id.as_str() == id) orelse continue
+        let old = prior.iter().find(|old| old.id.as_str() == id) orelse continue
+        if control_tag(&field.control) == control_tag(&old_field.control) && draft_value(field, old).is_ok() {
+            draft.text = old.text.clone()
+        }
+    }
+    Result.Ok(drafts)
+}
+
+/// Validate all draft values in the declared field order. Every interactive
+/// field must have exactly one draft, and there may be no extra fields.
+fn prepare_editor_panel(
+    model: &EditorModel,
+    action: str,
+    panel: Option<&EditorPanel>,
+    drafts: [EditorPanelDraft],
+): Result<EditorPanelRequest, CommandError> {
+    if drafts.len() > MAX_FIELDS {
+        return Result.Err(panel_error("Too many panel draft fields."))
+    }
+    for draft in drafts {
+        if !key_ok(draft.id.as_str()) || draft.text.len() > MAX_FIELD_TEXT {
+            return Result.Err(panel_error("Invalid panel draft size or field ID."))
+        }
+    }
+    let Option.Some(panel) = panel else {
+        if !drafts.is_empty() {
+            return Result.Err(panel_error("Opening a panel does not take draft fields."))
+        }
+        return Result.Ok(EditorPanelRequest {
+            protocol: EDITOR_PANEL_PROTOCOL,
+            scene: prepare_tool(model, action)?,
+            panel: Option.None,
+            values: .new(),
+        })
+    }
+    check_editor_panel(panel)?
+    if !panel.actions.iter().any(|button| button.id.as_str() == action) {
+        return Result.Err(panel_error("The panel did not declare that action."))
+    }
+    let mut values = List<EditorPanelInput>.with_capacity(drafts.len())
+    for field in panel.fields.iter() {
+        if let EditorPanelControl.ReadOnly { text: _ } = field.control {
+            continue
+        }
+        let id = field.id.as_str()
+        let draft = drafts
+            .iter()
+            .find(|one| one.id.as_str() == id)
+            .ok_or(
+                panel_error(format("Missing panel field {}.", id).as_str()),
+            )?
+        values.push(EditorPanelInput { id: field.id.clone(), value: draft_value(&field, draft)? })
+    }
+    if values.len() != drafts.len() {
+        return Result.Err(panel_error("Duplicate or unexpected panel draft fields."))
+    }
+    Result.Ok(EditorPanelRequest {
+        protocol: EDITOR_PANEL_PROTOCOL,
+        scene: prepare_tool(model, action)?,
+        panel: Option.Some(panel.id.clone()),
+        values,
+    })
+}
+
+/// A worker invokes a binary expressly selected by the editor owner.
+/// Reopening a panel executes a new invocation through the same trust check.
+fn run_editor_panel(executable: str, request: &EditorPanelRequest, timeout_ms: u64 = 3000): Result<
+    String,
+    CommandError,
+> {
+    let source = json.to_string(request).map_err(|why| panel_error(format("Encode panel request: {}", why).as_str()))?
+    run_trusted_tool(executable, source.as_str(), timeout_ms)
+}
+
+priv fn panel_reply(request: &EditorPanelRequest, text: str): Result<EditorPanelReply, CommandError> {
+    if text.len() > MAX_TOOL_REPLY {
+        return Result.Err(panel_error("The editor panel reply exceeds its byte limit."))
+    }
+    let reply = json
+        .from_str<EditorPanelReply>(text)
+        .map_err(|why| panel_error(format("Decode editor panel: {}", why).as_str()))?
+    let identity = reply.panel.id.as_str()
+    if reply.protocol != EDITOR_PANEL_PROTOCOL
+        || request.protocol != EDITOR_PANEL_PROTOCOL
+        || request.panel.is_some_and(|id| id.as_str() != identity) {
+        return Result.Err(panel_error("The tool replied with a different panel or protocol."))
+    }
+    check_editor_panel(&reply.panel)?
+    Result.Ok(reply)
+}
+
+/// Check a reply's schema and preview scene edits against the captured
+/// scene. A response is data until the owner explicitly approves its edits.
+fn preview_editor_panel(request: &EditorPanelRequest, text: str): Result<EditorPanelPreview, CommandError> {
+    let reply = panel_reply(request, text)?
+    let edits = preview_tool_value(&request.scene, reply.scene)?
+    Result.Ok(EditorPanelPreview { panel: reply.panel, edits })
+}
+
+/// A stale result must not replace the visible panel, even with no edits.
+fn editor_panel_current(model: &EditorModel, request: &EditorPanelRequest): bool {
+    model.version() == request.scene.revision
+        && model.snapshot().is_ok_and(|text| recovery_digest(text.as_str()) == request.scene.digest)
+}
+
+/// Revalidate the panel and original scene receipt, then apply one normal
+/// undoable transaction through the existing headless editor command model.
+fn apply_editor_panel(
+    model: &mut EditorModel,
+    request: &EditorPanelRequest,
+    text: str,
+): Result<usize, CommandError> {
+    let reply = panel_reply(request, text)?
+    apply_tool_value(model, &request.scene, reply.scene)
+}
+
+priv fn fixture_panel(): EditorPanel {
+    EditorPanel {
+        id: "region".to_string(),
+        title: "Region editor".to_string(),
+        description: "Edit a selected province.".to_string(),
+        fields: [
+            EditorPanelField {
+                id: "info".to_string(),
+                label: "Selection".to_string(),
+                control: EditorPanelControl.ReadOnly { text: "One province".to_string() },
+            },
+            EditorPanelField {
+                id: "name".to_string(),
+                label: "Name".to_string(),
+                control: EditorPanelControl.Text { value: "Valley".to_string(), maximum: 64 },
+            },
+            EditorPanelField {
+                id: "number".to_string(),
+                label: "Region number".to_string(),
+                control: EditorPanelControl.Integer { value: 7, minimum: 1, maximum: 99 },
+            },
+            EditorPanelField {
+                id: "prefix".to_string(),
+                label: "Use a prefix".to_string(),
+                control: EditorPanelControl.Toggle { value: true },
+            },
+            EditorPanelField {
+                id: "zone".to_string(),
+                label: "Geographic area".to_string(),
+                control: EditorPanelControl.Choice {
+                    value: "north".to_string(),
+                    choices: [
+                        EditorPanelChoice { id: "north".to_string(), label: "North".to_string() },
+                        EditorPanelChoice { id: "south".to_string(), label: "South".to_string() },
+                    ].to_list(),
+                },
+            },
+        ].to_list(),
+        actions: [
+            EditorPanelAction { id: "region.rename".to_string(), label: "Rename selected".to_string() },
+        ].to_list(),
+    }
+}
+
+test "custom panel schema has bounded ordinary controls, unique keys and choices" {
+    let mut panel = fixture_panel()
+    let drafts = editor_panel_drafts(&panel).unwrap()
+    assert_eq(drafts.len(), 4)?
+    assert_eq((drafts[0].id.as_str(), drafts[0].text.as_str()), ("name", "Valley"))?
+    assert_eq(drafts[1].text.as_str(), "7")?
+    assert_eq(drafts[2].text.as_str(), "true")?
+    assert_eq(drafts[3].text.as_str(), "north")?
+    panel.fields[1].id = "info".to_string()
+    assert(check_editor_panel(&panel).is_err())?
+    panel = fixture_panel()
+    panel.fields[1].control = EditorPanelControl.Text { value: "test".to_string(), maximum: MAX_FIELD_TEXT + 1 }
+    assert(check_editor_panel(&panel).is_err())?
+    panel = fixture_panel()
+    panel.fields[2].control = EditorPanelControl.Integer { value: 1, minimum: 5, maximum: 2 }
+    assert(check_editor_panel(&panel).is_err())?
+    panel = fixture_panel()
+    panel.fields[4].control = EditorPanelControl.Choice {
+        value: "missing".to_string(),
+        choices: [EditorPanelChoice { id: "north".to_string(), label: "North".to_string() }].to_list(),
+    }
+    assert(check_editor_panel(&panel).is_err())?
+    panel = fixture_panel()
+    panel.actions[0].id = "../executable".to_string()
+    assert(check_editor_panel(&panel).is_err())?
+    panel = fixture_panel()
+    panel.description = "x".repeat(4097)
+    assert(check_editor_panel(&panel).is_err())?
+}
+
+priv fn fixture_editor(): EditorModel {
+    let mut editor = EditorModel.new("0000000000000001").unwrap()
+    editor
+        .dispatch(
+            "create_entity",
+            r#"{"id":"0000000000000001","name":"Root","parent":null,"position":{"x":0,"y":0,"z":0}}"#,
+        )
+        .unwrap()
+    editor
+}
+
+test "custom panel draft values become typed inputs and reject invalid actions or missing fields" {
+    let editor = fixture_editor()
+    let panel = fixture_panel()
+    let opening = prepare_editor_panel(
+        &editor,
+        "region.open",
+        Option.None,
+        List<EditorPanelDraft>.new().as_slice(),
+    ).unwrap()
+    assert(opening.panel.is_none() && opening.values.is_empty())?
+    let mut drafts = editor_panel_drafts(&panel).unwrap()
+    let typed = prepare_editor_panel(&editor, "region.rename", Option.Some(&panel), drafts.as_slice()).unwrap()
+    assert_eq(typed.panel.as_ref().unwrap().as_str(), "region")?
+    assert_eq(*typed.value("number").unwrap(), EditorPanelValue.Integer(7))?
+    assert_eq(*typed.value("prefix").unwrap(), EditorPanelValue.Toggle(true))?
+    assert(typed.value("info").is_none())?
+    assert(prepare_editor_panel(&editor, "not.declared", Option.Some(&panel), drafts.as_slice()).is_err())?
+    drafts[1].text = "100".to_string()
+    assert(prepare_editor_panel(&editor, "region.rename", Option.Some(&panel), drafts.as_slice()).is_err())?
+    drafts[1].text = "-".to_string()
+    assert(prepare_editor_panel(&editor, "region.rename", Option.Some(&panel), drafts.as_slice()).is_err())?
+    drafts[1].text = "9".to_string()
+    drafts[3].text = "other".to_string()
+    assert(prepare_editor_panel(&editor, "region.rename", Option.Some(&panel), drafts.as_slice()).is_err())?
+    drafts[3].text = "south".to_string()
+    drafts[0].text = "🌱".repeat(300)
+    assert(prepare_editor_panel(&editor, "region.rename", Option.Some(&panel), drafts.as_slice()).is_err())?
+    drafts[0].text = "New Valley".to_string()
+    drafts[1].id = "name".to_string()
+    assert(prepare_editor_panel(&editor, "region.rename", Option.Some(&panel), drafts.as_slice()).is_err())?
+}
+
+priv fn fixture_reply(request: &EditorPanelRequest, panel: EditorPanel, edits: List<EditorToolEdit>): EditorPanelReply {
+    EditorPanelReply {
+        protocol: EDITOR_PANEL_PROTOCOL,
+        scene: EditorToolReply {
+            protocol: request.scene.protocol,
+            action: request.scene.action.clone(),
+            revision: request.scene.revision,
+            digest: request.scene.digest.clone(),
+            edits,
+        },
+        panel,
+    }
+}
+
+test "custom panel proposals preview and apply one checked undo transaction, never stale or invalid replies" {
+    let mut editor = fixture_editor()
+    let panel = fixture_panel()
+    let drafts = editor_panel_drafts(&panel).unwrap()
+    let request = prepare_editor_panel(&editor, "region.rename", Option.Some(&panel), drafts.as_slice()).unwrap()
+    let original = editor.snapshot().unwrap()
+    let mut reply = fixture_reply(
+        &request,
+        panel,
+        [
+            EditorToolEdit {
+                command: "rename_entity".to_string(),
+                params_json: r#"{"id":"0000000000000001","name":"West Valley"}"#.to_string(),
+            },
+        ].to_list(),
+    )
+    reply.panel.id = "different".to_string()
+    assert(preview_editor_panel(&request, json.to_string(&reply).unwrap().as_str()).is_err())?
+    reply.panel.id = "region".to_string()
+    reply.scene.edits.push(EditorToolEdit { command: "scene.load".to_string(), params_json: r#"{}"#.to_string() })
+    assert(preview_editor_panel(&request, json.to_string(&reply).unwrap().as_str()).is_err())?
+    assert(apply_editor_panel(&mut editor, &request, json.to_string(&reply).unwrap().as_str()).is_err())?
+    assert_eq(editor.snapshot().unwrap(), original)?
+    let _ = reply.scene.edits.pop()
+    let encoded = json.to_string(&reply).unwrap()
+    let preview = preview_editor_panel(&request, encoded.as_str()).unwrap()
+    assert_eq(preview.panel.title.as_str(), "Region editor")?
+    assert_eq(preview.edits.len(), 1)?
+    assert_eq(editor.snapshot().unwrap(), original)?
+    assert(editor_panel_current(&editor, &request))?
+    assert_eq(apply_editor_panel(&mut editor, &request, encoded.as_str()).unwrap(), 1)?
+    assert(editor.snapshot().unwrap().contains("West Valley"))?
+    assert(!editor_panel_current(&editor, &request))?
+    assert(apply_editor_panel(&mut editor, &request, encoded.as_str()).is_err())?
+    editor.dispatch("undo", r#"{}"#).unwrap()
+    assert_eq(editor.snapshot().unwrap(), original)?
+}
+
+test "a trusted native child can open a custom panel, while failed invocations publish nothing" {
+    if target.os == target.Os.Linux {
+        let editor = fixture_editor()
+        let request = prepare_editor_panel(
+            &editor,
+            "region.open",
+            Option.None,
+            List<EditorPanelDraft>.new().as_slice(),
+        ).unwrap()
+        let reply = fixture_reply(&request, fixture_panel(), .new())
+        let encoded = json.to_string(&reply).unwrap()
+        let dir = tempfile.TempDir.new().unwrap()
+        let path = dir.join("fixture-panel")
+        fs.write(path.as_str(), format("#!/bin/sh\nprintf '%s' '{}'\n", encoded).as_bytes()).unwrap()
+        fs.set_permissions(path.as_str(), 0o700).unwrap()
+        let exact = fs.canonicalize(path.as_str()).unwrap()
+        let output = run_editor_panel(exact.as_str(), &request).unwrap()
+        let got = preview_editor_panel(&request, output.as_str()).unwrap()
+        assert_eq(got.panel.id.as_str(), "region")?
+        assert(got.edits.is_empty())?
+        let fail = fs.canonicalize("/usr/bin/false").unwrap()
+        assert(run_editor_panel(fail.as_str(), &request).is_err())?
+        assert_eq(editor.snapshot().unwrap(), request.scene.snapshot)?
+    }
+}
+
+test "explicit panel reload preserves compatible valid drafts but resets changed controls" {
+    let before = fixture_panel()
+    let mut drafts = editor_panel_drafts(&before).unwrap()
+    drafts[0].text = "My Valley".to_string()
+    drafts[1].text = "88".to_string()
+    drafts[2].text = "false".to_string()
+    drafts[3].text = "south".to_string()
+    let mut next = fixture_panel()
+    next.fields[2].control = EditorPanelControl.Integer { value: 3, minimum: 1, maximum: 10 }
+    next.fields[4].control = EditorPanelControl.Choice {
+        value: "east".to_string(),
+        choices: [EditorPanelChoice { id: "east".to_string(), label: "East".to_string() }].to_list(),
+    }
+    let preserved = reload_editor_panel_drafts(&next, &before, drafts.as_slice()).unwrap()
+    assert_eq(preserved[0].text.as_str(), "My Valley")?
+    assert_eq(preserved[1].text.as_str(), "3")?
+    assert_eq(preserved[2].text.as_str(), "false")?
+    assert_eq(preserved[3].text.as_str(), "east")?
+    next.id = "different".to_string()
+    let replaced = reload_editor_panel_drafts(&next, &before, drafts.as_slice()).unwrap()
+    assert_eq(replaced[0].text.as_str(), "Valley")?
+}
