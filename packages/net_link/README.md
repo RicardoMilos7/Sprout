@@ -94,6 +94,16 @@ model between endpoints. It compares all authoritative and client inputs and
 requires both dropped packets and real reliable retransmission. Local
 loopback does not establish physical-device Internet latency or full game
 state parity.
+### Verified WebSocket admission
+
+New native clients offer `sprout-join-v1` and wait for server admission on the
+join worker. A successful TLS upgrade by itself does not mean they have a seat.
+Browser clients may offer the same WebSocket subprotocol. Send the pass as the
+first text frame; wait for `sprout-seat-accepted`, then begin game packets. A
+wrong pass or full lobby closes with a policy refusal. The acknowledgement is
+omitted for older browser clients that do not offer the subprotocol, so their
+existing binary-only receive handler remains compatible. New native clients
+report that an older server needs an update rather than claiming they joined.
 
 ### 200 connected browser peers
 
@@ -118,8 +128,8 @@ python3 packages/net_link/examples/bench_ws.py /tmp/ws_fleet --pairs 3
 Separate server and client processes opened 200 concurrent TLS WebSockets and
 verified 1,600 exact echo payloads per run. On Linux x86-64 with Carrot
 `21d84931de7f`, three alternating runs per path recorded server peak threads
-**412 → 14**, median server peak RSS **36,068 → 28,432 KiB**, and median server
-CPU time **12.24 → 6.94 seconds** (process CPU, not wall time). The reactor
-CPU range was 2.86–7.58 seconds on the shared runner. This is a loopback fleet
+**412 → 13**, median server peak RSS **37,988 → 29,700 KiB**, and median server
+CPU time **13.07 → 3.84 seconds** (process CPU, not wall time). The reactor
+CPU range was 2.77–4.62 seconds on the shared runner. This is a loopback fleet
 measurement, not a physical two-computer session or a WAN capacity claim.
 `--reactor-only` skips the thread-per-peer comparison on small hosts.

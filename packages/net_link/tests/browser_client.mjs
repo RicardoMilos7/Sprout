@@ -1,7 +1,8 @@
 // Joins a Sprout server the way a web page does: only what every browser has.
 // Node checks it here: NODE_EXTRA_CA_CERTS=cert.pem node browser_client.mjs wss://localhost:7777/
 const url = process.argv[2];
-const socket = new WebSocket(url);
+const socket = new WebSocket(url, "sprout-join-v1");
+let admitted = false;
 socket.binaryType = "arraybuffer";
 
 // What NetClient sends first. A web game takes these bytes from NetClient.outgoing.
@@ -17,9 +18,14 @@ const late = setTimeout(() => fail("no answer in 10 s"), 10000);
 socket.onerror = (e) => fail(e.message ?? "the connection failed");
 socket.onopen = () => {
   socket.send(""); // the pass, as text
-  socket.send(asked.buffer);
 };
 socket.onmessage = ({ data }) => {
+  if (!admitted) {
+    if (data !== "sprout-seat-accepted") return fail("the server never admitted this browser seat");
+    admitted = true;
+    socket.send(asked.buffer);
+    return;
+  }
   const answer = new DataView(data);
   const right = data.byteLength === 16 + 25 && answer.getUint32(0, true) === 0x53505254
     && answer.getUint8(16) === 2 && answer.getBigUint64(17, true) === 0x1234567890n;
