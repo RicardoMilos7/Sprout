@@ -202,3 +202,11 @@ joins the owned worker rather than letting it outlive an unloadable game.
 
 See the actual [normal game systems sample and three-process verification](../../games/net-demo/README.md#replicated-networking-from-ordinary-game-systems).
 The desk is native; the web bridge carries the same pure `sprout_net` packets.
+
+Exact-pin Linux x86-64 Release receipt (Carrot 46770beb526b, actual Chromium
+156.0.8078.159): incorrect certificate pin, ticket and cross-origin rejected;
+native compiled UDP Stage and browser compiled Wasm NetClient used a single
+authority. Browser 49 frames (37 during join), native 62 frames (41 during
+join), both x=600, peer discovery, permitted and rejected RPCs, and two
+clean leaves / two replies on the authority. Local IPv4 loopback, not
+physical machines, latency benchmark, or H3 200-seat test.

@@ -10,7 +10,7 @@ This is a working branch, not a release or a claim that every open issue is clos
 | [#197 Open a large table and change a day of its rows within one frame](https://github.com/RicardoMilos7/Sprout/issues/197) | Stage gate passed; mounted budget partial | 10k/12 columns progressive 512 rows; latest Stage first 2.82ms, 19 further worst 6.83ms, 400 distinct edits worst 2.04ms. Mounted software 38.83ms first and sorted median 10.72ms. Row-local memo revisions and nonmemoized moving geometry wrapper passed 11 native Driver tests (scroll, reorder, accessibility and focus); final performance not established, no reference-PC claim. |
 | [#196 Draw an element of a screen in game code, and show made textures in it](https://github.com/RicardoMilos7/Sprout/issues/196) | Implemented, native pixel tests | Made texture generations, typed drawing events, real 2D and 3D camera captures, stable untouched textures; physical assistive tech not tested. |
 | [#195 See a change of a script in the game within one second](https://github.com/RicardoMilos7/Sprout/issues/195) | Partial | Measured compiler/link/swap and optimized fingerprints, save codec and temporary allocation; real Realm warm reload ~6s, misses 1s. |
-| [#194 Network games: join without waiting, carry more players, and play between real computers](https://github.com/RicardoMilos7/Sprout/issues/194) | Implemented, real local sockets and Wasm | Actual 200 WSS peers, 1600 echoes, thread/RSS/CPU reductions; real UDP+WSS native and compiled Wasm Node sessions; physical separate computers/hosted Chromium/WebTransport pending. |
+| [#194 Network games: join without waiting, carry more players, and play between real computers](https://github.com/RicardoMilos7/Sprout/issues/194) | Implemented, real local sockets and Wasm | Actual 200 WSS peers, 1600 echoes, thread/RSS/CPU reductions; real UDP+WSS native and compiled Wasm Node sessions; actual Chromium WebTransport + native UDP pairing passed later; physical separate computers and 200 H3 peers pending. |
 | [#193 Export games with scenes to the web](https://github.com/RicardoMilos7/Sprout/issues/193) | Partial / capability refusal | Portable browser Pong; browser-target NetClient sample passed real WSS under Node; explicit nonphysics screen-scene-v1 Stage/scene/data/local storage browser profile and CLI source-check passed; actual authored Market Release Wasm ran in Node and real Chromium with staged startup; final CLI ZIP, native Jolt browser scenes remain unverified. |
 | [#192 Export for another system, and leave out files that are not used](https://github.com/RicardoMilos7/Sprout/issues/192) | Partial | Opt-in unused-file pruning, sidecar handling, real extracted Pong on glibc2.36 older loader; actual cross-compiled Linux ARM64 ZIP ran the same 487-tick Pong replay in QEMU; other host outputs and native cross-OS play pending. |
 | [#191 Add plugins from git in Studio, and clean up after a removed one](https://github.com/RicardoMilos7/Sprout/issues/191) | Implemented engine/tool paths | Pinned Git install/update reviews, compatibility and known catalog, removal preview/undo; local tagged Git fixture verified. Project-wide saved scene/prefab removal preview and exact undo implemented, strict Studio lint; native project GUI execution and public remote install pending. |
@@ -101,7 +101,11 @@ pushed to this branch while their remaining hosted/native gates run.
   lifecycle. No full-suite claim.
 - #194: opt-in secure WebTransport integration, separate UDP port and bounded
   actor sharing seats, exact HTTPS origin/path, ticket and framed fallback.
-  Native source and Node WSS regressions pass; actual Sprout HTTP/3 run pending.
+  Native source and Node WSS regressions pass. Actual Chromium 156 Wasm
+  WebTransport + native UDP Stage joined the same authority; 49/62 frames,
+  exact x=600, peers/pong/rejection and two clean leave replies. Wrong pin,
+  ticket and origin refused. This is local real transport, not physical
+  multi-computer or 200 H3 peer scale.
 - #157: ordinary resource handlers can opt into bounded owned disjoint worker
   projections with deterministic publish and serial barriers. Source checks
   pass; actual native Debug **3/3** passed after ordering change-window

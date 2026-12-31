@@ -133,7 +133,11 @@ def main():
                     browser = pw.chromium.launch(
                         executable_path=args.chromium,
                         headless=True,
-                        args=["--disable-dev-shm-usage", "--no-proxy-server"],
+                        # Both test authorities bind IPv4 only. Fix loopback
+                        # resolution (some hosts try ::1 first for QUIC);
+                        # certificate verification and pinning remain intact.
+                        args=["--disable-dev-shm-usage", "--no-proxy-server",
+                              "--host-resolver-rules=MAP localhost 127.0.0.1"],
                         env={**os.environ, "HOME": work, "XDG_CONFIG_HOME": str(root / ".config"),
                              "XDG_CACHE_HOME": str(root / ".cache")},
                     )
