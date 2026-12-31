@@ -423,7 +423,10 @@ region named `flag`. Missing icons show a checkerboard and are logged.
 A window's normal-state frame can use the atlas via
 `"states":[{"control":"window","state":"normal","frame":{"region":"frame","borders":[8,8,8,8]}}]`.
 The borders are left, top, right and bottom; the corners keep their proportion when
-the window is resized or scaled.
+the window is resized or scaled. Buttons can use the same frame records with the `button`
+control name. Provide `normal`, `hover`, `pressed`, `disabled` and `focus` as desired;
+missing artwork falls back to the normal skin. An optional `sound` on a pressed state
+is a project-relative audio file played on the UI bus on activation, including by keyboard.
 
 ## Touchscreen
 
