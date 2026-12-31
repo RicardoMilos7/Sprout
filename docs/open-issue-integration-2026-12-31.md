@@ -73,13 +73,21 @@ pushed to this branch while their remaining hosted/native gates run.
   Source check passes; native multilingual execution and Windows glyph coverage
   remain separate gates.
 - #179: official bounded cancellable FileDecoder integration for four codecs,
-  producer-owned streams and decoded-size policy. Native source checks pass,
-  native PCM/ring tests pending; live listener cursor serialization is not
+  producer-owned streams and decoded-size policy. Native Release audio suite **34/34** (real WAV/FLAC/MP3/Vorbis files, rational interpolation, saved phase, producer/mixer PCM parity, no underruns, cancellation). Live listener cursor serialization is not
   implied by requested-start serialization.
 - #165/#193: atomic no-replace and descriptor-bound bounded reads source-check
-  with native save and project code. Browser slot bulk transfer and bundle
-  integration source-check. Actual Stage export and multipart browser tests
-  remain in qualification.
+  with native save and project code; game_data 7/7 and competing native
+  no-clobber 2/2. Node storage adapter roundtripped 2,097,153 UTF-8 bytes
+  with quota, cancel and cross-namespace refusal; actual authored Stage ran
+  in Node and real HeadlessChrome with a temporary projected startup, not
+  yet the final CLI ZIP. Full native save_io attempt was host-killed; no
+  false runtime pass. Final multipart browser and CLI artifact gates pending.
+- #194: opt-in secure WebTransport integration, separate UDP port and bounded
+  actor sharing seats, exact HTTPS origin/path, ticket and framed fallback.
+  Native source and Node WSS regressions pass; actual Sprout HTTP/3 run pending.
+- #157: ordinary resource handlers can opt into bounded owned disjoint worker
+  projections with deterministic publish and serial barriers. Source checks
+  pass; actual worker rendezvous and benchmark gates pending.
 - Media provenance and notice checks pass with upstream repaired packages.
   All 62 Python tooling tests passed before subsequent source changes; the
   media inventory suite was rerun on each new fixture checkpoint.
