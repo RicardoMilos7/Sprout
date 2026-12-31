@@ -1,0 +1,253 @@
+//! Asynchronous, worker-owned replicated game client. Game systems can keep the
+//! desk in a transient resource: only inputs and immutable frame results cross
+//! the mailbox, not live socket or replication state.
+
+priv use std.channel.{Channel, TryRecv}
+priv use std.target.{Os, os}
+priv use std.time.Instant
+
+priv use sprout_jobs.{FrameLane, FrameSource, LaneError}
+priv use sprout_net.{Call, ClientState, InputCommand, NetClient, NetEntityState, NetRules, RpcArg, RpcError, RpcRegistry}
+priv use tls.TrustStore
+
+priv use client.GameLink
+priv use join.{JoinRoute, check_route, perform}
+priv use server.LinkError
+
+/// A system's pending RPC call. The registry still validates its direction,
+/// schema, encoded size and reliability before anything goes on the wire.
+struct SeatCall {
+    id: u16,
+    args: List<RpcArg>,
+}
+
+/// One simulation input, at the agreed tick rate. A rejected mailbox submission
+/// returns the whole command, so one-shot calls need not be thrown away.
+struct SeatStep {
+    x: i8,
+    y: i8,
+    calls: List<SeatCall>,
+    leave: bool,
+}
+SeatStep {
+    fn move_by(x: i8, y: i8): SeatStep {
+        SeatStep { x, y, calls: .new(), leave: false }
+    }
+    /// Give up the seat, send its final disconnect and close on the worker.
+    fn depart(): SeatStep {
+        SeatStep { x: 0, y: 0, calls: .new(), leave: true }
+    }
+}
+
+/// Why a one-shot RPC could not be queued. A successful reliable submission
+/// still relies on the protocol's ordinary retransmission and acknowledgment.
+enum SeatCallError : Copy, Clone, Eq, Debug {
+    NotPlaying,
+    Rejected(RpcError),
+}
+
+/// One completed replicated view. No sockets or borrowed state in this value.
+struct SeatView {
+    state: ClientState,
+    own: Option<NetEntityState>,
+    others: List<NetEntityState>,
+    calls: List<Call>,
+    /// Each request rejected by the caller's RPC schema appears here.
+    rejected: List<(u16, SeatCallError)>,
+    round_trip_ms: u64,
+    corrections: u64,
+}
+
+priv struct Actor {
+    client: NetClient,
+    connection: Result<Option<GameLink>, LinkError>,
+    start: Instant,
+}
+Actor : FrameSource<SeatStep, Result<SeatView, LinkError>> {
+    fn step(&mut self, input: SeatStep): Result<SeatView, LinkError> {
+        let now = self.start.elapsed().as_millis()
+        let mut rejected = List<(u16, SeatCallError)>.new()
+        match self.connection {
+            Result.Err(e) => return Result.Err(e.clone()),
+            Result.Ok(Option.Some(mut link)) => {
+                for packet in link.receive().into_iter() {
+                    self.client.receive(now, packet.as_slice())
+                }
+                if input.leave {
+                    self.client.leave(now)
+                } else {
+                    self.client.input(now, input.x, input.y)
+                    for call in input.calls.iter() {
+                        if self.client.state() != ClientState.Playing {
+                            rejected.push((call.id, SeatCallError.NotPlaying))
+                        } else if let Result.Err(e) = self.client.call(now, call.id, call.args.as_slice()) {
+                            rejected.push((call.id, SeatCallError.Rejected(e)))
+                        }
+                    }
+                }
+                for packet in self.client.outgoing().into_iter() {
+                    link.send(packet)
+                }
+                if !link.is_open() && !input.leave {
+                    return Result.Err(LinkError.Network("the game connection closed".to_string()))
+                }
+            }
+            Result.Ok(Option.None) => {
+                for call in input.calls.iter() {
+                    rejected.push((call.id, SeatCallError.NotPlaying))
+                }
+            }
+        }
+        let state = self.client.state()
+        // Joining/loss/refusal must not display a stale predicted position.
+        let own = if state == ClientState.Playing { self.client.own() } else { Option.None }
+        let others = if state == ClientState.Playing { self.client.others(now) } else { .new() }
+        let (corrections, _) = self.client.corrections()
+        if input.leave {
+            self.connection = Result.Ok(Option.None)
+        }
+        Result.Ok(SeatView {
+            state,
+            own,
+            others,
+            calls: self.client.calls(),
+            rejected,
+            round_trip_ms: self.client.round_trip_ms(),
+            corrections,
+        })
+    }
+}
+
+/// A process-local connection usable from an ordinary game's systems. Keep it
+/// in a transient resource (never in a saved campaign), submit commands from
+/// Fixed and poll from a frame system. Open, submit and poll do not wait
+/// for DNS, TLS, admission, socket I/O or the simulation worker. Only the final
+/// owner's Drop joins that worker; submit depart for an orderly leave first.
+/// The portable browser must use the browser's own WebSocket bridge.
+struct ClientDesk {
+    priv lane: FrameLane<SeatStep, Result<SeatView, LinkError>>,
+}
+ClientDesk {
+    fn open(
+        route: JoinRoute,
+        trust: TrustStore,
+        password: String,
+        name: String,
+        rules: NetRules,
+        registry: RpcRegistry,
+        predict: Fn(NetEntityState, InputCommand): NetEntityState + Send + Sync,
+    ): Result<ClientDesk, LinkError> {
+        if os == Os.Browser || os == Os.Wasi {
+            return Result.Err(LinkError.Network("native client desk unavailable on this target".to_string()))
+        }
+        check_route(&route, password.as_str())?
+        if name.is_empty() || name.len() > 64 || rules.tick_rate == 0 {
+            return Result.Err(LinkError.Network("invalid replicated player name or tick rate".to_string()))
+        }
+        let make: FnOnce(): Actor + Send = || {
+            // Both the transport and mutable NetClient live on this one thread.
+            let connection = perform(route, trust, password).map(|link| Option.Some(link))
+            let mut client = NetClient.new(rules, registry, name.as_str(), predict)
+            if connection.is_ok() {
+                client.connect(0, random_seed())
+            }
+            Actor { connection, client, start: Instant.now() }
+        }
+        Result.Ok(ClientDesk { lane: FrameLane<SeatStep, Result<SeatView, LinkError>>.open(make) })
+    }
+
+    fn busy(&self): bool {
+        self.lane.is_busy()
+    }
+    /// A busy desk returns the original input. Bound the total number and
+    /// size of calls before making a worker request, even on a silent peer.
+    fn submit(&mut self, input: SeatStep): Result<u64, SeatStep> {
+        if !bounded(&input) {
+            return Result.Err(input)
+        }
+        self.lane.try_submit(input)
+    }
+    /// Exactly one result per accepted command. None while the owner is busy.
+    fn poll(&mut self): Result<Option<Result<SeatView, LinkError>>, LaneError> {
+        self.lane.poll().map(|one| one.map(|reply| reply.result))
+    }
+}
+
+priv fn bounded(input: &SeatStep): bool {
+    if input.calls.len() > 32 || (input.leave && !input.calls.is_empty()) {
+        return false
+    }
+    for call in input.calls.iter() {
+        if call.args.len() > sprout_net.MAX_RPC_ARGS {
+            return false
+        }
+        for arg in call.args.iter() {
+            if let RpcArg.Str(text) = arg {
+                if text.len() > sprout_net.MAX_RPC_STRING_BYTES {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+test "client desk refuses oversize or joining RPCs without losing commands in a busy mailbox" {
+    if os != Os.Browser && os != Os.Wasi {
+        let (cert, key) = x509.generate_self_signed(["127.0.0.1"], 2).unwrap()
+        let pem = cert.to_pem()
+        let config = tls.ServerConfig.from_pem(pem.as_str(), key.to_pem().as_str()).unwrap()
+        let mut trust = TrustStore.empty()
+        trust.add_pem(pem.as_str()).unwrap()
+        // Hold TLS admission across twelve foreground polls. The actor must not
+        // take a second input or advance a call on an unauthenticated seat.
+        let entered = Channel<()>.bounded(1)
+        let release = Channel<()>.bounded(1)
+        let tell = entered.clone()
+        let gate = release.clone()
+        let mut host = server.LinkServer.open("127.0.0.1:0", config, server.LinkRules.standard(), |_p| {
+            let _ = tell.send(())
+            let _ = gate.recv_timeout(time.Duration.from_secs(4))
+            true
+        }).unwrap()
+        let route = JoinRoute.Udp { host: "127.0.0.1".to_string(), port: host.port() }
+        let mut desk = ClientDesk.open(route, trust, "seat".to_string(), "Player".to_string(), NetRules.standard(0),
+            RpcRegistry.new(), |s, c| sprout_net.step_entity_state(s, c, 60)).unwrap()
+        let mut oversized = SeatStep.move_by(0, 0)
+        for _ in 0..33 {
+            oversized.calls.push(SeatCall { id: 44, args: .new() })
+        }
+        let bound = match desk.submit(oversized) { Result.Err(x) => x.calls.len(), _ => 0 }
+        let mut queued = SeatStep.move_by(1, 0)
+        queued.calls.push(SeatCall { id: 44, args: .new() })
+        let accepted = desk.submit(queued).is_ok()
+        let observed = match entered.recv_timeout(time.Duration.from_secs(2)) {
+            TryRecv.Value(_) => true,
+            _ => false,
+        }
+        let mut responsive = true
+        for _ in 0..12 {
+            responsive = responsive && desk.poll().unwrap().is_none() && desk.busy()
+        }
+        let second = match desk.submit(SeatStep.move_by(0, -1)) {
+            Result.Err(one) => one.y == -1,
+            _ => false,
+        }
+        let _ = release.send(())
+        release.close()
+        let start = Instant.now()
+        let mut joined = false
+        let mut rejected = false
+        while start.elapsed() < time.Duration.from_secs(3) {
+            if let Option.Some(frame) = desk.poll().unwrap() {
+                let view = frame.unwrap()
+                joined = view.state == ClientState.Joining
+                rejected = view.rejected == [(44 as u16, SeatCallError.NotPlaying)].to_list()
+                break
+            }
+            let _ = host.receive()
+            time.sleep(time.Duration.from_millis(2))
+        }
+        assert(bound == 33 && accepted && observed && responsive && second && joined && rejected)?
+    }
+}
