@@ -1,7 +1,7 @@
 //! Versioned campaign saves: bounded, self-describing and independent of file I/O.
 //! An SPS2 file stores a constant prefix, a bounded catalog entry, and one
 //! LZ4 block. Lengths and checksums are checked before parsing untrusted JSON.
-priv use std.serialize.default
+priv use std.serialize.{default, skip_serializing_if}
 
 priv use compress.lz4
 priv use json
@@ -92,8 +92,61 @@ struct SlotParents : Clone, Serialize, Deserialize {
     edges: List<(u64, u64)>,
 }
 
+/// A data mod's identity at the moment the campaign was frozen. Kept in the
+/// checksum-covered payload, never inferred from paths on loading.
+struct SlotMod : Clone, Eq, Debug, Serialize, Deserialize {
+    id: String,
+    version: String,
+    sha256: String,
+}
+priv fn no_slot_mods(receipts: &List<SlotMod>): bool {
+    receipts.is_empty()
+}
+fn check_slot_mods(receipts: [SlotMod]): Result<(), String> {
+    if receipts.len() > 64 {
+        return Result.Err("A campaign save records at most 64 mounted mods.".to_string())
+    }
+    let mut ids = Set<String>.new()
+    for r in receipts {
+        if r.id.is_empty()
+            || r.id.len() > 64
+            || !r.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || r.version.is_empty()
+            || r.version.len() > 128
+            || r.sha256.len() != 64
+            || !r.sha256.chars().all(|c| c.is_ascii_hexdigit())
+            || !ids.insert(r.id.clone()) {
+            return Result.Err("A campaign save has an invalid or duplicate mod receipt.".to_string())
+        }
+    }
+    Result.Ok(())
+}
+/// Refuse before restoring anything, and say which exact content differs.
+fn match_slot_mods(saved: [SlotMod], active: [SlotMod]): Result<(), String> {
+    if saved.len() == active.len() && saved.iter().zip(active.iter()).all(|(a, b)| *a == *b) {
+        return Result.Ok(())
+    }
+    let mut faults = List<String>.new()
+    for want in saved {
+        let same = active.iter().find(|here| here.id == want.id)
+        match same {
+            Option.None => faults.push(format("Missing mod {} {}.", want.id, want.version)),
+            Option.Some(here) if here.version != want.version || here.sha256 != want.sha256 => faults.push(
+                format("Mod {} version or content differs (save {}, game {}).", want.id, want.version, here.version),
+            ),
+            _ => {}
+        }
+    }
+    if faults.is_empty() {
+        return Result.Err("Enabled campaign mods or their order differ from this save.".to_string())
+    }
+    Result.Err(faults.join(" "))
+}
+
 struct SlotPack : Clone, Serialize, Deserialize {
     state: SlotData,
+    // Omitting empty receipts keeps old canonical readable checksums unchanged.
+    #[default, skip_serializing_if("no_slot_mods")] mods: List<SlotMod>,
     parents: Option<SlotParents>,
     clock: Option<SlotMoment>,
 }
@@ -101,7 +154,8 @@ SlotPack {
     fn check_shape(&self, limit: SlotLimit): Result<(), String> {
         let _ = SlotLimit.new(limit.bytes, limit.entities)?
         self.state.check_shape_limit(limit.entities, 2)?
-        if self.state.format == 1 && (self.parents.is_some() || self.clock.is_some()) {
+        check_slot_mods(self.mods.as_slice())?
+        if self.state.format == 1 && (self.parents.is_some() || self.clock.is_some() || !self.mods.is_empty()) {
             return Result.Err("legacy slots cannot contain campaign state".to_string())
         }
         if let Option.Some(parents) = self.parents {
@@ -227,7 +281,7 @@ SlotPack {
             return Result.Ok(wire.campaign)
         }
         let state = SlotData.decode(text)?
-        let out = SlotPack { state, parents: Option.None, clock: Option.None }
+        let out = SlotPack { state, mods: .new(), parents: Option.None, clock: Option.None }
         out.check_shape(limit)?
         Result.Ok(out)
     }
@@ -402,6 +456,7 @@ priv fn sample(): SlotPack {
             ].to_list(),
             resources: .new(),
         },
+        mods: .new(),
         parents: Option.Some(SlotParents { edges: [(11 as u64, 0 as u64), (12 as u64, 11 as u64)].to_list() }),
         clock: Option.None,
     }
@@ -495,4 +550,38 @@ test "pretty campaign keeps a bounded verified first-line menu and remains compa
     assert_eq(readable_slot_notes(poisoned_body.as_bytes()[0..newline]).unwrap(), notes)?
     assert(SlotPack.decode_text(poisoned_body.as_str(), limit).is_err())?
     assert(save.encode_readable(&notes, SlotLimit.new(128, 8).unwrap()).is_err())?
+}
+
+test "campaign mod receipts round trip and old saves keep canonical bytes" {
+    let mut pack = sample()
+    let limit = SlotLimit.new(MAX_SLOT_BYTES, 100).unwrap()
+    let blank = json.to_string(&pack).unwrap()
+    assert(!blank.contains("\"mods\""))?
+    assert(json.from_str<SlotPack>(blank.as_str()).unwrap().mods.is_empty())?
+    let autumn = SlotMod { id: "autumn".to_string(), version: "1.0.0".to_string(), sha256: "a".repeat(64) }
+    let winter = SlotMod { id: "winter".to_string(), version: "2.0.0".to_string(), sha256: "b".repeat(64) }
+    pack.mods = [autumn.clone(), winter.clone()].to_list()
+    let readable = pack.encode_text(limit).unwrap()
+    assert_eq(SlotPack.decode_text(readable.as_str(), limit).unwrap().mods, pack.mods.clone())?
+    let stored = pack.encode(&SlotNotes.empty(), limit).unwrap()
+    let came = SlotPack.decode(stored.as_slice(), limit).unwrap()
+    assert_eq(came.mods, pack.mods.clone())?
+    assert(
+        match_slot_mods(came.mods.as_slice(), [winter.clone(), autumn.clone()].to_list().as_slice())
+            .unwrap_err()
+            .contains("order"),
+    )?
+    assert(
+        match_slot_mods(came.mods.as_slice(), [winter.clone()].to_list().as_slice())
+            .unwrap_err()
+            .contains("Missing mod autumn"),
+    )?
+    let changed = SlotMod { sha256: "c".repeat(64), ..autumn.clone() }
+    assert(
+        match_slot_mods(came.mods.as_slice(), [changed, winter].to_list().as_slice())
+            .unwrap_err()
+            .contains("content differs"),
+    )?
+    pack.mods.push(autumn)
+    assert(pack.encode(&SlotNotes.empty(), limit).unwrap_err().contains("duplicate"))?
 }

@@ -207,5 +207,5 @@ Malformed plans are reported; the original project can still start. The native `
 can query `mounted_mods()` and queue a selection with `switch_mods()`. That selection restarts
 play only if the new scene and typed data validate; it does not rewrite `sprout.mods.json`.
 
-Ordinary progress saves remember the exact mod versions and content in mount order. A mismatch
-is reported before loading the save. Campaign-format saves do not yet support mounted mods.
+Ordinary progress and campaign saves remember the exact mod versions and content in mount order.
+A missing or changed mod is reported before loading makes any changes to the game.
