@@ -13,6 +13,26 @@ an authored model, audio, screen image, icon, data directory and dynamic
 keep rule. The native export workflow additionally compares the true CLI
 preview with the actual archive. Cross-OS packaging and an older-Linux
 runtime floor are separate acceptance checks still open.
+## Deterministic simulation (#158)
+
+- `packages/game/examples/deterministic_ticks.ct` runs a real registered fixed
+  system 100,000 times and verifies the whole-run history against an independently
+  calculated integer oracle, not the result of a second invocation of the same
+  executable. Linux x86-64 Release, compiler `b3790790df51`:
+  `sprout-determinism-v1 ticks=100000 hash=15486172965225692437`.
+  The [original four-native-host run](https://github.com/RicardoMilos7/Sprout/actions/runs/52628805215)
+  passed Linux x64 and arm64, Windows x64, macOS arm64, and the final comparison
+  on Carrot `b3790790df51`. The port to `21d84931de7f` passed all-target game
+  source checking and all nine Python receipt/trace tests; its distinct native
+  gate must still pass before it can be called cross-platform verified.
+- Game tests cover exact numeric boundaries and save/inspector round trips,
+  independent saved streams, nonportable nested fields, excluded presentation
+  data, compact digest parity, canonical order and first field differences.
+  Linux x86-64: native Game Debug and Release each 115 passed (8 existing
+  ignores), Studio field/inspector tests 8 passed, exact-pin Studio all-target
+  source check passed, and 9 independent Python receipt/trace tests passed.
+  [Commands and simulation rules](guide/deterministic-games.md). Other native hosts
+  must produce the same receipt; a local Linux run is not evidence for them.
 
 ## December 29 — Two players over a bad network (#58)
 

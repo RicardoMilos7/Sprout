@@ -41,6 +41,7 @@ Look for the `escaped after` log and `Score.seeds = 2` in the final values. The 
 - [Build Cliff Hop](cliff-hop.md) · [Build Crate Room](crate-room.md)
 - [Firefly Night](firefly-night.md): components, systems, a resource, an event, order, a state and a test, one file at a time.
 - [How the game fits together](gameplay.md): data, schedules, tests, and a glossary for Bevy, Godot or Unity developers.
+- [Deterministic simulation](deterministic-games.md): fixed-point arithmetic, seeded streams, and cross-machine replay checks.
 - [Coming from Bevy, Godot or Unity](other-engines.md) · [First-use release checklist](first-play.md)
 - [Game API with real code](../../packages/game/README.md) · [Play and persistence tests](../game-testing.md) · [Studio guide](../../editor/README.md)
 - The [versioned website build](../guide-site.md) bundles the searchable API and both tutorials at the same release.

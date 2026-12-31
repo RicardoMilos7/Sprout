@@ -70,6 +70,9 @@ qualification.
   it with `Screens`. A screen is made again only when something it shows changed, and what the
   player typed, focused and scrolled to stays, also when the code is swapped.
   `games/screens-demo` has both kinds. See [the guide](docs/game-screens.md).
+- A game can keep balances in exact millionths, seed separate repeatable random streams,
+  and trace its simulation by tick, entity and field. See [deterministic games](docs/guide/deterministic-games.md).
+
 - Exported 3D games and Studio's game window have smooth edges that stay steady while
   things move, for less time than before. Under **File → Project settings… → Picture** a project
   can choose another way (`supersampled`, `msaa`, `smaa`, `fxaa`, `off`), draw 3D smaller than the
