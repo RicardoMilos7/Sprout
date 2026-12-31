@@ -146,6 +146,98 @@ priv fn required_extensions(data: [u8]): Result<(), String> {
     }
     Result.Ok(())
 }
+/// Re-encode the JSON only when there are optional metadata fields that the
+/// pinned strict glTF schema cannot read. Preserve each number's exact lexeme.
+priv fn clean_json(value: &json.Value, output: &mut String, extras: &mut bool, extensions: &mut bool) {
+    match *value {
+        json.Value.Null => output.push_str("null"),
+        json.Value.Bool(flag) => output.push_str(if flag { "true" } else { "false" }),
+        json.Value.Number(number) => output.push_str(number.text()),
+        json.Value.String(text) => output.push_str(json.to_string(&text).unwrap().as_str()),
+        json.Value.Array(items) => {
+            output.push('[')
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    output.push(',')
+                }
+                clean_json(item, &mut *output, &mut *extras, &mut *extensions)
+            }
+            output.push(']')
+        }
+        json.Value.Object(entries) => {
+            output.push('{')
+            let mut first = true
+            for pair in entries.iter() {
+                let key = pair.0.as_str()
+                if key == "extras" {
+                    *extras = true
+                    continue
+                }
+                if key == "extensions" || key == "extensionsUsed" {
+                    *extensions = true
+                    continue
+                }
+                if !first {
+                    output.push(',')
+                }
+                first = false
+                output.push_str(json.to_string(&pair.0).unwrap().as_str())
+                output.push(':')
+                clean_json(&pair.1, &mut *output, &mut *extras, &mut *extensions)
+            }
+            output.push('}')
+        }
+    }
+}
+priv fn put32(out: &mut List<u8>, value: u32) {
+    for i in 0..4 {
+        out.push((value >> ((i as u32) * 8)) as u8)
+    }
+}
+priv fn clean_container(data: List<u8>): Result<(List<u8>, List<String>), String> {
+    let old = header(data.as_slice())?
+    let mut notes = List<String>.new()
+    if !old.contains(r#""extras""#)
+        && !old.contains(r#""extensions""#)
+        && !old.contains(r#""extensionsUsed""#)
+        && !old.contains("\\u") {
+        return Result.Ok((data, notes))
+    }
+    let parsed = json.parse_document(old).map_err(|why| format("Invalid glTF JSON: {}", why))?
+    let mut result = String.new()
+    let mut extras = false
+    let mut extensions = false
+    clean_json(parsed.root(), &mut result, &mut extras, &mut extensions)
+    if !extras && !extensions {
+        return Result.Ok((data, notes))
+    }
+    if extras {
+        notes.push("Ignored glTF extras (custom metadata).".to_string())
+    }
+    if extensions {
+        notes.push("Ignored optional glTF extensions; using their standard-model fallback.".to_string())
+    }
+    if data.len() < 4 || u32le(data.as_slice(), 0) != 0x46546c67 {
+        return Result.Ok((result.as_bytes().to_list(), notes))
+    }
+    while result.len() % 4 != 0 {
+        result.push(' ')
+    }
+    let end = 20 + u32le(data.as_slice(), 12) as usize
+    let size = 20 + result.len() + data.len() - end
+    if result.len() > HEADER_LIMIT || size > MODEL_LIMIT {
+        return Result.Err("Normalized model exceeds limits".to_string())
+    }
+    let mut bytes = List<u8>.with_capacity(size)
+    put32(&mut bytes, 0x46546c67)
+    put32(&mut bytes, 2)
+    put32(&mut bytes, size as u32)
+    put32(&mut bytes, result.len() as u32)
+    put32(&mut bytes, 0x4e4f534a)
+    bytes.extend_from_slice(result.as_bytes())
+    bytes.extend_from_slice(data[end..data.len()])
+    Result.Ok((bytes, notes))
+}
 priv fn joined(file: str, uri: str): String {
     let parent = Path.unix(file).parent().unwrap()
     Path.unix(parent.as_str()).join(uri).as_str().to_string()
@@ -156,11 +248,12 @@ struct ModelSource {
     priv bytes: List<u8>,
     priv assets: List<Asset>,
     priv files: List<String>,
+    priv notices: List<String>,
 }
 ModelSource {
     /// Use self-contained model bytes without reading the filesystem.
     fn from_bytes(data: [u8]): ModelSource {
-        ModelSource { bytes: data.to_list(), assets: .new(), files: .new() }
+        ModelSource { bytes: data.to_list(), assets: .new(), files: .new(), notices: .new() }
     }
     /// Resolve .gltf or .glb plus declared buffers/images inside the project.
     /// No more than 128 external files and 64 MiB total external bytes.
@@ -179,7 +272,8 @@ ModelSource {
             files.push(name)
             assets.push(Asset { uri, bytes })
         }
-        Result.Ok(ModelSource { bytes: data, assets, files })
+        let (bytes, notices) = clean_container(data)?
+        Result.Ok(ModelSource { bytes, assets, files, notices })
     }
     fn bytes(&self): [u8] {
         self.bytes.as_slice()
@@ -189,6 +283,10 @@ ModelSource {
     }
     fn character(&self, room: usize): Result<Character, String> {
         import_character_assets(self.bytes.as_slice(), &self.assets, room)
+    }
+    /// Nonfatal loss of metadata or an optional extension fallback.
+    fn warnings(&self): [String] {
+        self.notices.as_slice()
     }
     /// Project-relative names for packaging and dependency tracking.
     fn dependencies(&self): [String] {
@@ -305,5 +403,37 @@ test "required compression extensions tell the user how to convert" {
             Result.Err(why) => assert(why.contains(note))?,
             Result.Ok(_) => assert(false)?,
         }
+    }
+}
+
+#[skip_if(arch: "wasm32")]
+test "optional metadata and extension fallback preserve geometry and report notes" {
+    fs.create_dir_all("project")?
+    let text = TRIANGLE.replace(
+        r#""asset":"#,
+        r#""extras":{"custom":[1.25,2]},"extensionsUsed":["FOO_note"],"extensions":{"FOO_note":{"hello":true}},"asset":"#,
+    )
+    let mut points = List<u8>.new()
+    for f in [0.0 as f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        put32(&mut points, f.to_bits())
+    }
+    fs.write("project/mesh.bin", points.as_slice())?
+    fs.write("project/model.gltf", text.as_bytes())?
+    let mut doc = text
+    while doc.len() % 4 != 0 {
+        doc.push(' ')
+    }
+    let mut glb = List<u8>.new()
+    put32(&mut glb, 0x46546c67)
+    put32(&mut glb, 2)
+    put32(&mut glb, (20 + doc.len()) as u32)
+    put32(&mut glb, doc.len() as u32)
+    put32(&mut glb, 0x4e4f534a)
+    glb.extend_from_slice(doc.as_bytes())
+    fs.write("project/model.glb", glb.as_slice())?
+    for path in ["model.gltf", "model.glb"] {
+        let source = ModelSource.read("project", path).unwrap()
+        assert_eq(source.warnings().len(), 2)?
+        assert_eq(source.model(1024 * 1024).unwrap().vertices[1].position, [1.0, 0.0, 0.0])?
     }
 }

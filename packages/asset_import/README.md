@@ -54,7 +54,12 @@ binary geometry. The live model loader watches each sidecar's size and
 modification time and reloads the model when a sidecar changes or appears.
 For the existing standalone cooked asset recipe, embedded GLB remains the
 supported format. Imported formats/extensions must be supported by the
-official glTF decoder; this is not a Draco or KTX2 transcoder.
+official glTF decoder; this is not a Draco or KTX2 transcoder. Required
+Draco, Meshopt or KTX2 extensions receive conversion instructions. Optional
+metadata and extension fallbacks keep the standard geometry and emit
+nonfatal notices, exposed through `source.warnings()` and the live model log.
+The pinned decoder still limits the model to 100,000 triangles, 300,000
+vertices, 4,096 nodes and 32 MiB of loaded geometry buffers.
 
 ## Characters
 
