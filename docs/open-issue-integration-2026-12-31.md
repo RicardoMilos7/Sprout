@@ -181,9 +181,10 @@ Upstream repairs are open in [Carrot PR #2335](https://github.com/RicardoMilos7/
   the focused source-checked scenario); native timing is still pending.
 - #179: replacement producer prebuffers the bounded ring before transferring
   an accepted generation to the mixer and fading the old voice. Native Release
-  primitive tests **8/8** passed; active host seek, stale-generation handling,
-  supersession, and paused restore are wired, full native linked/DSO gates
-  remain pending. Upstream #2337 still tracks compressed seek latency.
+  primitive tests **8/8** passed. Full audio suite **41/41**, actual linked
+  Player audio actor and active-seek tests **5/5**, Game campaign pack/COW
+  **2/2** passed. Native DSO host/guest test remains pending. Upstream #2337
+  still tracks compressed seek latency.
 - #181: real software GL packed-depth shadows/SSAO and Vulkan forced/direct
   paths each matched 101,376 analytic pixels, 8,256 contact probes and 3,072
   preserved direct/emissive channels, including resize and cutout oracles.
@@ -194,3 +195,8 @@ Upstream repairs are open in [Carrot PR #2335](https://github.com/RicardoMilos7/
   source checks passed. Full extracted CLI archive and real browser gate for
   this distinct scene profile still pending, not equivalent to the previously
   verified screen-scene Market sample.
+
+Integrated root CLI `carrot check cli --offline --locked -j1` passed with
+new workspace texture lock. The full Python tooling suite passed **62/62**
+with `CARROT_PACKAGES` bound to the exact development pin; media inventory
+checks include the new original gardener texture.

@@ -98,7 +98,9 @@ works directly on these files. Its development **Design** mode uses the actual
 mounted Player widgets for selection and drag targets, and **Interact with
 preview** restores the ordinary runtime widgets without starting game code.
 Palette insertion, nested relocation and snapped resizing use the same
-transaction and undo history as headless commands. The document remains
+transaction and undo history as headless commands. Use the independent preview
+scale and theme switches to exercise 75–200% UI scale, high contrast, and both
+accessible palette alternatives without changing the project's theme file. The document remains
 unchanged until **Save**. Live authoring updates into a running native game are
 still tracked in [#169](https://github.com/RicardoMilos7/Sprout/issues/169).
 

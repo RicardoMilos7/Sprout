@@ -786,7 +786,12 @@ tooltip. Use **Wrap as window** to make the entire screen a movable window.
 Choose an anchor on a non-window root to position the screen over the game.
 
 The preview uses the same native Radish controls and authored project theme
-and markup styles as the running game. Switch its dimensions or language, and supply example bindings such as
+and markup styles as the running game. Switch its window dimensions, language,
+interface scale (75–200%), or preview theme (project, stock dark, high contrast,
+blue/orange or purple/gold). Scale and theme choices only affect this isolated
+preview; they never overwrite the authored theme or a running game's settings.
+Use Project scale / Project theme to restore the project's actual choices.
+Supply example bindings such as
 `{"values":{"treasury":"120"},"rows":{"cities":[{"name":"Harbor"}]}}`.
 
 The development **Design** mode selects the real mounted widget when you click
