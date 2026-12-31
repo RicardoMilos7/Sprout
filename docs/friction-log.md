@@ -56,3 +56,5 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   cannot be overridden per package under BP7. Fast live reload needs a
   consistent optimized engine / minimally compiled game profile; this is a
   decision request, not a measured paired performance claim.
+
+- [carrot#2343](https://github.com/RicardoMilos7/carrot/issues/2343): partial numeric texture update is not exposed by the public GPU API. Sprout keeps a lazy padded storage backing for sparse updates; a full 2048×2048 R32 map otherwise avoids 16 MiB of backing allocation. The retained-byte calculation is not a GPU benchmark.

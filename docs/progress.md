@@ -595,5 +595,5 @@ the cloud evidence.
 
 See [December 31 integration status](open-issue-integration-2026-12-31.md)
 for exact receipts and current limitations, [blocked work](blocked.md) for
-new upstream issues #2336–#2342, and [physical-device qualification](device-qualification.md)
+new upstream issues #2336–#2343, and [physical-device qualification](device-qualification.md)
 for the remaining real hardware procedures.

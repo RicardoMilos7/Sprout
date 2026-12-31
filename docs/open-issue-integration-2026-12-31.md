@@ -257,3 +257,15 @@ Further integrated checkpoints:
   pixel checks. See the [Garden receipt](browser-scene-export.md)
   for scope; this initial test used a manually projected startup, not the
   full CLI-produced ZIP.
+
+#186: full numeric R32 image updates avoid the persistent padded storage
+backing until a sparse write or explicit storage binding. A 2048×2048 map
+avoids 16 MiB of backing allocation; the source-checked planning regression
+passed, but the actual GPU readback oracle has not yet run. The public
+partial-region API gap was filed in upstream #2343.
+
+#166: bounded authoritative turn ingress passed two native tests; Studio
+GameRun integration is underway. No new physical network claim.
+
+Latest integrated Python tooling suite passed **62/62** after typed navigation
+and native exporter receipt integration.

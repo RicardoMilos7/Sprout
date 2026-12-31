@@ -288,6 +288,116 @@ LockstepHost {
     }
 }
 
+/// Bounded host ingress for already authenticated authority frames. The
+/// reliable transport orders bytes; this queue separately enforces a single
+/// contiguous authoritative simulation sequence and a fixed seat count.
+/// It never invents a turn when time passes or a packet has not arrived.
+error enum TurnInboxError : Copy, Clone, Eq, Debug {
+    Full "authority turn inbox is full; apply queued turns before accepting more",
+    Order "authority turn is not the next contiguous tick",
+    Seats "authority turn has the wrong number of negotiated seats",
+    Malformed "authority turn failed structural validation",
+    InFlight "no matching authoritative turn is being applied",
+    Stopped "authority turn inbox is stopped; resynchronize before continuing",
+}
+struct TurnInbox {
+    priv next: u64,
+    priv seats: usize,
+    priv waiting: List<LockstepTurn>,
+    priv applying: Option<u64>,
+    priv stopped: bool,
+}
+TurnInbox {
+    fn new(first_tick: u64, seats: usize): Result<TurnInbox, TurnInboxError> {
+        if first_tick == u64.MAX {
+            return Result.Err(TurnInboxError.Order)
+        }
+        if seats == 0 || seats > LOCKSTEP_SEATS {
+            return Result.Err(TurnInboxError.Seats)
+        }
+        Result.Ok(TurnInbox {
+            next: first_tick,
+            seats,
+            waiting: List<LockstepTurn>.with_capacity(LOCKSTEP_AHEAD as usize),
+            applying: Option.None,
+            stopped: false,
+        })
+    }
+    /// Next unapplied simulation tick (not the next packet arriving).
+    fn next_tick(&self): u64 {
+        self.next
+    }
+    fn queued(&self): usize {
+        self.waiting.len()
+    }
+    fn applying(&self): Option<u64> {
+        self.applying
+    }
+    fn stopped(&self): bool {
+        self.stopped
+    }
+
+    /// The caller must authenticate and bind the sending authority first.
+    /// The typed game parser still validates every individual input when the
+    /// world applies the turn. No arbitrary packet can grow this buffer.
+    fn offer(&mut self, turn: LockstepTurn): Result<(), TurnInboxError> {
+        if self.stopped {
+            return Result.Err(TurnInboxError.Stopped)
+        }
+        let count = self.waiting.len() + (if self.applying.is_some() { 1 } else { 0 })
+        if count >= LOCKSTEP_AHEAD as usize {
+            return Result.Err(TurnInboxError.Full)
+        }
+        let expected = self.next.checked_add(count as u64).ok_or(TurnInboxError.Order)?
+        if turn.tick == u64.MAX || turn.tick != expected {
+            return Result.Err(TurnInboxError.Order)
+        }
+        if turn.seats.len() != self.seats {
+            return Result.Err(TurnInboxError.Seats)
+        }
+        if turn.seats.iter().any(|offer| offer.as_ref().is_some_and(|bytes| bytes.len() > LOCKSTEP_INPUT_BYTES)) {
+            return Result.Err(TurnInboxError.Malformed)
+        }
+        self.waiting.push(turn)
+        Result.Ok(())
+    }
+    fn offer_wire(&mut self, bytes: [u8]): Result<(), TurnInboxError> {
+        if bytes.len() > MAX_RELIABLE_PAYLOAD_BYTES {
+            return Result.Err(TurnInboxError.Malformed)
+        }
+        let turn = LockstepTurn.decode(bytes).map_err(|_| TurnInboxError.Malformed)?
+        self.offer(turn)
+    }
+    /// Reserve exactly one turn. Do not advance the receipt until its world
+    /// reports successful application; after a failure, later turns cannot run.
+    fn begin_turn(&mut self): Option<LockstepTurn> {
+        if self.stopped || self.applying.is_some() || self.waiting.is_empty() {
+            return Option.None
+        }
+        let turn = self.waiting.remove(0)
+        self.applying = Option.Some(turn.tick)
+        Option.Some(turn)
+    }
+    fn applied(&mut self, tick: u64): Result<(), TurnInboxError> {
+        if self.stopped {
+            return Result.Err(TurnInboxError.Stopped)
+        }
+        if self.applying != Option.Some(tick) || self.next != tick {
+            return Result.Err(TurnInboxError.InFlight)
+        }
+        self.next += 1
+        self.applying = Option.None
+        Result.Ok(())
+    }
+    /// A rejected turn needs a fresh authenticated checkpoint/run. Remaining
+    /// input records are deliberately not executed against a divergent world.
+    fn abort(&mut self) {
+        self.stopped = true
+        self.applying = Option.None
+        self.waiting.clear()
+    }
+}
+
 /// Client authority/replay cursor. Relaying the same bytes more than once
 /// cannot run the same game tick twice; a gap requires a checkpoint or retry.
 struct TurnCursor {
@@ -515,4 +625,78 @@ test "a typed lockstep match sends only inputs over reliable packets under seede
     assert_eq(simulated, authoritative)?
     assert(saw_stall && up.dropped_count() + down.dropped_count() > 0)?
     assert(left.retransmit_count() + right.retransmit_count() > 0)?
+}
+
+priv fn inbox_turn(tick: u64): LockstepTurn {
+    let absent: Option<List<u8>> = Option.None
+    LockstepTurn { tick, seats: [Option.Some([7 as u8].to_list()), absent].to_list() }
+}
+
+test "authority inbox reserves exactly one turn and stops after a rejected world application" {
+    let mut inbox = TurnInbox.new(1, 2).unwrap()
+    // Repeated presentation polls with no packet never manufacture a turn.
+    for _ in 0..100 {
+        assert(inbox.begin_turn().is_none())?
+    }
+    assert_eq(inbox.next_tick(), 1)?
+    let one = inbox_turn(1)
+    let wire = one.encode().unwrap()
+    inbox.offer_wire(wire.as_slice()).unwrap()
+    assert(inbox.offer(one.clone()).is_err())?
+    assert(inbox.offer(inbox_turn(3)).is_err())?
+    let mut bad = inbox_turn(2)
+    bad.seats.pop()
+    assert_eq(inbox.offer(bad).unwrap_err(), TurnInboxError.Seats)?
+    let mut malformed = inbox_turn(2)
+    let mut oversize = List<u8>.new()
+    oversize.resize(LOCKSTEP_INPUT_BYTES + 1, 0)
+    malformed.seats[0] = Option.Some(oversize)
+    assert_eq(inbox.offer(malformed).unwrap_err(), TurnInboxError.Malformed)?
+    let two = inbox_turn(2)
+    let mut appended = two.encode().unwrap()
+    appended.push(0)
+    assert_eq(inbox.offer_wire(appended.as_slice()).unwrap_err(), TurnInboxError.Malformed)?
+    inbox.offer(two.clone()).unwrap()
+    assert_eq(inbox.queued(), 2)?
+    assert_eq(inbox.begin_turn().unwrap(), one)?
+    assert_eq(inbox.next_tick(), 1)?
+    assert(inbox.begin_turn().is_none())?
+    assert_eq(inbox.applied(2).unwrap_err(), TurnInboxError.InFlight)?
+    inbox.applied(1).unwrap()
+    assert_eq(inbox.next_tick(), 2)?
+    assert_eq(inbox.begin_turn().unwrap(), two)?
+    inbox.offer(inbox_turn(3)).unwrap()
+    // World rejected turn two; no later turn can escape to systems.
+    inbox.abort()
+    assert(inbox.stopped())?
+    assert_eq(inbox.next_tick(), 2)?
+    assert_eq(inbox.queued(), 0)?
+    assert(inbox.begin_turn().is_none())?
+    assert_eq(inbox.offer(inbox_turn(2)).unwrap_err(), TurnInboxError.Stopped)?
+}
+
+test "authority inbox bounds queued plus in-flight turns and never silently drops one" {
+    let mut inbox = TurnInbox.new(10, 2).unwrap()
+    for tick in 10..42 as u64 {
+        inbox.offer(inbox_turn(tick)).unwrap()
+    }
+    assert_eq(inbox.queued(), LOCKSTEP_AHEAD as usize)?
+    assert_eq(inbox.offer(inbox_turn(42)).unwrap_err(), TurnInboxError.Full)?
+    assert_eq(inbox.begin_turn().unwrap().tick, 10)?
+    assert_eq(inbox.offer(inbox_turn(42)).unwrap_err(), TurnInboxError.Full)?
+    inbox.applied(10).unwrap()
+    inbox.offer(inbox_turn(42)).unwrap()
+    for tick in 11..43 as u64 {
+        assert_eq(inbox.begin_turn().unwrap().tick, tick)?
+        inbox.applied(tick).unwrap()
+    }
+    assert(inbox.begin_turn().is_none())?
+    assert_eq(inbox.next_tick(), 43)?
+    let mut last = TurnInbox.new(u64.MAX - 1, 2).unwrap()
+    last.offer(inbox_turn(u64.MAX - 1)).unwrap()
+    assert(last.offer(inbox_turn(u64.MAX)).is_err())?
+    let tick = last.begin_turn().unwrap().tick
+    last.applied(tick).unwrap()
+    assert_eq(last.next_tick(), u64.MAX)?
+    assert(last.offer(inbox_turn(0)).is_err())?
 }

@@ -123,3 +123,5 @@ passes with the new pin. See [integration status](open-issue-integration-2026-12
 - [carrot#2341](https://github.com/RicardoMilos7/carrot/issues/2341): formatter rejects a valid long match guard containing a closure. Standalone source check passed; formatting failed without changing bytes. Sprout uses equivalent, formatted arm-body validation instead of disabling checks.
 
 - [carrot#2342](https://github.com/RicardoMilos7/carrot/issues/2342): bounded WebTransport fleet capacity. The current native H3 provider caps active sessions at 64; the 200-seat Sprout scale acceptance needs an explicit supported capacity or coordinated multi-endpoint admission.
+
+- [carrot#2343](https://github.com/RicardoMilos7/carrot/issues/2343): public checked partial R32 texture uploads and buffer-to-texture regions. Whole numeric texture updates now avoid a second persistent padded buffer; sparse edits or explicit storage binding still require the stable duplicate backing. Native GPU parity for the new path is queued.
