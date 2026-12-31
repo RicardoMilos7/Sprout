@@ -396,6 +396,35 @@ a focusable screen element for it. In Atlas, Previous/Next updates that selectio
 land carries the same tooltip, menu and drag/drop actions as the map. A real screen element
 also gives the place a stable focus target and name for assistive technology.
 
+## Game skins
+
+The native game hosts look for `data/ui/game-theme.json`. Edits apply while the game
+runs. Invalid edits are logged and leave the previous skin active. Studio's own
+editor theme does not change.
+
+```json
+{
+  "version": 1,
+  "scale": 1.25,
+  "font": "sans",
+  "palette": "blue-orange",
+  "reduced_motion": true,
+  "tokens": "surface = 0x242530ff\nbody = 17\nspacing = 10\n"
+}
+```
+
+Set `scale` from 0.75 to 2, choose `sans`, `system` or `mono`, or enable
+`high_contrast` to replace the palette while keeping the typography. `extends`
+loads another project-relative theme before applying overrides. A skin may declare
+an `atlas` with an `image` path and named `regions` containing integer `x`, `y`,
+`width` and `height`. Put `icon:flag` in a picture or rich-text icon to use a
+region named `flag`. Missing icons show a checkerboard and are logged.
+
+A window's normal-state frame can use the atlas via
+`"states":[{"control":"window","state":"normal","frame":{"region":"frame","borders":[8,8,8,8]}}]`.
+The borders are left, top, right and bottom; the corners keep their proportion when
+the window is resized or scaled.
+
 ## Touchscreen
 
 A short tap presses a button or selects a table row. Hold for half a second to open the
