@@ -214,3 +214,18 @@ A missing or changed mod is reported before loading makes any changes to the gam
 The native save menu understands the original mod-wrapped progress files as well as campaign
 archives. It checks the bounded receipt line without parsing the saved world; actually loading
 still verifies the installed mod identities/content, the saved checksum and game schema.
+
+**Native allocation check.** The same loose-mod dependency/permissions/healthy-root
+fixture, with byte-identical test code, passed before and after the descriptor read
+change on Linux x86-64 at Carrot `46770beb526b`:
+
+```sh
+carrot test packages/mods "loose mods enforce permissions" --metrics -j1
+```
+
+Successful heap requests were 681 → 693 (including opened-file metadata checks);
+requested heap bytes were **2,401,726 → 44,094** (98.16% less), and the buffer-copy
+counter was 8,364 → 8,340. The reader reserves only the admitted file size plus one
+growth-probe byte instead of reserving a full chunk before reaching EOF. These are
+allocation counters for this actual fixture, not peak resident memory or a
+wall-clock/hardware-performance claim.

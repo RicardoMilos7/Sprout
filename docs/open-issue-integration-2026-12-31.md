@@ -135,6 +135,10 @@ pushed to this branch while their remaining hosted/native gates run.
   checks pass. Same-pin Linux Release Realm C-boundary baseline: 7,792,326
   byte quoted save, four checked byte-identical restores 166.6–219.3ms.
   Candidate and end-to-end native development reload remain unmeasured.
+- #163: native mods **7/7**, cross-source checks Windows/x64, Apple Silicon
+  and Linux ARM64. Same exact native fixture before/after bounded reads:
+  requested heap bytes 2,401,726 → 44,094 (98.16% less), allocations
+  681 → 693. Not wall time/RSS. Mounted campaign regression pending.
 - #169: portable screen suite **25/25**, Studio visual authoring path source
   checked. Mounted native gesture regression pending.
 - #192: native Linux Draco runtime stage and original LICENSE/NOTICE bytes
