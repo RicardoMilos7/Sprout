@@ -140,3 +140,11 @@ fn main() {
 Receipts include monotonic queue and working times. Dropping the native lane
 closes both directions and joins the actor; it cannot cancel code already
 inside a handler. Keep shutdown-aware long calculations bounded.
+
+Use `TickWork` to schedule a calculation for a specific future fixed tick.
+`start(now, due, snapshot)` moves the input in; earlier ticks see
+`TickWait.Later(due)` regardless of whether the answer is already ready.
+At `due`, observe `TickWait.Ready` exactly once. If it is `Pending`, keep
+the simulation at that tick or explicitly fail the match, rather than choosing
+different fallback data on a slower machine. A late request reports
+`TickWait.Missed`. The presentation thread need not wait for any of these.
