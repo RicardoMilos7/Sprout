@@ -68,8 +68,10 @@ pushed to this branch while their remaining hosted/native gates run.
   vertex RGBA, including alpha. SMH4 retains independent per-map UV affine
   transforms/effective set, unlit and HDR emission; native asset serialization
   **4/4** across SMH2/3/4, source and strict lint checks passed. Distinct
-  underlying UV streams on a primitive are still refused; rendered pixel
-  qualification and coverage-guided fuzz runs remain pending.
+  underlying UV streams on a primitive are still refused. Actual Mesa
+  llvmpipe/Vulkan GPU oracle: 16,384 RGBA channels exact vs independent
+  baked-UV reference, 2,640 changed vs identity; unlit full-frame exact
+  under bright/dark lighting. Physical GPU and long fuzz runs pending.
 - #197: child-only lazy row retention and independent roving cell/Tab focus.
   Actual native Player Driver **10/10** with the corrected compiler, including
   direct focus of previously non-Tab cells and moving stripe/identity. Mounted
@@ -94,7 +96,9 @@ pushed to this branch while their remaining hosted/native gates run.
   partial/cancelled, quota, cross-game and checksum refusal. Actual authored
   scene Market ran in Node and real HeadlessChrome with a temporary projected
   startup; final CLI ZIP gate remains pending. Full native save_io attempt
-  was host-killed; no false runtime pass.
+  was host-killed; later focused native save_io **3/3** passed descriptor-bound
+  replacement/oversize/link, synced predecessor/config separation, and catalog
+  lifecycle. No full-suite claim.
 - #194: opt-in secure WebTransport integration, separate UDP port and bounded
   actor sharing seats, exact HTTPS origin/path, ticket and framed fallback.
   Native source and Node WSS regressions pass; actual Sprout HTTP/3 run pending.
@@ -109,8 +113,9 @@ pushed to this branch while their remaining hosted/native gates run.
 - #169: portable screen suite **25/25**, Studio visual authoring path source
   checked. Mounted native gesture regression pending.
 - #192: native Linux Draco runtime stage and original LICENSE/NOTICE bytes
-  verified; launcher source checks Linux/Windows/Apple Silicon; publisher
-  signatures and hardware remain unverified.
+  verified; launcher source checks Linux/Windows/Apple Silicon. Hosted
+  codec gates require actual pinned native Draco rather than silently skipping.
+  Publisher signatures and hardware remain unverified.
 - Media provenance and notice checks pass with upstream repaired packages.
   All 62 Python tooling tests passed before subsequent source changes; latest integrated Studio packaging 38 enumerated (34 pass, 4 skipped), benchmark gate tests 18/18; the
   media inventory suite was rerun on each new fixture checkpoint.

@@ -113,3 +113,5 @@ passes with the new pin. See [integration status](open-issue-integration-2026-12
 - [carrot#2336](https://github.com/RicardoMilos7/carrot/issues/2336): safe mutable Option projection (Option.as_mut). Current owned parallel resource projection safely takes/reinserts the value; this is an ergonomic gap, not a runtime blocker.
 
 - [carrot#2337](https://github.com/RicardoMilos7/carrot/issues/2337): index long compressed audio for bounded-latency exact seeks. Actual 1-hour mono MP3 tail seek/decode required 30,626 ms at bounded 1320 KiB peak RSS; replay remains exact and cancellable but latency is unsuitable for interactive seek.
+
+- [carrot#2338](https://github.com/RicardoMilos7/carrot/issues/2338): interpreter raw-tuple defaults for owned List/Map break `as_slice`/`insert` and omitted serde default collections. Minimal native controls passed, interpreter failed; native campaign restore is not implicated. #2324's empty List.resize control passes with the new pin.
