@@ -19,8 +19,10 @@ priv use observers.{Bus, MAX_OBSERVER_CALLS, MAX_OBSERVER_EVENTS, TriggerKind}
 priv use params.{MAX_EVENTS, Mail, SavedMail, SavedReader}
 priv use parts.{Area, Entered, Input, Left, Look, Name, Random, Rang, Tags, Time, Timer, Transform}
 priv use plan.package_of
-priv use poses.{all_poses, all_poses_from, local_to, valid, world_pose}
-priv use slots.{SaveArea, SlotData, SlotEntity, SlotOp, SlotRequest, selected}
+priv use poses.{all_poses, all_poses_from, local_to, under, valid, world_pose}
+priv use save_pack.{SlotLimit, SlotMoment, SlotNotes, SlotPack, SlotParents}
+priv use slot_pages.{SlotFreeze, SlotPages, SlotRow}
+priv use slots.{SaveArea, SlotData, SlotEntity, SlotOp, SlotReply, SlotRequest, selected}
 priv use sound.SoundLevels
 priv use states.{StateMoment, StateScope, StateValue}
 priv use value.set_field
@@ -134,6 +136,11 @@ struct Stage {
     priv home: Home,
     priv scenes: scenes.MountedScenes,
     priv app: App,
+    priv campaign: List<SlotPages>,
+    priv campaign_fault: String,
+    priv campaign_rebuild: bool,
+    priv campaign_parts: List<(usize, usize)>,
+    priv slot_worker: slot_worker.SlotWorker,
     priv fixed: SimClock,
     // Physics that goes on in real time while the game does not.
     priv physics_clock: SimClock,
@@ -233,6 +240,49 @@ priv fn trim_old_fields(part: &mut Part, now: &Part) {
     part.fields.retain(|p| { now.fields.iter().any(|f| f.name == p.name) })
 }
 
+// Validate candidate world poses and emit root-first attachment order.
+// Parent shape and cycle checks have already run; no source mutation occurs.
+priv fn campaign_parents(core: &Core, edges: [(u64, u64)], locals: &Map<u64, Transform>, kept: bool): Result<
+    List<(u64, u64)>,
+    String,
+> {
+    let mut parents = Map<u64, u64>.with_capacity(edges.len())
+    for (child, parent) in edges.iter() {
+        parents.insert(child, parent)
+    }
+    let mut done = Map<u64, Transform>.with_capacity(edges.len())
+    let mut chain = List<(u64, u64)>.new()
+    let mut ordered = List<(u64, u64)>.with_capacity(edges.len())
+    for (child, _) in edges.iter() {
+        let mut at = child
+        while let Option.Some(parent) = parents.remove(&at) {
+            chain.push((at, parent))
+            at = parent
+        }
+        let mut pose = done.get(&at).map(|p| *p) orelse Transform.default()
+        while let Option.Some((id, parent)) = chain.pop() {
+            let local = if kept {
+                locals.get(&id).map(|p| *p) orelse Transform.default()
+            } else if let Option.Some(h) = core.handle(Entity { id }) {
+                core.world.snapshot<Transform>(h) orelse Transform.default()
+            } else {
+                Transform.default()
+            }
+            pose = if parent == 0 {
+                local
+            } else {
+                under(pose, local) orelse return Result.Err(format("save overflows hierarchy pose on entity {}", id))
+            }
+            if !valid(pose) {
+                return Result.Err(format("invalid proposed world pose on entity {}", id))
+            }
+            done.insert(id, pose)
+            ordered.push((id, parent))
+        }
+    }
+    Result.Ok(ordered)
+}
+
 Stage {
     priv fn empty(app: App): Result<Stage> {
         let mut app = app
@@ -282,6 +332,8 @@ Stage {
             made: made.Goods.new(),
             cues: .new(),
             slots: .new(),
+            slot_replies: .new(),
+            slot_answers: .new(),
             books: app.books(),
             changes: Changes.new(),
             bus: Bus.new(),
@@ -320,6 +372,34 @@ Stage {
                 }
             }
             watched.push(slots)
+        }
+        let mut campaign = List<SlotPages>.new()
+        let mut campaign_parts = List<(usize, usize)>.new()
+        if let Option.Some(policy) = app.slots.campaign {
+            let mut taps = List<any changes.Probe>.new()
+            for rule in app.slots.components.iter() {
+                if rule.area != SaveArea.Progress {
+                    continue
+                }
+                let i =
+                    app.kind(rule.name.as_str())
+                    orelse return refuse(StageError.Save(format("unknown campaign component {}", rule.name)))
+                let count = app.kinds[i].slot_fields().map_err(|why| StageError.Save(why))?
+                taps.push(app.kinds[i].slot_touch())
+                campaign_parts.push((i, count))
+            }
+            for rule in app.slots.resources.iter() {
+                if rule.area != SaveArea.Progress {
+                    continue
+                }
+                let i =
+                    app.shelf(rule.name.as_str())
+                    orelse return refuse(StageError.Save(format("unknown campaign resource {}", rule.name)))
+                let _ = app.shelves[i].slot_fields().map_err(|why| StageError.Save(why))?
+                taps.push(app.shelves[i].touch())
+            }
+            core.changes.watch_slots(&mut core.world, &taps, policy.parents)
+            campaign.push(SlotPages.new())
         }
         let mut home = Home.new(core)
         for (i, shelf) in app.shelves.iter().enumerate() {
@@ -361,6 +441,11 @@ Stage {
                 home,
                 scenes: scenes.MountedScenes.new(scenes.SceneLibrary.new()),
                 app,
+                campaign,
+                campaign_fault: String.new(),
+                campaign_rebuild: true,
+                campaign_parts,
+                slot_worker: slot_worker.SlotWorker.new(),
                 fixed: SimClock.new(DEFAULT_STEP_NS, DEFAULT_STEP_LIMIT)?,
                 physics_clock: SimClock.new(DEFAULT_STEP_NS, DEFAULT_STEP_LIMIT)?,
                 pace: Option.None,
@@ -440,6 +525,7 @@ Stage {
         stage.shown = stage.bodies()?
         stage.tallies = stage.numbers()
         note_nodes(&mut stage.lanes, stage.home.get())
+        stage.keep_campaign_current()
         Result.Ok(stage)
     }
     /// Spawn one instance of a prefab in this running stage. Each nonzero template
@@ -625,7 +711,7 @@ Stage {
             }
             if let Result.Err(err) = outcome {
                 let core = self.home.get_mut()
-                core.system = req.system
+                core.system = req.system.clone()
                 core.write(LogLevel.Error, format("scene: {}", err).as_str())
             }
         }
@@ -799,6 +885,9 @@ Stage {
         let looked = mem.replace(&mut input.tips, List<tips.TipAsked>.new())
         let mut pressed = mem.replace(&mut input.screen_events, List<screens.ScreenEvent>.new())
         self.home.get_mut().changes.resource_comparison = wire.ResourceComparison.default()
+        self.hear_slot_worker()
+        let core = self.home.get_mut()
+        core.slot_replies = mem.replace(&mut core.slot_answers, .new())
         let first = self.home.get().frame == 0
         let real = seconds as f64
         let rule = *self.home.get_mut().world.resource_mut<GameTime>().unwrap()
@@ -911,6 +1000,7 @@ Stage {
         self.run_phase(Phase.Update)
         self.run_phase(Phase.Last)
         self.home.get_mut().system.clear()
+        self.keep_campaign_current()
         Result.Ok(())
     }
     // Tell the host only when it could not know: most games run at speed 1.
@@ -1118,6 +1208,38 @@ Stage {
     }
     fn pending_slots(&mut self): List<SlotRequest> {
         mem.replace(&mut self.home.get_mut().slots, .new())
+    }
+    /// Queue a native campaign save at a path resolved by the host. A busy
+    /// queue refuses without encoding anything or replacing the old save.
+    fn queue_campaign(&mut self, req: SlotRequest, path: str): Result<(), String> {
+        if req.op != SlotOp.Save || req.area != SaveArea.Progress || !slots.valid_slot(req.name.as_str()) {
+            return Result.Err("not a campaign save request".to_string())
+        }
+        self.hear_slot_worker()
+        if self.slot_worker.busy(req.name.as_str()) {
+            return Result.Err("slot is still saving".to_string())
+        }
+        let freeze = self.freeze_slot()?
+        let notes = req.notes orelse SlotNotes.empty()
+        self.slot_worker.submit(req.name.as_str(), path, req.system.as_str(), freeze, notes)
+    }
+    fn slot_busy(&mut self, name: str): bool {
+        self.hear_slot_worker()
+        self.slot_worker.busy(name)
+    }
+    priv fn hear_slot_worker(&mut self) {
+        while let Option.Some(reply) = self.slot_worker.poll() {
+            self.slot_reply(reply)
+        }
+    }
+    fn slot_reply(&mut self, reply: SlotReply) {
+        if !reply.problem.is_empty() {
+            self.slot_error(reply.system.as_str(), format("slot {}: {}", reply.name, reply.problem).as_str())
+        }
+        let core = self.home.get_mut()
+        if core.slot_answers.len() < slots.MAX_SLOT_REQUESTS + 2 {
+            core.slot_answers.push(reply)
+        }
     }
     fn save_game_id(&self): String {
         self.app.slots.game.clone()
@@ -1773,20 +1895,8 @@ Stage {
         Result.Ok(writer.finish())
     }
 
-    /// Capture only the types opted into this persistence area. Hot reload's
-    /// separate whole-stage snapshot is intentionally unchanged.
-    fn encode_slot(&mut self, area: SaveArea): Result<String, String> {
-        if self.app.slots.game.is_empty() {
-            return Result.Err("no persistent game identity".to_string())
-        }
-        let mut data = SlotData {
-            format: 1,
-            game: self.app.slots.game.clone(),
-            schema: self.app.slots.schema,
-            area,
-            entities: .new(),
-            resources: .new(),
-        }
+    priv fn save_resources(&mut self, area: SaveArea): Result<List<Part>, String> {
+        let mut resources = List<Part>.new()
         for rule in self.app.slots.resources.iter() {
             if rule.area != area {
                 continue
@@ -1803,8 +1913,135 @@ Stage {
             if part.fields.len() != fields {
                 return Result.Err(format("not all fields of {} could be saved", rule.name))
             }
-            data.resources.push(part)
+            resources.push(part)
         }
+        Result.Ok(resources)
+    }
+
+    fn campaign_limit(&self): Option<SlotLimit> {
+        self.app.slots.campaign.map(|p| p.limit)
+    }
+    priv fn keep_campaign_current(&mut self) {
+        if self.campaign.is_empty() {
+            return
+        }
+        self.home.get_mut().flush_changes()
+        if !self.home.get().changes.slots_dirty() && (!self.campaign_rebuild || !self.campaign_fault.is_empty()) {
+            return
+        }
+        match self.refresh_campaign() {
+            Result.Ok(()) => self.campaign_fault.clear(),
+            Result.Err(why) => {
+                self.campaign_fault = why
+                self.campaign_rebuild = true
+            }
+        }
+    }
+    priv fn refresh_campaign(&mut self): Result<(), String> {
+        let policy = self.app.slots.campaign.unwrap()
+        let dirty = self.home.get_mut().changes.take_slot_writes()
+        let full = self.campaign_rebuild
+        let mut ids = if full { self.ids() } else { dirty.ids.iter().map(|id| *id).collect() }
+        if !full {
+            ids.sort()
+        }
+        let mut count = if full { 0 as usize } else { self.campaign[0].len() }
+        let mut changes = List<(u64, Option<SlotRow>)>.with_capacity(ids.len())
+        for id in ids.iter() {
+            let item = self.campaign_row(id, policy.parents)?
+            let old = !full && self.campaign[0].contains(id)
+            if item.is_some() && !old {
+                count += 1
+            } else if item.is_none() && old {
+                count -= 1
+            }
+            if item.is_some() || old {
+                changes.push((id, item))
+            }
+        }
+        if count > policy.limit.entities {
+            return Result.Err("world exceeds the game's campaign entity limit".to_string())
+        }
+        let resources = if full || dirty.resources {
+            Option.Some(self.save_resources(SaveArea.Progress)?)
+        } else {
+            Option.None
+        }
+        if full {
+            self.campaign[0] = SlotPages.new()
+        }
+        if let Option.Some(resources) = resources {
+            self.campaign[0].set_resources(resources)
+        }
+        self.campaign[0].apply(changes)
+        self.campaign_rebuild = false
+        Result.Ok(())
+    }
+    priv fn campaign_row(&mut self, id: u64, parents: bool): Result<Option<SlotRow>, String> {
+        let core = self.home.get_mut()
+        let h = core.handle(Entity { id }) orelse return Result.Ok(Option.None)
+        let mut parts = List<Part>.new()
+        for (i, fields) in self.campaign_parts.iter() {
+            if let Option.Some(p) = self.app.kinds[i].read(core, h) {
+                if p.fields.len() != fields {
+                    return Result.Err(format("not all fields of {} could be saved", p.name))
+                }
+                parts.push(p)
+            }
+        }
+        if parts.is_empty() && !parents {
+            return Result.Ok(Option.None)
+        }
+        let parent = if parents { core.world.parent(h).map(|p| core.entity(p).id) orelse 0 } else { 0 }
+        Result.Ok(Option.Some(SlotRow { id, parent, parts }))
+    }
+    /// Freeze only immutable page handles and the clocks. Encoding,
+    /// compression and writing belong on the host's save worker.
+    fn freeze_slot(&mut self): Result<SlotFreeze, String> {
+        let policy = self.app.slots.campaign.ok_or("campaign save is not configured".to_string())?
+        if self.app.slots.game.is_empty() {
+            return Result.Err("no persistent game identity".to_string())
+        }
+        self.keep_campaign_current()
+        if !self.campaign_fault.is_empty() {
+            return Result.Err(self.campaign_fault.clone())
+        }
+        let clock = if policy.clock {
+            let core = self.home.get()
+            Option.Some(
+                SlotMoment {
+                    frame: core.frame,
+                    next_id: core.next_id,
+                    elapsed: core.world.resource_ref<Time>().unwrap().elapsed,
+                    fixed: self.fixed.data,
+                    physics: self.physics_clock.data,
+                },
+            )
+        } else {
+            Option.None
+        }
+        Result.Ok(
+            self
+                .campaign[0]
+                .freeze(self.app.slots.game.as_str(), self.app.slots.schema, policy.limit, policy.parents, clock),
+        )
+    }
+
+    /// Capture only the types opted into this persistence area. Hot reload's
+    /// separate whole-stage snapshot is intentionally unchanged.
+    fn encode_slot(&mut self, area: SaveArea): Result<String, String> {
+        if self.app.slots.game.is_empty() {
+            return Result.Err("no persistent game identity".to_string())
+        }
+        let mut data = SlotData {
+            format: 1,
+            game: self.app.slots.game.clone(),
+            schema: self.app.slots.schema,
+            area,
+            entities: .new(),
+            resources: .new(),
+        }
+        data.resources = self.save_resources(area)?
         let ids = self.ids()
         for id in ids.iter() {
             let h = self.home.get().handle(Entity { id }).unwrap()
@@ -1842,7 +2079,40 @@ Stage {
     /// Pending loads leave the previous reported snapshot intact so one final
     /// frame can report changes from both the systems and the loaded data.
     fn apply_pending_slot(&mut self, area: SaveArea, text: str): Result<(), String> {
-        let mut doc = SlotData.decode(text)?
+        if area == SaveArea.Progress {
+            if let Option.Some(policy) = self.app.slots.campaign {
+                let pack = SlotPack.decode_text(text, policy.limit)?
+                return self.apply_pending_campaign(pack)
+            }
+        }
+        let doc = SlotData.decode(text)?
+        self.apply_slot_document(area, doc, Option.None, Option.None, wire.MAX_ENTITIES)
+    }
+    /// Rehydrate a fully decoded, checked campaign document. Presentation
+    /// snapshots are rebuilt in one operation after the new world is valid.
+    fn apply_campaign(&mut self, pack: SlotPack): Result<(), String> {
+        self.apply_pending_campaign(pack)?
+        self.shown = self.bodies().map_err(|why| format("{}", why))?
+        self.tallies = self.numbers()
+        Result.Ok(())
+    }
+    fn apply_pending_campaign(&mut self, pack: SlotPack): Result<(), String> {
+        let policy = self.app.slots.campaign.ok_or("campaign save is not configured".to_string())?
+        pack.check_shape(policy.limit)?
+        if pack.parents.is_some() && !policy.parents || pack.clock.is_some() && !policy.clock {
+            return Result.Err("save uses hierarchy or clocks not enabled in this game".to_string())
+        }
+        self.apply_slot_document(SaveArea.Progress, pack.state, pack.parents, pack.clock, policy.limit.entities)
+    }
+    priv fn apply_slot_document(
+        &mut self,
+        area: SaveArea,
+        doc: SlotData,
+        parents: Option<SlotParents>,
+        clock: Option<SlotMoment>,
+        entity_limit: usize,
+    ): Result<(), String> {
+        let mut doc = doc
         if doc.game != self.app.slots.game || doc.area != area {
             return Result.Err("save belongs to a different game or area".to_string())
         }
@@ -1852,11 +2122,24 @@ Stage {
         let old = doc.schema < self.app.slots.schema
         if old {
             (self.app.slots.migration)(&mut doc)?
-            doc.check_shape()?
+            let checked = SlotPack { state: doc, parents: parents.clone(), clock }
+            checked.check_shape(SlotLimit.new(save_pack.MAX_CAMPAIGN_BYTES, entity_limit)?)?
+            doc = checked.state
             if doc.game != self.app.slots.game || doc.area != area {
                 return Result.Err("migration changed game identity or area".to_string())
             }
         }
+        let clocks = if let Option.Some(m) = clock {
+            Option.Some(
+                (
+                    SimClock.restore(m.fixed).map_err(|why| format("{}", why))?,
+                    SimClock.restore(m.physics).map_err(|why| format("{}", why))?,
+                ),
+            )
+        } else {
+            Option.None
+        }
+        let full_forest = parents.is_some()
         let mut wanted = Map<u64, usize>.new()
         let mut missing = List<WorldId>.new()
         let mut locals = Map<u64, Transform>.new()
@@ -1876,7 +2159,7 @@ Stage {
             }
         }
         for (index, ent) in doc.entities.iter_mut().enumerate() {
-            if ent.parts.is_empty() {
+            if ent.parts.is_empty() && !full_forest {
                 return Result.Err(format("empty saved entity {}", ent.id))
             }
             wanted.insert(ent.id, index)
@@ -1917,7 +2200,7 @@ Stage {
                         continue
                     }
                     let to = (lane.target_of)(&part)
-                    if to.id != 0 && core.handle(to).is_none() && !wanted.contains_key(&to.id) {
+                    if to.id != 0 && !wanted.contains_key(&to.id) && (full_forest || core.handle(to).is_none()) {
                         return Result.Err(
                             format("saved relation {} on {} targets missing entity {}", part.name, ent.id, to.id),
                         )
@@ -1925,21 +2208,57 @@ Stage {
                 }
             }
         }
-        let count = if selected(&self.app.slots.components, "Transform", area) {
-            all_poses_from(core, |h: RuntimeHandle| {
-                locals.get(&core.entity(h).id).map(|p| *p) orelse Transform.default()
-            }).len()
+        let saved_pose = selected(&self.app.slots.components, "Transform", area)
+        let mut order = List<(u64, u64)>.new()
+        if let Option.Some(forest) = parents {
+            if wanted.len() > core.world.capacity() {
+                return Result.Err("save exceeds available entity capacity".to_string())
+            }
+            order = campaign_parents(core, forest.edges.as_slice(), &locals, saved_pose)?
+            let before = self.ids()
+            let core = self.home.get_mut()
+            // Detach saved children from the old forest first. No removed
+            // parent can then destroy a child the save says should survive.
+            for id in before.iter() {
+                if wanted.contains_key(&id) {
+                    let h = core.handle(Entity { id }).unwrap()
+                    let _ = core.world.reparent(h, Option.None)
+                }
+            }
+            for id in before.iter() {
+                if !wanted.contains_key(&id) {
+                    if let Option.Some(h) = core.handle(Entity { id }) {
+                        // This is a replacement, not a game's despawn action:
+                        // a transient relation may not cascade into saved rows.
+                        let _ = core.world.detach(h)
+                    }
+                }
+            }
         } else {
-            all_poses(core).len()
-        }
-        if count != core.world.len() {
-            return Result.Err("save would produce an overflowing hierarchy pose".to_string())
+            let count = if saved_pose {
+                all_poses_from(core, |h: RuntimeHandle| {
+                    locals.get(&core.entity(h).id).map(|p| *p) orelse Transform.default()
+                }).len()
+            } else {
+                all_poses(core).len()
+            }
+            if count != core.world.len() {
+                return Result.Err("save would produce an overflowing hierarchy pose".to_string())
+            }
         }
         // This ECS operation rolls back the entire batch if a slot cannot be allocated.
         let _ =
             self.home.get_mut().world.spawn_batch(missing.as_slice())
             orelse return Result.Err("save exceeds available entity capacity".to_string())
-        self.home.get_mut().next_id = next
+        self.home.get_mut().next_id = if let Option.Some(m) = clock {
+            if full_forest {
+                m.next_id
+            } else {
+                next.max(m.next_id)
+            }
+        } else {
+            next
+        }
         // No fallible data conversions remain. New fields start with today's
         // typed default, old values win by field name, and transient parts live on.
         for rule in self.app.slots.resources.iter() {
@@ -1986,8 +2305,28 @@ Stage {
             }
         }
         let core = self.home.get_mut()
+        for (child, parent) in order.iter() {
+            if parent != 0 {
+                // Both endpoints and the final forest were checked before
+                // mutation; every edge here attaches a child to an ancestor
+                // whose own edge has already been attached.
+                let c = core.handle(Entity { id: child }).unwrap()
+                let p = core.handle(Entity { id: parent }).unwrap()
+                let _ = core.world.reparent(c, Option.Some(p))
+            }
+        }
+        if let Option.Some((fixed, physics)) = clocks {
+            let m = clock.unwrap()
+            self.fixed = fixed
+            self.physics_clock = physics
+            core.frame = m.frame
+            if let Option.Some(time) = core.world.resource_mut<Time>() {
+                *time = Time { delta: 0.0, elapsed: m.elapsed, frame: m.frame }
+            }
+            let _ = core.world.set_resource(self.fixed.snapshot(0))
+        }
         for lane in core.relations.iter_mut() {
-            if selected(&self.app.slots.components, lane.name.as_str(), area) {
+            if full_forest || selected(&self.app.slots.components, lane.name.as_str(), area) {
                 lane.dirty = true
             }
         }
@@ -2002,25 +2341,42 @@ Stage {
         let requests = mem.replace(&mut self.home.get_mut().slots, .new())
         for req in requests.into_iter() {
             let core = self.home.get_mut()
-            core.system = req.system
+            core.system = req.system.clone()
             let Option.Some(mut store) = self.app.slots.storage.take() else {
                 core.write(LogLevel.Error, "game has no save store; supply a stable game id and storage")
                 continue
             }
+            let mut catalog = List<slots.SlotInfo>.new()
             let result = match req.op {
-                SlotOp.Save => match self.encode_slot(req.area) {
-                    Result.Ok(text) => store.write(req.area, req.name.as_str(), text.as_str()),
-                    Result.Err(why) => Result.Err(why),
+                SlotOp.Save => {
+                    let text = if req.area == SaveArea.Progress && self.campaign_limit().is_some() {
+                        self.freeze_slot().and_then(|f| f.document().encode_text(f.limit))
+                    } else {
+                        self.encode_slot(req.area)
+                    }
+                    match text {
+                        Result.Ok(text) => store.write(req.area, req.name.as_str(), text.as_str()),
+                        Result.Err(why) => Result.Err(why),
+                    }
                 }
                 SlotOp.Load => match store.read(req.area, req.name.as_str()) {
                     Result.Ok(text) => self.apply_pending_slot(req.area, text.as_str()),
                     Result.Err(why) => Result.Err(why),
                 }
+                SlotOp.List => match store.catalog(req.area) {
+                    Result.Ok(found) => {
+                        catalog = found
+                        Result.Ok(())
+                    }
+                    Result.Err(why) => Result.Err(why),
+                }
+                SlotOp.Delete => store.delete_slot(req.area, req.name.as_str()),
+                SlotOp.Rename => store.rename_slot(req.area, req.name.as_str(), req.target.as_str()),
             }
             self.app.slots.storage = Option.Some(store)
-            if let Result.Err(why) = result {
-                self.home.get_mut().write(LogLevel.Error, format("slot {}: {}", req.name, why).as_str())
-            }
+            let mut reply = SlotReply.result(req.op, req.name, req.system, result)
+            reply.catalog = catalog
+            self.slot_reply(reply)
         }
         self.home.get_mut().system.clear()
     }
@@ -2248,6 +2604,7 @@ Stage {
         stage.shown = stage.bodies()?
         stage.tallies = stage.numbers()
         note_nodes(&mut stage.lanes, stage.home.get())
+        stage.keep_campaign_current()
         Result.Ok(stage)
     }
     // The fields of `old` that differ from what they started with and that the

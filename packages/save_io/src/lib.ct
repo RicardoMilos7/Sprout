@@ -3,8 +3,24 @@ priv use std.io.IoErrorKind
 priv use std.path.Path
 priv use std.target.{Os, os}
 
-priv use appdirs.{StorageKind, create_storage_dir, load_settings_text, save_atomic, storage_dir}
-priv use sprout_game.{MAX_SLOT_BYTES, SaveArea, SlotStore, valid_slot}
+priv use appdirs.{StorageKind, create_storage_dir, load_settings_text, storage_dir}
+priv use sprout_game.{
+    MAX_CAMPAIGN_BYTES,
+    MAX_SLOT_BYTES,
+    MAX_SLOT_INDEX_BYTES,
+    SLOT_PREFIX_BYTES,
+    SaveArea,
+    SlotInfo,
+    SlotLimit,
+    SlotNotes,
+    SlotOp,
+    SlotPack,
+    SlotPrefix,
+    SlotRequest,
+    SlotStore,
+    publish_slot,
+    valid_slot,
+}
 priv use tempfile
 
 /// Uses the OS per-user data/config folders on desktop. Android/iOS hosts can
@@ -99,19 +115,159 @@ DiskSlots : SlotStore {
             return Result.Err("save exceeds 8 MiB".to_string())
         }
         let path = self.path(area, name, true)?
-        // The official package exclusively creates a sibling, syncs its data,
-        // closes it, then atomically replaces the published file. A process
-        // killed at any earlier point only leaves an unreferenced sibling.
-        save_atomic(path.as_str(), text.as_bytes()).map_err(|why| format("cannot publish slot: {}", why))?
-        if os == Os.Linux || os == Os.MacOs || os == Os.Android || os == Os.Ios {
-            let folder = Path.new(path.as_str()).parent().unwrap()
-            let dir = fs.File
-                .open(folder.as_str())
-                .map_err(|why| format("slot replaced but cannot open parent to sync: {}", why))?
-            dir.sync_all().map_err(|why| format("slot replaced but cannot sync its parent: {}", why))?
+        publish_slot(path.as_str(), text.as_bytes())
+    }
+    fn catalog(&mut self, area: SaveArea): Result<List<SlotInfo>, String> {
+        self.index_slots(area)
+    }
+    fn delete_slot(&mut self, area: SaveArea, name: str): Result<(), String> {
+        self.erase_slot(area, name)
+    }
+    fn rename_slot(&mut self, area: SaveArea, name: str, target: str): Result<(), String> {
+        self.move_slot(area, name, target)
+    }
+}
+
+priv const SLOT_SUFFIX: str = ".sprout.json"
+priv const MAX_SCAN: usize = 4096
+priv fn path_prefix(area: SaveArea): str {
+    if area == SaveArea.Progress {
+        "progress-"
+    } else {
+        "prefs-"
+    }
+}
+
+DiskSlots {
+    /// Resolve the host-owned path while still on the caller's thread. Every
+    /// request uses the legacy filename, so a failed campaign write cannot
+    /// shadow its old text predecessor with a second file.
+    fn save_target(&self, area: SaveArea, name: str): Result<String, String> {
+        self.path(area, name, true)
+    }
+
+    fn read_pack(&self, name: str, limit: SlotLimit): Result<SlotPack, String> {
+        let path = self.path(SaveArea.Progress, name, false)?
+        let size = fs.metadata(path.as_str()).map_err(|why| format("cannot inspect slot: {}", why))?.size
+        let most = limit.bytes.min(MAX_CAMPAIGN_BYTES) + MAX_SLOT_INDEX_BYTES + SLOT_PREFIX_BYTES
+        if size == 0 || size > most as u64 {
+            return Result.Err("save exceeds its file limit or is empty".to_string())
+        }
+        let mut file = fs.File.open(path.as_str()).map_err(|why| format("cannot open slot: {}", why))?
+        let mut bytes = List<u8>.with_capacity(size as usize)
+        file.read_exact(&mut bytes, size as usize).map_err(|why| format("cannot read slot: {}", why))?
+        if file.read(&mut bytes, 1).map_err(|why| format("cannot finish slot: {}", why))? != 0 {
+            return Result.Err("slot grew while it was read".to_string())
+        }
+        if bytes.as_slice().starts_with("SPS2".as_bytes()) {
+            SlotPack.decode(bytes.as_slice(), limit)
+        } else {
+            let text = str.from_utf8(bytes.as_slice()).map_err(|_| "readable slot is not UTF-8".to_string())?
+            SlotPack.decode_text(text, limit)
+        }
+    }
+
+    /// Headers only. Older saves still appear, with file dates and no
+    /// catalog extras. Corrupt versioned headers are reported, not loaded.
+    fn index_slots(&self, area: SaveArea): Result<List<SlotInfo>, String> {
+        let root = self.folder(area, false)?
+        let mut scan = match fs.read_dir_entries(root.as_str()) {
+            Result.Ok(entries) => entries,
+            Result.Err(why) if why.kind() == IoErrorKind.NotFound => return Result.Ok(.new()),
+            Result.Err(why) => return Result.Err(format("cannot list slots: {}", why)),
+        }
+        let mut slots = List<SlotInfo>.new()
+        let prefix = path_prefix(area)
+        let mut count: usize = 0
+        while let Option.Some(entry) = scan.next() {
+            count += 1
+            if count > MAX_SCAN {
+                return Result.Err("slot folder contains more than 4096 entries".to_string())
+            }
+            let entry = entry.map_err(|why| format("cannot enumerate slot folder: {}", why))?
+            if !entry.is_file()
+                || entry.is_symlink()
+                || !entry.name.starts_with(prefix)
+                || !entry.name.ends_with(SLOT_SUFFIX)
+                || entry.name.len() <= prefix.len() + SLOT_SUFFIX.len() {
+                continue
+            }
+            let name = entry.name[prefix.len()..entry.name.len() - SLOT_SUFFIX.len()]
+            if !valid_slot(name) {
+                continue
+            }
+            let path = self.path(area, name, false)?
+            let meta = fs.metadata(path.as_str()).map_err(|why| format("cannot inspect slot: {}", why))?
+            let mut notes = SlotNotes.empty()
+            notes.unix_seconds = meta.modified.max(0) as u64
+            let mut why = String.new()
+            if meta.size >= 4 {
+                match read_notes(path.as_str(), meta.size) {
+                    Result.Ok(found) => if let Option.Some(index) = found { notes = index }
+                    Result.Err(problem) => why = problem,
+                }
+            }
+            if slots.len() >= 128 {
+                return Result.Err("slot catalog contains more than 128 saves".to_string())
+            }
+            slots.push(SlotInfo { name: name.to_string(), bytes: meta.size, notes, problem: why })
+        }
+        slots.sort_by(|a, b| a.name.cmp(&b.name))
+        Result.Ok(slots)
+    }
+
+    fn menu(&self, req: &SlotRequest): Result<List<SlotInfo>, String> {
+        match req.op {
+            SlotOp.List => self.index_slots(req.area),
+            SlotOp.Delete => {
+                self.erase_slot(req.area, req.name.as_str())?
+                Result.Ok(.new())
+            }
+            SlotOp.Rename => {
+                self.move_slot(req.area, req.name.as_str(), req.target.as_str())?
+                Result.Ok(.new())
+            }
+            _ => Result.Err("not a save-slot menu operation".to_string()),
+        }
+    }
+
+    /// Never overwrite another slot. A stop between the two directory
+    /// operations can leave two names, but both name the same complete data.
+    fn move_slot(&self, area: SaveArea, from: str, to: str): Result<(), String> {
+        let old = self.path(area, from, false)?
+        let new = self.path(area, to, false)?
+        fs
+            .hard_link(old.as_str(), new.as_str())
+            .map_err(|why| format("cannot rename slot without overwriting: {}", why))?
+        if let Result.Err(why) = fs.remove_file(old.as_str()) {
+            let _ = fs.remove_file(new.as_str())
+            return Result.Err(format("cannot remove old slot name: {}", why))
         }
         Result.Ok(())
     }
+    fn erase_slot(&self, area: SaveArea, name: str): Result<(), String> {
+        let path = self.path(area, name, false)?
+        fs.remove_file(path.as_str()).map_err(|why| format("cannot delete slot: {}", why))
+    }
+}
+priv fn read_notes(path: str, size: u64): Result<Option<SlotNotes>, String> {
+    let mut file = fs.File.open(path).map_err(|why| format("cannot open slot: {}", why))?
+    let mut header = List<u8>.new()
+    file.read_exact(&mut header, 4).map_err(|why| format("cannot read slot header: {}", why))?
+    if !header.as_slice().starts_with("SPS2".as_bytes()) {
+        return Result.Ok(Option.None)
+    }
+    file.read_exact(&mut header, SLOT_PREFIX_BYTES - 4).map_err(|why| format("cannot read campaign header: {}", why))?
+    let prefix = SlotPrefix.read(
+        header.as_slice(),
+        SlotLimit.new(MAX_CAMPAIGN_BYTES, sprout_game.MAX_CAMPAIGN_ENTITIES)?,
+    )?
+    if prefix.file_bytes() as u64 != size {
+        return Result.Err("save length disagrees with its header".to_string())
+    }
+    header.clear()
+    file.read_exact(&mut header, prefix.index_bytes).map_err(|why| format("cannot read slot index: {}", why))?
+    Result.Ok(Option.Some(prefix.notes(header.as_slice())?))
 }
 
 test "a synced sibling replacement separates config and data, ignores interrupted writers and refuses corruption" {
@@ -134,4 +290,33 @@ test "a synced sibling replacement separates config and data, ignores interrupte
     assert(fs.exists(Path.new(config.as_str()).join("prefs-checkpoint.sprout.json").as_str()))?
     assert(disk.read(SaveArea.Settings, "missing").is_err())?
     assert(DiskSlots.in_folders(".", "/x").is_err())?
+}
+
+test "campaign index lists only bounded headers; rename and deletion do not touch unrelated slots" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let data = dir.join("data")
+    let settings = dir.join("settings")
+    let mut disk = DiskSlots.in_folders(data.as_str(), settings.as_str()).unwrap()
+    let mut stage = sprout_game.Stage
+        .new(sprout_game.App.for_game("save-test"), .new(), sprout_game.Setup.new())
+        .unwrap()
+    let _ = stage.tick(0.016, sprout_game.Controls.none()).unwrap()
+    disk.write(SaveArea.Progress, "old", "legacy").unwrap()
+    assert(disk.move_slot(SaveArea.Progress, "old", "../escape").is_err())?
+    disk.write(SaveArea.Progress, "taken", "other").unwrap()
+    assert(disk.move_slot(SaveArea.Progress, "old", "taken").is_err())?
+    assert_eq(disk.read(SaveArea.Progress, "old").unwrap().as_str(), "legacy")?
+    disk.move_slot(SaveArea.Progress, "old", "rename").unwrap()
+    assert(disk.read(SaveArea.Progress, "old").is_err())?
+    assert_eq(disk.read(SaveArea.Progress, "rename").unwrap().as_str(), "legacy")?
+    let _ = stage.frame()
+    let hint = Path.new(data.as_str()).join("progress-bad.sprout.json")
+    fs.write(hint.as_str(), "SPS2bad".as_bytes()).unwrap()
+    let menu = disk.index_slots(SaveArea.Progress).unwrap()
+    assert_eq(menu.len(), 3)?
+    assert_eq(menu[0].name.as_str(), "bad")?
+    assert(!menu[0].problem.is_empty())?
+    assert_eq(menu[1].bytes, 6 as u64)?
+    disk.erase_slot(SaveArea.Progress, "rename").unwrap()
+    assert_eq(disk.index_slots(SaveArea.Progress).unwrap().len(), 2)?
 }

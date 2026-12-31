@@ -1,0 +1,187 @@
+//! Exercise the real stage, frozen snapshots, background native publication
+//! and typed restoration. Run: carrot run packages/save_io --example campaign
+//! --locked --release -- 300000. Startup seed time is not save submit time.
+priv use sprout_game.{
+    App,
+    Component,
+    Controls,
+    Entity,
+    Exclusive,
+    Phase,
+    Random,
+    Relation,
+    SaveArea,
+    Setup,
+    SlotLimit,
+    SlotNotes,
+    SlotOp,
+    SlotRequest,
+    Stage,
+    SystemNote,
+}
+priv use tempfile
+
+priv use json
+priv use sprout_save_io.DiskSlots
+
+struct Census {
+    citizens: u32,
+}
+Census : Component {}
+
+struct Capital {
+    to: Entity,
+}
+Capital : Component {}
+Capital : Relation {
+    fn endpoint(&self): Entity {
+        self.to
+    }
+}
+
+fn app(rows: usize, seed_world: bool): App {
+    let mut app = App.for_game("sprout.campaign.probe")
+    app.set_entity_capacity(rows).unwrap()
+    app.component<Census>("Census")
+    app.relation<Capital>("Capital")
+    app.keep_component("Census")
+    app.keep_component("Capital")
+    app.keep_resource("GameTime")
+    app.keep_resource("Random")
+    app.campaign_slots(SlotLimit.new(128 * 1024 * 1024, rows).unwrap()).unwrap()
+    if seed_world {
+        let seed: Fn(Exclusive): () = |own: Exclusive| {
+            let mut own = own
+            let world = own.world()
+            let ids = world.spawn_range(1, rows).unwrap()
+            for (i, h) in ids.iter().enumerate() {
+                let _ = world.add(h, Census { citizens: ((i + 1) % 701) as u32 })
+                if i > 0 && i < 4097 {
+                    let _ = world.add(h, Capital { to: Entity { id: 1 } })
+                }
+                if i > 0 && i < 1025 {
+                    let _ = world.reparent(h, Option.Some(ids[0]))
+                }
+            }
+            let _ = world.resource_mut<Random>().unwrap().next()
+        }
+        app.bind(SystemNote.new("build campaign", Phase.Startup), seed)
+    }
+    app
+}
+fn main() {
+    let argv = env.args()
+    let rows = argv.get(1).map(|a| usize.parse(a.as_str()).unwrap()) orelse 300_000
+    let mut stage = Stage.new(app(rows, true), .new(), Setup.new()).unwrap()
+    let alive = stage.tick(0.041, Controls.none()).unwrap()
+    if alive.entities as usize != rows {
+        panic("campaign did not create its whole world")
+    }
+
+    let dir = tempfile.TempDir.new().unwrap()
+    let data = dir.join("data")
+    let conf = dir.join("config")
+    let disk = DiskSlots.in_folders(data.as_str(), conf.as_str()).unwrap()
+    let path = disk.save_target(SaveArea.Progress, "campaign").unwrap()
+    let mut clean: u64 = 0
+    for _ in 0..9 {
+        let start = time.Instant.now()
+        let freeze = stage.freeze_slot().unwrap()
+        clean = clean.max(start.elapsed().as_nanos())
+        if freeze.entity_count() != rows {
+            panic("an immutable checkpoint omitted a row")
+        }
+    }
+
+    stage
+        .poke(
+            &sprout_game.Poke {
+                entity: rows as u64,
+                part: "Census".to_string(),
+                field: "citizens".to_string(),
+                value: "990".to_string(),
+            },
+        )
+        .unwrap()
+    let start = time.Instant.now()
+    stage
+        .queue_campaign(
+            SlotRequest {
+                op: SlotOp.Save,
+                area: SaveArea.Progress,
+                name: "campaign".to_string(),
+                system: "probe".to_string(),
+                target: String.new(),
+                notes: Option.Some(SlotNotes {
+                    unix_seconds: 0,
+                    values: [sprout_game.Param.new("citizens", "990")].to_list(),
+                    picture: Option.None,
+                }),
+            },
+            path.as_str(),
+        )
+        .unwrap()
+    let submit_ns = start.elapsed().as_nanos()
+    while stage.slot_busy("campaign") {
+        if start.elapsed().as_millis() > 60_000 {
+            panic("writer failed to complete")
+        }
+        time.sleep(time.Duration.from_millis(1))
+    }
+    let written_ns = start.elapsed().as_nanos()
+    let index = disk.index_slots(SaveArea.Progress).unwrap()
+    if index.len() != 1
+        || index[0].notes.values[0].value.as_str() != "990"
+        || index[0].notes.unix_seconds == 0
+        || !index[0].problem.is_empty() {
+        panic("campaign header did not survive")
+    }
+
+    let start_reload = time.Instant.now()
+    let doc = disk.read_pack("campaign", stage.campaign_limit().unwrap()).unwrap()
+    let before = doc.clock.unwrap()
+    let rng = (*doc.state.resources.iter().find(|p| p.name.as_str() == "Random").unwrap()).clone()
+    let mut other = Stage.new(app(rows, false), .new(), Setup.new()).unwrap()
+    other.apply_campaign(doc).unwrap()
+    let frozen = other.freeze_slot().unwrap()
+    if frozen.entity_count() != rows || before.frame != other.frame() {
+        panic("restored frame or identity count differs")
+    }
+    let restored = frozen.document()
+    let edges = restored.parents.unwrap().edges
+    let clock = restored.clock.unwrap()
+    if clock.fixed.tick != before.fixed.tick
+        || clock.fixed.remainder_ns != before.fixed.remainder_ns
+        || clock.elapsed != before.elapsed
+        || clock.next_id != before.next_id {
+        panic("clock or entity allocation state did not round-trip")
+    }
+    let mut digest: u64 = 0xcbf29ce484222325
+    for (i, entity) in restored.state.entities.iter().enumerate() {
+        let id = (i + 1) as u64
+        let people = if i + 1 == rows { 990 as u64 } else { id % 701 }
+        let county = entity.parts.iter().find(|p| p.name.as_str() == "Census").unwrap()
+        if entity.id != id
+            || u64.parse(county.fields[0].value.as_str()).unwrap() != people
+            || edges[i] != (id, if i > 0 && i < 1025 { 1 as u64 } else { 0 as u64 }) {
+            panic("row, census or parent changed")
+        }
+        if i > 0 && i < 4097 {
+            let cap = entity.parts.iter().find(|p| p.name.as_str() == "Capital").unwrap()
+            let to = json.from_str<Entity>(cap.fields[0].value.as_str()).unwrap()
+            if to.id != 1 {
+                panic("relation endpoint changed")
+            }
+        }
+        digest = (digest ^ id ^ people).wrapping_mul(0x100000001b3)
+    }
+    let after_rng = restored.state.resources.iter().find(|p| p.name.as_str() == "Random").unwrap()
+    if (*after_rng) != rng {
+        panic("random stream state changed")
+    }
+
+    let reload = start_reload.elapsed().as_nanos()
+    println(
+        "campaign rows={rows} clean_ns={clean} dirty_submit_ns={submit_ns} publish_ns={written_ns} reload_verify_ns={reload} bytes={index[0].bytes} digest={digest}",
+    )
+}

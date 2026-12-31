@@ -1,0 +1,163 @@
+//! Native owned save jobs. The worker holds only immutable pages and strings;
+//! it does not borrow a Stage, a game resource, or the renderer.
+priv use std.channel.{Channel, TryRecv, TrySend}
+priv use std.path.Path
+priv use std.target.{Os, os}
+
+priv use appdirs.save_atomic
+
+priv use save_pack.SlotNotes
+priv use slot_pages.SlotFreeze
+priv use slots.{SlotOp, SlotReply}
+
+priv const MOST_WRITES: usize = 2
+
+priv struct Job {
+    name: String,
+    path: String,
+    system: String,
+    snapshot: SlotFreeze,
+    notes: SlotNotes,
+}
+
+priv fn serve(jobs: Channel<Job>, replies: Channel<SlotReply>) {
+    if os != Os.Browser && os != Os.Wasi {
+        while let Option.Some(job) = jobs.recv() {
+            let Job { name, path, system, snapshot, notes } = job
+            let mut notes = notes
+            notes.unix_seconds = time.SystemTime.now().unix_secs().max(0) as u64
+            let done = snapshot
+                .document()
+                .encode(&notes, snapshot.limit)
+                .and_then(|bytes| publish_slot(path.as_str(), bytes.as_slice()))
+            let result = SlotReply.result(SlotOp.Save, name, system, done)
+            if replies.send(result).is_err() {
+                break
+            }
+        }
+        replies.close()
+    }
+}
+
+/// Atomically replace one host-resolved save file. The old file remains
+/// until the new contents are flushed and a same-directory rename succeeds.
+fn publish_slot(path: str, bytes: [u8]): Result<(), String> {
+    if os == Os.Browser || os == Os.Wasi {
+        return Result.Err("supply a host save store on the web".to_string())
+    } else {
+        save_atomic(path, bytes).map_err(|why| format("cannot publish slot: {}", why))?
+        if os == Os.Linux || os == Os.MacOs || os == Os.Android || os == Os.Ios {
+            let folder = Path.new(path).parent().ok_or("published slot has no directory".to_string())?
+            let dir = fs.File
+                .open(folder.as_str())
+                .map_err(|why| format("slot replaced but cannot open parent to sync: {}", why))?
+            dir.sync_all().map_err(|why| format("slot replaced but cannot sync its parent: {}", why))?
+        }
+        Result.Ok(())
+    }
+}
+
+priv interface Port {
+    fn send(&mut self, job: Job): bool
+    fn receive(&mut self): Option<SlotReply>
+}
+priv struct Native {
+    jobs: Channel<Job>,
+    replies: Channel<SlotReply>,
+    worker: List<thread.Thread<()>>,
+}
+Native : Port {
+    fn send(&mut self, job: Job): bool {
+        if os == Os.Browser || os == Os.Wasi {
+            false
+        } else {
+            match self.jobs.try_send(job) {
+                TrySend.Sent => true,
+                _ => false,
+            }
+        }
+    }
+    fn receive(&mut self): Option<SlotReply> {
+        if os == Os.Browser || os == Os.Wasi {
+            Option.None
+        } else {
+            match self.replies.try_recv() {
+                TryRecv.Value(reply) => Option.Some(reply),
+                _ => Option.None,
+            }
+        }
+    }
+}
+Native : Drop {
+    fn drop(&mut self) {
+        if os != Os.Browser && os != Os.Wasi {
+            // Closing input drains accepted jobs. The bounded reply queue
+            // can hold every still-outstanding job, so joining cannot wait
+            // on a caller to collect its result.
+            self.jobs.close()
+            if let Option.Some(worker) = self.worker.pop() {
+                worker.join()
+            }
+            self.replies.close()
+        }
+    }
+}
+
+/// One native writer, created lazily when the game first requests a campaign
+/// save. The port type keeps native thread destructors out of browser builds.
+struct SlotWorker {
+    priv ports: List<any Port>,
+    priv names: List<String>,
+}
+SlotWorker {
+    fn new(): SlotWorker {
+        SlotWorker { ports: .new(), names: .new() }
+    }
+    fn busy(&self, name: str): bool {
+        self.names.iter().any(|n| n.as_str() == name)
+    }
+    fn submit(&mut self, name: str, path: str, system: str, snapshot: SlotFreeze, notes: SlotNotes): Result<
+        (),
+        String,
+    > {
+        if os == Os.Browser || os == Os.Wasi {
+            return Result.Err("supply a host save store on the web".to_string())
+        } else {
+            notes.check()?
+            if self.names.len() >= MOST_WRITES || self.busy(name) {
+                return Result.Err("the background save queue is full or this slot is already saving".to_string())
+            }
+            if self.ports.is_empty() {
+                let jobs = Channel<Job>.bounded(MOST_WRITES)
+                let replies = Channel<SlotReply>.bounded(MOST_WRITES)
+                let input = jobs.clone()
+                let output = replies.clone()
+                let mut worker = List<thread.Thread<()>>.new()
+                worker.push(thread.spawn(|| serve(input, output)))
+                self.ports.push(Native { jobs, replies, worker })
+            }
+            let job = Job {
+                name: name.to_string(),
+                path: path.to_string(),
+                system: system.to_string(),
+                snapshot,
+                notes,
+            }
+            if !self.ports[0].send(job) {
+                return Result.Err("background save worker closed".to_string())
+            }
+            self.names.push(name.to_string())
+            Result.Ok(())
+        }
+    }
+    fn poll(&mut self): Option<SlotReply> {
+        if self.ports.is_empty() {
+            return Option.None
+        }
+        let one = self.ports[0].receive()?
+        if let Option.Some(at) = self.names.iter().position(|name| name.as_str() == one.name.as_str()) {
+            let _ = self.names.remove(at)
+        }
+        Option.Some(one)
+    }
+}

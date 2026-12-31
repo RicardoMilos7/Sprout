@@ -24,7 +24,7 @@ current directory. Android/iOS applications must use `DiskSlots.in_folders(data,
 config)` with absolute private paths supplied by their native host. A browser
 doesn't have a native data folder; install a host-backed `SlotStore`.
 
-Reads are bounded to 8 MiB, require a regular file, and never write. On writes
+Ordinary JSON slot and settings reads are bounded to 8 MiB, require a regular file, and never write. On writes
 the official `appdirs.save_atomic` exclusively creates a sibling temporary file,
 syncs its contents, closes it and replaces the final file in one operation. An
 interrupted writer before replacement cannot truncate the last complete slot;
@@ -36,3 +36,35 @@ loss, disk corruption, or hardware which ignores flushes have no broader guarant
 Use app-owned folders, not paths controlled by other local users.
 
 For web games, see the [browser SlotStore and fresh-instance test](../../spikes/save-web/).
+
+## Campaign saves
+
+Native player and script hosts use `DiskSlots` for file names, menu operations,
+and verified loads. One stage-owned background writer keeps the immutable
+page snapshot, compresses pages independently and publishes a complete file
+atomically. The frame retains only immutable page references; a dirty page is
+copied before a previously submitted save can see any change. Unlike old JSON
+saves, campaign limits are chosen by the game and hard-capped at 256 MiB of
+uncompressed content and 1,000,000 live rows. Unchanged custom stores can
+continue to read/write the plain text form. `SlotPack` also reads the original
+8 MiB JSON format for migrations.
+
+The slot catalog reads only the bounded `SPS2` prefix and index, not entity
+pages. It includes file size, timestamp, game-supplied values and an optional
+small PNG. Legacy files are listed with size and file date. Renaming never
+replaces an existing slot; if the host stops between adding the new name and
+removing the old one, both paths refer to a complete file. An invalid header
+is listed with an error so the user can distinguish damage from a missing save.
+
+The native executable exercises a real Stage, its background writer, a fresh
+Stage load and every entity, parent, typed relationship, clock and random
+state in the saved campaign:
+
+```sh
+carrot run packages/save_io --example campaign --release --locked --offline -j1 -- 300000
+```
+
+Reported `dirty_submit_ns` includes refreshing the changed page and queuing a
+write. `publish_ns` is elapsed through worker completion, not a held frame.
+`reload_verify_ns` includes rebuilding the Stage and verifying all 300,000 rows.
+Measure on your own reference PC before claiming a frame-budget guarantee.

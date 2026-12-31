@@ -730,6 +730,28 @@ or game mismatch, bad checksums, duplicate ids/fields, invalid field values and
 capacity errors refuse the whole load without partially applying it. Checksums
 detect accidental damage; they're not authentication.
 
+### Large campaign slots
+
+A linked game can call `app.campaign_slots(SlotLimit.new(128 * 1024 * 1024,
+300_000).unwrap()).unwrap()` when setting up its `App`. Set the live entity
+budget separately with `app.set_entity_capacity(300_000)`. Campaign saves keep
+parent edges and engine clocks by default; mark your relationship components,
+owned random streams and any other simulation resources as `saved`, or register
+them with `keep_component` and `keep_resource`. Turning a campaign option off
+does not broaden what a game may load. Old saves still follow their original
+membership semantics and do not invent a hierarchy or a clock.
+
+Call `commands.save_with_notes("winter", notes)` to attach bounded title values
+and an optional PNG thumbnail. `SlotMenu.replies()` yields the save result only
+after publication. `commands.list_slots()`, `rename_slot`, and `delete_slot`
+use the same replies. A native player or script host starts one background
+writer lazily and allows two outstanding writes; attempts to edit a busy slot
+refuse without risking the previous file. A custom store still receives text
+through `SlotStore`, or can use `Stage.freeze_slot()` and `SlotPack.encode_text`
+explicitly. Large compressed file reads replace the stage only after typed
+content and its parent graph pass validation. For the native round-trip and
+performance command see [the save adapter](../save_io/).
+
 ## Player controls
 
 In a system with `input: Res<Input>`, `input.value.player(0)` is the keyboard,
