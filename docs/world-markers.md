@@ -87,7 +87,9 @@ carrot run packages/player --example curved_world --locked -O0 -j1
 The exact-pin native isolated world-text module passed 4/4 tests, including
 brute-force agreement of the sliding alpha maximum over five radii and a
 pixel-exact black outline/shadow oracle. Player all-target source check and
-strict lint passed. The tracked Stage example also exercises a live
-outline/shadow-only edit after the preceding circular arc edit, in both
-camera renderers. Pending the native mounted run, this is a source-checked
-example rather than a measured frame receipt.
+strict lint passed. The actual native Stage example ran on Linux x86_64 Vulkan/llvmpipe with
+the real camera feeds. An outline/shadow-only edit after the preceding
+circular arc edit changed **2,091 pixels in 2D and 574 pixels in 3D**;
+both unchanged subsequent pictures reused their existing Shared images.
+The preceding arc edit changed 860 and 233 pixels. This is native software
+GPU evidence, not physical hardware throughput.
