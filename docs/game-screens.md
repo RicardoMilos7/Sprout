@@ -468,10 +468,17 @@ region named `flag`. Missing icons show a checkerboard and are logged.
 A window's normal-state frame can use the atlas via
 `"states":[{"control":"window","state":"normal","frame":{"region":"frame","borders":[8,8,8,8]}}]`.
 The borders are left, top, right and bottom; the corners keep their proportion when
-the window is resized or scaled. Buttons can use the same frame records with the `button`
-control name. Provide `normal`, `hover`, `pressed`, `disabled` and `focus` as desired;
+the window is resized or scaled. Buttons (including submenu entries), checkboxes, and
+choice controls use the same records with `button`, `check`, and `choice`. Provide `normal`, `hover`, `pressed`, `disabled` and `focus` as desired;
 missing artwork falls back to the normal skin. An optional `sound` on a pressed state
 is a project-relative audio file played on the UI bus on activation, including by keyboard.
+
+`carrot run packages/player --example screen_skin --locked -O0 -j1` mounts an
+inherited skin at 1280×720 and 3840×2160, at both 75% and 200% scale. It checks
+that themed controls fit and keep their accessibility roles, sends a real
+keyboard activation, and checks that a missing icon uses the checkerboard and
+is reported once. The test records the Radish frame without opening a monitor
+window or requiring a GPU.
 
 ## Touchscreen
 
