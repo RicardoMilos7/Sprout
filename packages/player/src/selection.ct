@@ -1,0 +1,968 @@
+//! Queries use the native player and Studio game window's presented camera.
+//! Indexed bounds are conservative; only a projected surface can be selected.
+priv use radish.Rect
+priv use sprout_game.{
+    Commands,
+    Input,
+    Log,
+    Res,
+    ScreenHit,
+    ScreenPosition,
+    ScreenRay,
+    ScreenRegion,
+    ScreenReply,
+    ScreenRequest,
+    Vec3,
+}
+priv use sprout_math.{Transform3, Vec3f}
+priv use sprout_render3d.{MAX_SCREEN_ENTRIES, ScreenEntry, ScreenIndex, ScreenPoint, ScreenRect, ScreenTriangle, inside}
+
+priv use art.Picture
+priv use fixtures.{Card, looking}
+priv use flat_art.{card_corners, frame_uv}
+priv use made.Thing
+priv use point.game_lens
+priv use scene.GameScene
+priv use shapes.{Role, shape_mesh, silhouette, turn_of}
+priv use world_view.{Lens, Shot, add, dot, sub, times}
+
+priv const REQUEST_LIMIT: usize = 32
+
+priv enum Surface {
+    // Points are local; a shared stream can back thousands of instances.
+    Stream(Shared<List<f32>>, Transform3),
+    Fan(List<(f64, f64)>, Vec3f),
+    Card([Vec3f; 4], Picture, [f32; 4], bool),
+}
+priv struct Object {
+    shape: Surface,
+    layer: i64,
+    order: usize,
+}
+priv struct Frame {
+    key: [u64; 23],
+    objects: List<Object>,
+    index: ScreenIndex,
+    dropped: bool,
+    timed: bool,
+}
+/// Kept by the host, never shared between running games.
+struct Selection {
+    priv frame: Frame,
+    priv ready: bool,
+    priv requests: List<ScreenRequest>,
+}
+priv struct Picked : Copy, Clone {
+    hit: ScreenHit,
+    layer: i64,
+    order: usize,
+}
+
+priv fn plane(lens: &Lens, p: Vec3f): f32 {
+    dot(sub(p, lens.eye), lens.forward)
+}
+priv fn screen(lens: &Lens, p: Vec3f): ScreenPoint {
+    let v = sub(p, lens.eye)
+    let k = if lens.ortho { lens.scale } else { lens.scale / dot(v, lens.forward) as f64 }
+    ScreenPoint.new(lens.cx + dot(v, lens.right) as f64 * k, lens.cy - dot(v, lens.up) as f64 * k)
+}
+// Clip against depth before projecting; a triangle touching the camera's
+// near/far plane must not disappear or project through the back of the eye.
+priv fn clip(p: [Vec3f], lens: &Lens, at: f32, near: bool): ([Vec3f; 6], usize) {
+    let mut out = [Vec3f.new(0.0, 0.0, 0.0); 6]
+    let mut before = p[p.len() - 1]
+    let mut b = plane(lens, before) - at
+    let mut n: usize = 0
+    for v in p.iter() {
+        let c = plane(lens, v) - at
+        if (b >= 0.0) != (c >= 0.0) && b != 0.0 && c != 0.0 {
+            out[n] = add(before, times(sub(v, before), b / (b - c)))
+            n += 1
+        }
+        if if near { c >= 0.0 } else { c <= 0.0 } {
+            out[n] = v
+            n += 1
+        }
+        before = v
+        b = c
+    }
+    (out, n)
+}
+priv fn bounds(lens: &Lens, lo: Vec3f, hi: Vec3f, from: Transform3): Option<ScreenRect> {
+    let mut r = ScreenRect.new(f64.MAX, f64.MAX, -f64.MAX, -f64.MAX)
+    let mut close = f32.MAX
+    let mut far = -f32.MAX
+    let mut clipped = false
+    for i in 0..8 as usize {
+        let q = from.transform_point(
+            Vec3f.new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            ),
+        )?
+        let d = plane(lens, q)
+        close = close.min(d)
+        far = far.max(d)
+        if let Option.Some((x, y)) = lens.project(q) {
+            r = ScreenRect.new(r.left.min(x), r.top.min(y), r.right.max(x), r.bottom.max(y))
+        } else {
+            clipped = true
+        }
+    }
+    if far <= lens.near || close >= lens.far {
+        return Option.None
+    }
+    if clipped {
+        return Option.Some(ScreenRect.new(0.0, 0.0, lens.cx * 2.0, lens.cy * 2.0))
+    }
+    if r.valid() {
+        Option.Some(r)
+    } else {
+        Option.None
+    }
+}
+priv fn coordinates(p: &ScreenPosition, area: Rect): ScreenPoint {
+    ScreenPoint.new(p.x - area.x, p.y - area.y)
+}
+priv fn fingerprint(lens: &Lens, scene: &GameScene, camera: u64, spatial: bool, frame: u64, art: u64): [u64; 23] {
+    [
+        scene.version(),
+        scene.painted(),
+        frame,
+        art,
+        camera,
+        (spatial as u64) << 1 | lens.ortho as u64,
+        lens.eye.x.to_bits() as u64,
+        lens.eye.y.to_bits() as u64,
+        lens.eye.z.to_bits() as u64,
+        lens.right.x.to_bits() as u64,
+        lens.right.y.to_bits() as u64,
+        lens.right.z.to_bits() as u64,
+        lens.up.x.to_bits() as u64,
+        lens.up.y.to_bits() as u64,
+        lens.up.z.to_bits() as u64,
+        lens.forward.x.to_bits() as u64,
+        lens.forward.y.to_bits() as u64,
+        lens.forward.z.to_bits() as u64,
+        lens.near.to_bits() as u64,
+        lens.far.to_bits() as u64,
+        lens.scale.to_bits(),
+        lens.cx.to_bits(),
+        lens.cy.to_bits(),
+    ]
+}
+priv fn vec(a: [f32; 3]): Vec3f {
+    Vec3f.new(a[0], a[1], a[2])
+}
+
+priv struct Build {
+    objects: List<Object>,
+    entries: List<ScreenEntry>,
+    view: ScreenRect,
+    dropped: bool,
+}
+Build {
+    priv fn add(&mut self, shape: Surface, rect: ScreenRect, id: u64, layers: u32, layer: i64, order: usize) {
+        if !rect.intersects(self.view) || !rect.valid() {
+            return
+        }
+        if self.entries.len() >= MAX_SCREEN_ENTRIES {
+            self.dropped = true
+            return
+        }
+        self.entries.push(ScreenEntry { object: id, part: self.objects.len() as u32, layers, rect })
+        self.objects.push(Object { shape, layer, order })
+    }
+}
+priv fn card_box(lens: &Lens, corners: &[Vec3f; 4]): Option<ScreenRect> {
+    let mut lo = corners[0]
+    let mut hi = lo
+    for q in corners.iter() {
+        lo = Vec3f.new(lo.x.min(q.x), lo.y.min(q.y), lo.z.min(q.z))
+        hi = Vec3f.new(hi.x.max(q.x), hi.y.max(q.y), hi.z.max(q.z))
+    }
+    bounds(lens, lo, hi, Transform3.identity())
+}
+priv fn cards(cast: &fixtures.Cast, spatial: bool): List<Card> {
+    let mut all = cast.cards()
+    if spatial {
+        all.extend(cast.tile_cards(5000))
+    }
+    all
+}
+priv fn build(
+    scene: &GameScene,
+    cast: &fixtures.Cast,
+    lens: &Lens,
+    spatial: bool,
+    key: [u64; 23],
+    picture: u64,
+): Result<Frame, String> {
+    let view = ScreenRect.new(0.0, 0.0, lens.cx * 2.0, lens.cy * 2.0)
+    let mut all = Build { objects: .new(), entries: .new(), view, dropped: false }
+    if scene.has_pickable() {
+        let mut shapes = Map<usize, Shared<List<f32>>>.new()
+        let mut made = Map<u64, (Shared<List<f32>>, Vec3f, Vec3f)>.new()
+        let bodies = scene.bodies(false)
+        for (i, body) in bodies.iter().enumerate() {
+            let layers = scene.pick_layers(body.id)
+            if layers == 0 || !body.styled || body.role != Role.Shape && body.role != Role.Drawn {
+                continue
+            }
+            let layer: i64 = if body.role == Role.Drawn { 1 } else { 0 }
+            if body.made == 0 && !spatial && body.role == Role.Shape {
+                let at = screen(lens, body.at)
+                let half = body.half()
+                let hw = (half.x as f64 * lens.scale).max(0.75)
+                let hh = (half.y as f64 * lens.scale).max(0.75)
+                let rect = ScreenRect.new(at.x - hw, at.y - hh, at.x + hw, at.y + hh)
+                if view.intersects(rect) {
+                    let points = if body.shape == 5 && body.turn.x == 0.0 && body.turn.y == 0.0 && body.turn.z == 0.0 {
+                        let y = hh / lens.scale
+                        let x = hw / lens.scale
+                        [(-x, -y), (x, -y), (x, y), (-x, y)].to_list()
+                    } else {
+                        silhouette(&body)
+                    }
+                    all.add(Surface.Fan(points, body.at), rect, body.id, layers, layer, i)
+                }
+                continue
+            }
+            let from = body.world() orelse continue
+            if body.made != 0 {
+                if !made.contains_key(&body.made) {
+                    let now = cast.art.made.look(body.made, |t: &Thing| t.surface()).and_then(|v| v) orelse continue
+                    let _ = made.insert(body.made, (Shared.new(now.corners), vec(now.lo), vec(now.hi)))
+                }
+                let y = made.get(&body.made).unwrap()
+                if let Option.Some(r) = bounds(lens, y.1, y.2, from) {
+                    all.add(Surface.Stream(y.0.clone(), from), r, body.id, layers, layer, i)
+                }
+            } else {
+                if !shapes.contains_key(&body.shape) {
+                    let p = if spatial {
+                        let m = shape_mesh(body.shape, false) orelse continue
+                        m.corners().to_list()
+                    } else {
+                        flat_drawn.outline(body.shape)
+                    }
+                    let _ = shapes.insert(body.shape, Shared.new(p))
+                }
+                let box_lo = Vec3f.new(-0.5, -0.5, -0.5)
+                let box_hi = Vec3f.new(0.5, 0.5, 0.5)
+                if let Option.Some(r) = bounds(lens, box_lo, box_hi, from) {
+                    all.add(
+                        Surface.Stream((*shapes.get(&body.shape).unwrap()).clone(), from),
+                        r,
+                        body.id,
+                        layers,
+                        layer,
+                        i,
+                    )
+                }
+            }
+        }
+        // Model geometry uses the same scene transform and shared source as the
+        // spatial renderer. The player's ordinary 2D painter has no models.
+        if spatial {
+            let mut meshes = Map<String, List<(Shared<List<f32>>, Vec3f, Vec3f)>>.new()
+            for (i, f) in cast.all.iter().enumerate() {
+                let layers = scene.pick_layers(f.id)
+                if layers == 0 || !f.is("Model3D") {
+                    continue
+                }
+                let file = f.node.text("model")
+                let from =
+                    Transform3.trs(f.at, turn_of(f.turn), Vec3f.new(f.size.x, f.size.y, f.size.z)) orelse continue
+                if !meshes.contains_key(&file) {
+                    let model = cast.art.stock.model(file.as_str()).item orelse continue
+                    let m = model.get()
+                    let mut parts = List<(Shared<List<f32>>, Vec3f, Vec3f)>.with_capacity(m.pieces.len())
+                    for p in m.pieces.iter() {
+                        let b = p.mesh.bounds()
+                        let source = if let Option.Some(skin) = p.skin { &skin.get().still } else { &p.mesh }
+                        parts.push((Shared.new(source.corners().to_list()), b.min(), b.max()))
+                    }
+                    let _ = meshes.insert(file.clone(), parts)
+                }
+                for p in meshes.get(&file).unwrap().iter() {
+                    if let Option.Some(r) = bounds(lens, p.1, p.2, from) {
+                        all.add(Surface.Stream(p.0.clone(), from), r, f.id, layers, 0, i)
+                    }
+                }
+            }
+        }
+        for card in cards(cast, spatial).into_iter() {
+            let id = cast.all[card.row].id
+            let layers = scene.pick_layers(id)
+            if layers == 0 || card.color & 255 == 0 {
+                continue
+            }
+            let mut card = card
+            if spatial && card.billboard {
+                card.turn = looking(lens.forward)
+            }
+            let points = card_corners(&card)
+            let r = card_box(lens, &points) orelse continue
+            // Negative user layers are behind ordinary flat shapes, all other
+            // cards follow them. Within a pass the layer precedes the depth.
+            let layer = if card.layer < 0 { card.layer as i64 } else { 2 + card.layer as i64 }
+            let (uv, sharp, order) = (frame_uv(&card), card.sharp, card.row)
+            all.add(Surface.Card(points, card.picture, uv, sharp), r, id, layers, layer, order)
+        }
+    }
+    let timed = !scene.stepped && cast.lively()
+    let mut key = key
+    key[2] = if timed { picture } else { 0 }
+    Result.Ok(Frame {
+        key,
+        timed,
+        objects: all.objects,
+        index: ScreenIndex.build(all.entries.as_slice(), view)?,
+        dropped: all.dropped,
+    })
+}
+
+priv fn different(a: Picked, b: Picked, spatial: bool): bool {
+    if !spatial && a.layer != b.layer {
+        return a.layer > b.layer
+    }
+    if a.hit.depth != b.hit.depth {
+        return a.hit.depth < b.hit.depth
+    }
+    if a.order != b.order {
+        return if spatial { a.order < b.order } else { a.order > b.order }
+    }
+    a.hit.object < b.hit.object
+}
+priv fn keep(out: &mut List<Picked>, got: Picked, cap: usize, spatial: bool, more: &mut bool) {
+    // The small sorted list has a strict cap. Remove a duplicate part before
+    // inserting a nearer hit for the same object.
+    if let Option.Some(i) = out.iter().position(|v| v.hit.object == got.hit.object) {
+        if !different(got, out[i], spatial) {
+            return
+        }
+        let _ = out.remove(i)
+    }
+    if out.len() == cap {
+        *more = true
+        if !different(got, out[cap - 1], spatial) {
+            return
+        }
+        let _ = out.pop()
+    }
+    let i = out.iter().position(|v| different(got, v, spatial)) orelse out.len()
+    out.insert(i, got)
+}
+
+priv fn pixel(p: &Picture, u: f64, v: f64, x: i32, y: i32): f64 {
+    let image = p.pixels.get()
+    let x = (u as i32 + x).max(0).min(p.width() as i32 - 1) as u32
+    let y = (v as i32 + y).max(0).min(p.height() as i32 - 1) as u32
+    image.get_pixel(x, y).map(|p| p.a as f64) orelse 0.0
+}
+priv fn ink(p: &Picture, u: f64, v: f64, sharp: bool): bool {
+    if p.made != 0 || p.width() == 0 || p.height() == 0 {
+        // A GPU-only/compute-written texture cannot safely be read back in a
+        // gameplay request. Keep geometric hits for unavailable CPU pixels.
+        return true
+    }
+    let (x, y) = (u * p.width() as f64, v * p.height() as f64)
+    if sharp {
+        return pixel(p, x.floor(), y.floor(), 0, 0) > 0.0
+    }
+    let (x, y) = (x - 0.5, y - 0.5)
+    let (i, j) = (x.floor(), y.floor())
+    let (s, t) = (x - i, y - j)
+    (pixel(p, i, j, 0, 0) * (1.0 - s) + pixel(p, i, j, 1, 0) * s) * (1.0 - t) +
+        (pixel(p, i, j, 0, 1) * (1.0 - s) + pixel(p, i, j, 1, 1) * s) * t >
+        0.0
+}
+
+priv struct Region {
+    rect: ScreenRect,
+    one: Option<ScreenPoint>,
+    outline: List<ScreenPoint>,
+    area: Rect,
+    alpha: bool,
+}
+priv fn point_in_view(p: ScreenPoint, area: Rect): bool {
+    p.x >= 0.0 && p.y >= 0.0 && p.x < area.width && p.y < area.height
+}
+priv fn visible<F: Fn(f64, f64): bool>(p: ScreenPoint, area: Rect, blocks: &F): bool {
+    point_in_view(p, area) && !blocks(p.x + area.x, p.y + area.y)
+}
+
+// The exact intersection witness handles crossing edges or one figure fully
+// inside the other. The HUD is tested at an actual intersection, not at an
+// object's center, which might lie outside a concave lasso.
+priv fn witness<F: Fn(f64, f64): bool>(tri: &ScreenTriangle, r: &Region, blocks: &F): bool {
+    for p in r.outline.iter() {
+        if tri.weights(p).is_some() && visible(p, r.area, blocks) {
+            return true
+        }
+    }
+    let a = [tri.a, tri.b, tri.c]
+    for v in a {
+        if inside(r.outline.as_slice(), v) && visible(v, r.area, blocks) {
+            return true
+        }
+    }
+    for k in 0..3 as usize {
+        let u = a[k]
+        let v = a[(k + 1) % 3]
+        let (sx, sy) = (v.x - u.x, v.y - u.y)
+        for i in 0..r.outline.len() {
+            let p = r.outline[i]
+            let q = r.outline[(i + 1) % r.outline.len()]
+            let (tx, ty) = (q.x - p.x, q.y - p.y)
+            let cross = sx * ty - sy * tx
+            if cross.abs() <= 1e-14 {
+                continue
+            }
+            let (x, y) = (p.x - u.x, p.y - u.y)
+            let (j, z) = ((x * ty - y * tx) / cross, (x * sy - y * sx) / cross)
+            if j >= 0.0
+                && j <= 1.0
+                && z >= 0.0
+                && z <= 1.0
+                && visible(ScreenPoint.new(u.x + sx * j, u.y + sy * j), r.area, blocks) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn on_triangle<F: Fn(f64, f64): bool>(
+    p: [Vec3f; 3],
+    lens: &Lens,
+    r: &Region,
+    blocks: &F,
+    sample: Option<(&Picture, [(f32, f32); 3], bool)>,
+): Option<f64> {
+    let (a, n) = clip(p[0..3], lens, lens.near, true)
+    if n < 3 {
+        return Option.None
+    }
+    let (b, n) = clip(a[0..n], lens, lens.far, false)
+    for i in 1..n.saturating_sub(1) {
+        let x = [b[0], b[i], b[i + 1]]
+        let s = ScreenTriangle.new(screen(lens, x[0]), screen(lens, x[1]), screen(lens, x[2])) orelse continue
+        if !s.bounds().intersects(r.rect) {
+            continue
+        }
+        let z = [plane(lens, x[0]) as f64, plane(lens, x[1]) as f64, plane(lens, x[2]) as f64]
+        if let Option.Some(one) = r.one {
+            let w = s.weights(one) orelse continue
+            let depth = if lens.ortho {
+                w[0] * z[0] + w[1] * z[1] + w[2] * z[2]
+            } else {
+                1.0 / (w[0] / z[0] + w[1] / z[1] + w[2] / z[2])
+            }
+            if r.alpha {
+                if let Option.Some((image, uv, sharp)) = sample {
+                    // UV comes from the original world triangle, including its
+                    // near-plane-clipped cases, not the clipped fan's vertices.
+                    let ray = lens.ray(one.x, one.y)
+                    let (l, h) = (sub(p[1], p[0]), sub(p[2], p[0]))
+                    let normal = l.cross(&h)
+                    let den = dot(ray.direction, normal)
+                    if den.abs() > 1e-12 {
+                        let along = dot(sub(p[0], ray.origin), normal) / den
+                        let d = sub(add(ray.origin, times(ray.direction, along)), p[0])
+                        let (ll, hh, lh) = (dot(l, l), dot(h, h), dot(l, h))
+                        let (dl, dh) = (dot(d, l), dot(d, h))
+                        let norm = ll * hh - lh * lh
+                        if norm > 0.0 {
+                            let s = (hh * dl - lh * dh) / norm
+                            let t = (ll * dh - lh * dl) / norm
+                            let u = uv[0].0 + (uv[1].0 - uv[0].0) * s + (uv[2].0 - uv[0].0) * t
+                            let v = uv[0].1 + (uv[1].1 - uv[0].1) * s + (uv[2].1 - uv[0].1) * t
+                            if !ink(image, u as f64, v as f64, sharp) {
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            return Option.Some(depth)
+        }
+        if witness(&s, r, blocks) {
+            return Option.Some(z[0].min(z[1]).min(z[2]))
+        }
+    }
+    Option.None
+}
+
+priv fn surface<F: Fn(f64, f64): bool>(shape: &Surface, lens: &Lens, r: &Region, blocks: &F): Option<f64> {
+    let mut best: Option<f64> = Option.None
+    match *shape {
+        Surface.Fan(points, at) => {
+            let mut i: usize = 1
+            while i + 1 < points.len() {
+                let p = [points[0], points[i], points[i + 1]]
+                let w = |v: (f64, f64)| add(at, Vec3f.new(v.0 as f32, v.1 as f32, 0.0))
+                if let Option.Some(z) = on_triangle([w(p[0]), w(p[1]), w(p[2])], lens, r, blocks, Option.None) {
+                    return Option.Some(z)
+                }
+                i += 1
+            }
+        }
+        Surface.Card(points, image, uv, sharp) => {
+            let uv = [(uv[0], uv[1]), (uv[2], uv[1]), (uv[2], uv[3]), (uv[0], uv[3])]
+            for corners in [[0 as usize, 1, 2], [0, 2, 3]] {
+                let [a, b, c] = corners
+                if let Option.Some(z) = on_triangle(
+                    [points[a], points[b], points[c]],
+                    lens,
+                    r,
+                    blocks,
+                    Option.Some((&image, [uv[a], uv[b], uv[c]], sharp)),
+                ) {
+                    return Option.Some(z)
+                }
+            }
+        }
+        Surface.Stream(shared, from) => {
+            let data = shared.get()
+            let mut i: usize = 0
+            while i + 36 <= data.len() {
+                let at = i
+                i += 36
+                let world = |begin: usize| from.transform_point(
+                    Vec3f.new(data[begin], data[begin + 1], data[begin + 2]),
+                )
+                let a = world(at) orelse continue
+                let b = world(at + 12) orelse continue
+                let c = world(at + 24) orelse continue
+                if let Option.Some(z) = on_triangle([a, b, c], lens, r, blocks, Option.None) {
+                    best = Option.Some(best.map_or(z, |old: f64| old.min(z)))
+                }
+            }
+        }
+    }
+    best
+}
+
+Selection {
+    fn new(): Selection {
+        let entries = List<ScreenEntry>.new()
+        Selection {
+            frame: Frame {
+                key: [0; 23],
+                objects: .new(),
+                index: ScreenIndex.build(entries.as_slice(), ScreenRect.point(0.0, 0.0)).unwrap(),
+                dropped: false,
+                timed: false,
+            },
+            ready: false,
+            requests: .new(),
+        }
+    }
+    fn clear(&mut self) {
+        self.requests.clear()
+        *self = Selection.new()
+    }
+    fn queue(&mut self, request: ScreenRequest) {
+        if !request.valid() {
+            return
+        }
+        if let Option.Some(i) = self.requests.iter().position(|old| old.key == request.key) {
+            self.requests[i] = request
+        } else if self.requests.len() < REQUEST_LIMIT {
+            self.requests.push(request)
+        }
+    }
+    /// Run once before the next game update, against the previous picture.
+    fn deliver<F: Fn(f64, f64): bool>(
+        &mut self,
+        replies: &mut List<ScreenReply>,
+        scene: &GameScene,
+        shot: Shot,
+        spatial: bool,
+        area: Rect,
+        picture: u64,
+        blocked: F,
+    ) {
+        if self.requests.is_empty() {
+            return
+        }
+        let since = scene.art().refresh()
+        for request in mem.replace(&mut self.requests, .new()).into_iter() {
+            if replies.len() >= REQUEST_LIMIT {
+                break
+            }
+            let reply = self.query(&request, scene, shot, spatial, area, picture, since, &blocked)
+            if let Option.Some(i) = replies.iter().position(|r| r.key == reply.key) {
+                replies[i] = reply
+            } else {
+                replies.push(reply)
+            }
+        }
+    }
+    priv fn query<F: Fn(f64, f64): bool>(
+        &mut self,
+        request: &ScreenRequest,
+        scene: &GameScene,
+        shot: Shot,
+        spatial: bool,
+        area: Rect,
+        picture: u64,
+        since: u64,
+        blocked: &F,
+    ): ScreenReply {
+        let mut reply = ScreenReply.empty(request.key, picture)
+        let mut shot = shot
+        let mut spatial = spatial
+        if let Option.Some(id) = request.camera {
+            let (eye, flat) = scene.named_eye(id)
+            if eye.is_none() && flat.is_none() {
+                reply.why = "camera unavailable".to_string()
+                return reply
+            }
+            spatial = eye.is_some()
+            shot.eye = eye
+            shot.flat_eye = flat
+        }
+        let lens = game_lens(&shot, spatial, area.width, area.height)
+        let Option.Some(lens) = lens else {
+            reply.why = "camera projection unavailable".to_string()
+            return reply
+        }
+        if !lens.scale.is_finite() || lens.scale <= 0.0 {
+            reply.why = "camera projection unavailable".to_string()
+            return reply
+        }
+        let mut region = Region {
+            rect: ScreenRect.new(f64.MAX, f64.MAX, -f64.MAX, -f64.MAX),
+            one: Option.None,
+            outline: .new(),
+            area,
+            alpha: request.alpha,
+        }
+        match request.region {
+            ScreenRegion.ToScreen(p) => {
+                if let Option.Some((x, y)) = lens.project(Vec3f.new(p.x, p.y, p.z)) {
+                    reply.window = Option.Some(ScreenPosition.new(x + area.x, y + area.y))
+                    reply.pixel = Option.Some(ScreenPosition.new(x, y))
+                }
+                return reply
+            }
+            ScreenRegion.ToWorld(p) | ScreenRegion.Point(p) => {
+                let q = coordinates(&p, area)
+                if !point_in_view(q, area) {
+                    reply.why = "outside picture".to_string()
+                    return reply
+                }
+                if let ScreenRegion.ToWorld(_) = request.region {
+                    let ray = lens.ray(q.x, q.y)
+                    reply.ray = Option.Some(ScreenRay {
+                        origin: Vec3.new(ray.origin.x, ray.origin.y, ray.origin.z),
+                        direction: Vec3.new(ray.direction.x, ray.direction.y, ray.direction.z),
+                    })
+                    reply.pixel = Option.Some(ScreenPosition.new(q.x, q.y))
+                    reply.window = Option.Some(p)
+                    return reply
+                }
+                if blocked(p.x, p.y) {
+                    reply.why = "covered by interface".to_string()
+                    return reply
+                }
+                region.rect = ScreenRect.point(q.x, q.y)
+                region.one = Option.Some(q)
+            }
+            ScreenRegion.Rectangle(a, b) => {
+                let (a, b) = (coordinates(&a, area), coordinates(&b, area))
+                let (l, t, r, b) = (
+                    a.x.min(b.x).max(0.0),
+                    a.y.min(b.y).max(0.0),
+                    a.x.max(b.x).min(area.width),
+                    a.y.max(b.y).min(area.height),
+                )
+                region.outline = [
+                    ScreenPoint.new(l, t),
+                    ScreenPoint.new(r, t),
+                    ScreenPoint.new(r, b),
+                    ScreenPoint.new(l, b),
+                ].to_list()
+                region.rect = ScreenRect.new(l, t, r, b)
+            }
+            ScreenRegion.Outline(points) => {
+                for p in points.iter() {
+                    let q = coordinates(&p, area)
+                    let r = region.rect
+                    region.rect = ScreenRect.new(r.left.min(q.x), r.top.min(q.y), r.right.max(q.x), r.bottom.max(q.y))
+                    region.outline.push(q)
+                }
+            }
+        }
+        if !region.rect.valid() || request.layers == 0 || !scene.has_pickable() {
+            return reply
+        }
+        // A static camera and static scene reuse the spatial index across
+        // frames. Stepped sprites change through scene-versioned deltas.
+        let timed: u64 = if self.frame.timed { picture } else { 0 }
+        let key = fingerprint(&lens, scene, request.camera orelse 0, spatial, timed, since)
+        if !self.ready || self.frame.key != key {
+            match build(scene, &scene.cast_at(picture), &lens, spatial, key, picture) {
+                Result.Ok(frame) => {
+                    self.frame = frame
+                    self.ready = true
+                }
+                Result.Err(why) => {
+                    reply.why = why
+                    return reply
+                }
+            }
+        }
+        let frame = &self.frame
+        let mut picked = List<Picked>.with_capacity(request.cap as usize)
+        let mut more = frame.dropped
+        let mut visit = |e: &ScreenEntry| {
+            let obj = &frame.objects[e.part as usize]
+            if let Option.Some(depth) = surface(&obj.shape, &lens, &region, blocked) {
+                keep(
+                    &mut picked,
+                    Picked {
+                        hit: ScreenHit { object: e.object, depth },
+                        layer: obj.layer,
+                        order: obj.order,
+                    },
+                    request.cap as usize,
+                    spatial,
+                    &mut more,
+                )
+            }
+            true
+        }
+        let _ = frame.index.visit(region.rect, request.layers, &mut visit)
+        reply.hits = picked.into_iter().map(|one| one.hit).collect()
+        reply.truncated = more
+        reply
+    }
+}
+
+priv fn ask_pick(reading: Res<Input>, cmd: Commands, log: Log) {
+    if let Option.Some(reply) = reading.value.selection(87) {
+        if let Option.Some(hit) = reply.hits.first() {
+            log.info(format("picked {} in picture {}", hit.object, reply.picture).as_str())
+        }
+        return
+    }
+    let _ = cmd.select_picture(ScreenRequest.point(87, 100.0, 100.0, layers: 0x80000000))
+}
+priv fn placed(id: u64, x: f32, z: f32, part: Option<sprout_game.Part>): sprout_game.Placement {
+    let mut at = sprout_game.Placement.new("picture", Vec3.new(x, 0.0, z))
+    at.id = id
+    at.mesh = "cube".to_string()
+    if let Option.Some(p) = part {
+        at.components.push(p)
+    }
+    at
+}
+
+test "screen query from a game system returns the front opted-in displayed entity to the next tick" {
+    let mark = sprout_game.Part.new("Selectable").with("layers", "2147483648")
+    let cast = [
+        placed(7, 0.0, 0.0, Option.Some(mark.clone())),
+        placed(9, 0.0, 1.0, Option.Some(mark)),
+        placed(21, 0.0, 3.0, Option.None),
+    ].to_list()
+    let no_nodes = List<(u64, sprout_commands.NodeUse)>.new()
+    let mut scene = GameScene.new(cast.as_slice(), no_nodes.as_slice(), art.Art.new(""))
+    let mut app = sprout_game.App.new()
+    app.system3(sprout_game.SystemNote.new("ask"), ask_pick)
+    let mut stage = sprout_game.Stage.new(app, cast, sprout_game.Setup.new()).unwrap()
+    let frame = stage.tick(0.016, sprout_game.Controls.none()).unwrap()
+    let mut news = sprout_game_scene.StageNews.empty()
+    // Take the serialized child-host contract, not a bespoke test shortcut.
+    news.add(json.from_str<sprout_game.Frame>(json.to_string(&frame).unwrap().as_str()).unwrap())
+    scene.absorb(&news)
+    let mut selection = Selection.new()
+    let mut controls = input.Controls.new()
+    for r in news.player_requests.into_iter() {
+        if let sprout_game.PlayerRequest.SelectPicture(p) = r {
+            selection.queue(p)
+        }
+    }
+    let shot = exported.Screen.new("pick", 200.0, 200.0).shot()
+    selection.deliver(
+        &mut controls.selection,
+        &scene,
+        shot,
+        false,
+        Rect.new(0.0, 0.0, 200.0, 200.0),
+        3,
+        |_, _| false,
+    )
+    assert_eq(controls.selection.len(), 1)?
+    assert_eq(controls.selection[0].hits[0].object, 9)?
+    assert(controls.selection[0].truncated)?
+    let response = stage.tick(0.016, controls.input()).unwrap()
+    assert_eq(response.logs[0].text.as_str(), "picked 9 in picture 3")?
+    controls.begin_frame()
+    assert(controls.input().selection.is_empty())?
+
+    // A front Radish control consumes the window pixel even though a mesh is
+    // under it. A different query mask never returns an unopted-in object.
+    selection.queue(ScreenRequest.point(87, 100.0, 100.0))
+    selection.deliver(
+        &mut controls.selection,
+        &scene,
+        shot,
+        false,
+        Rect.new(0.0, 0.0, 200.0, 200.0),
+        4,
+        |x, y| x == 100.0 && y == 100.0,
+    )
+    assert_eq(controls.selection[0].why.as_str(), "covered by interface")?
+    assert(controls.selection[0].hits.is_empty())?
+}
+test "screen query converts alternate camera coordinates, clips near geometry and excludes a concave lasso notch" {
+    let mask = sprout_game.Part.new("Selectable")
+    let cast = [
+        placed(7, 0.0, -2.0, Option.Some(mask.clone())),
+        placed(8, 0.0, 1.0, Option.Some(mask.clone())),
+        placed(9, 4.0, -2.0, Option.Some(mask)),
+        sprout_game.Placement.new("camera", Vec3.zero()),
+    ].to_list()
+    let mut cast = cast
+    cast[3].id = 32
+    let mut camera = sprout_commands.NodeUse.new("Camera3D")
+    camera.set("near", "0.5")
+    camera.set("far", "10")
+    camera.set("fov", "60")
+    let nodes = [(32 as u64, camera)].to_list()
+    let scene = GameScene.new(cast.as_slice(), nodes.as_slice(), art.Art.new(""))
+    let mut picking = Selection.new()
+    let mut ask = ScreenRequest.point(1, 150.0, 130.0, cap: 8)
+    ask.camera = Option.Some(32)
+    let rect = Rect.new(50.0, 30.0, 200.0, 200.0)
+    let shot = exported.Screen.new("pick", 200.0, 200.0).shot()
+    let allow = |_: f64, _: f64| false
+    let hit = picking.query(&ask, &scene, shot, false, rect, 8, 0, &allow)
+    assert_eq(hit.hits.len(), 1)?
+    assert_eq(hit.hits[0].object, 7)?
+    ask.region = ScreenRegion.ToScreen(Vec3.new(0.0, 0.0, -2.0))
+    let point = picking.query(&ask, &scene, shot, false, rect, 8, 0, &allow)
+    assert_eq(point.window, Option.Some(ScreenPosition.new(150.0, 130.0)))?
+    assert_eq(point.pixel, Option.Some(ScreenPosition.new(100.0, 100.0)))?
+    ask.region = ScreenRegion.ToWorld(point.window.unwrap())
+    let ray = picking.query(&ask, &scene, shot, false, rect, 8, 0, &allow).ray.unwrap()
+    assert_eq(ray.direction, Vec3.new(0.0, 0.0, -1.0))?
+    ask.camera = Option.Some(999)
+    assert_eq(picking.query(&ask, &scene, shot, false, rect, 8, 0, &allow).why.as_str(), "camera unavailable")?
+    ask.camera = Option.None
+    ask.region = ScreenRegion.Outline(
+        [
+            ScreenPosition.new(54.0, 34.0),
+            ScreenPosition.new(246.0, 34.0),
+            ScreenPosition.new(246.0, 226.0),
+            ScreenPosition.new(187.0, 226.0),
+            ScreenPosition.new(187.0, 87.0),
+            ScreenPosition.new(113.0, 87.0),
+            ScreenPosition.new(113.0, 226.0),
+            ScreenPosition.new(54.0, 226.0),
+        ].to_list(),
+    )
+    let notch = picking.query(&ask, &scene, shot, false, rect, 8, 0, &allow)
+    assert(!notch.hits.iter().any(|v| v.object == 7 || v.object == 8))?
+}
+
+test "screen query samples sharp, smooth and mirrored image alpha without GPU readback" {
+    let mut img = images.Image.filled(2, 1, images.Rgba.new(255, 255, 255, 0)).unwrap()
+    img.set_pixel(1, 0, images.Rgba.new(255, 255, 255, 255))
+    let p = Picture {
+        key: "two".to_string(),
+        stamp: 1,
+        pixels: Shared.new(img),
+        made: 0,
+        size: (2, 1),
+        missing: false,
+    }
+    assert(!ink(&p, 0.20, 0.5, true))?
+    assert(ink(&p, 0.80, 0.5, true))?
+    assert(!ink(&p, 0.20, 0.5, false))?
+    assert(ink(&p, 0.40, 0.5, false))?
+    let lens = Lens.flat(sprout_level2d.View2D.new(), Rect.new(0.0, 0.0, 200.0, 200.0))
+    let vertices = [
+        Vec3f.new(-1.0, 1.0, 0.0),
+        Vec3f.new(1.0, 1.0, 0.0),
+        Vec3f.new(1.0, -1.0, 0.0),
+        Vec3f.new(-1.0, -1.0, 0.0),
+    ]
+    let drawn = Surface.Card(vertices, p, [1.0, 0.0, 0.0, 1.0], true)
+    let loc = screen(&lens, Vec3f.new(0.5, 0.0, 0.0))
+    let mut region = Region {
+        rect: ScreenRect.point(loc.x, loc.y),
+        one: Option.Some(loc),
+        outline: .new(),
+        area: Rect.new(0.0, 0.0, 200.0, 200.0),
+        alpha: true,
+    }
+    let allow = |_: f64, _: f64| false
+    assert(surface(&drawn, &lens, &region, &allow).is_none())?
+    region.alpha = false
+    assert(surface(&drawn, &lens, &region, &allow).is_some())?
+}
+
+#[ignore("measures prepared and warm queries on one active host")]
+test "screen query 10000 displayed objects performance" {
+    let count: usize = 10000
+    let mut cast = List<sprout_game.Placement>.with_capacity(count)
+    let mark = sprout_game.Part.new("Selectable")
+    for n in 0..count {
+        let x = (n % 100) as f32 * 0.1 - 4.95
+        let y = (n / 100) as f32 * 0.1 - 4.95
+        let mut p = placed(n as u64 + 1, x, 0.0, Option.Some(mark.clone()))
+        p.position.y = y
+        p.scale = Vec3.new(0.08, 0.08, 1.0)
+        cast.push(p)
+    }
+    let no_nodes = List<(u64, sprout_commands.NodeUse)>.new()
+    let scene = GameScene.new(cast.as_slice(), no_nodes.as_slice(), art.Art.new(""))
+    let mut picking = Selection.new()
+    let mut shot = exported.Screen.new("pick", 1000.0, 1000.0).shot()
+    shot.flat_eye = Option.Some(fixtures.FlatEye { x: 0.0, y: 0.0, height: 10.0, smoothing: 0.0 })
+    let view = Rect.new(0.0, 0.0, 1000.0, 1000.0)
+    let allow = |_: f64, _: f64| false
+    let first = ScreenRequest.point(1, 5.0, 995.0)
+    let start = time.Instant.now()
+    let first = picking.query(&first, &scene, shot, false, view, 0, 0, &allow)
+    let prepared = start.elapsed().as_nanos()
+    assert_eq(first.hits[0].object, 1)?
+    let mut times = List<u64>.with_capacity(1000)
+    let mut boxes = List<u64>.with_capacity(1000)
+    let mut check: u64 = 0
+    for i in 0..1000 as usize {
+        let at = i * 307 % count
+        let (x, y) = (5.0 + (at % 100) as f64 * 10.0, 995.0 - (at / 100) as f64 * 10.0)
+        let mut q = ScreenRequest.point(1, x, y, cap: 1)
+        let t = time.Instant.now()
+        let hits = picking.query(&q, &scene, shot, false, view, 1, 0, &allow)
+        times.push(t.elapsed().as_nanos())
+        assert_eq(hits.hits[0].object, at as u64 + 1)?
+        q.cap = 128
+        let (x, y) = (x.min(900.0), y.min(900.0))
+        q.region = ScreenRegion.Rectangle(ScreenPosition.new(x, y), ScreenPosition.new(x + 95.0, y + 95.0))
+        let t = time.Instant.now()
+        let over = picking.query(&q, &scene, shot, false, view, 1, 0, &allow)
+        boxes.push(t.elapsed().as_nanos())
+        assert_eq(over.hits.len(), 100)?
+        check += hits.hits[0].object + over.hits[0].object
+    }
+    times.sort()
+    boxes.sort()
+    println(
+        "screen objects={} prepare_ns={} point_p50_p99_ns={}/{} box_p50_p99_ns={}/{} checksum={}",
+        count,
+        prepared,
+        times[500],
+        times[989],
+        boxes[500],
+        boxes[989],
+        check,
+    )
+}

@@ -171,3 +171,58 @@ Check it on this machine, with pixels compared and times measured:
 ```sh
 carrot run packages/player --example own_drawing --release
 ```
+
+## Pick an object from the game's picture
+
+Add the built-in **Selectable** component to an object, or put
+`Selectable { layers: 4 }` on it in a system. The mask is independent of
+physics and draw order. Only visible geometry whose mask shares one or more
+bits with the request is a candidate. The default component mask is 1; zero
+opts an object out. A result names the live Sprout object, not a graphics API
+instance index. Shared meshes and sprites still return individual object IDs.
+
+```carrot
+priv use sprout_game.{Commands, Input, Log, Res, ScreenRequest}
+
+fn choose(input: Res<Input>, cmd: Commands, log: Log) {
+    if let Option.Some(answer) = input.value.selection(1) {
+        if let Option.Some(hit) = answer.hits.first() {
+            log.info(format("Selected object {}", hit.object).as_str())
+        }
+    }
+    if input.value.player_pressed(0, "primary") {
+        if let Option.Some(player) = input.value.player(0) {
+            if let Option.Some(at) = player.pointer {
+                let _ = cmd.select_picture(ScreenRequest.point(1, at.x, at.y, layers: 4))
+            }
+        }
+    }
+}
+```
+
+Supply your game's bound action instead of `primary` if it uses another name.
+Studio's **Play** window and an exported desktop game both answer requests
+from the following picture. A request returns through the next sampled
+`Input`; it is not a synchronous graphics call. `ScreenReply.picture`
+identifies the observed frame, and `truncated` tells you if the cap hid more
+matches. Read `why` for an unavailable camera, a point outside the picture,
+or a point captured by a control. An ordinary miss has no hits and no error.
+
+- A point defaults to the topmost matching object. Set `cap` to collect more
+  in nearest-first order. In 2D the layer and drawn order determine the front;
+  in 3D smaller projected camera depth is nearer.
+- Set `region` on a request to `ScreenRegion.Rectangle(a, b)` or
+  `ScreenRegion.Outline(points)`. A lasso uses the even–odd interior, so it
+  can have a notch. At most 128 points and 128 object results are allowed.
+  Area hits require an uncovered intersection with projected geometry.
+- Coordinates are logical **window** pixels, including the toolbar and the
+  letterbox offset. `ToWorld(point)` returns a ray, not an invented depth
+  in 3D; `ToScreen(world)` returns both window and picture-local pixels.
+  Set `camera = Option.Some(object_id)` to use a named 2D or 3D scene camera.
+- Set `alpha = true` for a point pick that ignores fully transparent pixels
+  of a CPU-readable sprite, including flipped and animated sheet frames.
+  Made GPU-only textures, imported material maps, and custom shaders are
+  geometric picks; the host does not stall to read masks back from the GPU.
+- A presented pick is external input, not deterministic simulation state.
+  Save/network the object decision or independently checked game command,
+  not a renderer-specific screen query.
