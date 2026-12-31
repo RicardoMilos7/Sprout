@@ -74,6 +74,9 @@ Filed against the pinned Carrot compiler and official packages during Sprout imp
 - [carrot#2318](https://github.com/RicardoMilos7/carrot/issues/2318): Decision: checked owned-byte copy helper for native FFI.
 - [carrot#2319](https://github.com/RicardoMilos7/carrot/issues/2319): Decision: shared archive-store reporting and pruning.
 
+- [carrot#2320](https://github.com/RicardoMilos7/carrot/issues/2320): Decision: explicit bounded multipart browser-host transfers for larger payloads.
+- [carrot#2321](https://github.com/RicardoMilos7/carrot/issues/2321): Decision: origin-proven input-derived borrowed closure results.
+
 ### Workaround details
 
 - [carrot#2311](https://github.com/RicardoMilos7/carrot/issues/2311): directly checking or building a Wasm library can include its native-only tests. A small browser consumer still checks and runs; keep that separate from the native test suite.
