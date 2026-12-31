@@ -182,6 +182,20 @@ that changes, so put all of it into `value`: `&(land.gold, owner.clone())`. A vi
 tables takes a `KeptRows` for each. Below some thousand rows, `table.add(TableRow.new(…))` is
 enough.
 
+For a stable array of records that already maintains explicit revisions,
+`kept.numbered(id, revision, |key| ...)` avoids serializing the value and
+formatting its key on a cache hit. The number becomes the decimal row key.
+Bump the revision when anything the view reads for that row changes. Use
+`row` if you cannot account for every dependency. A reordered item falls
+back to recreating its row rather than showing another item's data.
+
+`table_speed` checks the 16 ms initial-open budget and then sends 400 changed
+rows through the mounted player in both unsorted and edited-sort-column order.
+`day_speed` times the actual warm ledger game separately from its first
+frame. Both commands fail if the warm day median exceeds 5 ms or the longest
+exceeds 16 ms. For diagnostics on other machines pass `-- --measure` to print
+the results without enforcing the reference-machine budgets.
+
 ## Text with colours, icons and links
 
 ```carrot,ignore

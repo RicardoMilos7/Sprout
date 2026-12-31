@@ -6,21 +6,21 @@ See [release policy](docs/release-policy.md) for compatibility and migration
 rules and [verified progress](docs/progress.md) for measurements and platform
 qualification.
 
-## Unreleased
-
-- Game input profiles support modifier-key shortcuts, one-shot rebinding of navigation keys, and native clipboard shortcuts in game text fields (#174).
-
-
 ## Unreleased — 0.1.0 development
 
 ### Added
 
-- Context menus can open submenus or choice lists, stay in the picture at its edges, and restore
-  focus one level at a time with the keyboard or controller (#175).
+- Game input profiles support modifier-key shortcuts, one-shot rebinding of navigation keys, and native clipboard shortcuts in game text fields (#174).
+- Editing part of a made mesh updates only the affected triangles in its existing 2D or 3D GPU buffer. Shared corners keep their adjoining flat normals and bounds correct (#186). A WGSL `// sprout: cutout` header makes its holes match the sun and lamp shadows and contact depth.
+- Studio can edit several tile levels at once, with separate undo and recovery. Double-click a TileMap in the hierarchy to open its file. The Tile map pane can open, create, copy, rename and delete levels, and Play offers to save first (#190).
+- Desktop scene exports can preview unreferenced media with `--list-media` and leave it out with `--omit-unreferenced-media`. Files used at runtime by name can be kept with `--file`; the default still ships all media (#192).
+- Context menus can open submenus or choice lists, stay in the picture at its edges, and restore focus one level at a time with the keyboard or controller (#175).
+- ResMut.read() and unused parameters skip resource comparisons; take a mutable loan only where needed with write(). TrackedRows compares rows touched by an edit; Studio World shows comparison cost (#198).
+- SDK archives can be preseeded for the bundled compiler to accelerate installed builds (#170).
+- Game-time pitch and bounded WAV streaming are opt-in (#179).
+- Bounded fixed-point simulation and seeded random streams can be checked with deterministic replay receipts (#158).
+- Exclusive.give(entity, component) applies required game components immediately without changing the behavior of direct, raw ECS access. Camera smoothing in Studio Play keeps presentation time during a pause, like the exported player (#200).
 
-- New games made with a packaged Studio SDK can reuse shipped engine
-  libraries for the SDK's native dev and release builds. The compiler still
-  builds your game's code and can rebuild incompatible libraries from source.
 - Games can have windows that the player moves, resizes, stacks and closes with Escape in order, and
   that are where they were the next time. Dialogs that must be answered, menus on a right click,
   choices and tabs work with pointer, keyboard and controller. Things are dragged between lists,
@@ -116,3 +116,57 @@ qualification.
 - Transactional desktop game-code reload and a runtime inspection model.
 - Desktop game export and a second-machine export/play CI gate for supported
   desktop platforms. The browser and mobile targets have separate gates.
+
+- The level pane edits more than cells: outlines by dragging their corners, pivots,
+  animation, neighbour rules, layers, guides, lights and walls, on square, diamond and
+  hexagonal levels. The lights of a level shine in the game, and its walls stop them.
+- `sprout remote --allow-game` plays the project's real game for a tool: exact
+  steps with input, the world and its systems, logs, times and pictures.
+- `sprout remote --allow-write` saves scenes, levels and other files of the
+  project for a tool; a level built this way is the same file Studio saves.
+- A system can pause a game, slow it down or run it up to 1000 times as fast (`GameTime`),
+  and choose whether physics, animations, particles, timers and sounds follow. The rate of
+  `Phase.Fixed` can change while playing, within a time limit for each frame, and a game
+  that the computer cannot keep up with can run slower instead of leaving steps out.
+  `RealTime` goes on during a pause. A game can no longer name a resource of its own
+  `GameTime` or `RealTime`.
+
+### Changed
+
+- Fern Terrace, Pea Steps and Pong no longer sleep after a frame they showed: on a
+  165 Hz display Fern Terrace went from about 64 frames a second to 165. It also
+  blends between ticks, has sharper shadows and measures its own frame times.
+
+- `sprout remote` refuses a parameter that a method does not have, and names those
+  it has; it used to leave a misspelt one out.
+
+- An edit of a game's code reaches a game played from Studio about three times as
+  fast: builds carry debug information only for a breakpoint, an attached debugger
+  or the game after a crash.
+- The original per-object scripting API has become the ECS game API. Write
+  `#[component]` structs and `#[system]` functions; the generator produces
+  the glue. Use [the game API](packages/game/README.md).
+- Old scene script attachments migrate to components of the same name when
+  opened. Custom script behavior/source may need manual porting; save a copy
+  as described in the [upgrade guide](docs/release-policy.md).
+
+### Fixed
+
+- `LinkServer.open` with port 0 finds a port that is free for both TCP and UDP. On Windows it
+  could fail, because the system reserves blocks of UDP ports.
+- Buttons, sliders and bars of a game no longer take the colours of Studio's theme.
+- Studio's update check reads a release list of real size. It refused more than 1 MB, which some 20
+  releases with installers reach, and a list of more than eight pages (#136).
+- The first Play of a project no longer builds its code twice: the lock file that the
+  build writes was taken for an edit.
+- A 3D game no longer loses its device on a Windows computer without a graphics card:
+  it draws a lighter picture there, about 3.5 times faster.
+- Text that game code prints with `println` shows up at once, also before a crash.
+
+### Known limits
+
+- No signed stable installer or established prior release migration fixture.
+- Physical-device rendering, screen-reader support, native debugging,
+  advanced graphics and mobile packaging retain explicit open gates. Consult
+  [blocked work](docs/blocked.md) and [the roadmap](docs/roadmap.md) before
+  relying on a feature.

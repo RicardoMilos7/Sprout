@@ -1,0 +1,335 @@
+//! A planned data refactor changes only verified JSON and typed references.
+//! Code mentions are reported separately and never rewritten.
+priv use std.io.IoErrorKind
+priv use std.path.Path
+
+priv use filelock.{FileLock, LockMode}
+priv use sprout_commands.{MAX_SCENE_BYTES, Session}
+priv use sprout_data.{DataText, Library, is_data_file, name_trouble}
+priv use sprout_game_scene.SceneBook
+priv use tempfile.TempFile
+
+priv use glue.GameCode
+
+priv const MAX_RENAME_BYTES: usize = 96 * 1024 * 1024
+priv const SCENE_FILE: str = "scene.sprout.json"
+
+/// File text to compare and replace. All paths are under the project.
+struct DataEdit : Clone, Eq, Debug {
+    file: String,
+    before: String,
+    after: String,
+}
+struct DataMention : Clone, Eq, Debug, Serialize {
+    file: String,
+    line: usize,
+    text: String,
+}
+
+/// A possible literal match, not a proof a source or comment refers to this
+/// particular type. Present it to the author; do not edit source text.
+fn data_mentions(files: [(String, String)], old: str): List<DataMention> {
+    let literal = json.to_string(&old.to_string()) orelse return .new()
+    let mut out = List<DataMention>.new()
+    for (name, text) in files {
+        if !text.contains(literal.as_str()) {
+            continue
+        }
+        for (i, code) in text.lines().enumerate() {
+            if !code.trim().starts_with("//") && code.contains(literal.as_str()) {
+                out.push(DataMention { file: name.clone(), line: i + 1, text: code.trim().to_string() })
+            }
+        }
+    }
+    out
+}
+
+/// Rename the definition and all discoverable typed references in its data,
+/// scene and prefab files. The caller can also request the equivalent command
+/// batch for their unsaved active scene with GameCode.rename_scene_data.
+fn plan_data_rename(
+    root: str,
+    game: &GameCode,
+    files: [DataText],
+    library: &Library,
+    of: str,
+    old: str,
+    new: str,
+): Result<List<DataEdit>, String> {
+    if old == new {
+        return Result.Ok(.new())
+    }
+    if let Option.Some(why) = name_trouble(new) {
+        return Result.Err(why)
+    }
+    if library.find(of, old).is_none() {
+        return Result.Err(format("There is no {} named {}.", of, old))
+    }
+    if library.find(of, new).is_some() {
+        return Result.Err(format("There is already a {} named {}.", of, new))
+    }
+    // A document we couldn't parse might contain the old name. Refuse an
+    // incomplete rename instead of silently publishing broken references.
+    if let Option.Some(fault) = library.faults.first() {
+        return Result.Err(format("Fix {} before renaming: {}", fault.file, fault))
+    }
+    let quoted = json.to_string(&new.to_string()).map_err(|e| format("{}", e))?
+    let mut edits = List<DataEdit>.new()
+    let mut budget = 0 as usize
+    for sheet in library.sheets.iter() {
+        let mut spans = List<(usize, usize)>.new()
+        for row in sheet.entries.iter() {
+            if sheet.of.as_str() == of && row.name.as_str() == old {
+                spans.push(sheet.tree.nodes[row.node].key)
+            }
+            for one in game.entry_links(sheet.of.as_str(), &sheet.tree, row.node).iter() {
+                if one.of.as_str() == of && one.name.as_str() == old {
+                    spans.push(one.at)
+                }
+            }
+        }
+        if spans.is_empty() {
+            continue
+        }
+        spans.sort()
+        let current = files.iter().find(|f| f.file == sheet.file).ok_or(format("{} was not read.", sheet.file))?
+        let before = current.text.clone()
+        if before != sheet.tree.text {
+            return Result.Err(format("{} changed while planning.", sheet.file))
+        }
+        let mut after = String.new()
+        let mut from = 0 as usize
+        for (a, b) in spans.iter() {
+            if a < from || b < a || b > before.len() {
+                return Result.Err("Invalid data span.".to_string())
+            }
+            after.push_str(before.as_str()[from..a])
+            after.push_str(quoted.as_str())
+            from = b
+        }
+        after.push_str(before.as_str()[from..before.len()])
+        reserve(&mut budget, before.len() + after.len())?
+        edits.push(DataEdit { file: sheet.file.clone(), before, after })
+    }
+    let book = SceneBook.open(root)?
+    for prefab in [false, true] {
+        for entry in book.entries(prefab).iter() {
+            let file = if entry.key.is_empty() {
+                SCENE_FILE.to_string()
+            } else {
+                format("{}/{}/{}", if prefab { "prefabs" } else { "scenes" }, entry.key, SCENE_FILE)
+            }
+            let at = project_file(book.root.as_str(), file.as_str())?
+            let before = match read_bounded(at.as_str(), MAX_SCENE_BYTES)? {
+                Option.Some(text) => text,
+                Option.None if entry.key.is_empty() => continue,
+                Option.None => return Result.Err(format("The saved document {} is missing.", entry.name)),
+            }
+            let mut scene = Session.from_snapshot(before.as_str()).map_err(|e| e.message)?
+            let commands = game.rename_scene_data(&scene, of, old, new)
+            if commands.is_empty() {
+                continue
+            }
+            scene.execute_batch(commands).map_err(|e| e.message)?
+            let after = scene.snapshot().map_err(|e| e.message)?
+            if after.len() > MAX_SCENE_BYTES {
+                return Result.Err(format("{} exceeds the scene size limit.", file))
+            }
+            reserve(&mut budget, before.len() + after.len())?
+            edits.push(DataEdit { file, before, after })
+        }
+    }
+    Result.Ok(edits)
+}
+priv fn reserve(used: &mut usize, bytes: usize): Result<(), String> {
+    if bytes > MAX_RENAME_BYTES - *used {
+        return Result.Err("This data rename would retain too much text at once.".to_string())
+    }
+    *used += bytes
+    Result.Ok(())
+}
+priv fn project_file(root: str, file: str): Result<String, String> {
+    if file.is_empty() || file.contains("\\") || file.contains(":") || file.as_bytes().contains(&0) {
+        return Result.Err("Invalid relative project file.".to_string())
+    }
+    let allowed =
+        (file.starts_with("data/") && is_data_file(file))
+        || file == SCENE_FILE
+        || (
+            (file.starts_with("scenes/") || file.starts_with("prefabs/"))
+                && file.split("/").count() == 3
+                && file.ends_with("/scene.sprout.json")
+        )
+    if !allowed {
+        return Result.Err("Only data, scene and prefab files can be changed in a data refactor.".to_string())
+    }
+    let mut n = 0
+    for part in file.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.to_lowercase().as_str() == "target" {
+            return Result.Err("Invalid relative project file.".to_string())
+        }
+        n += 1
+        if n > 16 {
+            return Result.Err("Project path is too deep.".to_string())
+        }
+    }
+    let at = Path.new(root).join(file).as_str().to_string()
+    let parent = Path.new(at.as_str()).parent().ok_or("Project file has no parent.".to_string())?
+    let real = fs.canonicalize(parent.as_str()).map_err(|e| format("{}", e))?
+    if real.replace("\\", "/") != parent.as_str().replace("\\", "/") {
+        return Result.Err(format("Project file {} follows a link.", file))
+    }
+    Result.Ok(at)
+}
+priv fn read_bounded(at: str, max: usize): Result<Option<String>, String> {
+    let m = match fs.metadata(at) {
+        Result.Ok(v) => v,
+        Result.Err(e) if e.kind() == IoErrorKind.NotFound => return Result.Ok(Option.None),
+        Result.Err(e) => return Result.Err(format("{}", e)),
+    }
+    if m.is_symlink()
+        || !m.is_file()
+        || m.size > max as u64
+        || fs.canonicalize(at).map_err(|e| format("{}", e))?.replace("\\", "/") != at.replace("\\", "/") {
+        return Result.Err(format("Not an ordinary project file: {}", at))
+    }
+    let mut file = fs.File.open(at).map_err(|e| format("{}", e))?
+    let mut bytes = List<u8>.new()
+    loop {
+        let length = (max + 1 - bytes.len()).min(65536)
+        let n = file.read(&mut bytes, length).map_err(|e| format("{}", e))?
+        if bytes.len() > max {
+            return Result.Err("Project file grew past its size limit.".to_string())
+        }
+        if n == 0 {
+            break
+        }
+    }
+    Result.Ok(
+        Option.Some(encoding.from_utf8(bytes.as_slice()).map_err(|_| "The project file is not UTF-8.".to_string())?),
+    )
+}
+priv fn put(at: str, text: str): Result<(), String> {
+    let parent = Path.new(at).parent().ok_or("Project file has no parent.".to_string())?
+    let mut pending = TempFile.new_in(parent.as_str()).map_err(|e| format("{}", e))?
+    pending.write_all(text.as_bytes()).map_err(|e| format("{}", e))?
+    pending.persist_closed(at).map_err(|e| format("{}", e))
+}
+
+/// Publish one validated batch for the CLI or Studio. Each file is replaced
+/// atomically; all bases are checked first. In a failed batch restore already
+/// replaced files, but if another process wrote there, leave its bytes intact
+/// and report that recovery is needed. A project writer is cooperative.
+fn apply_data_rename(root: str, edits: [DataEdit], back: bool = false): Result<(), String> {
+    if edits.is_empty() {
+        return Result.Ok(())
+    }
+    let root = fs.canonicalize(root).map_err(|e| format("{}", e))?
+    let lock = Path.new(root.as_str()).join(".sprout-data-rename.lock")
+    let _ = read_bounded(lock.as_str(), 1024)?
+    let _lock = FileLock
+        .try_lock(lock.as_str(), LockMode.Exclusive)
+        .map_err(|e| format("{}", e))?
+        .ok_or("Another editor is renaming data.".to_string())?
+    let mut paths = List<String>.with_capacity(edits.len())
+    let mut unique = Set<String>.new()
+    let mut budget = 0 as usize
+    for e in edits.iter() {
+        if !unique.insert(e.file.to_lowercase()) {
+            return Result.Err("Duplicate refactor target.".to_string())
+        }
+        reserve(&mut budget, e.before.len() + e.after.len())?
+        let path = project_file(root.as_str(), e.file.as_str())?
+        let expected = if back { e.after.as_str() } else { e.before.as_str() }
+        let seen = read_bounded(path.as_str(), expected.len())?
+        if !seen.is_some_and(|s| s.as_str() == expected) {
+            return Result.Err(format("{} was changed by another program; nothing was written.", e.file))
+        }
+        paths.push(path)
+    }
+    for (i, edit) in edits.iter().enumerate() {
+        let next = if back { edit.before.as_str() } else { edit.after.as_str() }
+        if let Result.Err(e) = put(paths[i].as_str(), next) {
+            let mut recovery = List<String>.new()
+            for j in 0..i {
+                let (written, old) = if back {
+                    (edits[j].before.as_str(), edits[j].after.as_str())
+                } else {
+                    (edits[j].after.as_str(), edits[j].before.as_str())
+                }
+                let path = paths[j].as_str()
+                let unchanged = (read_bounded(path, written.len()) orelse Option.None).is_some_and(|s|
+                    s.as_str() == written)
+                if !unchanged || put(path, old).is_err() {
+                    recovery.push(edits[j].file.clone())
+                }
+            }
+            return Result.Err(if recovery.is_empty() { e } else { format("{}; check {}", e, recovery.join(", ")) })
+        }
+    }
+    Result.Ok(())
+}
+
+test "renaming typed data updates saved scenes and prefabs with one reversible checked batch" {
+    let dir = tempfile.TempDir.new().unwrap()
+    fs.create_dir(dir.join("data").as_str()).unwrap()
+    let source = r#"
+#[data]
+struct Crop { name: String, next: Option<DataId<Crop>> }
+#[component]
+struct Planted { kind: DataId<Crop>, label: String }
+#[resource]
+struct Inventory { crops: List<DataId<Crop>> }
+"#
+    let code = [("crop.ct".to_string(), source.to_string())].to_list()
+    let game = GameCode.read(code)
+    let data = r#"{"type":"Crop","entries":{"apple":{"name":"apple"},"pear":{"next":"apple"}}}"#
+    fs.write(dir.join("data/crops.data.json").as_str(), data.as_bytes()).unwrap()
+    let mut scene = Session.new("0000000000000001").unwrap()
+    scene
+        .dispatch(
+            "create_entity",
+            r#"{"id":"0000000000000001","name":"Tree","parent":null,"position":{"x":0,"y":0,"z":0}}"#,
+        )
+        .unwrap()
+    scene
+        .dispatch(
+            "set_game_component",
+            r#"{"id":"0000000000000001","name":"Planted","settings":[{"name":"kind","value":"apple"},{"name":"label","value":"apple"}]}"#,
+        )
+        .unwrap()
+    scene
+        .dispatch(
+            "set_resource",
+            r#"{"name":"Inventory","settings":[{"name":"crops","value":"[\"apple\", \"pear\"]"}]}"#,
+        )
+        .unwrap()
+    let original = scene.snapshot().unwrap()
+    fs.write(dir.join(SCENE_FILE).as_str(), original.as_bytes()).unwrap()
+    let mut book = SceneBook.open(dir.path()).unwrap()
+    book.add("Orchard", &scene).unwrap()
+    book.add("Tree", &scene, prefab: true).unwrap()
+    let files = sprout_data.read_data(dir.path())
+    let lib = Library.read(files.as_slice())
+    let edits = plan_data_rename(dir.path(), &game, files.as_slice(), &lib, "Crop", "apple", "crabapple").unwrap()
+    assert_eq(edits.len(), 4)?
+    assert_eq(io.read_to_string(dir.join(SCENE_FILE).as_str()).unwrap(), original)?
+    apply_data_rename(dir.path(), edits.as_slice()).unwrap()
+    for (name, prefab) in [("Main", false), ("Orchard", false), ("Tree", true)] {
+        let doc = book.document(name, prefab: prefab).unwrap()
+        let part = &doc.game_component_rows()[0].part
+        assert_eq(part.get("kind").unwrap().as_str(), "crabapple")?
+        assert_eq(part.get("label").unwrap().as_str(), "apple")?
+        assert_eq(doc.resources()[0].get("crops").unwrap().as_str(), r#"["crabapple", "pear"]"#)?
+    }
+    let written = io.read_to_string(dir.join("data/crops.data.json").as_str()).unwrap()
+    assert(written.contains(r#""crabapple":{"name":"apple"}"#) && written.contains(r#""next":"crabapple""#))?
+    fs.write(dir.join(SCENE_FILE).as_str(), "an external edit".as_bytes()).unwrap()
+    assert(apply_data_rename(dir.path(), edits.as_slice(), back: true).is_err())?
+    assert_eq(io.read_to_string(dir.join("data/crops.data.json").as_str()).unwrap(), written)?
+    let main = edits.iter().find(|e| e.file.as_str() == SCENE_FILE).unwrap()
+    fs.write(dir.join(SCENE_FILE).as_str(), main.after.as_bytes()).unwrap()
+    apply_data_rename(dir.path(), edits.as_slice(), back: true).unwrap()
+    assert_eq(io.read_to_string(dir.join(SCENE_FILE).as_str()).unwrap(), original)?
+    assert_eq(io.read_to_string(dir.join("data/crops.data.json").as_str()).unwrap().as_str(), data)?
+}

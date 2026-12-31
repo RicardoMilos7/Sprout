@@ -371,6 +371,16 @@ uses the linked player path with 2D and 3D emitters at 0×, 1× and 2×, and
 checks both smoothed cameras while the gameplay clock is stopped. These are
 CPU-side presentation tests, not physical display measurements.
 
+## Resource change windows (#198)
+
+The linked realm demo uses explicit edits to cached rows rather than scanning
+its 10,000 provinces after every system. World shows count and wall time for
+resource comparisons in the sampled frame. `carrot test packages/game --locked
+"ten unused" "tracked rows" "real writes" "1024 mutable"` passed four native
+Linux x86-64 regressions on compiler `21d84931de7f`; unused and shared-only
+mutable parameters produced exactly zero resource comparisons. The 10-system,
+10,000-row release example `resource_cost` measures each path independently.
+
 ## Evidence conventions
 
 Report the precise commands, compiler identity and target, debug/release profile, test totals, and any unverified platforms. Keep measurements separate from performance goals.

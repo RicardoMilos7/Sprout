@@ -26,6 +26,7 @@ Map : Default {
 
 #[system(Phase.Startup)]
 fn draw_up(graphics: Graphics, map: ResMut<Map>, maps: Query<(&Look, &mut ShaderMaterial)>) {
+    let mut map = map
     let owners = graphics.texture(256, 128, TextureKind.Whole)
     let colors = graphics.buffer(16 * 4)
     let _ = graphics.write(colors, 4, [0.8 as f32, 0.2, 0.2, 1.0].to_list().as_slice())
@@ -33,7 +34,7 @@ fn draw_up(graphics: Graphics, map: ResMut<Map>, maps: Query<(&Look, &mut Shader
         shading.set_texture("owners", owners)
         shading.set_buffer("land_colors", colors)
     }
-    map.value.owners = owners
+    map.write().owners = owners
 }
 
 #[system]

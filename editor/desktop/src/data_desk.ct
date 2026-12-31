@@ -4,7 +4,7 @@
 priv use std.path.Path
 priv use std.time.Instant
 
-priv use sprout_commands.PartUse
+priv use sprout_commands.{PartUse, Session}
 priv use sprout_data.{
     DATA_ENDING,
     DATA_FOLDER,
@@ -17,7 +17,21 @@ priv use sprout_data.{
     name_trouble,
     read_data,
 }
-priv use sprout_script_host.{DataUse, Found, FoundField, FoundKind, GameCode, bare_type, is_number, plain_text}
+priv use sprout_editor.EditorModel
+priv use sprout_script_host.{
+    DataEdit,
+    DataUse,
+    Found,
+    FoundField,
+    FoundKind,
+    GameCode,
+    apply_data_rename,
+    bare_type,
+    data_mentions,
+    is_number,
+    plain_text,
+    plan_data_rename,
+}
 priv use tempfile.TempFile
 
 priv use part_desk.FieldKey
@@ -70,6 +84,12 @@ struct EntryRow : Clone, Eq, Debug {
 priv struct Step : Clone {
     label: String,
     files: List<(String, Option<String>, Option<String>)>,
+    renamed: List<RenameUndo>,
+}
+priv struct RenameUndo : Clone {
+    files: List<DataEdit>,
+    scene: Option<(String, u64, u64)>,
+    names: (String, String),
 }
 struct DataDesk {
     root: String,
@@ -309,7 +329,7 @@ DataDesk {
         }
         let r = self.put(&files)
         if r.is_ok() {
-            self.past.push(Step { label, files })
+            self.past.push(Step { label, files, renamed: .new() })
             if self.past.len() > STEPS {
                 let _ = self.past.remove(0)
             }
@@ -319,14 +339,23 @@ DataDesk {
         r
     }
     // Take back the last change, or make it again. Its name when that worked.
-    priv fn step(&mut self, game: &GameCode, back: bool): Result<String, String> {
+    priv fn step(&mut self, game: &GameCode, editor: &mut EditorModel, here: str, back: bool): Result<String, String> {
         let last = if back { self.past.pop() } else { self.next.pop() }
         let step = last.ok_or("There is nothing to do again or to take back.".to_string())?
-        let mut files = step.files.clone()
-        if back {
-            files = step.files.iter().map(|f| (f.0.clone(), f.2.clone(), f.1.clone())).collect()
+        let r = if step.renamed.is_empty() {
+            if back {
+                let files = step.files
+                    .iter()
+                    .map(|f| (f.0.clone(), f.2.clone(), f.1.clone()))
+                    .collect<List<(String, Option<String>, Option<String>)>>()
+                self.put(&files)
+            } else {
+                self.put(&step.files)
+            }
+        } else {
+            let item = &step.renamed[0]
+            self.step_rename(item, editor, here, back)
         }
-        let r = self.put(&files)
         let label = step.label.clone()
         if back {
             if r.is_ok() {
@@ -341,6 +370,46 @@ DataDesk {
         }
         self.read(game)
         r.map(|_| label)
+    }
+    priv fn step_rename(&mut self, item: &RenameUndo, editor: &mut EditorModel, here: str, back: bool): Result<
+        (),
+        String,
+    > {
+        let target = item.scene.clone()
+        if let Option.Some((file, before, after)) = target {
+            if here != file.as_str() || editor.version() != (if back { after } else { before }) {
+                return Result.Err(
+                    "Finish newer scene changes or reopen the edited scene before undoing the rename.".to_string(),
+                )
+            }
+        }
+        apply_data_rename(self.root.as_str(), item.files.as_slice(), back: back)?
+        if item.scene.is_some() {
+            if let Result.Err(e) = editor.dispatch(if back { "undo" } else { "redo" }, r#"{}"#) {
+                let rollback = apply_data_rename(self.root.as_str(), item.files.as_slice(), back: !back)
+                return Result.Err(
+                    if rollback.is_err() { format("{}; check the renamed files.", e.message) } else { e.message },
+                )
+            }
+        }
+        self.picked = [(if back { item.names.0.clone() } else { item.names.1.clone() })].to_list()
+        Result.Ok(())
+    }
+    /// The scene's undo button must not unwind only the in-memory half of a
+    /// linked file edit. Route to the data step if it is ready, otherwise warn.
+    fn rename_at(&self, here: str, revision: u64, back: bool): i32 {
+        let steps = if back { &self.past } else { &self.next }
+        for i in 0..steps.len() {
+            let s = &steps[i]
+            if !s.renamed.is_empty() {
+                if let Option.Some((file, before, after)) = s.renamed[0].scene.clone() {
+                    if file.as_str() == here && revision == (if back { after } else { before }) {
+                        return if i + 1 == steps.len() { 1 } else { -1 }
+                    }
+                }
+            }
+        }
+        0
     }
     // The files as documents, to change some and write those back.
     priv fn doc(&self, file: str): Result<DataDoc, String> {
@@ -495,58 +564,6 @@ DataDesk {
         let label = format("Delete {}", self.picked.join(", "))
         self.write(game, label, docs.iter().map(|d| (d.file.clone(), Option.Some(d.write()))).collect())
     }
-    /// Give the picked entry another name, also wherever a data file names it.
-    fn rename(&mut self, game: &GameCode, typed: str): Result<(), String> {
-        let new = typed.trim().to_string()
-        let Option.Some(old) = self.picked.last().map(|p| (*p).clone()) else {
-            return Result.Ok(())
-        }
-        if new == old || new.is_empty() {
-            return Result.Ok(())
-        }
-        if let Option.Some(why) = name_trouble(new.as_str()) {
-            return Result.Err(why)
-        }
-        if self.known.find(self.kind.as_str(), new.as_str()).is_some() {
-            return Result.Err(format("There is a {} called {} already.", self.kind, new))
-        }
-        let put = json.to_string(&new) orelse return Result.Ok(())
-        let mut after = List<(String, Option<String>)>.new()
-        for sheet in self.known.sheets.iter() {
-            let mut spots = List<(usize, usize)>.new()
-            for e in sheet.entries.iter() {
-                if sheet.of == self.kind && e.name == old {
-                    spots.push(sheet.tree.nodes[e.node].key)
-                }
-                for u in game.entry_links(sheet.of.as_str(), &sheet.tree, e.node).iter() {
-                    if u.of == self.kind && u.name == old {
-                        spots.push(u.at)
-                    }
-                }
-            }
-            if spots.is_empty() {
-                continue
-            }
-            spots.sort()
-            let whole = self.text_of(sheet.file.as_str()) orelse continue
-            let mut text = String.new()
-            let mut from: usize = 0
-            for (a, b) in spots.iter() {
-                text.push_str(whole[from..a])
-                text.push_str(put.as_str())
-                from = b
-            }
-            text.push_str(whole[from..whole.len()])
-            after.push((sheet.file.clone(), Option.Some(text)))
-        }
-        let label = format("Rename {} to {}", old, new)
-        // Kept through the reading that follows, where the old name is gone.
-        self.write(game, label, after)?
-        self.picked = [new].to_list()
-        self.list()
-        self.reveal()
-        Result.Ok(())
-    }
 }
 priv fn store(root: str, file: str, text: &Option<String>): Result<(), String> {
     let at = Path.new(root).join(file)
@@ -654,15 +671,67 @@ fn set_data(ui: &mut Studio, info: &FoundField, key: &FieldKey, next: List<(Stri
     r
 }
 fn rename(ui: &mut Studio, typed: str) {
-    let left = ui.data.used.iter().filter(|u| u.icon.as_str() != "file").count()
-    let old = ui.data.picked.last().map(|p| (*p).clone())
-    let r = ui.data.rename(&ui.code.game, typed)
-    let done = r.is_ok() && ui.data.picked.last().map(|p| (*p).clone()) != old
-    tell(ui, r)
-    if done && left > 0 {
-        ui.warn(format("{} places in scenes and code still have the old name.", left))
+    let choice = ui.data.picked.last().map(|p| (*p).clone())
+    let old = choice orelse return
+    let new = typed.trim().to_string()
+    if old == new || new.is_empty() {
+        return
+    }
+    let timer = Instant.now()
+    match rename_all(ui, old.as_str(), new.as_str()) {
+        Result.Ok(()) => {
+            ui.record(Result.Ok(()), format("Renamed {} to {}", old, new).as_str(), timer, false)
+            for one in data_mentions(ui.code.texts().as_slice(), old.as_str()).iter() {
+                ui.warn(format("{}:{}: code still mentions {}: {}", one.file, one.line, old, one.text))
+            }
+        }
+        Result.Err(why) => ui.fail(why),
     }
     look_for_uses(ui)
+}
+priv fn rename_all(ui: &mut Studio, old: str, new: str): Result<(), String> {
+    if ui.saving || ui.recovery.pending_decision() {
+        return Result.Err("Finish saving or recovering the scene before renaming data.".to_string())
+    }
+    let files = plan_data_rename(
+        ui.data.root.as_str(),
+        &ui.code.game,
+        ui.data.texts.as_slice(),
+        &ui.data.known,
+        ui.data.kind.as_str(),
+        old,
+        new,
+    )?
+    let active = ui.code.game.rename_scene_data(ui.editor.scene(), ui.data.kind.as_str(), old, new)
+    let before = ui.editor.version()
+    if !active.is_empty() {
+        let text = ui.editor.snapshot().map_err(|e| e.message)?
+        let mut probe = Session.from_snapshot(text.as_str()).map_err(|e| e.message)?
+        probe.execute_batch(active.clone()).map_err(|e| e.message)?
+    }
+    apply_data_rename(ui.data.root.as_str(), files.as_slice())?
+    let where_ = if !active.is_empty() {
+        if let Result.Err(e) = ui.editor.apply_batch(active) {
+            let rollback = apply_data_rename(ui.data.root.as_str(), files.as_slice(), back: true)
+            return Result.Err(
+                if rollback.is_err() { format("{}; check the renamed files.", e.message) } else { e.message },
+            )
+        }
+        Option.Some((ui.project.scene_directory().to_string(), before, ui.editor.version()))
+    } else {
+        Option.None
+    }
+    let label = format("Rename {} to {}", old, new)
+    let one = RenameUndo { files, scene: where_, names: (old.to_string(), new.to_string()) }
+    ui.data.past.push(Step { label, files: .new(), renamed: [one].to_list() })
+    if ui.data.past.len() > STEPS {
+        let _ = ui.data.past.remove(0)
+    }
+    ui.data.next.clear()
+    ui.data.picked = [new.to_string()].to_list()
+    ui.data.read(&ui.code.game)
+    ui.data.reveal()
+    Result.Ok(())
 }
 priv fn tell(ui: &mut Studio, r: Result<(), String>) {
     match r {
@@ -759,8 +828,12 @@ fn handle(ui: &mut Studio, event: DataEvent) {
             if if back { ui.data.past.is_empty() } else { ui.data.next.is_empty() } {
                 return
             }
-            match ui.data.step(&ui.code.game, back) {
-                Result.Ok(label) => ui.note(format("{}: {}", if back { "Undo" } else { "Redo" }, label)),
+            let here = ui.project.scene_directory().to_string()
+            match ui.data.step(&ui.code.game, &mut ui.editor, here.as_str(), back) {
+                Result.Ok(label) => {
+                    ui.sync_selection()
+                    ui.note(format("{}: {}", if back { "Undo" } else { "Redo" }, label))
+                }
                 Result.Err(why) => ui.fail(why),
             }
         }

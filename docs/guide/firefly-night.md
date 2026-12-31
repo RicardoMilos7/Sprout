@@ -147,10 +147,11 @@ fn catch(
 
 #[system, after("catch")]
 fn keep(caught: EventReader<Caught>, jar: ResMut<Jar>, commands: Commands, log: Log) {
+    let mut jar = jar
     for one in caught.read() {
         commands.despawn(one.firefly)
-        jar.value.fireflies += 1
-        log.info("The jar holds {jar.value.fireflies}")
+        jar.write().fireflies += 1
+        log.info("The jar holds {jar.read().fireflies}")
     }
 }
 ```

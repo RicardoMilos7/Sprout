@@ -95,9 +95,25 @@ anything is wrong with it, the game keeps the data it had. An export with a mist
 - Every change is written at once, so a playing game shows it. **Undo** takes it back, unless
   another program changed the file since.
 - **Used by** lists what names the entry: other entries, objects and resources of every scene and
-  prefab, and text in the code that is exactly its name. Renaming an entry also changes the data
-  files that name it; scenes and code are only told about.
+  prefab, and text in the code that is exactly its name. Renaming an entry also updates typed
+  `DataId` references in data, scenes and prefabs, including unsaved edits in the current scene.
+  Plain text is unchanged. Check the Console for code literals to review by hand.
 - Mistakes are listed without building the game. Click one to open its line.
+
+## Review a rename from the terminal
+
+From the project's parent directory, review the files and code mentions before changing them:
+
+```sh
+sprout game rename-data ./my-game --data-type Crop --old-entry wheat --new-entry barley
+sprout game rename-data ./my-game --data-type Crop --old-entry wheat --new-entry barley --apply
+```
+
+The first command never writes. Add `--json` for a script-readable report. The apply command
+compares the files against their observed contents before writing and refuses a missing or
+conflicting file. Only data entry names and typed references change; it does not rename a file or
+rewrite arbitrary screen bindings and code strings. In Studio, undo the rename before undoing older
+scene or data edits that used it.
 
 A component with a `DataId` field offers the entries in the Inspector.
 

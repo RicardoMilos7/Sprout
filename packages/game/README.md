@@ -94,7 +94,7 @@ An annotated system takes as many of these as it needs, in any order. The compil
 | `Query<&A, With<B>>`, `Query<&A, (With<B>, Without<C>)>` | Only entities with or without other components |
 | `Query<&A, Or<(With<B>, With<C>)>>` | Entities that pass at least one of the filters |
 | `Index<A>` | `of(&value)` the entities whose `A` has that value, and their `count(&value)` |
-| `Res<T>`, `ResMut<T>` | A resource to read or change, as `.value` |
+| `Res<T>`, `ResMut<T>` | Read with `Res.value`; with `ResMut`, use `read()` or `write()` on a mutable binding. |
 | `EventReader<T>`, `EventWriter<T>` | `read()` the events since the last run; `send(event)` |
 | `Commands` | Make and remove entities and components |
 | `Transforms` | Read a current `local(entity)` or `world(entity)` pose, including edits by earlier systems |
@@ -629,12 +629,15 @@ priv use sprout_game.{GameTime, Input, RealTime, Res, ResMut, system}
 
 #[system]
 fn choose_speed(input: Res<Input>, time: ResMut<GameTime>) {
+    let mut time = time
     if input.value.pressed("pause") {
-        time.value.speed = if time.value.speed == 0.0 { 1.0 } else { 0.0 }
+        let speed = if time.read().speed == 0.0 { 1.0 } else { 0.0 }
+        time.write().speed = speed
     }
     if input.value.pressed("faster") {
-        time.value.speed = 10.0
-        time.value.slow_down = true
+        let clock = time.write()
+        clock.speed = 10.0
+        clock.slow_down = true
     }
 }
 ```
@@ -985,8 +988,23 @@ carry the original persistent entity ID, even after despawn. Multiple writes
 to a component within one system are coalesced using its final value. A removal
 followed by reinsertion reports both operations.
 
+An unused `ResMut` or a call to `read()` does not even compare the resource.
+Call `write()` only in a branch which needs a mutable loan. If the final value
+is unchanged, readers still do not see a change. **World** shows the last
+frame's resource comparison count and time. When migrating from `.value` on a
+`ResMut`, replace reads with `read()` and write through a mutable binding:
+`let mut stock = stock; stock.write().count += 1` (one statement per line).
+`Res<T>.value` is unchanged.
+
 Ordinary fields are compared by value; for opaque component internals,
 implement `ChangeKey.change_key()` using a stable lossless representation.
+When a large resource knows which row changed, `TrackedRows<T>` maintains a
+position-sensitive key from those edits instead of rescanning the list. Use
+`stock.write().rows.edit(index, |row| { row.count += 1 })`, and inspect with
+`stock.read().rows.get(index)`. Its save shape is a plain list; row keys are
+rebuilt from the saved values. A resource with a custom serializer should
+implement `ChangeKey` using the row key and its other relevant fields. See
+`games/realm-demo` and `carrot run packages/game --example resource_cost --locked --release`.
 No OS or GPU is required for the [runnable headless example](examples/changes.ct):
 
 ```sh
