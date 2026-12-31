@@ -35,3 +35,36 @@ There was nothing to undo for [#2265](https://github.com/RicardoMilos7/carrot/is
 Unknown hardware/SDK availability is not by itself a compiler defect.
 
 - [carrot#2288](https://github.com/RicardoMilos7/carrot/issues/2288): official audio decoding cannot seek through hour-long compressed files using bounded memory. Sprout #179 has bounded PCM16 WAV reading/refill, but Ogg/MP3/FLAC long-file decode awaits the official streaming API.
+
+## December 31 open-issue integration: additional upstream reports
+
+Filed against the pinned Carrot compiler and official packages during Sprout implementation. The linked reports distinguish reproduced failures from missing APIs or deliberate language/backend limitations; a filed issue does not certify the corresponding Sprout acceptance gate. Recheck these when upgrading the compiler/provider pin.
+
+- [carrot#2288](https://github.com/RicardoMilos7/carrot/issues/2288): audio: add a bounded-memory seekable streaming decoder for WAV, FLAC, MP3 and Ogg Vorbis
+- [carrot#2289](https://github.com/RicardoMilos7/carrot/issues/2289): gpu: safe persistent pipeline caches, backend compatibility keys, and DX12 shader cache support
+- [carrot#2290](https://github.com/RicardoMilos7/carrot/issues/2290): CLI: `carrot check --example` is advertised but rejected; allow checking one example
+- [carrot#2291](https://github.com/RicardoMilos7/carrot/issues/2291): Implement collection serialization for built-in Set<T>
+- [carrot#2292](https://github.com/RicardoMilos7/carrot/issues/2292): Add a bounded JSON writer for parsed Document and Value
+- [carrot#2293](https://github.com/RicardoMilos7/carrot/issues/2293): LLVM: `?` in an inferred Option-returning `and_then` closure generates mismatched return type
+- [carrot#2294](https://github.com/RicardoMilos7/carrot/issues/2294): Test runner: avoid code-generating unselected test bodies in large filtered runs
+- [carrot#2295](https://github.com/RicardoMilos7/carrot/issues/2295): gltf: preserve core vertex COLOR_n attributes, including normalized RGB/RGBA
+- [carrot#2296](https://github.com/RicardoMilos7/carrot/issues/2296): fs.hard_link can report success when the destination already exists
+- [carrot#2297](https://github.com/RicardoMilos7/carrot/issues/2297): Allow payload-free enum cases as defaults for non-materializable payload types
+- [carrot#2298](https://github.com/RicardoMilos7/carrot/issues/2298): stdlib: atomic no-replace rename for complete files and save slots
+- [carrot#2299](https://github.com/RicardoMilos7/carrot/issues/2299): gltf: implement KHR_texture_transform on each material texture reference
+- [carrot#2300](https://github.com/RicardoMilos7/carrot/issues/2300): gltf: support KHR_texture_basisu and KTX2 material textures through the images package
+- [carrot#2301](https://github.com/RicardoMilos7/carrot/issues/2301): stdlib: expose metadata on an opened File and explicit no-follow open options
+- [carrot#2302](https://github.com/RicardoMilos7/carrot/issues/2302): gltf: caller-configurable bounded model/decode budgets for large scenes and materials
+- [carrot#2303](https://github.com/RicardoMilos7/carrot/issues/2303): Compiler E0224 internal materialization error for default struct argument with List<struct> and Option
+- [carrot#2305](https://github.com/RicardoMilos7/carrot/issues/2305): gltf: decode bounded KHR_draco_mesh_compression and EXT_meshopt_compression geometry
+- [carrot#2306](https://github.com/RicardoMilos7/carrot/issues/2306): quic: WebTransport HTTP/3 server API for real browser game transports
+- [carrot#2307](https://github.com/RicardoMilos7/carrot/issues/2307): gltf: material extension metadata for KHR_materials_unlit and KHR_materials_emissive_strength
+- [carrot#2308](https://github.com/RicardoMilos7/carrot/issues/2308): gpu provider: discover and validate application-local DXC pairs before SDK search, matching the process architecture
+- [carrot#2309](https://github.com/RicardoMilos7/carrot/issues/2309): Radish: child-only lazy memoization for moving/repositioned virtual rows
+- [carrot#2310](https://github.com/RicardoMilos7/carrot/issues/2310): Radish: separate Tab order from programmatic focusability for roving row/drag navigation
+- [carrot#2311](https://github.com/RicardoMilos7/carrot/issues/2311): Cross-target library builds check native-only test blocks even though their consumers are portable
+- [carrot#2312](https://github.com/RicardoMilos7/carrot/issues/2312): gpu: depth textureLoad compiles on Vulkan but fails on advertised OpenGL backend; expose a usable fallback/capability
+- [carrot#2313](https://github.com/RicardoMilos7/carrot/issues/2313): Avoid heap-allocating a non-escaping capturing predicate on every Iterator.position call
+- [carrot#2314](https://github.com/RicardoMilos7/carrot/issues/2314): Provide a safe Option.as_ref so migration code can inspect an optional owned value without copying
+- [carrot#2315](https://github.com/RicardoMilos7/carrot/issues/2315): Decision: add an opt-in compatible C++ exception runtime for freestanding browser Wasm archives
+- [carrot#2316](https://github.com/RicardoMilos7/carrot/issues/2316): Radish/graphics: scoped additive and multiply composition with matching CPU and GPU canvas output

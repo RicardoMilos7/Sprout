@@ -54,3 +54,7 @@ This is a working branch, not a release or a claim that every open issue is clos
 | [#135 Come back to the Carrot fixes: undo each workaround when a release has it](https://github.com/RicardoMilos7/Sprout/issues/135) | Upstream tracker | Do not remove workarounds until exact pin carries fixes and real verification passes. |
 | [#61 [M10] Package Android and iOS apps through the same export CLI](https://github.com/RicardoMilos7/Sprout/issues/61) | Partial / hosted device gate | Android/iOS unsigned builds and native C ABI input/recreate/relaunch; revised emulator/simulator input and physical install gates not yet rerun. |
 | [#59 [M10] Gate: web and mobile export](https://github.com/RicardoMilos7/Sprout/issues/59) | Umbrella | Web and mobile gate remains open until real sample runs. |
+
+## Upstream reports
+
+See [Blocked work](blocked.md#december-31-open-issue-integration-additional-upstream-reports) for 28 distinct compiler, standard library, Radish, GPU, audio, glTF and networking follow-ups discovered with this pin.
