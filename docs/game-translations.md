@@ -26,7 +26,9 @@ The native player and visual preview load the project default from the same
 files. A host that embeds Sprout can offer a language switch with
 `Playing.select_language("es")` without restarting the current scene. Runtime
 lookup falls back to the project default; an unknown key shows
-`[[missing:menu.play]]`. An exported game includes the locale files.
+`[[missing:menu.play]]`. An exported game includes the locale files. Before
+building, the exporter reports missing scene keys or translations whose keys
+or template placeholders don't match the default text.
 
 ## Translate from code
 
