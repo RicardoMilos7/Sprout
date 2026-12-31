@@ -1,6 +1,6 @@
 // MIT. The browser only supplies real WebSocket bytes, input, and presentation.
 import { instantiate } from "./sprout.mjs";
-import { BrowserLink, MAX_PACKET_BYTES } from "./link.mjs";
+import { BrowserLink, WebTransportLink, MAX_PACKET_BYTES } from "./link.mjs";
 
 const LIMIT = 256;
 function batch(packets) {
@@ -38,8 +38,8 @@ function packets(bytes) {
 }
 
 /** One actual compiled Sprout NetClient (not a JS replica). */
-export async function connect(url, password, source = undefined, signal = undefined) {
-    let app, snapshot, link;
+export async function connect(url, password, source = undefined, signal = undefined, transportOptions = undefined) {
+    let app, snapshot, link, leaving = false;
     const abort = () => link?.close();
     signal?.addEventListener("abort", abort, { once: true });
     try {
@@ -47,7 +47,10 @@ export async function connect(url, password, source = undefined, signal = undefi
             "game.take": () => batch(link.take()),
             "game.send": bytes => {
                 // Validate *all* framing before sending the first packet.
-                for (const packet of packets(bytes)) link.send(packet);
+                for (const packet of packets(bytes)) {
+                    if (leaving && link instanceof WebTransportLink) link.sendReliable(packet);
+                    else link.send(packet);
+                }
                 return new Uint8Array();
             },
             "game.view": bytes => {
@@ -69,7 +72,9 @@ export async function connect(url, password, source = undefined, signal = undefi
         // Start admission after the guest is ready; frames can immediately
         // continue while TLS/the admission callback waits.
         if (signal?.aborted) throw Error("join cancelled");
-        link = new BrowserLink(url, password);
+        link = new URL(url).protocol === "https:"
+            ? new WebTransportLink(url, password, 10000, transportOptions)
+            : new BrowserLink(url, password);
     } catch (e) {
         signal?.removeEventListener("abort", abort);
         link?.close();
@@ -97,6 +102,7 @@ export async function connect(url, password, source = undefined, signal = undefi
         if (disposed) return;
         try {
             if (started && link.state === "open") {
+                leaving = true;
                 const now = BigInt(Math.max(0, Math.floor(performance.now() - epoch)));
                 if (app.callExport("advance", now, 0, 0, 2) !== 1) throw Error("network guest rejected leave");
             }

@@ -2,8 +2,8 @@
 // python scripts/check_net_browser.py <native systems binary> <browser dist>
 import { connect } from "./host.mjs";
 
-export async function playProof(url, source = undefined) {
-    const session = await connect(url, "ordinary-replication-demo", source);
+export async function playProof(url, source = undefined, transportOptions = undefined) {
+    const session = await connect(url, "ordinary-replication-demo", source, undefined, transportOptions);
     let frames = 0, waiting = 0, asked = false;
     let result;
     try {

@@ -5,12 +5,14 @@ priv use std.channel.{Channel, TryRecv}
 priv use std.thread
 priv use std.time.{Duration, Instant}
 
+priv use quic.WebTransportConfig
 priv use sprout_net.MAX_PACKET_BYTES
 priv use tls.{ServerConfig, TlsStream}
 priv use websocket
 
 priv use sealed.{SEAL_BYTES, SealedPath, link_of}
 priv use web.{WEB_JOIN_ACCEPTED, WEB_JOIN_PROTOCOL, WebPath, web_config}
+priv use webtransport.{H3Endpoint, H3Path}
 
 /// The protocol a native client asks for in TLS. Browsers ask for `http/1.1`.
 const GAME_PROTOCOL: str = "sprout-game/1"
@@ -43,6 +45,7 @@ LinkRules {
 priv enum Way {
     Udp(SealedPath),
     Web(WebPath),
+    H3(H3Path),
 }
 priv struct Link {
     way: Way,
@@ -77,6 +80,7 @@ struct LinkServer {
     priv leaving: List<WebPath>,
     priv buffer: List<u8>,
     priv refused: u64,
+    priv h3: List<H3Endpoint>,
 }
 
 priv const PORT_TRIES: usize = 64
@@ -299,9 +303,29 @@ LinkServer {
                 leaving: .new(),
                 buffer: .new(),
                 refused: 0,
+                h3: .new(),
             },
         )
     }
+    /// Optional real secure HTTP/3 browser route. Bind a distinct UDP port
+    /// because the existing Sprout UDP protocol owns the main port. The
+    /// admission callback gets a short-lived URL-safe ticket, not a password.
+    /// Call at server startup; only the H3 actor accesses the provider.
+    fn attach_webtransport(
+        &mut self,
+        provider: str,
+        config: WebTransportConfig,
+        admit_ticket: Fn(str): bool + Send + Sync,
+    ): Result<u16, LinkError> {
+        if !self.h3.is_empty() {
+            return Result.Err(LinkError.Network("WebTransport endpoint already open".to_string()))
+        }
+        let hub = H3Endpoint.open(provider, config, self.door.clone(), admit_ticket)?
+        let port = hub.port()
+        self.h3.push(hub)
+        Result.Ok(port)
+    }
+
     fn port(&self): u16 {
         self.port
     }
@@ -316,7 +340,20 @@ LinkServer {
     /// Every packet that came since the last call, with its connection.
     fn receive(&mut self): List<(u64, List<u8>)> {
         while let TryRecv.Value(a) = self.door.get().arrived.try_recv() {
-            self.links.insert(a.id, Link { way: a.way, address: .None, heard: Instant.now() })
+            // Random connection IDs must never replace a live authenticated seat.
+            if self.links.contains_key(&a.id) {
+                self.door.get().links.fetch_sub(1)
+                match a.way {
+                    Way.Web(mut path) => {
+                        path.finish()
+                        self.leaving.push(path)
+                    }
+                    Way.H3(mut path) => path.finish(),
+                    Way.Udp(_) => {}
+                }
+            } else {
+                self.links.insert(a.id, Link { way: a.way, address: .None, heard: Instant.now() })
+            }
         }
         let mut out: List<(u64, List<u8>)> = .new()
         for _ in 0..READ_AT_ONCE {
@@ -335,6 +372,16 @@ LinkServer {
         let mut gone: List<u64> = .new()
         for (id, link) in self.links.iter_mut() {
             if let Way.Web(mut w) = link.way {
+                for _ in 0..READ_PER_WEB_PEER {
+                    let p = w.receive() orelse break
+                    link.heard = Instant.now()
+                    out.push((*id, p))
+                }
+                if !w.is_open() {
+                    gone.push(*id)
+                }
+            }
+            if let Way.H3(mut w) = link.way {
                 for _ in 0..READ_PER_WEB_PEER {
                     let p = w.receive() orelse break
                     link.heard = Instant.now()
@@ -365,7 +412,7 @@ LinkServer {
                 link.heard = Instant.now()
                 Option.Some((id, packet))
             }
-            Way.Web(_) => Option.None,
+            Way.Web(_) | Way.H3(_) => Option.None,
         }
     }
     /// Send one packet. It may get lost, as every packet may.
@@ -378,16 +425,24 @@ LinkServer {
                 }
             }
             Way.Web(mut w) => { w.send(packet) }
+            Way.H3(mut w) => { w.send(packet) }
         }
     }
     /// Forget a connection. One without packets for 30 s is forgotten anyway.
     fn close(&mut self, id: u64) {
         let link = self.links.remove(&id) orelse return
         self.door.get().links.fetch_sub(1)
-        if let Way.Web(w) = link.way {
-            let mut w = w
-            w.finish()
-            self.leaving.push(w)
+        match link.way {
+            Way.Web(w) => {
+                let mut w = w
+                w.finish()
+                self.leaving.push(w)
+            }
+            Way.H3(w) => {
+                let mut w = w
+                w.finish()
+            }
+            Way.Udp(_) => {}
         }
     }
 }

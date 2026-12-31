@@ -77,3 +77,26 @@ separate test the native UDP Stage and actual Wasm client advanced 60/46
 frames (40/35 waiting). Both tests recorded two server responses, two graceful
 departures and x=600. NSS certificate validation and independent OpenSSL
 IP-address verification also passed on the actual Carrot-created CA/leaf.
+
+## Optional WebTransport route
+
+The browser accepts an HTTPS game endpoint for WebTransport or the existing
+wss:// endpoint for WebSocket. The H3 endpoint needs the native Carrot
+WebTransport provider installed on the dedicated authority, a distinct UDP
+port, a TLS certificate appropriate for the browser, and exact HTTPS
+origin/authority/path configuration. Use a short-lived URL-safe admission
+ticket, not an account password.
+
+The separate acceptance fixture runs a real Chromium Wasm guest with a
+native UDP Stage on one authority; it tests wrong certificate pins, tickets,
+and origins before joining the real game. It uses a generated short-lived
+leaf, the standard explicit certificate hash option for the test fixture,
+and an isolated browser trust database. It never disables certificate
+validation.
+
+    python scripts/check_net_webtransport.py /path/to/systems /path/to/web-dist --provider /absolute/libcarrot_webtransport_provider.so --chromium /path/to/chromium
+
+The native example's serve-h3 mode is configured by the script inside its
+private temporary directory. No keys are committed or placed in a user's
+normal trust store. The optional protocol is not a physical two-PC or WAN
+capacity measurement.

@@ -63,10 +63,11 @@ leaving/rejoining produced a clean return. Repeat once with `--bad`. This is a
 manual qualification recipe. The loopback test above does not certify it on
 physical computers or an actual lossy internet link.
 
-At Carrot pin `21d84931de7f`, QUIC and HTTP/3 server primitives are available,
-but the public package does not provide a WebTransport session server. Keep
-WSS as the browser route until a server implementation can be tested end to
-end in a browser; plain QUIC or HTTP/3 support alone does not provide that API.
+The new pinned Carrot provider exposes secure WebTransport sessions. The
+ordinary systems browser sample also has an optional H3 listener with its
+own UDP port and short-lived ticket admission. WSS remains the portable
+browser route; see the web README for the real Chromium acceptance gate and
+provider setup. The manual physical two-computer qualification is separate.
 
 ## Replicated networking from ordinary game systems
 

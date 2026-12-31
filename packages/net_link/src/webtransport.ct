@@ -1,0 +1,416 @@
+//! Secure browser WebTransport adapter. A single worker owns the verified
+//! QUIC/TLS provider; the game owner only sees bounded packet mailboxes.
+priv use std.atomic.AtomicBool
+priv use std.channel.{Channel, TryRecv}
+priv use std.thread
+priv use std.time.{Duration, Instant, sleep}
+
+priv use quic.{WebTransportConfig, WebTransportProviderEventKind, WebTransportServer, WebTransportStatus}
+priv use sprout_net.MAX_PACKET_BYTES
+
+priv use sealed.SealedPath
+priv use server.{Arrived, Door, LinkError, Way, take_place}
+priv use web.WEB_JOIN_ACCEPTED
+
+priv const QUEUE: usize = 256
+priv const TICKET_LIMIT: usize = 128
+priv const ACTOR_EVENTS: usize = 256
+priv const PEER_SEND: usize = 8
+
+/// One bounded, length-prefixed stream frame. Full-sized game packets use
+/// this reliable fallback when the negotiated QUIC datagram limit is smaller.
+priv fn frame(bytes: [u8]): List<u8> {
+    let n = bytes.len()
+    let mut out = List<u8>.with_capacity(n + 2)
+    out.push(n as u8)
+    out.push((n >> 8) as u8)
+    for b in bytes {
+        out.push(b)
+    }
+    out
+}
+
+/// The ticket is a URL-safe, short-lived opaque application token, not a
+/// password. Reject additional parameters and ambiguous escaping. The secure
+/// provider has already verified the exact configured origin/authority/path.
+priv fn ticket(request: [u8]): Option<String> {
+    let path = String.from_utf8(request.to_list()).ok()?
+    let text = path.as_str()
+    let at = text.find('?')?
+    if !text[at..text.len()].starts_with("?ticket=") {
+        return Option.None
+    }
+    let token = text[at + 8..text.len()]
+    if token.is_empty() || token.len() > TICKET_LIMIT {
+        return Option.None
+    }
+    for b in token.as_bytes() {
+        if !(
+            b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 95 || b == 46 || b == 126
+        ) {
+            return Option.None
+        }
+    }
+    Option.Some(token.to_string())
+}
+
+/// One session's bounded queues: the provider actor and frame owner share
+/// the channels but never a native connection handle.
+priv struct H3Path {
+    arrived: Channel<List<u8>>,
+    leaving: Channel<List<u8>>,
+    open: Shared<AtomicBool>,
+}
+H3Path {
+    priv fn new(): H3Path {
+        H3Path {
+            arrived: Channel<List<u8>>.bounded(QUEUE),
+            leaving: Channel<List<u8>>.bounded(QUEUE),
+            open: Shared.new(AtomicBool.new(true)),
+        }
+    }
+    priv fn copy_path(&self): H3Path {
+        H3Path { arrived: self.arrived.clone(), leaving: self.leaving.clone(), open: self.open.clone() }
+    }
+    fn is_open(&self): bool {
+        self.open.get().load()
+    }
+    fn send(&mut self, packet: List<u8>) {
+        if self.is_open() && packet.len() <= MAX_PACKET_BYTES {
+            let _ = self.leaving.try_send(packet)
+        }
+    }
+    fn receive(&mut self): Option<List<u8>> {
+        match self.arrived.try_recv() {
+            TryRecv.Value(packet) => Option.Some(packet),
+            _ => Option.None,
+        }
+    }
+    fn finish(&mut self) {
+        self.open.get().store(false)
+        self.arrived.close()
+        self.leaving.close()
+    }
+}
+
+/// Incrementally parse split/coalesced ordered stream chunks, never allocate
+/// more than one bounded packet even if the remote peer never completes it.
+priv struct Framer {
+    prefix: [u8; 2],
+    prefix_count: usize,
+    wanted: usize,
+    body: List<u8>,
+}
+Framer {
+    priv fn new(): Framer {
+        Framer { prefix: [0; 2], prefix_count: 0, wanted: 0, body: .new() }
+    }
+    priv fn feed(&mut self, data: [u8], destination: &Channel<List<u8>>): bool {
+        for b in data {
+            if self.prefix_count < 2 {
+                self.prefix[self.prefix_count] = b
+                self.prefix_count += 1
+                if self.prefix_count == 2 {
+                    self.wanted = self.prefix[0] as usize | (self.prefix[1] as usize) << 8
+                    if self.wanted == 0 || self.wanted > MAX_PACKET_BYTES {
+                        return false
+                    }
+                    self.body.reserve(self.wanted)
+                }
+            } else {
+                self.body.push(b)
+                if self.body.len() == self.wanted {
+                    // Same best-effort overflow policy as UDP/WSS. NetClient
+                    // reliable channels retry; a full queue is never grown.
+                    let _ = destination.try_send(mem.replace(&mut self.body, .new()))
+                    self.prefix_count = 0
+                    self.wanted = 0
+                }
+            }
+        }
+        true
+    }
+}
+
+priv struct Peer {
+    id: u64,
+    path: H3Path,
+    stream: Option<u64>,
+    published: bool,
+    created: Instant,
+    framing: Framer,
+    pending: Option<List<u8>>,
+}
+Peer {
+    priv fn new(): Peer {
+        Peer {
+            id: SealedPath.create().0.id(),
+            path: H3Path.new(),
+            stream: Option.None,
+            published: false,
+            created: Instant.now(),
+            framing: Framer.new(),
+            pending: Option.None,
+        }
+    }
+}
+
+priv fn finish(id: u64, peers: &mut Map<u64, Peer>, door: &Door) {
+    if let Option.Some(peer) = peers.remove(&id) {
+        let mut peer = peer
+        peer.path.finish()
+        // Once published, LinkServer owns the common seat reservation.
+        if !peer.published {
+            door.links.fetch_sub(1)
+        }
+    }
+}
+
+priv fn decide(server: &mut WebTransportServer, session: u64, allow: bool): bool {
+    for _ in 0..32 {
+        match server.admit(session, allow) {
+            WebTransportStatus.Queued => return true,
+            WebTransportStatus.WouldBlock => sleep(Duration.from_millis(1)),
+            _ => return false,
+        }
+    }
+    false
+}
+
+priv fn step_peer(server: &mut WebTransportServer, session: u64, peer: &mut Peer, door: &Door): bool {
+    if !peer.path.is_open() || (!peer.published && peer.created.elapsed() > Duration.from_secs(8)) {
+        return false
+    }
+    let stream = peer.stream orelse return true
+    if !peer.published {
+        // The CONNECT admission succeeded, and the browser opened its
+        // bidirectional stream. Publish only after queuing the explicit seat
+        // acknowledgement. Transport readiness alone is not a game seat.
+        let ack = frame(WEB_JOIN_ACCEPTED.as_bytes())
+        match server.write(session, stream, ack.as_slice()) {
+            WebTransportStatus.Queued => {
+                if door.arrived.send(Arrived { id: peer.id, way: Way.H3(peer.path.copy_path()) }).is_err() {
+                    return false
+                }
+                peer.published = true
+            }
+            WebTransportStatus.WouldBlock => return true,
+            _ => return false,
+        }
+    }
+    for _ in 0..PEER_SEND {
+        if let Option.Some(bytes) = peer.pending.take() {
+            match server.write(session, stream, bytes.as_slice()) {
+                WebTransportStatus.Queued => {}
+                WebTransportStatus.WouldBlock => {
+                    peer.pending = Option.Some(bytes)
+                    return true
+                }
+                _ => return false,
+            }
+        }
+        let packet = match peer.path.leaving.try_recv() {
+            TryRecv.Value(bytes) => bytes,
+            _ => break,
+        }
+        match server.datagram(session, packet.as_slice()) {
+            WebTransportStatus.Queued | WebTransportStatus.WouldBlock | WebTransportStatus.ProviderFailure => {}
+            WebTransportStatus.Oversize => {
+                // QUIC overhead can make the negotiated datagram smaller
+                // than Sprout's 1200-byte packet. Keep full packets intact.
+                peer.pending = Option.Some(frame(packet.as_slice()))
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn run_h3(
+    provider: String,
+    config: WebTransportConfig,
+    door: Shared<Door>,
+    admit_ticket: Fn(str): bool + Send + Sync,
+    stop: Shared<AtomicBool>,
+    ready: Channel<Result<u16, String>>,
+) {
+    let mut server = match WebTransportServer.open(provider.as_str(), &config) {
+        Result.Ok(value) => value,
+        Result.Err(why) => {
+            let _ = ready.send(Result.Err(why))
+            return
+        }
+    }
+    let port = server.port()
+    let _ = ready.send(Result.Ok(port))
+    let mut peers = Map<u64, Peer>.new()
+    while !stop.get().load() && !door.get().closing.load() {
+        let mut failed = false
+        for _ in 0..ACTOR_EVENTS {
+            let event = match server.poll() {
+                Result.Ok(Option.Some(value)) => value,
+                Result.Ok(Option.None) | Result.Err(WebTransportStatus.WouldBlock) => break,
+                Result.Err(_) => {
+                    failed = true
+                    break
+                }
+            }
+            let sid = event.session
+            match event.kind {
+                WebTransportProviderEventKind.Request => {
+                    let authenticated = match ticket(event.bytes.as_slice()) {
+                        Option.Some(token) => admit_ticket(token.as_str()),
+                        Option.None => false,
+                    }
+                    let allowed = authenticated && take_place(door.get())
+                    let queued = decide(&mut server, sid, allowed)
+                    if allowed {
+                        if queued {
+                            peers.insert(sid, Peer.new())
+                        } else {
+                            let _ = door.get().links.fetch_sub(1)
+                        }
+                    }
+                }
+                WebTransportProviderEventKind.BidiStream => {
+                    let peer = peers.get_mut(&sid)
+                    if let Option.Some(peer) = peer {
+                        if !event.outgoing && peer.stream.is_none() {
+                            peer.stream = Option.Some(event.stream)
+                        } else {
+                            let _ = server.cancel_stream(sid, event.stream)
+                        }
+                    } else {
+                        let _ = server.cancel_stream(sid, event.stream)
+                    }
+                }
+                WebTransportProviderEventKind.UniStream => {
+                    let _ = server.cancel_stream(sid, event.stream)
+                }
+                WebTransportProviderEventKind.Datagram => {
+                    if let Option.Some(peer) = peers.get_mut(&sid) {
+                        if peer.published && !event.bytes.is_empty() && event.bytes.len() <= MAX_PACKET_BYTES {
+                            let _ = peer.path.arrived.try_send(event.bytes)
+                        }
+                    }
+                }
+                WebTransportProviderEventKind.StreamData => {
+                    if let Option.Some(peer) = peers.get_mut(&sid) {
+                        if peer.published && peer.stream == Option.Some(event.stream) {
+                            if !peer.framing.feed(event.bytes.as_slice(), &peer.path.arrived) {
+                                peer.path.finish()
+                            }
+                        }
+                    }
+                }
+                WebTransportProviderEventKind.Finished | WebTransportProviderEventKind.StreamClosed => {
+                    if let Option.Some(peer) = peers.get_mut(&sid) {
+                        if peer.stream == Option.Some(event.stream) {
+                            peer.path.finish()
+                        }
+                    }
+                }
+                WebTransportProviderEventKind.SessionClosed => { finish(sid, &mut peers, door.get()) }
+                WebTransportProviderEventKind.Error => {
+                    // The provider never exposes unauthenticated data.
+                    if let Option.Some(peer) = peers.get_mut(&sid) {
+                        peer.path.finish()
+                    }
+                }
+                WebTransportProviderEventKind.Connected => {}
+            }
+        }
+        if failed {
+            break
+        }
+        let mut gone = List<u64>.new()
+        for (sid, peer) in peers.iter_mut() {
+            if !step_peer(&mut server, *sid, peer, door.get()) {
+                peer.path.finish()
+                match server.close_session(*sid) {
+                    WebTransportStatus.WouldBlock => {}
+                    _ => gone.push(*sid),
+                }
+            }
+        }
+        for sid in gone.into_iter() {
+            finish(sid, &mut peers, door.get())
+        }
+        sleep(Duration.from_millis(1))
+    }
+    for (_, peer) in peers.iter_mut() {
+        peer.path.finish()
+        if !peer.published {
+            door.get().links.fetch_sub(1)
+        }
+    }
+}
+
+/// A separately bound HTTP/3 endpoint, one actor and bounded provider runtime.
+/// Created while starting a dedicated server, not from a per-frame callback.
+priv struct H3Endpoint {
+    stop: Shared<AtomicBool>,
+    worker: Option<thread.Thread<()>>,
+    port: u16,
+}
+H3Endpoint {
+    fn open(
+        provider: str,
+        config: WebTransportConfig,
+        door: Shared<Door>,
+        admit_ticket: Fn(str): bool + Send + Sync,
+    ): Result<H3Endpoint, LinkError> {
+        let stop = Shared.new(AtomicBool.new(false))
+        let signal = stop.clone()
+        let ready = Channel<Result<u16, String>>.bounded(1)
+        let report = ready.clone()
+        let path = provider.to_string()
+        let worker = thread.spawn(|| run_h3(path, config, door, admit_ticket, signal, report))
+        match ready.recv() {
+            Option.Some(Result.Ok(port)) => Result.Ok(H3Endpoint { stop, worker: Option.Some(worker), port }),
+            Option.Some(Result.Err(reason)) => {
+                worker.join()
+                Result.Err(LinkError.Secure(reason))
+            }
+            Option.None => {
+                worker.join()
+                Result.Err(LinkError.Secure("WebTransport worker ended before binding".to_string()))
+            }
+        }
+    }
+    fn port(&self): u16 {
+        self.port
+    }
+}
+H3Endpoint : Drop {
+    fn drop(&mut self) {
+        self.stop.get().store(true)
+        if let Option.Some(worker) = self.worker.take() {
+            worker.join()
+        }
+    }
+}
+
+test "WebTransport fallback framing reassembles splits, coalescing and rejects oversize" {
+    let mut parser = Framer.new()
+    let queue = Channel<List<u8>>.bounded(4)
+    let packet = List<u8>.from([1, 2, 3])
+    let large = List<u8>.with_capacity(MAX_PACKET_BYTES)
+    let mut large = large
+    large.resize(MAX_PACKET_BYTES, 7)
+    let mut wire = frame(packet.as_slice())
+    wire.extend(frame(large.as_slice()))
+    assert(parser.feed(wire[0..1], &queue))?
+    assert(parser.feed(wire[1..7], &queue))?
+    assert(parser.feed(wire[7..wire.len()], &queue))?
+    assert_eq(queue.recv().unwrap(), packet)?
+    assert_eq(queue.recv().unwrap(), large)?
+    assert(!parser.feed([0xff as u8, 0x7f].to_list().as_slice(), &queue))?
+}
+
+test "WebTransport tickets accept only one opaque URL-safe token" {
+    assert_eq(ticket("/game?ticket=only_One-2".as_bytes()).unwrap().as_str(), "only_One-2")?
+    assert(ticket("/game?ticket=x&ticket=y".as_bytes()).is_none())?
+    assert(ticket("/game?ticket=%2F".as_bytes()).is_none())?
+    assert(ticket("/game?ticket=".as_bytes()).is_none())?
+}

@@ -53,8 +53,36 @@ join or close a live seat. It does not expose a way to turn off trusted TLS;
 the browser needs a certificate it already trusts. The Studio's web export
 does not automatically connect NetClient yet. The [browser yard sample](../../games/net-demo/web/README.md)
 links the actual compiled NetClient and this bridge to a native game authority.
-There is no WebTransport while the compiler pin has no WebTransport server
-implementation.
+### Optional secure WebTransport
+
+The compiler's verified native WebTransport extension can now serve Sprout's
+same packet protocol. At dedicated-server setup call
+LinkServer.attach_webtransport(provider_library, config, admit_ticket)
+with a quic.WebTransportConfig. Bind a **different UDP port** than the
+existing TCP/UDP game listener; pin the server authority, HTTPS origin and
+route, provide a browser-trusted PEM identity, and use the explicit optional
+Carrot provider shared library. One joined worker owns its native runtime,
+keeps per-session mailboxes bounded, and calls the application admission
+callback off the frame thread. Set a real service timeout for that callback.
+Approved sessions consume the same overall seat budget as UDP/WSS.
+
+Browser WebTransportLink implements the same state/take/send/close contract
+as BrowserLink, uses an HTTPS route and an opaque short-lived URL-safe
+one-time ticket (1–128 characters); do not put account passwords or
+long-lived credentials in the URL. The ordinary WSS route remains explicit
+when WebTransport is unavailable. Actual QUIC datagrams are used when they
+fit; a 1200-byte packet that exceeds the peer's negotiated datagram limit
+uses a bounded two-byte length-prefixed ordered bidirectional stream.
+Partial writes retry without dropping framed bytes; incoming split or
+coalesced stream chunks are parsed into the same Sprout packets. The client
+does not publish an open game seat until the reliable admission receipt.
+
+The ordinary systems acceptance fixture supports serve-h3 and the
+scripts/check_net_webtransport.py gate uses a disposable short-lived TLS
+identity, exact browser leaf pin, and real Chromium plus a native UDP Stage.
+This route is optional, not part of unloaded game-library export or a
+claim that all browsers, 200 H3 seats or a physical two-PC session
+have been tested.
 
 The same module passes five Node transition and queue tests and is exercised
 over actual trusted WSS, including policy refusal and 200 simultaneous seats
