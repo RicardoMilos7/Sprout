@@ -25,6 +25,7 @@ struct RefillWorker {
     priv decode_cancel: CancellationToken,
     priv done: Shared<AtomicBool>,
     priv invalid: Shared<AtomicBool>,
+    priv ready: Shared<AtomicBool>,
     priv failed: Channel<String>,
     priv worker: Option<thread.Thread<()>>,
 }
@@ -56,6 +57,8 @@ RefillWorker {
         let cancel = Shared.new(AtomicBool.new(false))
         let done = Shared.new(AtomicBool.new(false))
         let invalid = Shared.new(AtomicBool.new(false))
+        let ready = Shared.new(AtomicBool.new(false))
+        let primed = ready.clone()
         let failed = Channel<String>.unbounded()
         let report = failed.clone()
         let stop = cancel.clone()
@@ -65,6 +68,13 @@ RefillWorker {
             let mut writer = source
             let mut source_state = state
             let mut produce = next
+            // A replacement may be held in reserve, with no consumer yet.
+            // Publish readiness once its entire existing ring is primed, or
+            // a valid shorter source reaches EOF. Not one new allocation per
+            // frame, and the callback never waits for a producer.
+            let goal = writer.writable_frames()
+            let mut filled: usize = 0
+            let mut healthy = true
             while !stop.get().load() && !writer.retired() {
                 if writer.writable_frames() == 0 {
                     sleep(Duration.from_millis(1))
@@ -74,6 +84,7 @@ RefillWorker {
                     Result.Ok(Option.Some(s)) => s,
                     Result.Ok(Option.None) => break,
                     Result.Err(why) => {
+                        healthy = false
                         // Cancellation and an intentionally retired lease are
                         // lifecycle events, not damaged-source notifications.
                         if !stop.get().load() && !writer.retired() {
@@ -87,6 +98,7 @@ RefillWorker {
                     }
                 }
                 if !writer.push(s) {
+                    healthy = false
                     // Retirement can race a completed decode, but it does not
                     // turn a valid PCM frame into a malformed one.
                     if !writer.retired() {
@@ -94,11 +106,20 @@ RefillWorker {
                     }
                     break
                 }
+                if filled < goal {
+                    filled += 1
+                    if filled == goal {
+                        primed.get().store(true)
+                    }
+                }
+            }
+            if healthy && filled > 0 && !stop.get().load() && !writer.retired() {
+                primed.get().store(true)
             }
             writer.finish()
             ended.get().store(true)
         })
-        RefillWorker { cancel, decode_cancel, done, invalid, failed, worker: Option.Some(worker) }
+        RefillWorker { cancel, decode_cancel, done, invalid, ready, failed, worker: Option.Some(worker) }
     }
     /// Open and decode WAV/FLAC/MP3/Ogg Vorbis on the worker, not the
     /// caller's frame. The saved numerator is a producer position, not the
@@ -169,6 +190,12 @@ RefillWorker {
         }
     }
 
+    /// The reserved stream has a full ring or a shorter valid complete
+    /// source. Intended before the first consumer starts, not a live fill meter.
+    fn prefilled(&self): bool {
+        self.ready.get().load()
+    }
+
     fn finished(&self): bool {
         self.done.get().load()
     }
@@ -200,4 +227,34 @@ RefillWorker : Drop {
     fn drop(&mut self) {
         self.stop()
     }
+}
+
+test "a reserved producer reports a valid short prefill without a running consumer" {
+    let (mut mixer, mut ctl) = mixer.GameMixer.new(8000, 2, 16)?
+    mixer.reserve_streams(&mut ctl, 1, 8)?
+    let feed = ctl.checkout_stream()?
+    let id = feed.id()
+    let mut producer = RefillWorker.start(feed, 0 as usize, |count: &mut usize| {
+        if *count == 3 {
+            return Option.None
+        }
+        *count += 1
+        Option.Some(Stereo { left: 0.25, right: 0.25 })
+    })
+    for _ in 0..500 {
+        if producer.finished() {
+            break
+        }
+        sleep(Duration.from_millis(1))
+    }
+    assert(producer.finished())?
+    assert(producer.prefilled())?
+    assert(producer.take_error().is_none())?
+    let _ = ctl.play_stream(id, mix_types.Bus.Music, mix_types.VoiceSettings.normal())?
+    let mut out = audio.RtBuffer.new(8000, 2, 4)
+    mixer.mix(&mut out)
+    assert_eq(out.get_frame(0, 0), 0.25)?
+    assert_eq(out.get_frame(2, 0), 0.25)?
+    assert_eq(out.get_frame(3, 0), 0.0)?
+    producer.stop()
 }
