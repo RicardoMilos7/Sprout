@@ -82,14 +82,16 @@ class Seen:
 class Pong:
     size = (320, 180)
     app = "org.sprout.pong"
-    # Upper half on the left, then lower half on the right, where a paddle takes 0.24 s to the edge.
-    # Shorter there, so the court does not look the same upside down.
-    holds = ((20, 30, 0.6), (300, 150, 0.1))
+    # Use the interior of both touch zones, far from the OS back-swipe edge.
+    # A 100 ms hold can end without a single frame on the hosted emulator.
+    # Both gestures get enough time to overlap a displayed frame.
+    holds = ((40, 30, 0.65), (280, 150, 0.55))
 
     @staticmethod
     def look(picture):
         # Two bars, 4 wide and 34 high, 292 apart. The marks of the score are 3 by 9.
-        bars = [b for b in Mask(picture, (145, 222, 169)).blobs()
+        mint = Mask(picture, (145, 222, 169)).blobs()
+        bars = [b for b in mint
                 if b[2] - b[0] >= 4 and 6.5 < (b[3] - b[1]) / (b[2] - b[0]) < 10.5]
         if len(bars) != 2:
             return None
@@ -102,18 +104,33 @@ class Pong:
         if not net:
             return None
         top = min(m[1] for m in net) - 2 * scale
-        ball = [m for m in Mask(picture, (255, 230, 167)).blobs() if 0.6 < (m[2] - m[0]) / max(1, m[3] - m[1]) < 1.6]
-        return Seen(a[0] - 12 * scale, top, scale, picture.size, {
+        cream = Mask(picture, (255, 230, 167)).blobs()
+        ball = [m for m in cream if 0.6 < (m[2] - m[0]) / max(1, m[3] - m[1]) < 1.6]
+        left = a[0] - 12 * scale
+
+        def tallies(colour, first, step):
+            def matches(i, y):
+                x, y = round(left + (first + step * i + 1) * scale), round(top + y * scale)
+                return (0 <= x < picture.width and 0 <= y < picture.height
+                        and near(picture.getpixel((x, y)), colour))
+
+            # The right tallies share the ball's colour. Sample their known
+            # tall geometry, rather than merging their columns with the ball.
+            return sum(all(matches(i, y) for y in (7, 10, 14)) for i in range(7))
+
+        return Seen(left, top, scale, picture.size, {
             "left": ((a[1] + a[3]) / 2 - top) / scale, "right": ((b[1] + b[3]) / 2 - top) / scale,
-            "ball": tuple(round((v - o) / scale) for v, o in zip(ball[0][:2], (a[0] - 12 * scale, top))) if ball else None})
+            "ball": tuple(round((v - o) / scale) for v, o in zip(ball[0][:2], (left, top))) if ball else None,
+            "score": (tallies((145, 222, 169), 141, -5), tallies((255, 230, 167), 177, 5))})
 
     @staticmethod
     def judge(seen):
         start, held = seen["start"].state, seen["held"].state
+        assert max(start["score"]) < 7, f"play started in a finished match: {start['score']}"
         assert abs(start["left"] - 90) < 3 and abs(start["right"] - 90) < 3, f"the paddles do not start in the middle: {start}"
         assert held["left"] < start["left"] - 8, f"the left finger did not move its paddle up: {held}"
         assert held["right"] > start["right"] + 8, f"the right finger did not move its paddle down: {held}"
-        assert len({s.state["ball"] for s in seen.values()}) > 1, "the ball stands still"
+        assert len({s.state["ball"] for s in seen.values() if s.state["ball"] is not None}) > 1, "the ball stands still"
         return ("left", "right")
 
 
@@ -229,15 +246,22 @@ def android(args, game):
     adb("shell", "wm", "user-rotation", "lock", "0")
     adb("logcat", "-c")
     try:
+        # A previous rehearsal may still have the game open, including a
+        # completed match whose paddles no longer respond.
+        adb("shell", "am", "force-stop", game.app)
         start()
         seen = picture("start", seconds=180)
         assert seen, "the game did not appear"
         w, h = seen.screen
+        gestures = []
         for x, y, seconds in game.holds:
             u, v = seen.at(x, y)
             at = [str(round(u * w)), str(round(v * h))]
-            adb("shell", "input", "swipe", *at, *at, str(round(seconds * 1000)))
-        time.sleep(1.5)
+            gestures.append(" ".join(["input", "touchscreen", "swipe", *at, *at, str(round(seconds * 1000))]))
+        # Send only the calculated integer coordinates, in one command to the
+        # emulator. Don't add a host adb round trip between gestures.
+        adb("shell", " && ".join(gestures))
+        time.sleep(0.25)
         picture("held")
         adb("shell", "wm", "user-rotation", "lock", "1")
         time.sleep(2)
@@ -279,7 +303,8 @@ def ios(args, game):
             shutil.copy(file, work)
         run("xcodegen", "generate", "--spec", work / "project.yml", "--project", work, timeout=120)
         build = ("xcodebuild", "-project", work / "PlayGame.xcodeproj", "-scheme", "PlayGame",
-                 "-destination", f"id={args.device}", "-derivedDataPath", work / "build")
+                 "-destination", f"id={args.device}", "-derivedDataPath", work / "build",
+                 "-parallel-testing-enabled", "NO")
 
         def xcode(step, **env):
             log = args.out / f"{step}.log"
@@ -297,6 +322,10 @@ def ios(args, game):
             run(*sim, "io", args.device, "screenshot", first, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             seen = look(game, first.read_bytes())
         assert seen, "the game did not appear"
+        # Calibration is not play. Pong advances while we wait for Xcode's
+        # test runner; activating this same process can reopen a finished
+        # match. The XCTest launches its own new process after calibration.
+        run(*sim, "terminate", args.device, game.app)
         holds = [(*seen.at(x, y), seconds) for x, y, seconds in game.holds]
         # xcodebuild gives what starts with TEST_RUNNER_ to the test, without that start.
         xcode("test-without-building", TEST_RUNNER_GAME_ID=game.app, TEST_RUNNER_GAME_PICTURES=str(args.out),

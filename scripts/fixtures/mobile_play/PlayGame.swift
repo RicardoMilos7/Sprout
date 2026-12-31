@@ -14,15 +14,18 @@ final class PlayGame: XCTestCase {
         let picture = { (name: String) throws in
             try XCUIScreen.main.screenshot().pngRepresentation.write(to: folder.appendingPathComponent("\(name).png"))
         }
-        app.activate()
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 60))
-        sleep(3)
+        // This is a new round, not the process Python used for coordinates.
+        // Do not wait for an auto-playing game to run to completion.
+        Thread.sleep(forTimeInterval: 0.2)
         try picture("start")
         for hold in holds {
             XCTAssertEqual(hold.count, 3)
             app.coordinate(withNormalizedOffset: CGVector(dx: hold[0], dy: hold[1])).press(forDuration: hold[2])
         }
-        sleep(2)
+        Thread.sleep(forTimeInterval: 0.25)
         try picture("held")
         XCUIDevice.shared.orientation = .landscapeLeft
         sleep(6)

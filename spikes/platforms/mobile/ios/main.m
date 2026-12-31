@@ -79,6 +79,9 @@ static void report(NSString *line) { printf("PROBE %s\n", line.UTF8String); fflu
     _lastSize = size;
     if (size.width < 1 || size.height < 1) return;
     _metal.drawableSize = size;
+    if (!_metal.device) {
+        report(@"Metal unavailable: MTLCreateSystemDefaultDevice returned nil");
+    }
     int32_t status = sprout_mobile_open(2, (uintptr_t)(__bridge void *)_metal,
                                         (uint32_t)size.width, (uint32_t)size.height, &_game);
     report([NSString stringWithFormat:@"open %dx%d status=%d", (int)size.width, (int)size.height, status]);
