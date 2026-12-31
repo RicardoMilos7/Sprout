@@ -383,3 +383,22 @@ The result is a durable entity ID rather than a native handle.
 Test with `python3 packages/physics/verify.py` and
 `carrot test packages/game_physics --locked` after installing the verified
 bridge and Jolt archives into the native library path.
+
+### Model colliders
+
+For an XYZ game entity with a `Model3D`, set its reflected `Collider.shape`
+to `Model`. Static rigid bodies use the placed, indexed bind-pose triangles
+(with mirrored winding repaired); dynamic/kinematic bodies use a real Jolt
+convex hull. Texture pixels are not decoded by the collision importer. The
+model is resolved inside the project, including local external glTF assets.
+A missing/degenerate model, zero scale, XY body or hull above 4,096 unique
+points fails with a source-specific error instead of silently substituting a
+box. Keep detailed moving models within the hull budget or provide a simpler
+mesh. Changing the model path or declared file revision replaces the native
+shape; the normal transform/velocity/filter path keeps the body alive.
+Skeletal and morph animation do not deform collision shapes.
+
+`games/room-demo` uses the original scaled floor geometry as a GLB model
+collider rather than manually matching a box. Native Linux exact-pin tests
+exercise source revision replacement, shape ownership and actual Jolt contact.
+The authored room run and other operating systems require their own checks.

@@ -30,3 +30,7 @@ falls and the pendulum swings:
 ```sh
 carrot run packages/script_host --example play_physics --locked -- games/room-demo
 ```
+
+The floor is an original GLB mesh with an authored `Collider.shape = Model`.
+Its static Jolt collider is produced from the model's triangles, not a
+separate hand-authored box. The size and walkable height are unchanged.
