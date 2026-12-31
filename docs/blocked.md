@@ -119,3 +119,7 @@ passes with the new pin. See [integration status](open-issue-integration-2026-12
 - [carrot#2339](https://github.com/RicardoMilos7/carrot/issues/2339) (decision): allow per-package optimization levels, so live-reload entry code can build at O0 while stable engine libraries use cached O2. Exact BP7 reproducer rejects the opt-level override; Release C-boundary 167–219ms is not an end-to-end live development reload benchmark.
 
 - [carrot#2340](https://github.com/RicardoMilos7/carrot/issues/2340): KTX2 provider error recovery. Invalid-image testing observed a provider process abort. Valid-image decode tests pass; robust error recovery remains upstream work.
+
+- [carrot#2341](https://github.com/RicardoMilos7/carrot/issues/2341): formatter rejects a valid long match guard containing a closure. Standalone source check passed; formatting failed without changing bytes. Sprout uses equivalent, formatted arm-body validation instead of disabling checks.
+
+- [carrot#2342](https://github.com/RicardoMilos7/carrot/issues/2342): bounded WebTransport fleet capacity. The current native H3 provider caps active sessions at 64; the 200-seat Sprout scale acceptance needs an explicit supported capacity or coordinated multi-endpoint admission.
