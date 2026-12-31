@@ -93,7 +93,8 @@ fn grow(growth: Growth, sun: Sun): Growth {
 ```
 
 This form does not accept a Query, reference, resource, command buffer or a
-different return type. Use a regular `#[system]` for those. Pure means the
+different return type. For two typed resources see `parallel_resources` below;
+use a regular `#[system]` for the other shapes. Pure means the
 callback only computes its returned value: the signature isolates Sprout
 storage, not arbitrary external effects written in user code.
 
@@ -241,3 +242,12 @@ same handler directly accesses the live world on a serial fallback.
 This lane copies inputs once per parallel dispatch, so reserve it for systems
 whose calculation outweighs their snapshot cost; it is not an allocation-free
 replacement for an ordinary lightweight serial resource handler.
+
+```sh
+carrot run packages/game --example ordinary_resources --locked --release -j1
+```
+
+This example alternates 31 same-process samples of two expensive ordinary
+list-resource systems with 0 and 2 workers, verifies exact saved-world
+parity and reports the worker mask, actual wait duration, median and p99.
+It is an engine Stage measurement, not a physical reference-PC gate.

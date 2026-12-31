@@ -10,6 +10,8 @@ qualification.
 
 ### Added
 
+- Independent ordinary list-resource systems can opt in to persistent native workers with `#[system, parallel_resources]` and the regular `ResMut<W>, Res<R>` signature. Workers own their inputs, publish changes in serial schedule order, and use the same direct serial handler in the browser or at barriers (#157).
+
 - Game screens can show made textures, embed 2D and 3D cameras, and draw a named custom element from simple marks. Unchanged captures and drawing geometry are retained; pointer presses report the original drawing coordinates (#196). See [game drawing](docs/game-drawing.md#textures-in-game-screens).
 
 - Game input profiles support modifier-key shortcuts, one-shot rebinding of navigation keys, and native clipboard shortcuts in game text fields (#174).
