@@ -33,6 +33,8 @@ PACKAGES = {"sprites": "games/sprites-demo", "meshes": "games/mesh-demo", "physi
             "assets": "games/asset-reload-bench", "stage": "spikes/game-scale", "garden": "games/fern-terrace",
             "studio": "editor/desktop", "sprout": "cli"}
 FRAME = 1000 / 60
+HOT_EDIT_GOAL_MS = 1000
+FIRST_GAME_BUILD_GOAL_MS = 3000
 # Differences this small are the machine's, not the code's.
 JITTER = {"p50": 0.05, "p99": 0.5}
 
@@ -177,7 +179,7 @@ class Bench:
 # Name, what it is, the budget in milliseconds, which figure must keep it, and the method.
 TIMES = [
     ("editor", "Editor input until drawn, 10,000 objects", 16, "p99", "editor"),
-    ("edits", "Script edit to running code (goal 1 s)", 3000, "p99", "edits"),
+    ("edits", f"Script edit to running code (goal {HOT_EDIT_GOAL_MS / 1000:g} s)", 3000, "p99", "edits"),
     ("assets", "Texture and shader reload", 500, "p99", "assets"),
     ("entities", "ECS: move 100,000 entities", 2, "p99", "entities"),
     ("sprites", "2D: 100,000 sprites, 1080p", FRAME, "p99", "sprites"),

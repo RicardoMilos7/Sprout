@@ -39,9 +39,9 @@ def run(binary, *args, cwd, code=0, data=None):
 class Watcher:
     """The CLI playing a scene in real time, read line by line."""
 
-    def __init__(self, binary, cwd, *args, errors=None):
+    def __init__(self, binary, cwd, *args, errors=None, env=None):
         self.p = subprocess.Popen([str(binary), "game", "run", *args, "--watch", "--json"], cwd=cwd,
-                                  stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8")
+                                  stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8", env=env)
         self.lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
 

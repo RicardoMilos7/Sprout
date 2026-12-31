@@ -169,3 +169,29 @@ Code review, not word counting, verifies that the invariant is true.
 
 For building or checking the installable editor (not an exported game), see
 [Studio SDK packaging and release verification](../packaging/studio/README.md).
+
+## Profiling game-code reload
+
+With the pinned compiler and the native Jolt link inputs on your path (see
+[the physics package](../packages/physics/README.md)), build the CLI and run:
+
+```sh
+carrot build cli --locked --offline -o /tmp/sprout
+python3 benches/reload_profile.py /tmp/sprout --machine-id reference-pc --out reload.json --strict-goals
+```
+
+The benchmark runs temporary copies of **Cliff Hop** and **Realm**, never
+modifies the checked-in games, and edits a system while the real CLI watches
+and runs its scene. It waits for the new system's first executed log, rather
+than using the compiler's finish time as a stand-in. The receipt includes wall
+time, time from change detection to swap, and glue, parse/check, native
+codegen, link, load and swap timings in milliseconds. It names the engine
+revision, compiler pin, machine, and game order; the first game has an empty
+compiler cache and the second shares only that compiler cache.
+
+The 1-second median edit and 3-second first-frame goals are enforced only
+with `--strict-goals`. Leave it off when finding bottlenecks on a development
+machine; a report from another machine is not a reference-PC pass.
+`SPROUT_BUILD_TRACE=1` also emits the same compiler and reload phase lines on
+standard error for a normal `sprout game run <game> --watch --json`; the
+standard output protocol stays unchanged.
