@@ -69,6 +69,8 @@ Filed against the pinned Carrot compiler and official packages during Sprout imp
 - [carrot#2315](https://github.com/RicardoMilos7/carrot/issues/2315): Decision: add an opt-in compatible C++ exception runtime for freestanding browser Wasm archives
 - [carrot#2316](https://github.com/RicardoMilos7/carrot/issues/2316): Radish/graphics: scoped additive and multiply composition with matching CPU and GPU canvas output
 
+- [carrot#2317](https://github.com/RicardoMilos7/carrot/issues/2317): Decision: improve mixed target/runtime condition analysis so unreachable native branches on browser targets need not be checked.
+
 ### Workaround details
 
 - [carrot#2311](https://github.com/RicardoMilos7/carrot/issues/2311): directly checking or building a Wasm library can include its native-only tests. A small browser consumer still checks and runs; keep that separate from the native test suite.
