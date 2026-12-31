@@ -18,5 +18,9 @@ files or run commands on the operating system. The native tool itself runs
 with your OS permissions, so select only trusted programs; this is crash
 isolation, not an operating-system sandbox.
 
-This boundary is available to custom hosts; it does not yet discover Studio
-panels, viewport tools or inspector editors automatically.
+In Studio, open **World → Plugins → Editor tool**, enter the exact absolute
+path to a trusted tool and the action name, then choose **Run and preview
+edits**. Review the proposed commands before choosing **Apply edits**.
+You can discard the proposal without changing the scene. The same boundary
+is available to custom hosts; it does not yet discover Studio panels,
+viewport tools or inspector editors automatically.
