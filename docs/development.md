@@ -210,3 +210,10 @@ a warm 512-file fixture (8 MiB of source bytes) took a median **146.97 ms**
 per pair with two traversals versus **66.53 ms** with one. Three A/B/B/A
 groups, eight invocations per sample, verified identical fingerprints.
 This is just source scanning, not compile, link, swap or frame latency.
+
+The [cloud Linux x86-64 Realm receipt](../benches/baselines/reload-realm-linux-x64-2026-12-31.json)
+records a **54.860 s** first running frame from an empty source compiler
+cache and two successful edits at **6.403 s** and **6.126 s**. The enclosing
+compiler interval took **3.805–3.973 s** and state swap **2.009–2.445 s** after
+each edit. This baseline predates the paired fingerprint and snapshot-forwarding
+changes; it is not an end-to-end speedup or a reference-PC pass.
