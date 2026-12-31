@@ -772,7 +772,10 @@ its siblings, or edit its label, size, spacing and alignment. The searchable bin
 actual resource fields by compatible setting: caption text, numeric slider/bar, boolean check,
 enabled and visibility. Missing or incompatible resource links show the authored element address;
 plain example/system values can still be supplied separately. Button and editable-control event
-pickers include declared events with payloads that can be initialized. Set payload fields as JSON
+pickers include declared events with payloads that can be initialized. Alternatively,
+**Navigate on press or change** opens a declared screen, closes one, or closes the
+current screen using an explicit typed action. Missing targets are reported, and
+**Clear action** removes an action without altering the surrounding element. Set payload fields as JSON
 (primitive types are checked before applying), or route a compatible input/check/slider/choice
 value into a payload field. Custom event codecs retain runtime validation. Arbitrary component
 and data-definition field links still require a game-provided value/list; this picker does not

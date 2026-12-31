@@ -133,6 +133,35 @@ This scanner refuses aliased or inaccessible project files, limits the complete
 book to 384 files and 16 MiB including markup, and leaves the last accepted book
 in use on an oversized or failed read.
 
+### Open and close screens without game code
+
+Select a button or editable control in Studio and use **Navigate on press or
+change**. The target picker lists authored screen files and declared game views;
+choose **Open**, **Close**, or **Close this screen**. A navigation action is a typed
+alternative to a game event, not an event with a reserved magic name. It cannot
+carry event payload fields or an OS path. The game validates the declared target
+and existing screen limit; unknown targets are refused with a diagnostic. Opening
+an already-open screen and closing an already-hidden declared screen are
+idempotent. Explicit close hides the view like `screens.hide` (it does not
+synthesize a separate window-close callback). The key, typed input and position
+of unchanged screens remain retained. **Clear action** removes the selected action.
+
+The same action can be authored in Carrot or a screen document:
+
+```carrot
+Ui.button("Details").navigate(ScreenNavigation.Open("details".to_string()))
+Ui.button("Back").navigate(ScreenNavigation.CloseCurrent)
+```
+
+```json
+{ "kind": "Button", "key": "details", "set": [
+  { "Text": "Details" },
+  { "Sends": { "event": "", "navigation": { "Open": "details" } } }
+] }
+```
+
+Ordinary event notes omit `navigation` and retain their prior JSON representation.
+
 ### Reusable widget pieces
 
 Select a group or widget in Studio and use **Save selection as piece** under

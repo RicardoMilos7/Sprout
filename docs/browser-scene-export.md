@@ -208,3 +208,25 @@ presentation latency. The Chromium gate also verifies the independent
 actual Canvas2D tint, alpha, layer, mirror and removal pixel oracle.
 The complete fresh CLI ZIP, larger startup archive, and native-physics
 Hop/Room are separate acceptance boundaries.
+
+The separate native exporter-payload gate subsequently passed on the same
+integrated source: a real compiled Linux executable called the unmodified
+`cli/src/project_io.ct` and `web_scene_payload` from `cli/src/web_scene.ct`
+against the Garden's authored project. It produced a **2,902-byte** startup
+packet, SHA-256
+`90ffaad764c2052559898d2014c8dbbe921169d0b6225c781c40af008eb0ce79`.
+All seven durable identities, names, world poses, scales, colors, mesh and
+component values matched the independent fixture; the native root was empty.
+The official native PNG decoder supplied all 256 exact RGBA bytes of the
+selected 8×8 art file. The unchanged Wasm and original HTML then passed again
+with **that actual exporter-generated startup packet**:
+
+| Run with native-exported packet | First working frame | Frames measured | Callback p50 / p99 |
+| --- | ---: | ---: | ---: |
+| Node | 74.85 ms | 107 | 0.1618 / 1.822 ms |
+| Sandboxed Chromium 156.0.8078.159 | 72.2 ms | 92 | 0.5 / 13.0 ms |
+
+Both passed the real gameplay and sprite checks; the browser displayed
+Seeds:3, the gardener moved to x=1.0497, and its position stopped after key
+release. This verifies the actual native payload-builder-to-Wasm-to-browser
+path for Garden, not the complete new CLI ZIP publication/manifest gate.
