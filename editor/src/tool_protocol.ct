@@ -1,0 +1,198 @@
+//! A trusted editor extension runs out of process. Its only Studio input is a
+//! value snapshot; its output is validated before any editor state changes.
+//! A process boundary handles crashes and deadlines, not OS permissions.
+priv use std.path.Path
+priv use std.serialize.deny_unknown_fields
+priv use std.time.Duration
+
+priv use json
+priv use sprout_commands.{Command, CommandError, decode_command}
+priv use subprocess
+priv use tempfile.TempDir
+
+priv use model.EditorModel
+priv use recovery.recovery_digest
+
+const EDITOR_TOOL_PROTOCOL: u32 = 1
+priv const MAX_TOOL_EDITS: usize = 128
+priv const MAX_TOOL_INPUT: usize = 16 * 1024 * 1024
+priv const MAX_TOOL_REPLY: usize = 128 * 1024
+priv const MAX_TOOL_STDERR: usize = 16 * 1024
+
+/// Data a trusted tool receives. No path, filesystem handle, project token
+/// or network address is needed to propose a change.
+#[deny_unknown_fields]
+struct EditorToolRequest : Clone, Serialize, Deserialize {
+    protocol: u32,
+    action: String,
+    revision: u64,
+    digest: String,
+    selection: List<String>,
+    snapshot: String,
+}
+
+/// A tool has no authority to open files, run programs or save a document.
+/// Only serializable edit commands handled by the scene model are accepted.
+#[deny_unknown_fields]
+struct EditorToolEdit : Clone, Serialize, Deserialize {
+    command: String,
+    params_json: String,
+}
+
+#[deny_unknown_fields]
+struct EditorToolReply : Clone, Serialize, Deserialize {
+    protocol: u32,
+    action: String,
+    revision: u64,
+    digest: String,
+    edits: List<EditorToolEdit>,
+}
+
+fn prepare_tool(model: &EditorModel, action: str): Result<EditorToolRequest, CommandError> {
+    if action.is_empty()
+        || action.len() > 96
+        || !action.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+        return Result.Err(trouble("Invalid editor tool action."))
+    }
+    let scene = model.snapshot()?
+    let receipt = recovery_digest(scene.as_str())
+    Result.Ok(EditorToolRequest {
+        protocol: EDITOR_TOOL_PROTOCOL,
+        action: action.to_string(),
+        revision: model.version(),
+        digest: receipt,
+        selection: model.selection().to_list(),
+        snapshot: scene,
+    })
+}
+
+/// Run a native binary already trusted and selected by the editor owner.
+/// Run this on a worker, not the presentation thread. Do not select the
+/// program by interpreting a reply or a field embedded in a scene.
+fn run_editor_tool(executable: str, request: &EditorToolRequest, timeout_ms: u64 = 3000): Result<String, CommandError> {
+    let real = fs.canonicalize(executable).map_err(|why| trouble(format("Open editor tool: {}", why).as_str()))?
+    if !Path.new(executable).is_absolute()
+        || !fs.metadata(executable).is_ok_and(|m| m.is_file() && !m.is_symlink())
+        || real.replace("\\", "/") != executable.replace("\\", "/") {
+        return Result.Err(trouble("Choose a trusted, ordinary editor tool binary by its exact absolute path."))
+    }
+    let source = json.to_string(request).map_err(|why| trouble(format("Encode tool request: {}", why).as_str()))?
+    if source.len() > MAX_TOOL_INPUT {
+        return Result.Err(trouble("The scene is too large for this editor tool protocol."))
+    }
+    let dir = TempDir.new().map_err(|why| trouble(format("Prepare tool input: {}", why).as_str()))?
+    let input = dir.join("request.json")
+    fs.write(input.as_str(), source.as_bytes()).map_err(|why| trouble(format("Write tool request: {}", why).as_str()))?
+    let mut child = subprocess.Command.new(real.as_str())
+    child.env_clear()
+    child.cwd(dir.path())
+    child.stdin(subprocess.Stdio.File(input))
+    child.stdout(subprocess.Stdio.Pipe)
+    child.stderr(subprocess.Stdio.Pipe)
+    let mut child = child.spawn().map_err(|why| trouble(format("Start editor tool: {}", why).as_str()))?
+    let out = child
+        .capture_bounded(
+            Duration.from_millis(timeout_ms.max(1).min(10000)),
+            MAX_TOOL_REPLY,
+            MAX_TOOL_STDERR,
+            MAX_TOOL_REPLY + MAX_TOOL_STDERR,
+        )
+        .map_err(|why| trouble(format("Editor tool did not finish: {}", why).as_str()))?
+    if !out.status.success() {
+        return Result.Err(trouble("The editor tool exited unsuccessfully. The scene was not changed."))
+    }
+    if out.stdout_truncated {
+        return Result.Err(trouble("The editor tool's reply was too large."))
+    }
+    encoding.from_utf8(out.stdout.as_slice()).map_err(|_| trouble("The editor tool reply is not UTF-8."))
+}
+
+/// Recheck the revision and the document before publishing, then apply one
+/// undoable transaction. Apply nothing on bad commands, old replies or
+/// accidentally reusing a reply from another scene with the same revision.
+fn apply_tool_reply(model: &mut EditorModel, request: &EditorToolRequest, text: str): Result<usize, CommandError> {
+    if text.len() > MAX_TOOL_REPLY {
+        return Result.Err(trouble("The editor tool's reply was too large."))
+    }
+    let reply = json
+        .from_str<EditorToolReply>(text)
+        .map_err(|why| trouble(format("Decode tool reply: {}", why).as_str()))?
+    if reply.protocol != EDITOR_TOOL_PROTOCOL
+        || request.protocol != EDITOR_TOOL_PROTOCOL
+        || reply.action != request.action
+        || reply.edits.len() > MAX_TOOL_EDITS
+        || reply.revision != request.revision
+        || reply.digest != request.digest {
+        return Result.Err(trouble("The editor tool replied to a different request or exceeded its edit limit."))
+    }
+    if model.version() != request.revision || recovery_digest(model.snapshot()?.as_str()) != request.digest {
+        return Result.Err(trouble("The scene changed while the editor tool was working."))
+    }
+    let mut edits = List<Command>.with_capacity(reply.edits.len())
+    for edit in reply.edits.iter() {
+        edits.push(decode_command(edit.command.as_str(), edit.params_json.as_str())?)
+    }
+    let count = edits.len()
+    if count != 0 {
+        model.apply_batch(edits)?
+    }
+    Result.Ok(count)
+}
+
+priv fn trouble(why: str): CommandError {
+    CommandError {
+        code: "editor_tool".to_string(),
+        location: "/editor-tool".to_string(),
+        message: why.to_string(),
+        suggestion: "Check the selected tool's protocol, output and current scene.".to_string(),
+    }
+}
+
+test "tool output is one undoable transaction and stale or partial commands cannot change the scene" {
+    let mut editor = EditorModel.new("0000000000000001").unwrap()
+    editor
+        .dispatch(
+            "create_entity",
+            r#"{"id":"0000000000000001","name":"Root","parent":null,"position":{"x":0,"y":0,"z":0}}"#,
+        )
+        .unwrap()
+    let request = prepare_tool(&editor, "mark.corner").unwrap()
+    let mut reply = EditorToolReply {
+        protocol: EDITOR_TOOL_PROTOCOL,
+        action: request.action.clone(),
+        revision: request.revision,
+        digest: request.digest.clone(),
+        edits: [
+            EditorToolEdit {
+                command: "rename_entity".to_string(),
+                params_json: r#"{"id":"0000000000000001","name":"West corner"}"#.to_string(),
+            },
+        ].to_list(),
+    }
+    let original = editor.snapshot().unwrap()
+    reply.edits.push(EditorToolEdit { command: "scene.load".to_string(), params_json: r#"{}"#.to_string() })
+    assert(apply_tool_reply(&mut editor, &request, json.to_string(&reply).unwrap().as_str()).is_err())?
+    assert_eq(editor.snapshot().unwrap(), original)?
+    let _ = reply.edits.pop()
+    let valid = json.to_string(&reply).unwrap()
+    assert_eq(apply_tool_reply(&mut editor, &request, valid.as_str()).unwrap(), 1)?
+    assert(editor.snapshot().unwrap().contains("West corner"))?
+    assert(apply_tool_reply(&mut editor, &request, valid.as_str()).is_err())?
+    editor.dispatch("undo", r#"{}"#).unwrap()
+    assert_eq(editor.snapshot().unwrap(), original)?
+}
+
+test "tool child failure or timeout does not change authoring state" {
+    if target.os == target.Os.Linux {
+        let editor = EditorModel.new("0000000000000001").unwrap()
+        let request = prepare_tool(&editor, "child.check").unwrap()
+        let tool = fs.canonicalize("/usr/bin/cat").unwrap()
+        let echo = run_editor_tool(tool.as_str(), &request).unwrap()
+        assert_eq(json.from_str<EditorToolRequest>(echo.as_str()).unwrap().action.as_str(), "child.check")?
+        let tool = fs.canonicalize("/usr/bin/false").unwrap()
+        assert(run_editor_tool(tool.as_str(), &request).is_err())?
+        let tool = fs.canonicalize("/usr/bin/yes").unwrap()
+        assert(run_editor_tool(tool.as_str(), &request, timeout_ms: 20).is_err())?
+        assert_eq(editor.snapshot().unwrap(), request.snapshot)?
+    }
+}
