@@ -1,18 +1,20 @@
-//! An owned computation lane for heavy, independent game systems. Only copied
-//! component values enter workers; the Stage and its Cell never leave the owner.
+//! An owned computation lane for heavy, independent game systems. Only owned
+//! component/resource projections enter workers; Stage and Cell stay on the owner.
 priv use sprout_core.RuntimeHandle
 priv use sprout_ecs.World
 priv use sprout_jobs.{Batch, JobPool}
 
 priv use app.System
+priv use core.{Cell, Core, SystemParam}
+priv use params.{Res, ResMut, projected_read, projected_write}
 
 /// Engine-private schedule entry, boxed once when the app is built. The box
 /// (including its reusable row buffers) goes to one worker and comes back.
 interface Kernel requires Send {
-    fn prepare(&mut self, world: &World)
+    fn prepare(&mut self, core: &Core, owner: usize)
     fn compute(&mut self)
-    fn publish(&self, world: &mut World)
-    fn inline(&mut self, world: &mut World)
+    fn publish(&mut self, world: &mut World)
+    fn inline(&mut self, cell: &Cell)
     fn elapsed(&self): f32
 }
 
@@ -31,7 +33,8 @@ where
     W: Copy + Send,
     R: Copy + Send,
 {
-    fn prepare(&mut self, world: &World) {
+    fn prepare(&mut self, core: &Core, _owner: usize) {
+        let world = &core.world
         self.rows.clear()
         if world.component_key<W>().is_none() || world.component_key<R>().is_none() {
             return
@@ -68,7 +71,7 @@ where
         }
         self.micros = start.elapsed().as_nanos() as f32 / 1000.0
     }
-    fn publish(&self, world: &mut World) {
+    fn publish(&mut self, world: &mut World) {
         let key = world.component_key<W>() orelse return
         if world.sparse_component<W>() {
             for row in self.rows.iter() {
@@ -81,7 +84,8 @@ where
             }
         }
     }
-    fn inline(&mut self, world: &mut World) {
+    fn inline(&mut self, cell: &Cell) {
+        let world = &mut cell.core().world
         // No trip through a worker, hence no snapshots or publish pass. The
         // same typed ECS join handles dense, sparse and change-tracked columns.
         let start = time.Instant.now()
@@ -96,6 +100,72 @@ where
 fn lane<W: Copy + Send, R: Copy + Send>(step: Fn(W, R): W + Send + Sync): any Kernel {
     let worker: Fn(&mut W, &R) + Send + Sync = |w, r| { *w = step(*w, *r) }
     RowMap<W, R> { rows: .new(), worker, micros: 0.0 }
+}
+
+// Ordinary resource parameters backed by worker-owned, scoped snapshots. Read-only
+// resource data can be shared by multiple jobs through independent owned clones.
+// The write result is published only if its normal ResMut.write() was actually used;
+// ResMut.changed() and Res.changed() start at the owner's prior-run change window.
+priv struct ResourceMap<W, R> {
+    write: Option<W>,
+    read: Option<R>,
+    worker: FnMut(ResMut<W>, Res<R>) + Send,
+    write_dirty: bool,
+    read_dirty: bool,
+    wrote: bool,
+    micros: f32,
+}
+ResourceMap<W, R> : Kernel
+where
+    W: Clone + Send,
+    R: Clone + Send,
+{
+    fn prepare(&mut self, core: &Core, owner: usize) {
+        self.write = Option.Some((*core.world.resource_ref<W>().unwrap()).clone())
+        self.read = Option.Some((*core.world.resource_ref<R>().unwrap()).clone())
+        let seen = core.books[owner].seen
+        self.write_dirty = core.changes.resource_changed<W>(seen)
+        self.read_dirty = core.changes.resource_changed<R>(seen)
+        self.wrote = false
+    }
+    fn compute(&mut self) {
+        let start = time.Instant.now()
+        let mut write = self.write.take().unwrap()
+        let read = self.read.as_ref().unwrap()
+        (self.worker)(
+            projected_write(&mut write, &mut self.wrote, self.write_dirty),
+            projected_read(read, self.read_dirty),
+        )
+        self.write = Option.Some(write)
+        self.micros = start.elapsed().as_nanos() as f32 / 1000.0
+    }
+    fn publish(&mut self, world: &mut World) {
+        let value = self.write.take().unwrap()
+        if self.wrote {
+            let _ = world.set_resource(value)
+        }
+        let _ = self.read.take()
+    }
+    fn inline(&mut self, cell: &Cell) {
+        let start = time.Instant.now()
+        (self.worker)(ResMut<W>.fetch(cell), Res<R>.fetch(cell))
+        self.micros = start.elapsed().as_nanos() as f32 / 1000.0
+    }
+    fn elapsed(&self): f32 {
+        self.micros
+    }
+}
+
+fn resource_lane<W: Clone + Send, R: Clone + Send>(step: FnMut(ResMut<W>, Res<R>) + Send): any Kernel {
+    ResourceMap<W, R> {
+        write: Option.None,
+        read: Option.None,
+        worker: step,
+        write_dirty: false,
+        read_dirty: false,
+        wrote: false,
+        micros: 0.0,
+    }
 }
 
 priv fn eligible(s: &System): bool {

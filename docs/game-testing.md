@@ -205,3 +205,39 @@ were 33.376 and 32.017 ms; creating/destructing objects **does** allocate.
 Event timings in the receipt are for one bounded burst, not 100K events
 delivered in one frame. CI reruns a matching base on the same host rather
 than comparing different machine types against this diagnostic sample.
+
+### Ordinary resource systems on native workers
+
+When two ordinary resource systems have substantial independent calculations,
+opt them in with their usual resource parameter signature:
+
+```carrot
+priv use sprout_game.{Res, ResMut, resource, system, parallel_resources}
+
+#[resource]
+struct Stock : Clone { rows: List<i32> }
+#[resource]
+struct Market : Clone { price: i32 }
+
+#[system, parallel_resources]
+fn value_inventory(stock: ResMut<Stock>, market: Res<Market>) {
+    let mut stock = stock
+    for value in stock.write().rows.iter_mut() {
+        *value += market.value.price
+    }
+}
+```
+
+The two named resource types must be distinct, Clone + Send, and have
+value-semantic clones (not hidden shared mutable state). The scheduler still
+checks the declared access metadata. Independent systems in the same phase
+enter persistent workers with owned snapshots, never a shared Stage, Cell
+or World. Changed flags describe the original call window; a worker only
+publishes a mutable resource if its normal `write()` accessor was used.
+Publish order is independent of completion order. Access conflicts, explicit
+ordering, gates, observers, and browser builds remain serial barriers. The
+same handler directly accesses the live world on a serial fallback.
+
+This lane copies inputs once per parallel dispatch, so reserve it for systems
+whose calculation outweighs their snapshot cost; it is not an allocation-free
+replacement for an ordinary lightweight serial resource handler.
