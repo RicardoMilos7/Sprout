@@ -567,13 +567,33 @@ separate work.
 Carrot [PR #2335](https://github.com/RicardoMilos7/carrot/pull/2335) is open
 with 43 issue closure references. This development branch is using its exact
 unmerged compiler source pin 46770beb526b; it is not a new Carrot release.
-Native importer 33/33, audio 34/34, parallel-resource native 3/3, Player
-Driver tables 10/10, weighted multilingual 1/1 and full Stage Chromium
-save/load passed, as did actual Chromium WebTransport and WSS against the
-same native UDP authority. The material transform/unlit oracle passed on
-Mesa software Vulkan. Mounted table opening and sorted-edit worst-case still
-miss 16.67ms. Full CLI browser archive, native Studio gesture, typed reload
-benchmark, actual saved audio cursor, shader cache and remaining device
-gates are still in progress. See [December 31 integration status](open-issue-integration-2026-12-31.md)
-for exact receipts and current limitations; see [blocked work](blocked.md)
-for new upstream issues #2336–#2338.
+Native importer 33/33 plus the two focused SMH5/independent-UV tests, full
+audio 41/41, actual linked Player audio 5/5, parallel-resource native 3/3,
+Player Driver tables 10/10 and weighted multilingual 1/1 passed. Full Stage
+Chromium save/load and both secure WebTransport and WSS against the same
+native UDP authority passed. The H3 provider handled real 32- and 48-session
+local Chromium fleets; the provider's 64-session ceiling remains tracked
+upstream. Independent multi-UV GPU references matched actual software
+Vulkan and OpenGL pixels, including 4x MSAA.
+
+The authored Market CLI ZIP passed real Chromium and Node. For the distinct
+Garden world-2D profile, the actual native exporter payload-builder produced
+the startup bytes, and those bytes passed gameplay with the compiled Wasm
+and browser host in both runtimes. Full fresh Garden CLI ZIP publication and
+playable Jolt-based Hop/Room exports remain separate gates. The same-pin
+Realm restore C boundary improved 15.59% in paired ABBA measurements;
+whole-edit latency and table opening/sorted-edit budgets remain unmet.
+
+The exact-pin mounted Studio designer drag regression passed; typed
+reusable pieces, navigation, probe guides, the mounted trusted child panel
+and transactional ABI16 saved-screen refresh have subsequent source-checked
+checkpoints and native verification underway. The earlier audio ABI15
+native shared-library test is a receipt for that revision, not ABI16.
+The headless tool-panel suite passed 8/8. Physical display, controller,
+screen-reader, audio device, mobile and cross-computer gates remain outside
+the cloud evidence.
+
+See [December 31 integration status](open-issue-integration-2026-12-31.md)
+for exact receipts and current limitations, [blocked work](blocked.md) for
+new upstream issues #2336–#2342, and [physical-device qualification](device-qualification.md)
+for the remaining real hardware procedures.
