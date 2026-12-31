@@ -146,10 +146,28 @@ to exact source-rate phase off-thread, or a prepared clip through
 the end is refused. The old voice fades out and a fresh lane does not receive
 its buffered samples. The requested start survives scene/component serialization;
 it is **not** an exact save of the sample the listener last heard.
-Automatic campaign-save live listener-cursor persistence and gapless active
-seek remain outstanding. Logical seeks can replay codec history on the worker;
-a slow source must keep the producer ring ahead of the consumer. Physical
-device and slow-disk latency need separate validation.
+For a linked native player with campaign slots and an opted-in
+`AudioPlayer` component, saves also carry optional checksum-covered live
+cursor receipts. The device mixer publishes one whole block-boundary
+snapshot of exact next-sample frames and fractional interpolation phases;
+the host never stops the callback or saves decoder read-ahead. Stream
+positions are relative to the worker start, converted to absolute
+mixer-rate frames by the host. A starved or held voice does not advance.
+The background snapshot worker attaches receipts only when the frozen
+entity, sound, play/seek generation, authored offset and looping mode still
+match. A successful load stops old voices and consumes matching receipts
+when their sources are ready, restoring the exact phase rather than
+rounding it to seconds; a naturally ended voice is not replayed.
+Older saves omit this optional metadata, so their canonical checksums
+and authored starts remain compatible. Missing/unavailable receipts omit
+the cursor, rather than invent a device position. One-shot cues are not
+persistent. The receipt is the last fully published mixer block, not
+physical DAC position or a synchronized simulation/audio hardware clock.
+Unlinked/dynamic Studio hosts do not yet retain these callback receipts.
+Gapless active seek remains outstanding. Logical seeks can replay codec
+history on the worker; a slow source must keep the producer ring ahead of
+the consumer. Physical device and slow-disk latency need separate
+validation.
 
 ### Long-file decoder measurement (#179)
 

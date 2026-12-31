@@ -18,6 +18,7 @@ priv use sprout_game.{
     PlayerRequest,
     SaveArea,
     Setup,
+    SlotAudio,
     SlotInfo,
     SlotMod,
     SlotOp,
@@ -41,7 +42,7 @@ priv const MOST_REQUESTS: usize = 128
 
 priv enum MoveStage {
     Restart(List<Placement>, Setup, Option<List<DataText>>, Shared<ModPlan>),
-    Tick(u32, Controls, Option<String>),
+    Tick(u32, Controls, Option<String>, List<SlotAudio>),
 }
 priv struct SeatReply {
     news: StageNews,
@@ -49,6 +50,7 @@ priv struct SeatReply {
     problem: String,
     frame: u64,
     stopped: bool,
+    restored_audio: Option<List<SlotAudio>>,
 }
 priv struct Simulation {
     offer: Fn(): App + Send + Sync,
@@ -65,6 +67,7 @@ Simulation : FrameSource<MoveStage, SeatReply> {
             problem: String.new(),
             frame: self.frame,
             stopped: false,
+            restored_audio: Option.None,
         }
         match step {
             MoveStage.Restart(start, setup, data, mods) => {
@@ -105,11 +108,18 @@ Simulation : FrameSource<MoveStage, SeatReply> {
                     Result.Err(e) => { reply.problem = format("{}", e) }
                 }
             }
-            MoveStage.Tick(due, input, language) => {
+            MoveStage.Tick(due, input, language, audio) => {
+                let mut audio = audio
                 let mut language = language
                 let mut sample = input
                 for _ in 0..due {
-                    if let Result.Err(why) = self.advance(sample.clone(), &mut reply.news, language.take()) {
+                    if let Result.Err(why) = self.advance(
+                        sample.clone(),
+                        &mut reply.news,
+                        language.take(),
+                        &mut audio,
+                        &mut reply.restored_audio,
+                    ) {
                         reply.problem = why
                         break
                     }
@@ -224,6 +234,8 @@ struct Playing {
     simulation_ns: (u64, u64),
     priv debt_ns: f64,
     priv pending_language: Option<String>,
+    priv pending_audio: List<SlotAudio>,
+    priv restored_audio: Option<List<SlotAudio>>,
 }
 
 /// Whether a scene is flat, from its camera or else from what is in it.
@@ -295,6 +307,8 @@ Playing {
             simulation_ns: (0, 0),
             debt_ns: 0.0,
             pending_language: Option.None,
+            pending_audio: .new(),
+            restored_audio: Option.None,
         }
         out.wait_start()?
         if out.stopped() && !out.mods.get().mounted.is_empty() {
@@ -415,6 +429,8 @@ Playing {
             self.debt_ns = 0.0
             self.game = game
             self.runs += 1
+            self.pending_audio.clear()
+            self.restored_audio = Option.None
             if self.runs > 1 {
                 self.scene.reset(self.start.as_slice())
                 self.band.restart()
@@ -426,6 +442,13 @@ Playing {
         let news = answer.news
         self.scene.absorb(&news)
         self.band.absorb(&news)
+        if let Option.Some(audio) = answer.restored_audio {
+            // A second tick accepted before the host hears this completion
+            // must not use a callback receipt from the pre-load game.
+            self.pending_audio = audio.clone()
+            self.restored_audio = Option.Some(audio)
+            self.band.clear_cues()
+        }
         self.hud_edits.extend(news.hud_edits)
         self.screens.extend(news.screens)
         for request in news.player_requests.into_iter() {
@@ -467,6 +490,12 @@ Playing {
     /// Let real time pass. Returns the accepted tick count: consume input
     /// edges only on acceptance. While busy, keep the last drawing and retain
     /// at most 100 ms of missed wall time, as with a suspended host.
+    fn audio_receipts(&mut self, audio: List<SlotAudio>) {
+        self.pending_audio = audio
+    }
+    fn take_audio_restore(&mut self): Option<List<SlotAudio>> {
+        self.restored_audio.take()
+    }
     fn update(&mut self, elapsed_ns: u64, input: Controls): u32 {
         self.follow()
         if self.stopped() || self.restarting {
@@ -483,9 +512,12 @@ Playing {
         if due == 0 {
             return 0
         }
-        if let Result.Err(rejected) = self.lane.try_submit(MoveStage.Tick(due, input, self.pending_language.take())) {
-            if let MoveStage.Tick(_, _, language) = rejected {
+        if let Result.Err(rejected) = self.lane.try_submit(
+            MoveStage.Tick(due, input, self.pending_language.take(), mem.replace(&mut self.pending_audio, .new())),
+        ) {
+            if let MoveStage.Tick(_, _, language, audio) = rejected {
                 self.pending_language = language
+                self.pending_audio = audio
             }
             return 0
         }
@@ -505,7 +537,14 @@ Playing {
 }
 
 Simulation {
-    priv fn advance(&mut self, input: Controls, news: &mut StageNews, language: Option<String>): Result<(), String> {
+    priv fn advance(
+        &mut self,
+        input: Controls,
+        news: &mut StageNews,
+        language: Option<String>,
+        audio: &mut List<SlotAudio>,
+        restored_audio: &mut Option<List<SlotAudio>>,
+    ): Result<(), String> {
         // A stage that fails is not put back.
         let mut stage = self.stage.take() orelse return Result.Ok(())
         if let Option.Some(tag) = language {
@@ -526,7 +565,11 @@ Simulation {
                 match wish.op {
                     SlotOp.Save if campaign.is_some() => {
                         let outcome = match disk.save_target(wish.area, wish.name.as_str()) {
-                            Result.Ok(path) => stage.queue_campaign(wish.clone(), path.as_str()),
+                            Result.Ok(path) => stage.queue_campaign_with_audio(
+                                wish.clone(),
+                                path.as_str(),
+                                (*audio).clone(),
+                            ),
                             Result.Err(why) => Result.Err(why),
                         }
                         if outcome.is_ok() {
@@ -545,13 +588,28 @@ Simulation {
                         Result.Err(why) => Result.Err(why),
                     }
                     SlotOp.Load if campaign.is_some() => match disk.read_pack(wish.name.as_str(), campaign.unwrap()) {
-                        Result.Ok(pack) => stage.apply_pending_campaign(pack),
+                        Result.Ok(pack) => {
+                            let saved_audio = pack.audio.clone()
+                            let result = stage.apply_pending_campaign(pack)
+                            if result.is_ok() {
+                                *audio = saved_audio.clone()
+                                *restored_audio = Option.Some(saved_audio)
+                            }
+                            result
+                        }
                         Result.Err(why) => Result.Err(why),
                     }
                     SlotOp.Load => match disk.read(wish.area, wish.name.as_str()) {
                         Result.Ok(text) if wish.area == SaveArea.Progress => {
                             match self.mods.get().load_payload(text.as_str()) {
-                                Result.Ok(saved) => stage.apply_pending_slot(wish.area, saved),
+                                Result.Ok(saved) => {
+                                    let result = stage.apply_pending_slot(wish.area, saved)
+                                    if result.is_ok() {
+                                        audio.clear()
+                                        *restored_audio = Option.Some(.new())
+                                    }
+                                    result
+                                }
                                 Result.Err(why) => Result.Err(why),
                             }
                         }
@@ -944,4 +1002,63 @@ test "the running player changes game language in place, using the same catalog 
     game.logs.clear()
     game.update(16_666_667, Controls.none())
     assert(game.logs.iter().any(|line| line.text.starts_with("Hallo Ina:1.234,5:")))?
+}
+
+test "linked simulation stores and returns callback audio receipts through a native campaign file" {
+    let folder = tempfile.TempDir.new().unwrap()
+    let progress = folder.join("progress")
+    let settings = folder.join("settings")
+    let disk = DiskSlots.in_folders(progress.as_str(), settings.as_str()).unwrap()
+    let limit = sprout_game.SlotLimit.new(1_000_000, 10).unwrap()
+    let mut app = App.for_game("org.sprout.audio-cursor-test")
+    app.keep_component("AudioPlayer")
+    app.campaign_slots(limit).unwrap()
+    app.bind(SystemNote.new("save", Phase.Startup), |commands: Commands| {
+        let _ = commands.save_slot("audio")
+    })
+    app.bind(SystemNote.new("load"), |commands: Commands, input: Res<Input>| {
+        if input.value.stick().x > 0.0 {
+            let _ = commands.load_slot("audio")
+        }
+    })
+    let mut placed = Placement
+        .new("Music", sprout_game.Vec3.zero())
+        .with(sprout_game.Part.new("AudioPlayer").with("sound", "phase.wav").with("starts", "3"))
+    placed.id = 1
+    let stage = Stage.new(app, [placed].to_list(), Setup.new()).unwrap()
+    let mut sim = Simulation {
+        offer: || App.new(),
+        stage: Option.Some(stage),
+        disk,
+        mods: Shared.new(ModPlan.empty()),
+        frame: 0,
+    }
+    let receipt = SlotAudio {
+        id: 1,
+        sound: "phase.wav".to_string(),
+        starts: 3,
+        start_bits: 0,
+        looping: true,
+        rate: 48000,
+        frame: 12_345,
+        fraction_bits: (0.25 as f32).to_bits(),
+        ended: false,
+    }
+    let save = sim.step(MoveStage.Tick(1, Controls.none(), Option.None, [receipt.clone()].to_list()))
+    assert(save.problem.is_empty())?
+    let before = time.Instant.now()
+    for _ in 0..5000 {
+        if sim.disk.read_pack("audio", limit).is_ok() {
+            break
+        }
+        if before.elapsed() > time.Duration.from_secs(5) {
+            break
+        }
+        time.sleep(time.Duration.from_millis(1))
+    }
+    let pack = sim.disk.read_pack("audio", limit).unwrap()
+    assert_eq(pack.audio, [receipt.clone()].to_list())?
+    let load = sim.step(MoveStage.Tick(1, Controls.axes(1.0, 0.0), Option.None, .new()))
+    assert(load.problem.is_empty())?
+    assert_eq(load.restored_audio.unwrap(), [receipt].to_list())?
 }

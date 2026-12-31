@@ -20,7 +20,7 @@ priv use sprout_audio.{
     VoiceSettings,
 }
 priv use sprout_commands.NodeUse
-priv use sprout_game.{MAX_CUES, NodeNews, SoundCue, SoundLevels, Vec3}
+priv use sprout_game.{MAX_CUES, NodeNews, SlotAudio, SoundCue, SoundLevels, Vec3}
 priv use sprout_game_scene.{StageNews, node_part, part_node}
 priv use sprout_math.Vec3f
 priv use sprout_mods.{ContentKind, ModPlan, ModStamp}
@@ -88,6 +88,23 @@ priv fn player(id: u64, node: &NodeUse): Player {
         at: Option.None,
     }
 }
+priv fn authored_frame(seconds: f32): u64 {
+    (seconds.max(0.0).min(604800.0) as f64 * RATE as f64).round() as u64
+}
+priv fn seek_generation(p: &Player): i32 {
+    i32.parse(p.starts.as_str()).ok() orelse 0
+}
+priv fn same_start(r: &SlotAudio, p: &Player): bool {
+    r.id == p.id
+        && r.rate == RATE
+        && r.valid()
+        && p.playing
+        && r.sound == p.sound
+        && r.starts == seek_generation(p)
+        && r.start_bits == p.start_seconds.to_bits()
+        && r.looping == p.looping
+}
+
 priv struct Cue {
     what: SoundCue,
     age: f32,
@@ -127,6 +144,9 @@ Band {
         let mut next = self
         next.mods = Option.Some(plan)
         next
+    }
+    fn clear_cues(&mut self) {
+        self.cues.clear()
     }
     /// A new run starts with the players of the scene.
     fn restart(&mut self) {
@@ -255,6 +275,8 @@ priv struct Track {
     pace: f32,
     held: bool,
     told: Option<VoiceSettings>,
+    origin_frame: u64,
+    last_end: Option<SlotAudio>,
 }
 /// The open device, if there is one, and the way to its mixer.
 priv struct ActiveStream {
@@ -304,6 +326,8 @@ struct Speaker {
     priv silent: bool,
     // The device went away; seconds until the next try.
     priv lost: Option<f32>,
+    priv resume: List<SlotAudio>,
+    priv resume_run: Option<u32>,
 }
 
 priv fn load(
@@ -438,6 +462,8 @@ Speaker {
             moving: false,
             silent: false,
             lost: Option.None,
+            resume: .new(),
+            resume_run: Option.None,
         }
         for p in band.players.iter() {
             out.want(p.sound.as_str())
@@ -491,13 +517,15 @@ Speaker {
     }
     /// Open a mixer without a device, for a test to listen to.
     priv fn offline(&mut self): GameMixer {
-        let (mut mixer, mut control) = GameMixer.new(RATE, VOICES, 1024).unwrap()
+        let (mut mixer, mut control) = GameMixer.new(RATE, VOICES, 1024, observe_playheads: true).unwrap()
         mixer.reserve_streams(&mut control, STREAM_COUNT, STREAM_FRAMES).unwrap()
         self.desk.push(Desk { device: .new(), control, levels: SoundLevels.default() })
         mixer
     }
     priv fn open(&mut self): Result<(), String> {
-        let (mut mixer, mut control) = GameMixer.new(RATE, VOICES, 1024).map_err(|e| format("{}", e))?
+        let (mut mixer, mut control) = GameMixer
+            .new(RATE, VOICES, 1024, observe_playheads: true)
+            .map_err(|e| format("{}", e))?
         mixer.reserve_streams(&mut control, STREAM_COUNT, STREAM_FRAMES).map_err(|e| format("{}", e))?
         let device = GameAudioDevice.open(mixer, StreamConfig.new(RATE, 2, 256)).map_err(|e| format("{}", e))?
         let mut opened = List<GameAudioDevice>.new()
@@ -540,10 +568,16 @@ Speaker {
         if !seconds.is_finite() || seconds < 0.0 || seconds > 604800.0 {
             return Option.None
         }
-        let frame = (seconds as f64 * RATE as f64).round() as u64
+        let frame = authored_frame(seconds)
+        self.play_source_at(file, bus, set, frame, 0.0)
+    }
+
+    priv fn play_source_at(&mut self, file: str, bus: Bus, set: VoiceSettings, frame: u64, fraction: f32): Option<
+        VoiceId,
+    > {
         if !self.streaming(file) {
             let clip = self.clip(file)?
-            return self.desk[0].control.play_clip_at(clip, bus, set, frame).ok()
+            return self.desk[0].control.play_clip_at(clip, bus, set, frame, fraction: fraction).ok()
         }
         // Device loss can leave a slow reader retiring. Bound those workers
         // too, rather than starting an unbounded thread per new device.
@@ -552,7 +586,11 @@ Speaker {
         }
         let feed = self.desk[0].control.checkout_stream().ok()?
         let id = feed.id()
-        let voice = self.desk[0].control.play_stream(id, bus, VoiceSettings { looping: false, ..set }).ok()
+        let voice = self
+            .desk[0]
+            .control
+            .play_stream(id, bus, VoiceSettings { looping: false, ..set }, fraction: fraction)
+            .ok()
         if voice.is_none() {
             let _ = self.desk[0].control.retire_stream(id)
             return Option.None
@@ -589,9 +627,72 @@ Speaker {
         }
     }
 
+    /// Snapshot one callback boundary; persisted cursors are not producer
+    /// read-ahead positions. No callback or decoder is stopped to save.
+    fn receipts(&mut self): List<SlotAudio> {
+        let mut out = self.resume.clone()
+        if self.desk.is_empty() {
+            return out
+        }
+        let bank = self.desk[0].control.playback_snapshot() orelse return out
+        for track in self.tracks.iter_mut() {
+            if out.len() >= 128 {
+                break
+            }
+            if !track.want.playing || out.iter().any(|r| r.id == track.want.id) {
+                continue
+            }
+            let voice =
+                track.voice
+                orelse {
+                    if let Option.Some(ended) = track.last_end.clone() {
+                        out.push(ended)
+                    }
+                    continue
+                }
+            if let Option.Some((_, cursor)) = bank.iter().find(|r| r.0 == voice.value()) {
+                let frame = if voice.is_stream() {
+                    track.origin_frame.saturating_add(cursor.frame)
+                } else {
+                    cursor.frame
+                }
+                let receipt = SlotAudio {
+                    id: track.want.id,
+                    sound: track.want.sound.clone(),
+                    starts: seek_generation(&track.want),
+                    start_bits: track.want.start_seconds.to_bits(),
+                    looping: track.want.looping,
+                    rate: RATE,
+                    frame,
+                    fraction_bits: cursor.fraction_bits,
+                    ended: !cursor.playing,
+                }
+                if !cursor.playing {
+                    track.last_end = Option.Some(receipt.clone())
+                }
+                out.push(receipt)
+            } else if let Option.Some(ended) = track.last_end.clone() {
+                out.push(ended)
+            }
+        }
+        out
+    }
+
+    /// The successful simulation load precedes this call. Old voices and
+    /// pre-load one-shot cues cannot bleed into a restored campaign.
+    fn restore_audio(&mut self, receipts: List<SlotAudio>, runs: u32) {
+        self.resume = receipts
+        self.resume_run = Option.Some(runs)
+        self.runs = Option.None
+    }
+
     /// Keep up with the game: which run it is in, whether it moves, what the band
     /// should play and where it is heard.
     fn follow(&mut self, band: &mut Band, runs: u32, running: bool, seconds: f32, ears: Ears) {
+        if self.resume_run != Option.Some(runs) {
+            self.resume.clear()
+            self.resume_run = Option.None
+        }
         if self.runs != Option.Some(runs) && sound_receipts(&self.mods) != sound_receipts(&band.mods) {
             *self = Self.new(self.project.as_str(), &*band)
         }
@@ -729,6 +830,7 @@ Speaker {
             }
         }
         self.tracks = kept
+        self.resume.retain(|r| band.players.iter().any(|p| same_start(r, p)))
         for p in band.players.iter() {
             let mut at = self.tracks.len()
             for i in 0..self.tracks.len() {
@@ -749,6 +851,8 @@ Speaker {
                         pace: 0.0,
                         held: false,
                         told: Option.None,
+                        origin_frame: 0,
+                        last_end: Option.None,
                     },
                 )
             }
@@ -784,6 +888,7 @@ Speaker {
             track.voice = Option.None
             track.told = Option.None
             track.begun = false
+            track.last_end = Option.None
             track.held = false
             track.level = if now.fade > 0.0 { 0.0 } else { now.volume }
             track.pace = if now.fade > 0.0 { now.volume / now.fade } else { 0.0 }
@@ -818,15 +923,31 @@ Speaker {
         let set = settings(gain, pan, now.pitch, now.looping && !streamed)
         if now.playing && !self.tracks[at].begun {
             let start = VoiceSettings { looping: now.looping, ..set }
-            if let Option.Some(voice) = self.play_source(
+            let saved = self.resume.iter().find(|r| same_start(*r, &now)).map(|r| (*r).clone())
+            if saved.is_some_and(|r| r.ended) {
+                self.tracks[at].begun = true
+                self.tracks[at].last_end = saved
+                self.resume.retain(|r| r.id != now.id)
+                return
+            }
+            if saved.is_none()
+                && (!now.start_seconds.is_finite() || now.start_seconds < 0.0 || now.start_seconds > 604800.0) {
+                return
+            }
+            let frame = saved.as_ref().map(|r| r.frame) orelse authored_frame(now.start_seconds)
+            let fraction = saved.as_ref().map(|r| f32.from_bits(r.fraction_bits)) orelse 0.0
+            if let Option.Some(voice) = self.play_source_at(
                 now.sound.as_str(),
                 bus(now.bus.as_str()),
                 start,
-                now.start_seconds,
+                frame,
+                fraction,
             ) {
                 self.tracks[at].voice = Option.Some(voice)
                 self.tracks[at].told = Option.Some(set)
                 self.tracks[at].begun = true
+                self.tracks[at].origin_frame = frame
+                self.resume.retain(|r| r.id != now.id)
             }
         }
         let voice = self.tracks[at].voice orelse return
@@ -1322,4 +1443,43 @@ test "tiny compressed ten second FLAC is streamed before whole-clip allocation" 
         },
     )?
     fs.remove_file("tiny.flac")?
+}
+
+test "linked speaker restores the exact fractional clip cursor and does not replay ended voices" {
+    let mut booth = Booth.new(.new())
+    // Generated test wave with alternating values: a phase error cannot hide
+    // behind a constant amplitude. The actual loader and mixer both run.
+    let format = audio.PcmSpec.new(RATE, 1).unwrap()
+    let wave = audio.encode_wave_pcm16(format, [0 as i16, 8192, -16384, 4096].to_list().as_slice()).unwrap()
+    fs.write("game/phase.wav", wave.as_slice())?
+    booth.change("sound=phase.wav volume=1 pitch=0.5 loop=true")
+    let mut out = RtBuffer.new(RATE, 2, 1)
+    let mut got = false
+    for _ in 0..500 {
+        booth.speaker.follow(&mut booth.band, booth.run, true, 0.01, booth.ears)
+        booth.mixer.mix(&mut out)
+        if !booth.speaker.receipts().is_empty() {
+            got = true
+            break
+        }
+        time.sleep(time.Duration.from_millis(5))
+    }
+    assert(got)?
+    let saved = booth.speaker.receipts()
+    assert_eq(saved.len(), 1)?
+    assert_eq(saved[0].fraction_bits, (0.5 as f32).to_bits())?
+    booth.mixer.mix(&mut out)
+    let expected = out.get_frame(0, 0)
+    booth.mixer.mix(&mut out)
+    booth.speaker.restore_audio(saved.clone(), booth.run)
+    booth.speaker.follow(&mut booth.band, booth.run, true, 0.01, booth.ears)
+    booth.mixer.mix(&mut out)
+    assert_eq(out.get_frame(0, 0), expected)?
+    let mut ended = saved
+    ended[0].ended = true
+    booth.speaker.restore_audio(ended, booth.run)
+    booth.speaker.follow(&mut booth.band, booth.run, true, 0.01, booth.ears)
+    booth.mixer.mix(&mut out)
+    assert_eq(out.get_frame(0, 0), 0.0)?
+    assert(booth.speaker.receipts()[0].ended)?
 }

@@ -24,8 +24,14 @@ carrot check games/net-demo --target wasm32-browser --offline
   check reports `E0310` for native threads and `E0315` for OS services. Its
   desktop socket tests are not evidence that a browser joined its WebSocket.
   The separate [web yard](../games/net-demo/web/README.md) runs its Wasm
-  client over actual trusted WSS in Node. That qualifies the wire path and
-  does not stand in for the hosted browser or a scene-based game.
+  client over actual trusted WSS in Node and HeadlessChrome **156.0.8078.159**.
+  The current-pin Chromium run used the original `scripts/check_net_browser.py`
+  with sandboxing on and a disposable NSS database: the certificate validated,
+  native UDP completed 63 frames (41 waiting), browser WSS completed 46 frames
+  (35 waiting), both reached x=600 with peer/pong/rejection receipts, and the
+  authority independently reported two replies and clean departures. This is
+  a real browser network gate, not evidence that the scene world renderer or
+  native Jolt has been ported.
 - The [Jolt WebAssembly spike](../spikes/physics/web/build.py) compiles and
   exercises a smaller, single-threaded bridge. It does not supply the production
   game physics archive or qualify either of the scene games above. Carrot already

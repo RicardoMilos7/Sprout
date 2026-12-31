@@ -143,10 +143,77 @@ fn match_slot_mods(saved: [SlotMod], active: [SlotMod]): Result<(), String> {
     Result.Err(faults.join(" "))
 }
 
+/// A live audio receipt is host metadata, not a component layout change.
+/// The seek generation and authored fields prevent a stale callback snapshot
+/// from overwriting a new play/seek or changed sound in the frozen game state.
+struct SlotAudio : Clone, Eq, Debug, Serialize, Deserialize {
+    id: u64,
+    sound: String,
+    starts: i32,
+    start_bits: u32,
+    looping: bool,
+    rate: u32,
+    frame: u64,
+    fraction_bits: u32,
+    ended: bool,
+}
+SlotAudio {
+    fn valid(&self): bool {
+        let phase = f32.from_bits(self.fraction_bits)
+        let start = f32.from_bits(self.start_bits)
+        self.id != 0
+            && !self.sound.is_empty()
+            && self.sound.len() <= 1024
+            && self.rate >= 8000
+            && self.rate <= 192000
+            && start.is_finite()
+            && start >= 0.0
+            && start <= 604800.0
+            && phase.is_finite()
+            && phase >= 0.0
+            && phase < 1.0
+    }
+
+    /// The saved component, rather than a path or untrusted receipt alone,
+    /// is authoritative. Omitted reflected fields have AudioPlayer defaults.
+    fn matches(&self, parts: [Part]): bool {
+        for part in parts {
+            if part.name.as_str() != "AudioPlayer" {
+                continue
+            }
+            let mut sound = ""
+            let mut starts: i32 = 0
+            let mut start: f32 = 0.0
+            let mut looping = true
+            let mut playing = true
+            for field in part.fields.iter() {
+                match field.name.as_str() {
+                    "sound" => sound = field.value.as_str(),
+                    "starts" => starts = i32.parse(field.value.as_str()).ok() orelse return false,
+                    "start_seconds" => start = f32.parse(field.value.as_str()).ok() orelse return false,
+                    "looping" => looping = field.value.as_str() == "true",
+                    "playing" => playing = field.value.as_str() == "true",
+                    _ => {}
+                }
+            }
+            return playing
+                && self.sound.as_str() == sound
+                && self.starts == starts
+                && self.start_bits == start.to_bits()
+                && self.looping == looping
+        }
+        false
+    }
+}
+priv fn no_slot_audio(receipts: &List<SlotAudio>): bool {
+    receipts.is_empty()
+}
+
 struct SlotPack : Clone, Serialize, Deserialize {
     state: SlotData,
     // Omitting empty receipts keeps old canonical readable checksums unchanged.
     #[default, skip_serializing_if("no_slot_mods")] mods: List<SlotMod>,
+    #[default, skip_serializing_if("no_slot_audio")] audio: List<SlotAudio>,
     parents: Option<SlotParents>,
     clock: Option<SlotMoment>,
 }
@@ -155,7 +222,31 @@ SlotPack {
         let _ = SlotLimit.new(limit.bytes, limit.entities)?
         self.state.check_shape_limit(limit.entities, 2)?
         check_slot_mods(self.mods.as_slice())?
-        if self.state.format == 1 && (self.parents.is_some() || self.clock.is_some() || !self.mods.is_empty()) {
+        if self.audio.len() > 128 {
+            return Result.Err("a campaign records at most 128 audio cursors".to_string())
+        }
+        let mut cursors = Map<u64, usize>.with_capacity(self.audio.len())
+        for i in 0..self.audio.len() {
+            if !self.audio[i].valid() || cursors.contains_key(&self.audio[i].id) {
+                return Result.Err("invalid or duplicate campaign audio cursor".to_string())
+            }
+            cursors.insert(self.audio[i].id, i)
+        }
+        // No extra world-size pass when no host cursor was saved.
+        if !cursors.is_empty() {
+            for ent in self.state.entities.iter() {
+                if let Option.Some(i) = cursors.remove(&ent.id) {
+                    if !self.audio[i].matches(ent.parts.as_slice()) {
+                        return Result.Err("campaign audio cursor does not match saved entity".to_string())
+                    }
+                }
+            }
+            if !cursors.is_empty() {
+                return Result.Err("campaign audio cursor has no saved entity".to_string())
+            }
+        }
+        if self.state.format == 1
+            && (self.parents.is_some() || self.clock.is_some() || !self.mods.is_empty() || !self.audio.is_empty()) {
             return Result.Err("legacy slots cannot contain campaign state".to_string())
         }
         if let Option.Some(parents) = self.parents {
@@ -281,7 +372,7 @@ SlotPack {
             return Result.Ok(wire.campaign)
         }
         let state = SlotData.decode(text)?
-        let out = SlotPack { state, mods: .new(), parents: Option.None, clock: Option.None }
+        let out = SlotPack { state, mods: .new(), audio: .new(), parents: Option.None, clock: Option.None }
         out.check_shape(limit)?
         Result.Ok(out)
     }
@@ -457,6 +548,7 @@ priv fn sample(): SlotPack {
             resources: .new(),
         },
         mods: .new(),
+        audio: .new(),
         parents: Option.Some(SlotParents { edges: [(11 as u64, 0 as u64), (12 as u64, 11 as u64)].to_list() }),
         clock: Option.None,
     }
@@ -586,4 +678,37 @@ test "campaign mod receipts round trip and old saves keep canonical bytes" {
     )?
     pack.mods.push(autumn)
     assert(pack.encode(&SlotNotes.empty(), limit).unwrap_err().contains("duplicate"))?
+}
+
+test "campaign audio cursors are bounded, preserve exact phase, and match the saved component" {
+    let mut pack = sample()
+    let limit = SlotLimit.new(MAX_SLOT_BYTES, 100).unwrap()
+    // Legacy canonical bytes omit absent audio receipts.
+    assert(!json.to_string(&pack).unwrap().contains("\"audio\""))?
+    pack.state.entities[0].parts.push(Part.new("AudioPlayer").with("sound", "theme.flac").with("starts", "5"))
+    let cursor = SlotAudio {
+        id: 11,
+        sound: "theme.flac".to_string(),
+        starts: 5,
+        start_bits: 0,
+        looping: true,
+        rate: 48000,
+        frame: 99_999,
+        fraction_bits: (0.25 as f32).to_bits(),
+        ended: false,
+    }
+    pack.audio.push(cursor.clone())
+    let notes = SlotNotes.empty()
+    let compressed = pack.encode(&notes, limit).unwrap()
+    assert_eq(SlotPack.decode(compressed.as_slice(), limit).unwrap().audio, [cursor.clone()].to_list())?
+    let readable = pack.encode_readable(&notes, limit).unwrap()
+    assert_eq(SlotPack.decode_text(readable.as_str(), limit).unwrap().audio, [cursor.clone()].to_list())?
+    pack.audio.push(cursor)
+    assert(pack.check_shape(limit).is_err())?
+    let _ = pack.audio.pop()
+    pack.audio[0].starts = 6
+    assert(pack.check_shape(limit).is_err())?
+    pack.audio[0].starts = 5
+    pack.audio[0].fraction_bits = f32.NAN.to_bits()
+    assert(pack.check_shape(limit).is_err())?
 }
