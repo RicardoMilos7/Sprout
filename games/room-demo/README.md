@@ -17,7 +17,8 @@ something lies on it.
 | Way out | `Area` | Hears `Entered` |
 | Crates | `Model3D` with [crate.glb](art/crate.glb) | Nothing |
 | North walls | `Material` with colour, surface and normal maps | Nothing |
-| Sapling | `Model3D` with [sapling.glb](art/sapling.glb): joints, a morph target and three animations | `greet` plays "Sway", layers "Wave" on the Top bone and aims toward the walker in world space, then plays "Hop" beside it |
+| Sapling | `Model3D` with [sapling.glb](art/sapling.glb): joints, a morph target and three animations | `greet` plays "Sway", layers "Wave" on the Top bone and aims toward the walker in world space, then plays "Hop" beside it; a lantern follows the named Top bone |
+| Root-motion sapling | Another Model3D plus RootMotion, using the exact cubic keys from the same GLB | Hops by changing its owner transform on the fixed clock, with the imported root held in place |
 | Lamps, prize | `Model3D`, and a `Material` for the prize | `furnish` spawns them |
 
 Everything in [art](art) is original and drawn by [make_sample_models.py](../../scripts/make_sample_models.py),
@@ -34,3 +35,12 @@ carrot run packages/script_host --example play_physics --locked -- games/room-de
 The floor is an original GLB mesh with an authored `Collider.shape = Model`.
 Its static Jolt collider is produced from the model's triangles, not a
 separate hand-authored box. The size and walkable height are unchanged.
+
+
+For the root-motion example, the second sapling rises 0.6 m in 0.3 s and
+returns to the floor by 0.6 s, once per 0.9 s clip. Inspect its actual
+position while the game plays: this is game state, not just vertices
+moving in the renderer. The original SAPLING model, its weighted motion,
+and the root-held pose are shared by Studio and the player. The game test
+`Room root-motion sapling rises and lands through the furnished game Stage`
+checks the actual Startup system and simulation clock without a window.
