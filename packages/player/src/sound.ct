@@ -3,8 +3,9 @@
 //! own and makes the mixer follow. Without a sound device the game goes on, and
 //! the console says why it is silent.
 priv use std.channel.{Channel, TryRecv}
+priv use std.task.CancellationToken
 
-priv use audio.{AudioBuffer, StreamConfig, decode_file, decode_wave_pcm16}
+priv use audio.{AudioBuffer, FileDecoder, StreamConfig, decode_wave_pcm16}
 priv use sprout_audio.{
     Bus,
     BusSettings,
@@ -17,7 +18,6 @@ priv use sprout_audio.{
     StreamId,
     VoiceId,
     VoiceSettings,
-    WavStream,
 }
 priv use sprout_commands.NodeUse
 priv use sprout_game.{MAX_CUES, NodeNews, SoundCue, SoundLevels, Vec3}
@@ -35,6 +35,10 @@ const PLAYABLE: str = "wav ogg mp3 flac"
 /// Short files are loaded before anything asks for them, so that the first jump
 /// is heard at once.
 priv const SHORT_BYTES: u64 = 512 * 1024
+// Encoded size is only a preload hint: a tiny compressed file can expand to
+// hours of PCM. Cap both source and resampled stereo frames before allocation.
+priv const SHORT_SAMPLES: u64 = SHORT_BYTES / 4
+priv const SHORT_OUTPUT_FRAMES: u64 = SHORT_SAMPLES / 2
 priv const MAX_EARLY: usize = 64
 /// Eight independently refillable long tracks, each with a 64 KiB PCM ring.
 priv const STREAM_COUNT: usize = 8
@@ -284,6 +288,7 @@ struct Speaker {
     priv ask: Channel<String>,
     priv done: Channel<Loaded>,
     priv loader: Option<thread.Thread<()>>,
+    priv load_stop: CancellationToken,
     priv tracks: List<Track>,
     priv streams: List<ActiveStream>,
     // Voices that end, until the mixer has taken the order.
@@ -301,8 +306,17 @@ struct Speaker {
     priv lost: Option<f32>,
 }
 
-priv fn load(project: String, ask: Channel<String>, done: Channel<Loaded>, mods: Option<Shared<ModPlan>>) {
+priv fn load(
+    project: String,
+    ask: Channel<String>,
+    done: Channel<Loaded>,
+    mods: Option<Shared<ModPlan>>,
+    stop: CancellationToken,
+) {
     while let Option.Some(file) = ask.recv() {
+        if stop.is_cancelled() {
+            return
+        }
         if let Option.Some(source) = mods.clone() {
             if let Option.Some(modified) = source.get().file(file.as_str()) {
                 if modified.kind == ContentKind.Sound {
@@ -316,25 +330,9 @@ priv fn load(project: String, ask: Channel<String>, done: Channel<Loaded>, mods:
             }
         }
         let at = path.Path.new(project.as_str()).join(file.as_str()).as_str().to_string()
-        let size = fs.metadata(at.as_str()).ok().map(|m| m.size)
-        let large_wav = file.to_lowercase().ends_with(".wav") && size.is_some_and(|n| *n > SHORT_BYTES)
-        let clip: Result<LoadedSound, String> = if large_wav {
-            // Validate and close here, on the loading thread. Each playback
-            // owns a separate bounded decoder cursor on its refill worker.
-            match WavStream.open(at.as_str(), RATE) {
-                Result.Ok(_) => Result.Ok(LoadedSound.Stream),
-                // Preserve previous buffered format support for bounded files
-                // which the PCM16 streaming reader cannot decode.
-                Result.Err(why) => {
-                    if size.is_some_and(|n| *n <= 32 * 1024 * 1024) {
-                        load_clip(at.as_str())
-                    } else {
-                        Result.Err(format("large WAV requires mono/stereo PCM16: {}", why))
-                    }
-                }
-            }
-        } else {
-            load_clip(at.as_str())
+        let clip = load_clip(at.as_str(), &stop)
+        if stop.is_cancelled() {
+            return
         }
         if done.send(Loaded { file, clip }).is_err() {
             return
@@ -357,11 +355,42 @@ priv fn mod_clip(data: [u8]): Result<LoadedSound, String> {
 priv fn sound_receipts(mods: &Option<Shared<ModPlan>>): List<ModStamp> {
     (*mods).clone().map(|one| one.get().mounted.clone()) orelse List<ModStamp>.new()
 }
-priv fn load_clip(at: str): Result<LoadedSound, String> {
-    match decode_file(at) {
-        Result.Ok(pcm) => PreparedClip.new(&pcm, RATE).map(LoadedSound.Clip).map_err(|e| format("{}", e)),
-        Result.Err(why) => Result.Err(format("{}", why)),
+priv fn load_clip(at: str, stop: &CancellationToken): Result<LoadedSound, String> {
+    // All four codecs are inspected on the loading thread, using the same
+    // regular-file descriptor and bounded history for the duration scan.
+    // Avoid whole-file decode even if a compressed file looks small on disk.
+    let mut decoder = FileDecoder.open_cancellable(at, stop).map_err(|e| format("{}", e))?
+    let rate = decoder.sample_rate()
+    let channels = decoder.channels()
+    let frames = decoder.frame_count()
+    if rate < 1000 || rate > 384000 || channels == 0 || channels > 32 || frames == 0 {
+        return Result.Err("empty or unsupported audio source".to_string())
     }
+    let raw = frames as u128 * channels as u128
+    let output = frames as u128 * RATE as u128 / rate as u128
+    if raw > SHORT_SAMPLES as u128 || output > SHORT_OUTPUT_FRAMES as u128 {
+        // Each live voice opens its own bounded decoder on a refill worker.
+        return Result.Ok(LoadedSound.Stream)
+    }
+    let mut samples = List<f32>.with_capacity(raw as usize)
+    let mut block = List<f32>.with_capacity(4096 * channels as usize)
+    let mut left = frames
+    while left > 0 {
+        let n = decoder.read_cancellable(&mut block, left.min(4096) as usize, stop).map_err(|e| format("{}", e))?
+        if n == 0 || n as u64 > left || block.len() != n * channels as usize {
+            return Result.Err("audio source ended before its declared duration".to_string())
+        }
+        // The metadata and this explicit cap both bound the output list.
+        for one in block.as_slice() {
+            samples.push(one)
+        }
+        left -= n as u64
+    }
+    if samples.len() != raw as usize {
+        return Result.Err("decoded audio size disagrees with source".to_string())
+    }
+    let pcm = AudioBuffer.from_samples(rate, channels, samples).map_err(|why| format("{}", why))?
+    PreparedClip.new(&pcm, RATE).map(LoadedSound.Clip).map_err(|why| format("{}", why))
 }
 priv fn settings(level: f32, pan: f32, pitch: f32, looping: bool): VoiceSettings {
     VoiceSettings { gain: level.max(0.0).min(4.0), pan, looping, pitch: pitch.max(0.05).min(8.0) }
@@ -399,6 +428,7 @@ Speaker {
             ask: Channel<String>.unbounded(),
             done: Channel<Loaded>.unbounded(),
             loader: Option.None,
+            load_stop: CancellationToken.new(),
             tracks: .new(),
             streams: .new(),
             leaving: .new(),
@@ -433,7 +463,8 @@ Speaker {
         if self.loader.is_none() {
             let (project, ask, done) = (self.project.clone(), self.ask.clone(), self.done.clone())
             let mods = self.mods.clone()
-            self.loader = Option.Some(thread.spawn(|| load(project, ask, done, mods)))
+            let stop = self.load_stop.clone()
+            self.loader = Option.Some(thread.spawn(|| load(project, ask, done, mods, stop)))
         }
         let _ = self.shelves.insert(
             file.to_string(),
@@ -527,7 +558,7 @@ Speaker {
             return Option.None
         }
         let path = path.Path.new(self.project.as_str()).join(file).as_str().to_string()
-        let worker = RefillWorker.start_wav_at(feed, path.as_str(), RATE, set.looping, frame)
+        let worker = RefillWorker.start_file_at(feed, path.as_str(), RATE, set.looping, frame)
         self.streams.push(ActiveStream { id, file: file.to_string(), worker })
         voice
     }
@@ -882,6 +913,7 @@ Speaker {
 Speaker : Drop {
     fn drop(&mut self) {
         // The loading thread ends with its file; nobody waits for it.
+        self.load_stop.cancel()
         self.ask.close()
         self.done.close()
         self.cancel_streams()
@@ -913,6 +945,7 @@ priv fn tone(file: str, level: i32, frames: u32 = 4800) {
 }
 // A test counts what is still allocated when it ends, also by other threads.
 priv fn await_loader(speaker: &mut Speaker) {
+    speaker.load_stop.cancel()
     speaker.ask.close()
     speaker.done.close()
     if let Option.Some(loader) = speaker.loader.take() {
@@ -1274,4 +1307,19 @@ test "long scene WAV seek restarts at requested offset while paused without stal
         }
     }
     assert(heard && booth.speaker.troubles.is_empty())?
+}
+
+test "tiny compressed ten second FLAC is streamed before whole-clip allocation" {
+    let encoded: [u8; 9826] = embed("fixtures/long_tiny.flac")
+    assert((encoded.len() as u64) < SHORT_BYTES)?
+    fs.write("tiny.flac", encoded.to_list().as_slice())?
+    let stop = CancellationToken.new()
+    let loaded = load_clip("tiny.flac", &stop)?
+    assert(
+        match loaded {
+            LoadedSound.Stream => true,
+            _ => false,
+        },
+    )?
+    fs.remove_file("tiny.flac")?
 }

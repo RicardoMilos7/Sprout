@@ -58,6 +58,7 @@ notice that exports do not copy.
 | `editor/desktop/src/level_fixture/sheet.png` | Drawn for Sprout | MIT |
 | `games/hud-demo/art/sprout.png` | Drawn for Sprout; see [its notice](../games/hud-demo/art/LICENSE.txt) | CC0-1.0 |
 | `games/nodes-demo/art/walker.png` | Drawn for Sprout; see [its notice](../games/nodes-demo/art/LICENSE.txt) | CC0-1.0 |
+| `packages/audio/src/fixtures/stream_boundary.*`, `packages/audio/src/fixtures/long_tiny.flac`, `packages/player/src/fixtures/long_tiny.flac` | Original technical ramp and silence fixtures; see [generation provenance](../packages/audio/src/fixtures/README.md) | MIT |
 | `games/script-demo/sound/*.wav` | Made for Sprout; see [its notice](../games/script-demo/sound/LICENSE.txt) | CC0-1.0 |
 | `spikes/gltf-materials/src/fixtures/*.glb` | Test files written by `make.py` beside them | CC0-1.0 |
 

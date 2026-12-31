@@ -3,23 +3,26 @@
 priv use std.atomic.AtomicBool
 priv use std.channel.{Channel, TryRecv}
 priv use std.sync.Shared
+priv use std.task.CancellationToken
 priv use std.thread
 priv use std.time.{Duration, sleep}
 
 priv use mix_types.{MixError, Stereo}
 priv use stream.StreamFeed
-priv use wav_stream.WavStream
+priv use wav_stream.FileStream
 
-priv struct WavStart {
+priv struct FileStart {
     path: String,
     rate: u32,
     repeat: bool,
     position: u64,
     output_frames: bool,
-    wav: Option<WavStream>,
+    decoder: List<FileStream>,
+    cancel: CancellationToken,
 }
 struct RefillWorker {
     priv cancel: Shared<AtomicBool>,
+    priv decode_cancel: CancellationToken,
     priv done: Shared<AtomicBool>,
     priv invalid: Shared<AtomicBool>,
     priv failed: Channel<String>,
@@ -40,6 +43,15 @@ RefillWorker {
         source: StreamFeed,
         state: S,
         next: F,
+    ): RefillWorker {
+        Self.start_with_cancel(source, state, next, CancellationToken.new())
+    }
+
+    priv fn start_with_cancel<S: Send, F: FnMut(&mut S): Result<Option<Stereo>, MixError> + Send>(
+        source: StreamFeed,
+        state: S,
+        next: F,
+        decode_cancel: CancellationToken,
     ): RefillWorker {
         let cancel = Shared.new(AtomicBool.new(false))
         let done = Shared.new(AtomicBool.new(false))
@@ -62,7 +74,15 @@ RefillWorker {
                     Result.Ok(Option.Some(s)) => s,
                     Result.Ok(Option.None) => break,
                     Result.Err(why) => {
-                        let _ = report.send(format("{}", why))
+                        // Cancellation and an intentionally retired lease are
+                        // lifecycle events, not damaged-source notifications.
+                        if !stop.get().load() && !writer.retired() {
+                            if let MixError.Cancelled = why {
+                                // The owner cancelled the source's token.
+                            } else {
+                                let _ = report.send(format("{}", why))
+                            }
+                        }
                         break
                     }
                 }
@@ -78,44 +98,67 @@ RefillWorker {
             writer.finish()
             ended.get().store(true)
         })
-        RefillWorker { cancel, done, invalid, failed, worker: Option.Some(worker) }
+        RefillWorker { cancel, decode_cancel, done, invalid, failed, worker: Option.Some(worker) }
     }
-    /// Open and decode on the worker, not the caller's frame. The saved
-    /// numerator is a decoder position, not the mixer cursor (the ring buffers
-    /// ahead). Create a fresh lane to restore or seek a stopped stream.
-    fn start_wav(source: StreamFeed, path: str, rate: u32, repeat: bool = false, position: u64 = 0): RefillWorker {
-        let state = WavStart { path: path.to_string(), rate, repeat, position, output_frames: false, wav: Option.None }
-        Self.wav_worker(source, state)
+    /// Open and decode WAV/FLAC/MP3/Ogg Vorbis on the worker, not the
+    /// caller's frame. The saved numerator is a producer position, not the
+    /// mixer cursor (the ring buffers ahead).
+    fn start_file(source: StreamFeed, path: str, rate: u32, repeat: bool = false, position: u64 = 0): RefillWorker {
+        let token = CancellationToken.new()
+        let state = FileStart {
+            path: path.to_string(),
+            rate,
+            repeat,
+            position,
+            output_frames: false,
+            decoder: .new(),
+            cancel: token.clone(),
+        }
+        Self.file_worker(source, state, token)
     }
-    /// A fresh lane beginning at the requested mixer-rate frame. File opening
-    /// and conversion to exact decoder phase happen on the refill thread.
-    fn start_wav_at(source: StreamFeed, path: str, rate: u32, repeat: bool, frame: u64): RefillWorker {
-        let state = WavStart {
+    /// Begin a fresh lease at the requested mixer-rate frame; conversion
+    /// to exact decoder phase and compressed replay happen on the worker.
+    fn start_file_at(source: StreamFeed, path: str, rate: u32, repeat: bool, frame: u64): RefillWorker {
+        let token = CancellationToken.new()
+        let state = FileStart {
             path: path.to_string(),
             rate,
             repeat,
             position: frame,
             output_frames: true,
-            wav: Option.None,
+            decoder: .new(),
+            cancel: token.clone(),
         }
-        Self.wav_worker(source, state)
+        Self.file_worker(source, state, token)
     }
-    priv fn wav_worker(source: StreamFeed, state: WavStart): RefillWorker {
-        RefillWorker.start_fallible(source, state, |s: &mut WavStart| {
-            if s.wav.is_none() {
-                let mut wav = WavStream.open(s.path.as_str(), s.rate, s.repeat)?
-                if s.output_frames {
-                    wav.seek_output_frame(s.position)?
-                } else {
-                    wav.restore(s.position)?
+    /// Compatibility names for existing PCM WAV clients.
+    fn start_wav(source: StreamFeed, path: str, rate: u32, repeat: bool = false, position: u64 = 0): RefillWorker {
+        Self.start_file(source, path, rate, repeat, position)
+    }
+    fn start_wav_at(source: StreamFeed, path: str, rate: u32, repeat: bool, frame: u64): RefillWorker {
+        Self.start_file_at(source, path, rate, repeat, frame)
+    }
+
+    priv fn file_worker(source: StreamFeed, state: FileStart, token: CancellationToken): RefillWorker {
+        RefillWorker.start_with_cancel(
+            source,
+            state,
+            |s: &mut FileStart| {
+                if s.decoder.is_empty() {
+                    let mut decoder = FileStream.open_cancellable(s.path.as_str(), s.rate, &s.cancel, s.repeat)?
+                    if s.output_frames {
+                        decoder.seek_output_frame(s.position)?
+                    } else {
+                        decoder.restore(s.position)?
+                    }
+                    s.decoder.push(decoder)
                 }
-                s.wav = Option.Some(wav)
-            }
-            let mut wav = s.wav.take() orelse return Result.Err(MixError.Invalid("WAV decoder is not open".to_string()))
-            let result = wav.next()
-            s.wav = Option.Some(wav)
-            result
-        })
+                // Borrow the single worker-owned decoder in place; do not move
+                // compressed codec history out and back on every PCM frame.
+                s.decoder[0].next()
+            },
+            token,
+        )
     }
 
     /// A decoder error is available at most once.
@@ -143,6 +186,7 @@ RefillWorker {
     /// arbitrary caller-provided blocking I/O must itself have a deadline.
     fn request_stop(&self) {
         self.cancel.get().store(true)
+        self.decode_cancel.cancel()
     }
 
     fn stop(&mut self) {

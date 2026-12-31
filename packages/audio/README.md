@@ -87,14 +87,18 @@ sample. It preserves exact summation order, processes finishing voices and
 stateful bus tails, and fully overwrites valid stereo buffers. See the [matched
 CPU measurements and full-occupancy caveat](bench/README.md).
 
-### Long PCM WAV streams
+### Long seekable audio streams
 
-`WavStream.open(path, output_rate, repeat: true)` reads mono/stereo PCM16
-RIFF/WAVE files with a reusable 32 KiB cache, linearly resamples to the output
-rate and loops across the final sample. It exposes `seek_frame` and an exact
-fractional decoder `position`/`restore`. Use the same input bytes, output rate
-and repeat mode when restoring. Unsupported encodings and invalid/truncated
-chunks return errors rather than guessing.
+FileStream.open accepts native seekable WAV, FLAC, MP3 and Ogg Vorbis
+files using Carrot's official bounded FileDecoder. The legacy WavStream
+name forwards to the same implementation. Each source retains at most
+32 KiB of raw PCM scratch and 32 KiB of stereo block storage, besides
+one bounded codec block/history. The exact rational source phase survives
+fractional resampling, a save/restore of decoder position and final-to-first
+interpolation at a loop boundary. The adjacent block tail and first sample
+are cached, so a fractional step across a boundary never rewinds compressed
+history repeatedly. Unsupported containers and malformed/truncated files fail
+rather than falling back to whole-file decoding.
 
 For real-time playback, register a bounded ring before starting the mixer,
 then start the refill worker. File open, seek and PCM reads happen on that
@@ -107,7 +111,7 @@ fn open_music() {
     let (mut mixer, mut ctl) = GameMixer.new(48000, 8, 64).unwrap()
     let feed = mixer.add_stream(16384).unwrap()
     let id = feed.id()
-    let mut worker = RefillWorker.start_wav(feed, "music/theme.wav", 48000, repeat: true)
+    let mut worker = RefillWorker.start_file(feed, "music/theme.flac", 48000, repeat: true)
     let _ = ctl.play_stream(id, Bus.Music, VoiceSettings.normal()).unwrap()
     // Drive mixer.mix on a callback/device. Poll worker.take_error on the
     // owner thread and keep worker alive until playback finishes.
@@ -124,21 +128,25 @@ Release audio suite includes reusable-lane cancellation, stale command refusal
 and finite/held stream tests. A second allocation probe checks 1 versus 1,000
 checkout/play/finish generations: both incurred exactly 30 heap requests and
 12,176 bytes including initial mixer and ring allocation. Seeking/restoring a stopped decoder uses a fresh stream lane; a saved decoder position is not the
-playback cursor because the worker buffers ahead. The native player automatically selects this decoder for PCM16 WAV assets
-larger than 512 KiB, in both AudioPlayer nodes and one-shot SoundCue calls.
-Eight reusable 8,192-frame stereo rings occupy 512 KiB in total, plus one
-32 KiB cache per active decoder. The loader validates metadata asynchronously;
-the refill worker alone opens and reads the audio. Pause holds the consumer,
-and restarting an authored track opens a new decoder. The native player also
-retains buffered decoding for unsupported WAV encodings within the ordinary
-clip-size guard. The normal control path reports unreadable files and keeps
-a cap on concurrent retiring workers. For an authored `AudioPlayer`, `seek(seconds)` requests a new start at the
+playback cursor because the worker buffers ahead. The native player selects this decoder for any supported source whose
+decoded PCM or resampled stereo frame count exceeds the short-clip budget,
+even if its compressed file is tiny on disk. Short clips are also decoded in
+bounded blocks, and only then prepared for the mixer. Eight reusable
+8,192-frame stereo rings occupy 512 KiB in total. The loader probes metadata
+asynchronously; each active refill worker owns its decoder on its own thread.
+Cancellation is propagated into compressed duration scans and history replay;
+retiring a lease is not reported as a damaged audio source. Cancelled or
+faulty reads never publish partial PCM. File I/O is still synchronous and a
+blocked OS call cannot be forcibly interrupted. The normal control path
+reports unreadable files and caps concurrent retiring workers. For an authored `AudioPlayer`, `seek(seconds)` requests a new start at the
 nearest output-rate frame while preserving paused/stopped state. The same
-offset reaches the worker using `RefillWorker.start_wav_at`, which converts it
+offset reaches the worker using `RefillWorker.start_file_at`, which converts it
 to exact source-rate phase off-thread, or a prepared clip through
 `MixerControl.play_clip_at`. Looping files wrap; a non-looping start at or beyond
 the end is refused. The old voice fades out and a fresh lane does not receive
 its buffered samples. The requested start survives scene/component serialization;
 it is **not** an exact save of the sample the listener last heard.
-Compressed Ogg/MP3/FLAC streaming, automatic campaign-save live cursor
-persistence, and gapless active seek remain outstanding.
+Automatic campaign-save live listener-cursor persistence and gapless active
+seek remain outstanding. Logical seeks can replay codec history on the worker;
+a slow source must keep the producer ring ahead of the consumer. Physical
+device and slow-disk latency need separate validation.

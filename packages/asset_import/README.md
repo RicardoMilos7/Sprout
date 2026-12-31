@@ -17,7 +17,7 @@ shell converter or URL downloaded by an importer.
   SMH2 (see below). Skins, animations and external URIs are refused; load
   an animated file with `import_character` (see below).
 
-An SMH2 model keeps indices, normals, tangents, one UV set per material,
+An SMH2/SMH3 model keeps indices, normals, tangents, one UV set per material,
 metallic-roughness factors, alpha modes, sampler settings and decoded RGBA8
 images:
 
@@ -25,6 +25,10 @@ images:
   inverse transpose, tangents the matrix itself. A mirroring transform reverses
   the winding and the tangent handedness.
 - **Missing normals:** computed flat per face, as glTF asks.
+- **Vertex tint:** COLOR_0 retains linear RGBA, including alpha in masked and
+  blended surfaces. SMH3 adds per-vertex tint when needed; uncolored legacy
+  SMH2 bytes are unchanged and render with white tint. The renderer consumes
+  the first standard glTF color set.
 - **Images:** stored once each, however many materials share them.
 - **Refused, never dropped:** a material whose maps use different UV sets.
 - **Limits:** 4,096 parts, 1,024 materials, 128 images and 8 MiB for the whole
@@ -97,8 +101,8 @@ loader.submit_with(&store, files, Option.Some(cache),
 ```
 
 Cooked SRG1/SAU1/SMH1 inputs pass through, then the core importer checks their
-layout at publication. The versioned `sprout-official-media/1` recipe and
-original source digest participate in dependency and cache invalidation;
+layout at publication. The versioned mesh recipe `sprout-official-media/2` (image/audio remain
+`sprout-official-media/1`) and original source digest participate in dependency and cache invalidation;
 changing converter behavior requires bumping the recipe.
 
 Run actual fixtures, including byte-exact PNG pixels, signed WAVE samples and

@@ -21,3 +21,7 @@ They use original CC0 geometry and Khronos-generated ETC1S/UASTC reference
 textures; reference pixels were independently decoded with KTX Software.
 The native Draco library is an optional dependency of the reader, not
 embedded binary code in these fixtures.
+`upstream/colors-alpha.glb` is the same original CC0 `colors.glb` with
+the consecutive COLOR_0 and COLOR_1 accessor numbers exchanged in the GLB
+JSON, making the real normalized U8 RGBA stream the standard base-color tint
+and coverage source. The binary payload is unchanged.
