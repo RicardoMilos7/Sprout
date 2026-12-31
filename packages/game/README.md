@@ -478,6 +478,11 @@ up to 0 it is behind shapes, above 0 in front of them. With physics the tiles ar
 each one says: full, sloped, or one-way, which only holds up what comes from above. Give
 the node a `Collider` to choose the layer and mask they are met on.
 
+For a 3D game, set `depth_3d` (3D thickness) to a positive number. Solid
+outlines are extruded along local Z, including holes and slopes. Zero uses
+ordinary 2D collision; one-way tiles are only supported in 2D. See
+[collision thickness and limits](../../docs/tile-lighting.md#collision-thickness-for-3d-games).
+
 Systems read and change the tiles with `Tiles`:
 
 ```carrot
