@@ -37,7 +37,7 @@ fn sprout_reload_probe(log: Log) {{
 """
 NUMBER = r"[0-9]+(?:\.[0-9]+)?"
 PHASE = re.compile(
-    rf"^sprout reload phase (scan-before|scan-after|glue|compiler|parse and check|codegen|link|load|start|swap): ({NUMBER}) (ms|ns)$")
+    rf"^sprout reload phase (scan-before|scan-after|glue|compiler|parse and check|codegen|link|load|start|snapshot|restore|swap): ({NUMBER}) (ms|ns)$")
 LIBRARY = re.compile(rf"^sprout reload phase library code `([\w-]+)`: ({NUMBER}) ms$")
 
 

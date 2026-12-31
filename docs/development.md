@@ -217,3 +217,12 @@ cache and two successful edits at **6.403 s** and **6.126 s**. The enclosing
 compiler interval took **3.805–3.973 s** and state swap **2.009–2.445 s** after
 each edit. This baseline predates the paired fingerprint and snapshot-forwarding
 changes; it is not an end-to-end speedup or a reference-PC pass.
+
+The host forwards the old game library's already-quoted Save reply into the
+replacement library's ordinary Restore request. The replacement still parses
+and validates the snapshot before taking over. For a 4,773,020-byte quoted
+fixture, the [host-only wire benchmark](../benches/baselines/reload-wire-linux-x64-2026-12-31.json)
+measured **61.860 ms → 4.423 ms** per byte-identical request on this Linux run.
+This excludes both libraries' work. The native trace now labels `snapshot`
+and `restore` separately inside `swap`, so stage save/restore and later
+compiler work can be measured without conflating them with host encoding.

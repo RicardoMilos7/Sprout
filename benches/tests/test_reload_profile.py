@@ -43,6 +43,15 @@ class ReloadProfileTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing .*link"):
             phases(BUILD.replace("101 ms", "not a time"), "start")
 
+    def test_keeps_both_reload_subphases_and_total(self):
+        edit = BUILD.replace("sprout reload phase start: 2000000 ns", "\n".join([
+            "sprout reload phase snapshot: 200000 ns",
+            "sprout reload phase restore: 1700000 ns",
+            "sprout reload phase swap: 2000000 ns",
+        ]))
+        got = phases(edit, "swap")
+        self.assertEqual((got["snapshot"], got["restore"], got["swap"]), (.2, 1.7, 2))
+
 
 if __name__ == "__main__":
     unittest.main()
