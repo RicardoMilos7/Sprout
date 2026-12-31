@@ -4,7 +4,7 @@ A confirmed compiler/library gap belongs in RicardoMilos7/carrot as an issue wit
 
 ## Come back when Carrot has them
 
-Sprout works around or waits for these at the current pin (`21d84931de7f`, a `main` build of 0.14).
+These were the blockers at the earlier pin (`21d84931de7f`, a `main` build of 0.14).
 Read this list at every new pin: run the case of the issue first, then undo the
 workaround, then remove the line.
 
@@ -80,6 +80,24 @@ Filed against the pinned Carrot compiler and official packages during Sprout imp
 - [carrot#2322](https://github.com/RicardoMilos7/carrot/issues/2322): Qualified generic associated function calls fail to resolve (imported calls work).
 
 - [carrot#2323](https://github.com/RicardoMilos7/carrot/issues/2323): System font semibold fallback can lose Arabic coverage; preserve native regular glyphs until weight-specific fallback is fixed.
+
+### Upstream-first migration at the development pin
+
+[Carrot PR #2335](https://github.com/RicardoMilos7/carrot/pull/2335) supplies the
+repairs for the December 31 findings. The active engine development branch uses
+its exact public revision `46770beb526b` (0.14.0, LLVM 23.1.9). CI has not yet
+qualified that revision; these are migration candidates, **not automatically
+resolved engine issues**. Native and actual browser receipts in the upstream
+PR are specific to their test providers. DX12/Metal cache persistence, ordinary
+public-CA browser WebTransport, WASI GPU capability, physical devices and
+native cross-platform execution remain distinct gates.
+
+The new upstream reproductions #2327–#2334 are also tracked in the PR:
+production-only test helpers, nested Cargo output exclusion, malformed Vorbis,
+portable image decoding, missing WASI GPU stub (#2331 remains open), browser
+stack configuration, generated fixture bytecode and 32-bit image padding.
+Do not remove a Sprout workaround until its corresponding engine regression
+passes with the new pin. See [integration status](open-issue-integration-2026-12-31.md).
 
 ### Workaround details
 
