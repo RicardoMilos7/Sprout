@@ -6,6 +6,11 @@ See [release policy](docs/release-policy.md) for compatibility and migration
 rules and [verified progress](docs/progress.md) for measurements and platform
 qualification.
 
+## Unreleased
+
+- Game input profiles support modifier-key shortcuts, one-shot rebinding of navigation keys, and native clipboard shortcuts in game text fields (#174).
+
+
 ## Unreleased — 0.1.0 development
 
 ### Added

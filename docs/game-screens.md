@@ -448,3 +448,21 @@ What it costs: a game can use only the elements that Sprout has a plain form of,
 every widget or drawing function of Radish. And a view that is made again in every
 frame costs about 0.1 ms for 2,000 elements even when nothing changed, so a view
 only runs when something it reads has changed.
+
+### Shortcut combinations and rebinding
+
+In `input.sprout.json`, use `key.KeyS` for S, `key.Ctrl+KeyS` or
+`key.Ctrl+Shift+KeyS` for distinct combinations, and `key.Cmd+KeyS` for
+Command on macOS (Super elsewhere). A modified shortcut never fires the
+bare action for the same key. Legacy profiles with no combination for a
+key keep their original behavior. A control made with `.shortcut(action)`
+shows the complete binding, for example Ctrl+Shift+S or ⌃⇧S.
+
+A rebinding view calls `commands.record_key()` in its update system. The
+next non-modifier key reaches `player.captured` without activating a game
+action or moving screen focus; Tab, Enter, and Escape are all learnable.
+Offer a Cancel button calling `commands.record_key(false)`. Use the recorded
+code and the previous code in `commands.rebind` to persist a personal
+override, without changing the project's authored input map. The Keys
+window of [Ledger of the Realm](../games/realm-demo) is a working example.
+A focused text field keeps normal editing and clipboard shortcuts.
