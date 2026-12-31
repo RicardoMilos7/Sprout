@@ -240,3 +240,9 @@ re-save. Requested bytes are not peak memory. Re-run the two measurements:
 carrot run games/realm-demo --example reload_restore --locked --offline -O1
 carrot test games/realm-demo --test reload_restore --metrics --locked --offline
 ```
+
+At the native boundary the host now copies each live guest reply in bulk and
+still verifies UTF-8 before interpreting it. In the [host-copy probe](../benches/baselines/reload-reply-linux-x64-2026-12-31.json)
+a 2,806,938-byte buffer copied and validated in a median **23.91 → 9.60 ms**
+in dev and **7.55 → 1.78 ms** in release. These isolate the copy only; they
+are not whole reload or simulation timings.
