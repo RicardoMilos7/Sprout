@@ -1,0 +1,162 @@
+//! Optional RT-safe playback-cursor receipts. One audio owner publishes a
+//! coherent block-boundary snapshot; the game owner never locks or waits.
+priv use std.atomic.AtomicU64
+
+/// The *next* mixer-rate sample, not the producer's decoded/ring position.
+/// For a prepared clip frame is absolute within the clip; for a streamed
+/// voice frame is relative to the output-rate frame at which its worker began.
+/// The fractional bits preserve the exact f32 interpolation phase.
+struct PlaybackCursor : Copy, Clone, Eq, Debug {
+    frame: u64,
+    fraction_bits: u32,
+    playing: bool,
+}
+PlaybackCursor {
+    fn fraction(&self): f32 {
+        f32.from_bits(self.fraction_bits)
+    }
+}
+
+priv struct ReceiptCell {
+    token: AtomicU64,
+    frame: AtomicU64,
+    packed: AtomicU64,
+}
+struct Playheads {
+    priv sequence: AtomicU64,
+    priv cells: List<ReceiptCell>,
+}
+Playheads {
+    fn new(voices: usize): Playheads {
+        let mut cells = List<ReceiptCell>.with_capacity(voices)
+        for _ in 0..voices {
+            cells.push(ReceiptCell { token: AtomicU64.new(0), frame: AtomicU64.new(0), packed: AtomicU64.new(0) })
+        }
+        Playheads { sequence: AtomicU64.new(0), cells }
+    }
+    /// Single callback owner marks the whole receipt batch as being written.
+    fn begin(&self) {
+        let _ = self.sequence.fetch_add(1)
+    }
+    /// Previous logical playhead for the same voice, or zero for a fresh
+    /// token. No reads of the writer-owned decoder or queue are involved.
+    fn previous_frame(&self, slot: usize, token: u64): u64 {
+        let cell = &self.cells[slot]
+        if cell.token.load() == token {
+            cell.frame.load()
+        } else {
+            0
+        }
+    }
+    fn put(&self, slot: usize, token: u64, cursor: PlaybackCursor) {
+        let cell = &self.cells[slot]
+        cell.frame.store(cursor.frame)
+        let packed = cursor.fraction_bits as u64 | (if cursor.playing { 1 as u64 << 32 } else { 0 })
+        cell.packed.store(packed)
+        cell.token.store(token)
+    }
+    fn end(&self) {
+        let _ = self.sequence.fetch_add(1)
+    }
+    /// A concurrent publisher may cause a brief missing receipt, not a spin
+    /// or a mismatched frame/fraction from different callback blocks.
+    fn read(&self, token: u64): Option<PlaybackCursor> {
+        if token == 0 {
+            return Option.None
+        }
+        for _ in 0..3 {
+            let before = self.sequence.load()
+            if before & 1 != 0 {
+                continue
+            }
+            let mut found: Option<PlaybackCursor> = Option.None
+            for cell in self.cells.iter() {
+                if cell.token.load() == token {
+                    let frame = cell.frame.load()
+                    let packed = cell.packed.load()
+                    found = Option.Some(PlaybackCursor {
+                        frame,
+                        fraction_bits: packed as u32,
+                        playing: (packed >> 32) != 0,
+                    })
+                    break
+                }
+            }
+            if self.sequence.load() == before {
+                return found
+            }
+        }
+        Option.None
+    }
+}
+
+test "playhead snapshot is coherent and refuses a concurrent publication" {
+    let bank = Playheads.new(1)
+    bank.begin()
+    bank.put(0, 7, PlaybackCursor { frame: 9, fraction_bits: (0.25 as f32).to_bits(), playing: true })
+    assert(bank.read(7).is_none())?
+    bank.end()
+    let receipt = bank.read(7).unwrap()
+    assert_eq(receipt.frame, 9)?
+    assert_eq(receipt.fraction(), 0.25)?
+    assert(receipt.playing)?
+    bank.begin()
+    bank.put(0, 8, PlaybackCursor { frame: 1, fraction_bits: 0, playing: true })
+    bank.end()
+    assert(bank.read(7).is_none())?
+    assert_eq(bank.read(8).unwrap().frame, 1)?
+}
+
+test "stream receipt tracks exact next sample through starvation hold phase resume and slot reuse" {
+    let (mut mixer, mut ctl) = mixer.GameMixer.new(48000, 1, 16, observe_playheads: true)?
+    let mut writer = mixer.add_stream(8)?
+    let id = writer.id()
+    assert(writer.push(mix_types.Stereo { left: 0.0, right: 0.0 }))?
+    let mut settings = mix_types.VoiceSettings.normal()
+    settings.pitch = 0.5
+    let voice = ctl.play_stream(id, mix_types.Bus.Music, settings)?
+    assert(ctl.playhead(voice).is_none())? // command not processed yet
+    let mut buffer = audio.RtBuffer.new(48000, 2, 1)
+    mixer.mix(&mut buffer)
+    let after_one = ctl.playhead(voice).unwrap()
+    assert_eq(after_one.frame, 0)?
+    assert_eq(after_one.fraction(), 0.5)?
+    mixer.mix(&mut buffer)
+    assert_eq(ctl.playhead(voice).unwrap(), after_one)? // starved, no cursor advance
+    ctl.hold(voice, true)?
+    assert(writer.push(mix_types.Stereo { left: 0.5, right: 0.5 }))?
+    mixer.mix(&mut buffer)
+    assert_eq(ctl.playhead(voice).unwrap(), after_one)?
+    ctl.hold(voice, false)?
+    mixer.mix(&mut buffer)
+    assert_eq(buffer.get_frame(0, 0), 0.25)?
+    assert_eq(ctl.playhead(voice).unwrap().frame, 1)?
+    assert_eq(ctl.playhead(voice).unwrap().fraction(), 0.0)?
+    ctl.stop(voice)?
+    mixer.mix(&mut buffer)
+    assert(!ctl.playhead(voice).unwrap().playing)?
+    let mut writer2 = mixer.add_stream(8)?
+    assert(writer2.push(mix_types.Stereo { left: 0.0, right: 0.0 }))?
+    assert(writer2.push(mix_types.Stereo { left: 0.5, right: 0.5 }))?
+    let voice2 = ctl.play_stream(writer2.id(), mix_types.Bus.Music, settings, fraction: 0.5)?
+    mixer.mix(&mut buffer)
+    assert_eq(buffer.get_frame(0, 0), 0.25)?
+    assert_eq(ctl.playhead(voice2).unwrap().frame, 1)?
+    assert(ctl.playhead(voice).is_none())?
+}
+
+test "clip receipt restores fractional looping starts without changing the existing API" {
+    let (mut mixer, mut ctl) = mixer.GameMixer.new(48000, 1, 16, observe_playheads: true)?
+    let pcm = audio.AudioBuffer.from_samples(48000, 2, [0.0 as f32, 0.0, 0.5, 0.5].to_list())?
+    let clip = mixer.add_clip(&pcm)?
+    let mut settings = mix_types.VoiceSettings.normal()
+    settings.looping = true
+    settings.pitch = 0.5
+    let voice = ctl.play_clip_at(clip, mix_types.Bus.Music, settings, 1, fraction: 0.5)?
+    let mut out = audio.RtBuffer.new(48000, 2, 1)
+    mixer.mix(&mut out)
+    assert_eq(out.get_frame(0, 0), 0.25)?
+    let receipt = ctl.playhead(voice).unwrap()
+    assert_eq(receipt.frame, 0)?
+    assert_eq(receipt.fraction(), 0.0)?
+}

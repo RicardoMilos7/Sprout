@@ -20,6 +20,7 @@ priv use control.{
     new_bank,
 }
 priv use mix_types.{Bus, BusFilter, MixError, Stereo, VoiceSettings}
+priv use playhead.{PlaybackCursor, Playheads}
 priv use stream.{StreamFeed, StreamLane, reusable_stream_pair, stream_pair}
 
 priv struct Voice : Copy, Clone {
@@ -75,12 +76,16 @@ struct GameMixer {
     priv queue: PipeReader<MixCommand>,
     priv shelf: PipeReader<Delivery>,
     priv counters: Shared<RuntimeCounters>,
+    priv playheads: Option<Shared<Playheads>>,
 }
 
 GameMixer {
     /// Set all callback capacities up front. The default control budget is 32
     /// commands per block regardless of producer backlog or number of voices.
-    fn new(rate: u32, voice_capacity: usize, command_capacity: usize): Result<(GameMixer, MixerControl), MixError> {
+    fn new(rate: u32, voice_capacity: usize, command_capacity: usize, observe_playheads: bool = false): Result<
+        (GameMixer, MixerControl),
+        MixError,
+    > {
         if rate < 8000
             || rate > 192000
             || voice_capacity == 0
@@ -93,7 +98,14 @@ GameMixer {
         let (writer, queue) = pipe<MixCommand>(command_capacity)
         let (sender, shelf) = pipe<Delivery>(64)
         let counters = Shared.new(RuntimeCounters.new())
-        let control = controls(bank, rate, writer, sender, counters.clone())
+        // Optional publication storage lives outside callback allocations
+        // and outside the default lightweight mixer's allocation budget.
+        let playheads = if observe_playheads {
+            Option.Some(Shared.new(Playheads.new(voice_capacity)))
+        } else {
+            Option.None
+        }
+        let control = controls(bank, rate, writer, sender, counters.clone(), playheads.clone())
         let mut voices = List<Voice>.with_capacity(voice_capacity)
         voices.resize(voice_capacity, idle())
         let blank = PreparedClip.blank(rate)
@@ -113,6 +125,7 @@ GameMixer {
                     queue,
                     shelf,
                     counters,
+                    playheads,
                 },
                 control,
             ),
@@ -164,7 +177,15 @@ GameMixer {
         Result.Ok(())
     }
 
-    priv fn apply_play(&mut self, token: u64, source: Source, bus: Bus, settings: VoiceSettings, frame: usize) {
+    priv fn apply_play(
+        &mut self,
+        token: u64,
+        source: Source,
+        bus: Bus,
+        settings: VoiceSettings,
+        frame: usize,
+        fraction: f32,
+    ) {
         let mut free = self.voices.len()
         let mut blocked = false
         match source {
@@ -215,7 +236,7 @@ GameMixer {
                 held: false,
                 looping: settings.looping,
                 cursor: frame,
-                part: 0.0,
+                part: fraction,
                 pitch: settings.pitch,
                 stream_now: Option.None,
                 stream_next: Option.None,
@@ -225,13 +246,22 @@ GameMixer {
 
     priv fn apply(&mut self, cmd: MixCommand) {
         match cmd {
-            MixCommand.Play(token, source, bus, settings) => self.apply_play(token, source, bus, settings, 0),
-            MixCommand.PlayClipAt(token, slot, bus, settings, frame) => self.apply_play(
+            MixCommand.Play(token, source, bus, settings) => self.apply_play(token, source, bus, settings, 0, 0.0),
+            MixCommand.PlayClipAt(token, slot, bus, settings, packed) => self.apply_play(
                 token,
                 Source.Clip(slot),
                 bus,
                 settings,
-                frame,
+                (packed >> 32) as usize,
+                f32.from_bits(packed as u32),
+            ),
+            MixCommand.PlayStreamPhase(token, slot, bus, settings, bits) => self.apply_play(
+                token,
+                Source.Stream(slot),
+                bus,
+                settings,
+                0,
+                f32.from_bits(bits),
             ),
             MixCommand.Stop(token) => {
                 for i in 0..self.voices.len() {
@@ -336,6 +366,8 @@ GameMixer {
         }
         let mut underruns: usize = 0
         let mut finishes: usize = 0
+        let observe = self.playheads.is_some()
+        let mut stream_advance = [0 as u64; 128]
         // Taken out for the block, so that a voice is worked on in place while
         // clips and buses are read. An empty list allocates nothing.
         let mut voices = mem.replace(&mut self.voices, .new())
@@ -392,7 +424,16 @@ GameMixer {
                         let lane = &streams[k & 31]
                         let result = stream_sample(v, lane)
                         match result {
-                            StreamSample.Frame(s) => sample = s,
+                            StreamSample.Frame(s) => {
+                                sample = s
+                                if observe {
+                                    // stream_sample has advanced its logical
+                                    // next position by these whole hops. A
+                                    // partial starvation consumes no new
+                                    // output time and adds nothing here.
+                                    stream_advance[i] += v.cursor as u64
+                                }
+                            }
                             StreamSample.Starved => underruns += 1,
                             StreamSample.End => {
                                 v.playing = false
@@ -438,6 +479,19 @@ GameMixer {
         }
         for i in 0..streams.len() {
             streams[i].reclaim((live & (1 as u32 << i)) != 0)
+        }
+        if let Option.Some(owner) = self.playheads.as_ref() {
+            let receipt = owner.get()
+            receipt.begin()
+            for i in 0..voices.len() {
+                let v = &voices[i]
+                let frame = match v.source {
+                    Source.Clip(_) => v.cursor as u64,
+                    Source.Stream(_) => receipt.previous_frame(i, v.token).saturating_add(stream_advance[i]),
+                }
+                receipt.put(i, v.token, PlaybackCursor { frame, fraction_bits: v.part.to_bits(), playing: v.playing })
+            }
+            receipt.end()
         }
         self.voices = voices
         self.clips = clips

@@ -7,6 +7,7 @@ priv use audio.{AudioBuffer, ResampleQuality, remix_channels, resample}
 
 priv use command_pipe.PipeWriter
 priv use mix_types.{Bus, BusSettings, MixError, VoiceSettings}
+priv use playhead.{PlaybackCursor, Playheads}
 priv use stream.{StreamFeed, StreamTicket}
 
 /// How many clips a mixer can hold.
@@ -131,7 +132,9 @@ struct Delivery {
 
 enum MixCommand : Copy, Clone {
     Play(u64, Source, Bus, VoiceSettings),
-    PlayClipAt(u64, usize, Bus, VoiceSettings, usize),
+    // Frame (upper 32 bits) and exact f32 subframe (lower 32 bits).
+    PlayClipAt(u64, usize, Bus, VoiceSettings, u64),
+    PlayStreamPhase(u64, usize, Bus, VoiceSettings, u32),
     Stop(u64),
     Update(u64, VoiceSettings),
     /// Settings to reach within so many frames, and whether to stop there.
@@ -182,6 +185,7 @@ struct MixerControl {
     priv shelf: PipeWriter<Delivery>,
     priv counters: Shared<RuntimeCounters>,
     priv next: u64,
+    priv playheads: Option<Shared<Playheads>>,
     priv streams: List<StreamTicket>,
 }
 
@@ -191,8 +195,9 @@ fn controls(
     queue: PipeWriter<MixCommand>,
     shelf: PipeWriter<Delivery>,
     counters: Shared<RuntimeCounters>,
+    playheads: Option<Shared<Playheads>>,
 ): MixerControl {
-    MixerControl { bank, rate, queue, shelf, counters, next: 1, streams: .new() }
+    MixerControl { bank, rate, queue, shelf, counters, next: 1, playheads, streams: .new() }
 }
 /// The next free place for a clip.
 fn claim_clip(counters: &RuntimeCounters): Result<usize, MixError> {
@@ -213,12 +218,19 @@ MixerControl {
             Result.Err(MixError.ControlFull)
         }
     }
-    priv fn play(&mut self, source: Source, bus: Bus, settings: VoiceSettings, frame: usize = 0): Result<
+    priv fn play(
+        &mut self,
+        source: Source,
+        bus: Bus,
+        settings: VoiceSettings,
+        frame: usize = 0,
+        fraction: f32 = 0.0,
+    ): Result<
         VoiceId,
         MixError,
     > {
-        if !settings.valid() {
-            return Result.Err(MixError.Invalid("gain, pan or pitch out of range".to_string()))
+        if !settings.valid() || !fraction.is_finite() || fraction < 0.0 || fraction >= 1.0 {
+            return Result.Err(MixError.Invalid("gain, pan, pitch or sample fraction out of range".to_string()))
         }
         if self.next == u64.MAX {
             return Result.Err(MixError.Capacity("voice IDs".to_string()))
@@ -229,8 +241,17 @@ MixerControl {
         }
         let id = VoiceId { bank: self.bank, serial: self.next, stream }
         match source {
-            Source.Clip(slot) if frame != 0 => self.submit(
-                MixCommand.PlayClipAt(id.value(), slot, bus, settings, frame),
+            Source.Clip(slot) if frame != 0 || fraction != 0.0 => self.submit(
+                MixCommand.PlayClipAt(
+                    id.value(),
+                    slot,
+                    bus,
+                    settings,
+                    (frame as u64) << 32 | fraction.to_bits() as u64,
+                ),
+            )?,
+            Source.Stream(slot) if fraction != 0.0 => self.submit(
+                MixCommand.PlayStreamPhase(id.value(), slot, bus, settings, fraction.to_bits()),
             )?,
             _ => self.submit(MixCommand.Play(id.value(), source, bus, settings))?,
         }
@@ -295,23 +316,33 @@ MixerControl {
     }
     /// Start at an output-rate sample frame. A looping clip wraps large offsets;
     /// a non-looping clip rejects a position at or beyond its end.
-    fn play_clip_at(&mut self, clip: ClipId, bus: Bus, settings: VoiceSettings, frame: u64): Result<VoiceId, MixError> {
+    fn play_clip_at(
+        &mut self,
+        clip: ClipId,
+        bus: Bus,
+        settings: VoiceSettings,
+        frame: u64,
+        fraction: f32 = 0.0,
+    ): Result<VoiceId, MixError> {
         if clip.bank != self.bank {
             return Result.Err(MixError.Invalid("clip belongs to another mixer".to_string()))
         }
         if clip.frames == 0 || (!settings.looping && frame >= clip.frames as u64) {
             return Result.Err(MixError.Invalid("clip start outside source".to_string()))
         }
-        self.play(Source.Clip(clip.index()), bus, settings, (frame % clip.frames as u64) as usize)
+        self.play(Source.Clip(clip.index()), bus, settings, (frame % clip.frames as u64) as usize, fraction)
     }
-    fn play_stream(&mut self, stream: StreamId, bus: Bus, settings: VoiceSettings): Result<VoiceId, MixError> {
+    fn play_stream(&mut self, stream: StreamId, bus: Bus, settings: VoiceSettings, fraction: f32 = 0.0): Result<
+        VoiceId,
+        MixError,
+    > {
         if stream.bank != self.bank {
             return Result.Err(MixError.Invalid("stream belongs to another mixer".to_string()))
         }
         if settings.looping {
             return Result.Err(MixError.Invalid("a non-seekable stream cannot loop".to_string()))
         }
-        self.play(Source.Stream(stream.slot), bus, settings)
+        self.play(Source.Stream(stream.slot), bus, settings, 0, fraction)
     }
     fn update(&mut self, id: VoiceId, settings: VoiceSettings): Result<(), MixError> {
         if !settings.valid() {
@@ -368,6 +399,16 @@ MixerControl {
         }
         self.submit(MixCommand.Master(gain))
     }
+    /// Optional coherent callback-boundary next-sample receipt. Returns None
+    /// for foreign/recycled/queued voices or a concurrently published batch.
+    fn playhead(&self, id: VoiceId): Option<PlaybackCursor> {
+        if id.bank != self.bank || self.counters.get().closed.load() {
+            return Option.None
+        }
+        let bank = self.playheads.as_ref()?
+        bank.get().read(id.value())
+    }
+
     fn stats(&self): MixStats {
         let c = self.counters.get()
         MixStats {
