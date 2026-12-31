@@ -442,8 +442,14 @@ For shared recommendations, add a `plugins.sprout.json` file at the project root
 ```
 
 **Check for Git updates** looks for a newer stable tag and verifies it against the engine in
-this project. Review the version, then click **Apply reviewed update** to pin it. Checking and
-reviewing never change the dependency. If the tag has moved, check it again before applying.
+this project. Review the old and new versions and the pinned Git commit, then click **Apply reviewed
+update** to pin it. Checking and reviewing never change the dependency. The receipt belongs to the
+exact game manifest and resolved installed checkout. A moved tag, changed dependency, different
+project, or changed lock checkout invalidates it; check again. A new install cannot overwrite an
+existing dependency or its local alias. Repository-subdirectory and aliased Git updates require
+an intentional manifest edit. Stop Play before installing, updating or removing a plugin.
+While the resolver is running, do not edit the manifest in another editor: Carrot currently
+cannot protect a concurrent external save during `carrot add` ([Carrot #2345](https://github.com/RicardoMilos7/carrot/issues/2345)).
 
 **Remove** lists the components, resource settings and disabled systems in the current scene.
 Leave them for later, or remove them in one undoable scene edit. Select **Inspect all saved

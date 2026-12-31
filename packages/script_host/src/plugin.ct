@@ -49,6 +49,8 @@ priv struct Manifest : Default {
     /// Its normal dependencies: the name, and the folder of one with a path.
     needs: List<(String, Option<String>)>,
     git_urls: Map<String, String>,
+    /// A dependency can expose a different local key from its package name.
+    package_names: Map<String, String>,
     engine_need: String,
 }
 
@@ -107,6 +109,7 @@ priv fn parse_manifest(text: str): Result<Manifest, String> {
                     "dependencies" => {
                         let dependency = &*pair.item.value
                         let package = dep_option(dependency, "package") orelse pair.key.clone()
+                        out.package_names.insert(pair.key.clone(), package.clone())
                         if package.as_str() == "sprout_game" {
                             out.engine_need = dep_option(dependency, "version") orelse String.new()
                         }
@@ -574,30 +577,62 @@ struct SuggestedPlugin : Clone, Eq, Debug, Serialize, Deserialize {
 }
 const PLUGIN_CATALOG: str = "plugins.sprout.json"
 
-/// Read the optional, bounded catalog from the project directory.
-fn plugin_catalog(project: str): Result<List<SuggestedPlugin>, HostError> {
-    let at = Path.new(project).join(PLUGIN_CATALOG)
-    if !fs.exists(at.as_str()) {
-        return Result.Ok(List<SuggestedPlugin>.new())
+// A project-owned catalog or manifest is only data. Bind metadata and the
+// bounded read to the same ordinary open file, including the final no-follow
+// check; a replaced symlink cannot turn the preview into another file read.
+priv fn read_plugin_text(at: str, max: usize, label: str): Result<Option<String>, HostError> {
+    // Reject known non-regular entries before opening (e.g. a pipe). The
+    // descriptor metadata below is still authoritative for the bytes read.
+    let listed = match fs.metadata(at) {
+        Result.Ok(info) => info,
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => return Result.Ok(Option.None),
+        Result.Err(why) => return Result.Err(wrong(format("List {}: {}", label, why))),
     }
-    let info = fs.metadata(at.as_str()).map_err(|why| wrong(format("Plugin catalog: {}", why)))?
-    let max = 32768 as usize
+    if !listed.is_file() || listed.is_symlink() || listed.size > max as u64 {
+        return Result.Err(wrong(format("{} must be an ordinary file no larger than {} KiB.", label, max / 1024)))
+    }
+    let mut options = fs.OpenOptions.new()
+    options.read(true)
+    options.no_follow(true)
+    let mut file = match options.open(at) {
+        Result.Ok(file) => file,
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => return Result.Ok(Option.None),
+        Result.Err(why) => return Result.Err(wrong(format("Open {}: {}", label, why))),
+    }
+    let info = file.metadata().map_err(|why| wrong(format("Read {} metadata: {}", label, why)))?
     if !info.is_file() || info.is_symlink() || info.size > max as u64 {
-        return Result.Err(wrong("plugins.sprout.json must be an ordinary file no larger than 32 KiB.".to_string()))
+        return Result.Err(wrong(format("{} must be an ordinary file no larger than {} KiB.", label, max / 1024)))
     }
-    let mut file = fs.File.open(at.as_str()).map_err(|why| wrong(format("Open plugin catalog: {}", why)))?
-    let mut bytes = List<u8>.with_capacity(info.size as usize)
+    let mut bytes = List<u8>.with_capacity((info.size as usize + 1).min(max + 1))
     loop {
-        let room = max + 1 - bytes.len()
-        let n = file.read(&mut bytes, room).map_err(|why| wrong(format("Read plugin catalog: {}", why)))?
+        let room = (max + 1 - bytes.len()).min(65536)
+        let n = file.read(&mut bytes, room).map_err(|why| wrong(format("Read {}: {}", label, why)))?
         if bytes.len() > max {
-            return Result.Err(wrong("The plugin catalog grew beyond 32 KiB.".to_string()))
+            return Result.Err(wrong(format("{} grew beyond {} KiB.", label, max / 1024)))
         }
         if n == 0 {
             break
         }
     }
-    let words = encoding.from_utf8(bytes.as_slice()).map_err(|why| wrong(format("Plugin catalog text: {}", why)))?
+    Result.Ok(
+        Option.Some(encoding.from_utf8(bytes.as_slice()).map_err(|why| wrong(format("{} text: {}", label, why)))?),
+    )
+}
+
+priv fn game_manifest_text(root: str): Result<String, HostError> {
+    let at = Path.new(root).join("carrot.toml")
+    read_plugin_text(at.as_str(), 1024 * 1024, "Game manifest")?.ok_or(wrong("Game manifest not found.".to_string()))
+}
+
+priv fn manifest_receipt(text: str): String {
+    let hash = crypto.sha256(text.as_bytes())
+    encoding.hex_encode(hash.as_slice())
+}
+
+/// Read the optional, bounded catalog from the project directory.
+fn plugin_catalog(project: str): Result<List<SuggestedPlugin>, HostError> {
+    let at = Path.new(project).join(PLUGIN_CATALOG)
+    let words = read_plugin_text(at.as_str(), 32768, "plugins.sprout.json")? orelse return Result.Ok(.new())
     let catalog = json
         .from_str<List<SuggestedPlugin>>(words.as_str())
         .map_err(|why| wrong(format("Plugin catalog: {}", why)))?
@@ -626,6 +661,12 @@ struct PluginUpgrade : Clone, Eq, Debug {
     tag: String,
     version: String,
     commit: String,
+    /// Reviewed old version and exact game manifest before this update.
+    from_version: String,
+    manifest_digest: String,
+    /// A receipt stays with the project and actual resolved checkout.
+    project: String,
+    from_checkout: String,
 }
 
 priv fn newest_tag(rows: str, current: &Version): Option<String> {
@@ -649,16 +690,165 @@ priv fn newest_tag(rows: str, current: &Version): Option<String> {
     name
 }
 
+// The local key is part of the approval. A package alias or a competing
+// dependency cannot be replaced by `carrot add --git <package>`.
+priv fn update_source(manifest: &Manifest, key: str, name: str): Result<String, HostError> {
+    if key != name || manifest.package_names.get(&key.to_string()).is_some_and(|p| p.as_str() != name) {
+        return Result.Err(
+            wrong("This dependency has a local alias. Update its Git revision in carrot.toml instead.".to_string()),
+        )
+    }
+    manifest.git_urls
+        .get(&key.to_string())
+        .map(|one| (*one).clone())
+        .ok_or(wrong("This plugin is not a direct Git dependency.".to_string()))
+}
+
+// Carrot metadata is a read of the current lock and materialized packages.
+// A source prefix alone is inadequate (`.../farm` also prefixes `.../farmer`).
+priv fn resolved_checkout(text: str, name: str, url: str, version: str): Result<(String, String), HostError> {
+    let doc = json.parse_document(text).map_err(|why| wrong(format("Read installed package metadata: {}", why)))?
+    let prefix = format("git+{}#", url)
+    let mut found = Option<(String, String)>.None
+    for package in list_of(doc.root(), "packages").iter() {
+        if text_of(&package, "name").as_str() != name || text_of(&package, "version").as_str() != version {
+            continue
+        }
+        let source = text_of(&package, "source")
+        let commit = source.as_str().strip_prefix(prefix.as_str()) orelse continue
+        // This installer manages repository-root packages only. A source
+        // with a subdirectory/alias needs an intentional manifest edit.
+        if (commit.len() != 40 && commit.len() != 64) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue
+        }
+        if found.is_some() {
+            return Result.Err(wrong("Installed Git source is ambiguous. Check the manifest and lock.".to_string()))
+        }
+        let path = text_of(&package, "manifest_path")
+        found = Option.Some((commit.to_string(), path))
+    }
+    found.ok_or(
+        wrong(
+            "The installed Git package changed or is not in the local lock/cache. Refresh the plugin list and check again.".to_string(),
+        ),
+    )
+}
+
+priv fn check_installed(root: str, name: str, url: str, version: str): Result<String, HostError> {
+    // Studio's displayed plugin list can be older than the current lock.
+    // Resolve only the materialized metadata, with a bounded worker deadline;
+    // no package is built, checked out, installed or executed by this step.
+    let mut command = subprocess.Command.new("carrot")
+    command.cwd(root)
+    command.arg("metadata")
+    command.arg(".")
+    command.stdin(subprocess.Stdio.Null)
+    command.stdout(subprocess.Stdio.Pipe)
+    command.stderr(subprocess.Stdio.Pipe)
+    let mut child = command.spawn().map_err(|why| wrong(format("Read installed plugin metadata: {}", why)))?
+    let answer = child
+        .capture_bounded(Duration.from_secs(30), 4 * 1024 * 1024, 128 * 1024, 4 * 1024 * 1024 + 128 * 1024)
+        .map_err(|why| wrong(format("Read installed plugin metadata: {}", why)))?
+    if !answer.status.success() || answer.stdout_truncated {
+        return Result.Err(
+            wrong("Could not read the bounded local package metadata. Check the manifest and lock.".to_string()),
+        )
+    }
+    let text = encoding
+        .from_utf8(answer.stdout.as_slice())
+        .map_err(|_| wrong("Package metadata is not UTF-8.".to_string()))?
+    let (commit, path) = resolved_checkout(text.as_str(), name, url, version)?
+    let checkout = Path
+        .new(path.as_str())
+        .parent()
+        .ok_or(wrong("Installed package metadata has no manifest folder.".to_string()))?
+    let canonical = fs
+        .canonicalize(checkout.as_str())
+        .map_err(|why| wrong(format("Read installed plugin folder: {}", why)))?
+    let package = game_manifest_text(canonical.as_str())?
+    let spec = parse_manifest(package.as_str()).map_err(|why| wrong(format("Read installed plugin: {}", why)))?
+    if !spec.plugin || spec.name.as_str() != name || spec.version.as_str() != version {
+        return Result.Err(wrong("Installed checkout is no longer the reviewed plugin. Check again.".to_string()))
+    }
+    Result.Ok(manifest_receipt(format("{}\n{}\n{}", commit, canonical, package).as_str()))
+}
+
+priv fn review_source(
+    project: str,
+    manifest: &Manifest,
+    text: str,
+    address: str,
+    tag: str,
+    reviewed: &PluginUpgrade,
+): Result<
+    (),
+    HostError,
+> {
+    let current = update_source(manifest, reviewed.key.as_str(), reviewed.name.as_str())?
+    if project != reviewed.project.as_str()
+        || manifest_receipt(text) != reviewed.manifest_digest
+        || current != reviewed.url
+        || address != reviewed.url.as_str()
+        || tag != reviewed.tag.as_str() {
+        return Result.Err(
+            wrong(
+                "The installed source or game manifest changed during review. Check for an update again.".to_string(),
+            ),
+        )
+    }
+    Result.Ok(())
+}
+
+priv fn install_identity(manifest: &Manifest, found: &GitPlugin, upgrade: Option<&PluginUpgrade>): Result<
+    (),
+    HostError,
+> {
+    let version = Version
+        .parse(found.version.as_str())
+        .map_err(|why| wrong(format("Published plugin version: {}", why)))?
+    if let Option.Some(reviewed) = upgrade {
+        let former = Version
+            .parse(reviewed.from_version.as_str())
+            .map_err(|why| wrong(format("Installed plugin version: {}", why)))?
+        if reviewed.name != found.name
+            || reviewed.commit != found.commit
+            || reviewed.version != found.version
+            || reviewed.url != found.url
+            || reviewed.tag != found.tag
+            || version <= former {
+            return Result.Err(
+                wrong("The remote tag or package changed during review. Check for an update again.".to_string()),
+            )
+        }
+    } else {
+        // A fresh install is not approval to overwrite a package already
+        // named in this manifest, even when it uses a different local alias.
+        for (key, name) in manifest.package_names.iter() {
+            if key.as_str() == found.name.as_str() || name.as_str() == found.name.as_str() {
+                return Result.Err(
+                    wrong(
+                        format(
+                            "{} already names this package. Review an update or remove the old dependency first.",
+                            key,
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+    Result.Ok(())
+}
+
 /// Look up newer tagged releases for the URL already present in the game.
 /// No fetch is made until the viewer explicitly asks for an update check.
 fn git_plugin_update(root: str, key: str, name: str, installed: str): Result<Option<PluginUpgrade>, HostError> {
-    let game = manifest_at(root)?
-    let url = game.git_urls
-        .get(&key.to_string())
-        .map(|one| (*one).clone())
-        .ok_or(wrong("This plugin is not a direct Git dependency.".to_string()))?
+    let project = fs.canonicalize(root).map_err(|why| wrong(format("Open game project: {}", why)))?
+    let before = game_manifest_text(project.as_str())?
+    let game = parse_manifest(before.as_str()).map_err(|why| wrong(format("Read game manifest: {}", why)))?
+    let url = update_source(&game, key, name)?
     git_input(url.as_str(), "preview")?
     let version = Version.parse(installed).map_err(|why| wrong(format("Installed plugin version: {}", why)))?
+    let from_checkout = check_installed(project.as_str(), name, url.as_str(), installed)?
     let request = TempDir.new().map_err(|why| wrong(format("Prepare update check: {}", why)))?
     let answer = git(
         request.path(),
@@ -677,7 +867,13 @@ fn git_plugin_update(root: str, key: str, name: str, installed: str): Result<Opt
     if actual_version <= version {
         return Result.Err(wrong("The new tag does not contain a newer plugin package version.".to_string()))
     }
-    check_engine(root, &game, &found)?
+    check_engine(project.as_str(), &game, &found)?
+    if check_installed(project.as_str(), name, url.as_str(), installed)? != from_checkout {
+        return Result.Err(wrong("The installed checkout changed during the update check. Check again.".to_string()))
+    }
+    if game_manifest_text(project.as_str())? != before {
+        return Result.Err(wrong("The game manifest changed during the update check. Check again.".to_string()))
+    }
     Result.Ok(
         Option.Some(
             PluginUpgrade {
@@ -687,6 +883,10 @@ fn git_plugin_update(root: str, key: str, name: str, installed: str): Result<Opt
                 tag,
                 version: found.version,
                 commit: found.commit,
+                from_version: installed.to_string(),
+                manifest_digest: manifest_receipt(before.as_str()),
+                project,
+                from_checkout,
             },
         ),
     )
@@ -699,35 +899,47 @@ fn add_git_plugin(root: str, address: str, tag: str, upgrade: Option<PluginUpgra
     HostError,
 > {
     git_input(address, tag)?
-    let path = Path.new(root).join("carrot.toml")
-    let before = io.read_to_string(path.as_str()).map_err(|why| wrong(format("Read game manifest: {}", why)))?
-    let found = probe(address, tag, false)?
+    let project = fs.canonicalize(root).map_err(|why| wrong(format("Open game project: {}", why)))?
+    let before = game_manifest_text(project.as_str())?
     let manifest = parse_manifest(before.as_str()).map_err(|why| wrong(format("Read game manifest: {}", why)))?
-    if let Option.Some(reviewed) = upgrade {
-        let source = manifest.git_urls.get(&reviewed.key).map(|p| (*p).clone())
-        if reviewed.name != found.name || reviewed.commit != found.commit || source != Option.Some(found.url.clone()) {
-            return Result.Err(
-                wrong(
-                    "The installed source or remote tag changed during review. Check for an update again.".to_string(),
-                ),
-            )
-        }
-        if reviewed.key != found.name {
-            // `carrot add --git` uses the resolved package name as its key.
-            // Do not add a competing version under a different key.
-            return Result.Err(
-                wrong("This dependency has a local alias. Update its Git revision in carrot.toml instead.".to_string()),
-            )
+    if let Option.Some(reviewed) = upgrade.as_ref() {
+        review_source(project.as_str(), &manifest, before.as_str(), address, tag, reviewed)?
+        if check_installed(
+            project.as_str(),
+            reviewed.name.as_str(),
+            reviewed.url.as_str(),
+            reviewed.from_version.as_str(),
+        )? !=
+            reviewed.from_checkout {
+            return Result.Err(wrong("The installed checkout changed. Check for an update again.".to_string()))
         }
     }
-    check_engine(root, &manifest, &found)?
-    if io.read_to_string(path.as_str()).map_err(|why| wrong(format("Read game manifest: {}", why)))? != before {
+    let found = probe(address, tag, false)?
+    install_identity(&manifest, &found, upgrade.as_ref())?
+    check_engine(project.as_str(), &manifest, &found)?
+    // The remote probe may have taken seconds; a changed lock checkout
+    // must not become an approved downgrade by the time the resolver starts.
+    if let Option.Some(reviewed) = upgrade.as_ref() {
+        if check_installed(
+            project.as_str(),
+            reviewed.name.as_str(),
+            reviewed.url.as_str(),
+            reviewed.from_version.as_str(),
+        )? !=
+            reviewed.from_checkout {
+            return Result.Err(wrong("The installed checkout changed during inspection. Check again.".to_string()))
+        }
+    }
+    if game_manifest_text(project.as_str())? != before {
         return Result.Err(
             wrong("The game manifest changed during inspection. Retry from the updated project.".to_string()),
         )
     }
+    // BLOCKED(carrot#2345): Carrot's resolver must itself refuse a newer
+    // manifest edit made while it is resolving. Studio has just rechecked
+    // the review receipt but cannot lock arbitrary external editors.
     let mut add = subprocess.Command.new("carrot")
-    add.cwd(root)
+    add.cwd(project.as_str())
     add.stdin(subprocess.Stdio.Null)
     add.stdout(subprocess.Stdio.Null)
     add.stderr(subprocess.Stdio.Pipe)
@@ -798,6 +1010,106 @@ test "project plugin catalogs are optional, local, bounded and never accept dupl
     let too_large = "x".repeat(33000)
     fs.write(out.as_str(), too_large.as_bytes()).unwrap()
     assert(format("{}", plugin_catalog(dir.path()).unwrap_err()).contains("32 KiB"))?
+}
+
+test "Git update review binds exact project manifest, source, tag and newer package identity" {
+    let source = r#"[package]
+name = "farm"
+[dependencies]
+sprout_tide = {git="https://example.test/tide.git", rev="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+"#
+    let manifest = parse_manifest(source).unwrap()
+    let mut found = GitPlugin {
+        name: "sprout_tide".to_string(),
+        version: "2.0.0".to_string(),
+        url: "https://example.test/tide.git".to_string(),
+        tag: "v2.0.0".to_string(),
+        commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        engine_need: String.new(),
+    }
+    let reviewed = PluginUpgrade {
+        name: found.name.clone(),
+        key: found.name.clone(),
+        url: found.url.clone(),
+        tag: found.tag.clone(),
+        version: found.version.clone(),
+        commit: found.commit.clone(),
+        from_version: "1.0.0".to_string(),
+        manifest_digest: manifest_receipt(source),
+        project: "game-one".to_string(),
+        from_checkout: "old-checkout".to_string(),
+    }
+    assert(review_source("game-one", &manifest, source, found.url.as_str(), found.tag.as_str(), &reviewed).is_ok())?
+    assert(review_source("game-two", &manifest, source, found.url.as_str(), found.tag.as_str(), &reviewed).is_err())?
+    assert(review_source("game-one", &manifest, source, found.url.as_str(), "v1.0.0", &reviewed).is_err())?
+    let edited = source.replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "cccccccccccccccccccccccccccccccccccccccc")
+    let changed = parse_manifest(edited.as_str()).unwrap()
+    assert(
+        review_source(
+            "game-one",
+            &changed,
+            edited.as_str(),
+            found.url.as_str(),
+            found.tag.as_str(),
+            &reviewed,
+        ).is_err(),
+    )?
+    assert(install_identity(&manifest, &found, Option.Some(&reviewed)).is_ok())?
+    assert(install_identity(&manifest, &found, Option.None).is_err())?
+    found.commit = "cccccccccccccccccccccccccccccccccccccccc".to_string()
+    assert(install_identity(&manifest, &found, Option.Some(&reviewed)).is_err())?
+    let alias = parse_manifest(
+        r#"[dependencies]
+other = {package="sprout_tide",path="local"}
+"#,
+    ).unwrap()
+    assert(install_identity(&alias, &found, Option.None).is_err())?
+    assert(update_source(&alias, "other", "sprout_tide").is_err())?
+    let unrelated = parse_manifest("[dependencies]\nother=\"1.0.0\"\n").unwrap()
+    assert(install_identity(&unrelated, &found, Option.None).is_ok())?
+    found.version = "not-versioned".to_string()
+    assert(install_identity(&unrelated, &found, Option.None).is_err())?
+}
+
+test "Git update lock metadata selects exact URL and resolved commit, never a prefix or subdirectory" {
+    let good = r#"{"packages":[{"name":"sprout_tide","version":"1.0.0","source":"git+https://example.test/tide.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","manifest_path":"/cache/one/carrot.toml"}]}"#
+    let first = resolved_checkout(good, "sprout_tide", "https://example.test/tide.git", "1.0.0").unwrap()
+    assert_eq(
+        (first.0.as_str(), first.1.as_str()),
+        ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "/cache/one/carrot.toml"),
+    )?
+    assert(resolved_checkout(good, "sprout_tide", "https://example.test/tide", "1.0.0").is_err())?
+    assert(resolved_checkout(good, "sprout_tide", "https://example.test/tide.git", "2.0.0").is_err())?
+    let moved = good.replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert_ne(
+        resolved_checkout(moved.as_str(), "sprout_tide", "https://example.test/tide.git", "1.0.0").unwrap().0,
+        first.0,
+    )?
+    let subdir = good.replace(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?subdir=things",
+    )
+    assert(resolved_checkout(subdir.as_str(), "sprout_tide", "https://example.test/tide.git", "1.0.0").is_err())?
+    let local = good.replace("git+https://example.test/tide.git", "path:../tide")
+    assert(resolved_checkout(local.as_str(), "sprout_tide", "https://example.test/tide.git", "1.0.0").is_err())?
+}
+
+test "Git update ordinary manifest and catalog reads are bounded and non-following" {
+    let dir = TempDir.new().unwrap()
+    let at = dir.join("carrot.toml")
+    assert(game_manifest_text(dir.path()).is_err())?
+    fs.write(at.as_str(), "x".repeat(1024 * 1024 + 1).as_bytes()).unwrap()
+    assert(format("{}", game_manifest_text(dir.path()).unwrap_err()).contains("1024 KiB"))?
+    if target.os == target.Os.Linux {
+        let external = dir.join("outside")
+        fs.write(external.as_str(), "[]".as_bytes()).unwrap()
+        let mut link = Command.new("/usr/bin/ln")
+        link.arg("-s")
+        link.arg(external.as_str())
+        link.arg(dir.join(PLUGIN_CATALOG).as_str())
+        assert(link.output().unwrap().status.success())?
+        assert(plugin_catalog(dir.path()).is_err())?
+    }
 }
 
 test "Git plugin input needs an explicit version tag and an unambiguous HTTPS address" {
