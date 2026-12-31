@@ -1,7 +1,7 @@
 //! Versioned, named bindings. The project stores device-independent names;
 //! the hot path uses typed physical controls, never parses key names per event.
 priv use json
-priv use window.{GamepadAxis, GamepadButton, GamepadId, KeyCode, MouseButton}
+priv use window.{GamepadAxis, GamepadButton, GamepadId, KeyCode, Modifiers, MouseButton}
 
 priv use state.{Control, InputState}
 
@@ -23,8 +23,8 @@ struct ActionProfile : Clone, Debug, Serialize, Deserialize {
     version: u32,
     bindings: List<NamedBinding>,
 }
-priv enum Physical : Copy {
-    Key(KeyCode),
+priv enum Physical : Copy, Eq {
+    Key(KeyCode, u32),
     Mouse(MouseButton),
     Button(GamepadButton),
     Axis(GamepadAxis),
@@ -54,15 +54,71 @@ priv fn device_number(name: str, prefix: str): Option<u32> {
     }
 }
 
+/// True for a physical modifier by itself. A bare modifier may still be a
+/// legacy action (e.g. Shift to sprint), but may not be the only key of a chord.
+fn modifier_key(code: KeyCode): bool {
+    match code {
+        KeyCode.ShiftLeft
+            | KeyCode.ShiftRight
+            | KeyCode.ControlLeft
+            | KeyCode.ControlRight
+            | KeyCode.AltLeft
+            | KeyCode.AltRight
+            | KeyCode.SuperLeft
+            | KeyCode.SuperRight => true,
+        _ => false,
+    }
+}
+
+/// Encode the actual physical packet; lock keys are not modifiers. Bare keys
+/// retain their original spelling in project files and personal overrides.
+fn key_binding(code: KeyCode, mods: Modifiers): String {
+    let ctrl = if mods.ctrl { "Ctrl+" } else { "" }
+    let shift = if mods.shift { "Shift+" } else { "" }
+    let alt = if mods.alt { "Alt+" } else { "" }
+    let cmd = if mods.super_key { "Cmd+" } else { "" }
+    if modifier_key(code) {
+        format("key.{:?}", code)
+    } else {
+        format("key.{}{}{}{}{:?}", ctrl, shift, alt, cmd, code)
+    }
+}
+
+priv fn key_parts(code: str): Option<(str, u32)> {
+    let mut last = code
+    let mut mask: u32 = 0
+    while let Option.Some(split) = last.find('+') {
+        let bit: u32 = match last[0..split] {
+            "Shift" => 1,
+            "Ctrl" => 2,
+            "Alt" => 4,
+            "Cmd" => 8,
+            _ => return Option.None,
+        }
+        if (mask & bit) != 0 {
+            return Option.None
+        }
+        mask = mask | bit
+        last = last[split + 1..last.len()]
+    }
+    Option.Some((last, mask))
+}
+
 priv fn physical(text: str): Option<Physical> {
     if text == "touch" {
         return Option.Some(Physical.Touch)
     }
-    if let Option.Some(key) = text.strip_prefix("key.") {
-        if let Option.Some(n) = device_number(key, "Unknown(") {
-            return Option.Some(Physical.Key(KeyCode.Unknown(n)))
+    if let Option.Some(code) = text.strip_prefix("key.") {
+        let (key, mask) = key_parts(code)?
+        let key = if let Option.Some(n) = device_number(key, "Unknown(") {
+            KeyCode.Unknown(n)
+        } else {
+            unit<KeyCode>(key)?
         }
-        return Option.Some(Physical.Key(unit<KeyCode>(key)?))
+        if mask != 0 && modifier_key(key) {
+            return Option.None
+        }
+        return Option.Some(Physical.Key(key, mask))
     }
     if let Option.Some(key) = text.strip_prefix("mouse.") {
         if let Option.Some(n) = device_number(key, "Other(") {
@@ -97,7 +153,7 @@ priv fn physical(text: str): Option<Physical> {
 Physical {
     priv fn resolve(self, player: Option<GamepadId>): Option<Control> {
         match (self, player) {
-            (Physical.Key(key), Option.None) => Option.Some(Control.Key(key)),
+            (Physical.Key(key, _), Option.None) => Option.Some(Control.Key(key)),
             (Physical.Mouse(button), Option.None) => Option.Some(Control.Mouse(button)),
             (Physical.Touch, Option.None) => Option.Some(Control.AnyTouch),
             (Physical.Button(button), Option.Some(id)) => Option.Some(Control.PadButton { id, button }),
@@ -127,6 +183,7 @@ priv struct Entry {
     label: String,
     scale: f64,
     dead: f64,
+    chord: bool,
 }
 struct BoundProfile {
     priv names: List<String>,
@@ -151,13 +208,25 @@ priv fn go_together(a: str, b: str): bool {
     }
     raw(a) || raw(b) || way(a) != 0 && way(a) == way(b)
 }
-priv fn shared_by(names: &List<String>, rows: &List<NamedBinding>): List<List<String>> {
+/// Control equality is typed, so modifier order cannot hide a conflict.
+fn same_binding(a: str, b: str): bool {
+    let one = physical(a) orelse return false
+    physical(b) == Option.Some(one)
+}
+priv fn shared_by(names: &List<String>, rows: &List<NamedBinding>, sources: [Physical]): List<List<String>> {
     let mut out = List<List<String>>.with_capacity(names.len())
     for name in names.iter() {
         let mut others = List<String>.new()
-        for mine in rows.iter().filter(|r| r.action == name) {
-            for other in rows.iter().filter(|r| r.control == mine.control && r.action != name) {
-                if !go_together(name.as_str(), other.action.as_str()) && !others.contains(&other.action) {
+        for i in 0..rows.len() {
+            if rows[i].action != name {
+                continue
+            }
+            for j in 0..rows.len() {
+                let other = &rows[j]
+                if sources[i] == sources[j]
+                    && other.action != name
+                    && !go_together(name.as_str(), other.action.as_str())
+                    && !others.contains(&other.action) {
                     others.push(other.action.clone())
                 }
             }
@@ -168,8 +237,21 @@ priv fn shared_by(names: &List<String>, rows: &List<NamedBinding>): List<List<St
 }
 
 priv fn binding_label(code: str): String {
-    if let Option.Some(key) = code.strip_prefix("key.") {
-        return (key.strip_prefix("Key") orelse (key.strip_prefix("Digit") orelse key)).to_string()
+    if let Option.Some(value) = code.strip_prefix("key.") {
+        let (key, mask) = key_parts(value) orelse return value.to_string()
+        let name = key.strip_prefix("Key") orelse (key.strip_prefix("Digit") orelse key)
+        if target.os == target.Os.MacOs {
+            let ctrl = if (mask & 2) != 0 { "⌃" } else { "" }
+            let alt = if (mask & 4) != 0 { "⌥" } else { "" }
+            let shift = if (mask & 1) != 0 { "⇧" } else { "" }
+            let cmd = if (mask & 8) != 0 { "⌘" } else { "" }
+            return format("{}{}{}{}{}", ctrl, alt, shift, cmd, name)
+        }
+        let ctrl = if (mask & 2) != 0 { "Ctrl+" } else { "" }
+        let shift = if (mask & 1) != 0 { "Shift+" } else { "" }
+        let alt = if (mask & 4) != 0 { "Alt+" } else { "" }
+        let cmd = if (mask & 8) != 0 { "Super+" } else { "" }
+        return format("{}{}{}{}{}", ctrl, shift, alt, cmd, name)
     }
     if let Option.Some(which) = code.strip_prefix("mouse.") {
         return format("Mouse {}", which)
@@ -196,6 +278,8 @@ ActionProfile {
         let mut names = List<String>.new()
         let mut entries = List<Entry>.new()
         let mut groups = List<List<usize>>.new()
+        let mut sources = List<Physical>.with_capacity(self.bindings.len())
+        let mut chord_keys = Set<KeyCode>.new()
         for (i, row) in self.bindings.iter().enumerate() {
             if row.action.is_empty()
                 || row.action.len() > 64
@@ -212,7 +296,7 @@ ActionProfile {
                 orelse return Result.Err(format("Unknown input control {:?}.", row.control))
             for j in 0..i {
                 let b = &self.bindings[j]
-                if row.action == b.action && row.control == b.control {
+                if row.action == b.action && source == sources[j] {
                     return Result.Err(format("Duplicate binding {} for {}.", row.control, row.action))
                 }
             }
@@ -228,6 +312,12 @@ ActionProfile {
                 groups.push(List<usize>.new())
             }
             groups[action].push(entries.len())
+            sources.push(source)
+            if let Physical.Key(code, mask) = source {
+                if mask != 0 {
+                    let _ = chord_keys.insert(code)
+                }
+            }
             entries.push(
                 Entry {
                     action,
@@ -236,6 +326,7 @@ ActionProfile {
                     label: binding_label(row.control.as_str()),
                     scale: row.scale,
                     dead: row.dead_zone,
+                    chord: false,
                 },
             )
         }
@@ -255,7 +346,12 @@ ActionProfile {
                 pad_names += 1
             }
         }
-        let shares = shared_by(&names, &self.bindings)
+        for e in entries.iter_mut() {
+            if let Physical.Key(code, _) = e.source {
+                e.chord = chord_keys.contains(&code)
+            }
+        }
+        let shares = shared_by(&names, &self.bindings, sources.as_slice())
         Result.Ok(BoundProfile { shares, names, entries, groups, keyboard_names, pad_names })
     }
 
@@ -309,6 +405,14 @@ ActionEdges {
     }
 }
 Entry {
+    priv fn raw(&self, state: &InputState, code: Control): f64 {
+        if self.chord {
+            if let Physical.Key(key, mask) = self.source {
+                return state.chord_value(key, mask)
+            }
+        }
+        state.control(code).value
+    }
     priv fn value(&self, raw: f64): f32 {
         let abs = raw.abs()
         if abs <= self.dead {
@@ -382,7 +486,7 @@ BoundProfile {
         for binding in self.groups[index].iter() {
             let e = &self.entries[binding]
             if let Option.Some(code) = e.source.resolve(player) {
-                sum += e.value(state.control(code).value)
+                sum += e.value(e.raw(state, code))
             }
         }
         let down = sum.abs() >= 0.5
@@ -413,7 +517,7 @@ BoundProfile {
             for binding in self.groups[index].iter() {
                 let e = &self.entries[binding]
                 if let Option.Some(code) = e.source.resolve(player) {
-                    let v = e.value(state.control(code).value)
+                    let v = e.value(e.raw(state, code))
                     if shown.is_none() || v != 0.0 {
                         shown = Option.Some(binding)
                     }
@@ -655,4 +759,52 @@ test "named input edge allocation probe one tick" {
 }
 test "named input edge allocation probe one thousand ticks" {
     assert_eq(edge_trace(1000), 1000 as usize)?
+}
+
+test "exact key chords stay separate and resolve modifiers without replaying held keys" {
+    let source = r#"{"version":1,"bindings":[{"action":"solo","control":"key.KeyS","scale":1,"dead_zone":0},{"action":"save","control":"key.Ctrl+KeyS","scale":1,"dead_zone":0},{"action":"save-as","control":"key.Shift+Ctrl+KeyS","scale":1,"dead_zone":0},{"action":"run","control":"key.KeyW","scale":1,"dead_zone":0}]}"#
+    let compiled = ActionProfile.parse(source).unwrap().compile().unwrap()
+    assert(!same_binding("key.KeyS", "key.Ctrl+KeyS"))?
+    assert(same_binding("key.Ctrl+Shift+KeyS", "key.Shift+Ctrl+KeyS"))?
+    let masks = Modifiers.none().with_ctrl(true).with_shift(true)
+    assert_eq(key_binding(KeyCode.KeyS, masks).as_str(), "key.Ctrl+Shift+KeyS")?
+    assert_eq(
+        compiled.label_of("save-as"),
+        Option.Some(if target.os == target.Os.MacOs { "⌃⇧S" } else { "Ctrl+Shift+S" }),
+    )?
+    let mut raw = InputState.new(state.InputConfig.standard()).unwrap()
+    let mut edges = compiled.track(&raw, Option.None)
+    let code = |raw: &mut InputState, key: KeyCode, pressed: bool, mods: Modifiers, edges: &mut ActionEdges| {
+        let _ = raw.set_modifiers(mods)
+        raw.set_control(Control.Key(key), if pressed { 1.0 } else { 0.0 }).unwrap()
+        compiled.observe(&*raw, Option.None, Option.None, &mut *edges)
+    }
+    code(&mut raw, KeyCode.KeyS, true, masks, &mut edges)
+    assert(edges.pressed(2) && !edges.pressed(0) && !edges.pressed(1))?
+    let rows = compiled.sample(&raw, Option.None)
+    assert_eq((rows[0].value, rows[1].value, rows[2].value), (0.0 as f32, 0.0 as f32, 1.0 as f32))?
+    assert(rows.iter().all(|v| v.shares.is_empty()))?
+    edges.begin_tick()
+    code(&mut raw, KeyCode.ShiftLeft, false, Modifiers.none().with_ctrl(true), &mut edges)
+    code(&mut raw, KeyCode.ControlLeft, false, Modifiers.none(), &mut edges)
+    assert(edges.released(2) && !edges.pressed(0) && !edges.pressed(1))?
+    code(&mut raw, KeyCode.KeyS, false, Modifiers.none(), &mut edges)
+    code(&mut raw, KeyCode.KeyS, true, Modifiers.none(), &mut edges)
+    assert(edges.pressed(0))?
+    // No chord for W, so older profiles can still run while holding Shift.
+    code(&mut raw, KeyCode.KeyW, true, Modifiers.none().with_shift(true), &mut edges)
+    assert(edges.pressed(3))?
+    assert(ActionProfile.parse(source.replace("key.Shift+Ctrl+KeyS", "key.Ctrl+Ctrl+KeyS").as_str()).is_err())?
+    assert(ActionProfile.parse(source.replace("key.Shift+Ctrl+KeyS", "key.Alt+ShiftLeft").as_str()).is_err())?
+}
+
+test "changing serial order of a chord can never create a duplicate in one action" {
+    let mut p = ActionProfile.empty()
+    p.bindings.push(NamedBinding.new("save", "key.Ctrl+Shift+KeyS"))
+    p.bindings.push(NamedBinding.new("save", "key.Shift+Ctrl+KeyS"))
+    assert(p.compile().is_err())?
+    p.bindings[1].action = "copy".to_string()
+    let map = p.compile().unwrap()
+    let input = InputState.new(state.InputConfig.standard()).unwrap()
+    assert_eq(map.sample(&input, Option.None)[0].shares.join(",").as_str(), "copy")?
 }

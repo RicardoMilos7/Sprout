@@ -111,3 +111,21 @@ game code, the project, controller prompts and personal settings. The default
 comes from `standard_profile()`. A project can instead ship
 [`input.sprout.json`](../../docs/game-input.md#project-file), and Studio
 can edit it directly. See the [authoring and rebinding guide](../../docs/game-input.md).
+
+### Keyboard combinations
+
+Use a modifier before the physical key, for example `key.Ctrl+KeyS`,
+`key.Ctrl+Shift+KeyS`, `key.Alt+F1`, or `key.Cmd+KeyS` (the Command key on
+macOS, Super on other systems). Use `key.KeyS` for the bare key. The modifier
+order does not change the combination. Duplicate modifiers and a modifier
+alone at the end of a combination are invalid. The binding text remains
+portable and the displayed label follows the host (e.g. Ctrl+Shift+S or ⌃⇧S).
+
+Keys with configured combinations match the complete modifier state, so
+Ctrl+S cannot also trigger S, and ending the chord cannot start the bare
+key while S is still down. A key with no combination keeps its old behavior;
+e.g. W still moves while Shift is held to run. Caps Lock and Num Lock are
+not chord modifiers. The low-level host calls `InputState.set_modifiers`
+before a keyboard packet and reconciles the named actions on a modifier
+change, then updates the physical key. `InputState.ingest` reads the same
+snapshot from a native window keyboard packet.
