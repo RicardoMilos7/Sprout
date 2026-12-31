@@ -850,9 +850,13 @@ An unregistered type can be used as a temporary resource, but you must mark it
 There is no eight-argument limit on annotated systems. `#[system_params]`
 bundles can nest; all fields participate in the same access check. For an
 operation that needs raw ECS access, a system can take just `world: Exclusive`
-and call `world.world()` on a mutable binding. It must not take any other
-parameter, and the World panel labels it **Exclusive**. Use commands and typed
-parameters for normal gameplay.
+and bind `let mut world = world`. It must not take any other parameter, and the
+World panel labels it **Exclusive**. `world.give(entity, component)` gives or
+replaces a game component immediately; a newly added component brings the
+requirements it was registered with, including transitive defaults. Replacing
+it does not restore a requirement you deliberately removed. The raw
+`world.world().add(...)` is just the ECS operation, so it does not install game
+requirements. Use commands and typed parameters for normal gameplay.
 
 ### Generated player-save wiring
 

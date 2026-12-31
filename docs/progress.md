@@ -330,6 +330,15 @@ All suites below verified on `x86_64-pc-windows-msvc` (`carrot 0.12.1 dev`, comm
 - [#58 Networking auth & RPC](https://github.com/RicardoMilos7/Sprout/issues/58): upgraded `packages/net` (`sprout_net`) with domain-separated HMAC-SHA256 `PacketAuthenticator`, 64-packet sliding `ReplayWindow`, and typed `RpcRegistry` with direction/type enforcement (**22/22 Debug & Release**; 0 `unsafe`).
 - [#95 Headless agent E2E verification](https://github.com/RicardoMilos7/Sprout/issues/95): `games/agent-e2e` (`sprout_agent_e2e`) — executable end-to-end verification combining `sprout_remote` MCP + `sprout_level2d`, `sprout_editor3d` third-person playthrough (checksum `9179533932551682648`), `sprout_playtest` planted stuck/crash bug detection & fix replay, and Ed25519-signed `sprout_patching` delta update + `sprout_l10n` Spanish DLC mount (**4/4 Debug & Release + runnable `carrot run --release`**; 0 `unsafe`).
 
+## Exclusive inserts and presentation clocks (#200)
+
+`carrot test packages/game --locked "exclusive give"` checks immediate transitive
+requirements, replacement, stale targets and deliberately raw ECS insertion.
+`carrot test packages/player --locked "linked particles" "native player camera"`
+uses the linked player path with 2D and 3D emitters at 0×, 1× and 2×, and
+checks both smoothed cameras while the gameplay clock is stopped. These are
+CPU-side presentation tests, not physical display measurements.
+
 ## Evidence conventions
 
 Report the precise commands, compiler identity and target, debug/release profile, test totals, and any unverified platforms. Keep measurements separate from performance goals.
