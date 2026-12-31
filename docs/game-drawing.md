@@ -135,9 +135,14 @@ material values to define holes; `Surface.pixel` is relative to each view and
 may differ between the camera and a light's shadow atlas. Animated cutouts
 refresh only local lights that can reach them.
 
-Run `SPROUT_SHADER_CUTOUT_ONLY=1 carrot run games/mesh-demo --locked --release`
-with a native GPU provider to compare the shader's coverage to a genuinely
-cut mesh in sun light, a spot light and contact shading.
+Run this with a native GPU provider to compare the shader's coverage to a
+genuinely cut mesh in sun light, a spot light and contact shading:
+
+```sh
+SPROUT_SHADER_CUTOUT_ONLY=1 carrot run games/mesh-demo --locked --release
+SPROUT_SHADER_CUTOUT_ONLY=1 SPROUT_TEST_GL=1 carrot run games/mesh-demo --locked -O0
+SPROUT_SHADER_CUTOUT_ONLY=1 SPROUT_TEST_PACKED_DEPTH=1 carrot run games/mesh-demo --locked -O0
+```
 
 ## Limits
 
@@ -178,7 +183,13 @@ Check it on this machine, with pixels compared and times measured:
 carrot run packages/player --example own_drawing --release
 carrot test packages/player --lib "numeric image plan preserves exact words" -j1
 carrot test packages/player --lib "numeric textures are single-resident" --include-ignored -j1
+carrot test packages/player --lib "200000 triangle mesh 1 percent edit before and after" --release --include-ignored -j1
 ```
+
+The numeric GPU check and the 200k-triangle benchmark need a native GPU
+adapter. The benchmark prints one line per sample plus medians for the old
+whole-surface/full-buffer path and the 1% patch path, and checks both GPU
+streams byte for byte.
 
 ## Pick an object from the game's picture
 

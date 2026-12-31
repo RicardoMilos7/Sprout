@@ -42,9 +42,10 @@ images:
   transform and derivatives; the normal-map tangent derives from that map's
   raw chart. Masks, shadow coverage and motion use the base-color coordinates.
   Earlier SMH2 and SMH3 artifacts have identity transforms and lit materials.
-- **Limits:** 4,096 parts, 1,024 materials, 128 images and 8 MiB for the whole
-  artifact, *including decoded pixels*. A 1024×1024 image is 4 MiB, so larger
-  textures need to be separate `rgba8` assets for now.
+- **Cooked artifact limits:** 4,096 parts, 1,024 materials, 128 images and 8 MiB for the
+  whole cooked artifact, *including decoded pixels*. This separate packed-asset ceiling is not
+  the live-model profile below. A 1024×1024 image is 4 MiB, so textures larger than the cooked
+  artifact budget need to be separate `rgba8` assets for now.
 
 ## Project model files
 
@@ -77,9 +78,10 @@ installed provider; a required model without it fails rather than silently
 using different geometry. The official images package also reads UASTC/ETC1S
 `KHR_texture_basisu` textures through the configured native KTX Software
 library. Optional Basis textures select their PNG/JPEG fallback when that
-provider is absent. Required provider-dependent assets fail with the decoder
-diagnostic; install the matching provider or re-export without compression.
-Sprout cooks RGBA level-zero pixels and generates its runtime mip chain.
+provider is absent. Required provider-dependent assets fail with a diagnostic that says how to
+convert or install the matching provider: re-export with PNG/JPEG textures or uncompressed
+geometry, or install the KTX/Basis or Draco provider. Sprout cooks RGBA level-zero pixels and
+generates its runtime mip chain.
 Unknown optional metadata is skipped with nonfatal notices, exposed through
 `source.warnings()` and the live model log. Supported emissive-strength
 materials retain their linear HDR emission.
@@ -124,15 +126,19 @@ fresh accessors, buffer ranges, topology, color, transforms and metadata.
 Run prolonged campaigns with Clang's sanitizer runtime and a bounded RSS:
 
 ```sh
+carrot test packages/asset_import --fuzz-replay --locked
 carrot fuzz packages/asset_import gltf_bytes --release --max-time 3600 -- -max_len=65536 -rss_limit_mb=1024 -timeout=5
 carrot fuzz packages/asset_import gltf_structure --release --max-time 3600 -- -max_len=256 -rss_limit_mb=1024 -timeout=5
-carrot test packages/asset_import --fuzz-replay
 ```
 
-Keep crash inputs in `fuzz/artifacts/` for deterministic replay. Native
-compression providers require their own instrumented builds for full
-coverage; the official native decoder is not recompiled with ASan by this
-Sprout harness.
+`scripts/check_asset_import_fuzz.sh` is the bounded local/CI gate: it replays the committed
+corpus, runs both targets for `ASSET_FUZZ_SECONDS` (1-120, default 30) each, and removes any
+libFuzzer-generated corpus additions from the checkout. The `asset-import-fuzz` workflow runs
+it on relevant changes and on a weekly schedule. Keep crash inputs in `fuzz/artifacts/` for
+deterministic replay. `scripts/tests/test_asset_import_fuzz.py` checks the seed byte copies
+and that both targets and the gate stay present. Native compression providers require their
+own instrumented builds for full coverage; the official native decoder is not recompiled with
+ASan by this Sprout harness.
 
 ## Characters
 
@@ -161,8 +167,8 @@ loader.submit_with(&store, files, Option.Some(cache),
     |path: str|: Result<Source, AssetError> { read_source(path) })?
 ```
 
-Cooked SRG1/SAU1/SMH1 inputs pass through, then the core importer checks their
-layout at publication. The versioned mesh recipe `sprout-official-media/3` (image/audio remain
+Pre-cooked SRG1/SAU1/SMH1-SMH5 inputs pass through unchanged, then the core importer checks
+their layout at publication. The versioned mesh recipe `sprout-official-media/3` (image/audio remain
 `sprout-official-media/1`) and original source digest participate in dependency and cache invalidation;
 changing converter behavior requires bumping the recipe.
 

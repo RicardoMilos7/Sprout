@@ -6,6 +6,8 @@
   run PACKAGE.zip [--picture FILE]  unpack it and play it with real key presses
   linux-floor PACKAGE.zip          inspect glibc requirements without running it
   names PACKAGE.zip                 play games/hud-demo as a screen reader does (Windows)
+  cross SPROUT PROJECT TARGET       export a scene package for another desktop target
+  media SPROUT [--pack]             check unused-file listing and keep rules
 
 `run` and `names` need nothing from this repository, so that it can be copied to a computer
 without Carrot or Sprout.
@@ -40,10 +42,59 @@ CARROT_NOTICES = {
 # file leaves its path in the program.
 EDITOR = [b"editor_play", b"sprout_editor", b"editor3d", b"script_host", b"editor/desktop", b"editor\\desktop",
           b"packages/remote", b"packages\\remote", b"SPROUT_REMOTE"]
+TARGET_IMAGES = {
+    "x86_64-unknown-linux-gnu": ("elf", 62),
+    "aarch64-unknown-linux-gnu": ("elf", 183),
+    "x86_64-pc-windows-msvc": ("pe", 0x8664),
+    "aarch64-pc-windows-msvc": ("pe", 0xaa64),
+    "aarch64-apple-darwin": ("macho", 0x0100000c),
+}
+
+
+def target_image_matches(data, target, library=False):
+    """The executable/library header belongs to the manifest's target triple."""
+    if len(data) < 8 or target not in TARGET_IMAGES:
+        return False
+    kind, machine = TARGET_IMAGES[target]
+    if kind == "elf":
+        if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+            return False
+        if int.from_bytes(data[16:18], "little") not in (2, 3):
+            return False
+        if int.from_bytes(data[18:20], "little") != machine:
+            return False
+        return library or int.from_bytes(data[24:32], "little") != 0
+    if kind == "pe":
+        if len(data) < 64 or data[:2] != b"MZ":
+            return False
+        pe = int.from_bytes(data[60:64], "little")
+        if pe < 64 or pe + 26 > len(data):
+            return False
+        chars = int.from_bytes(data[pe + 22:pe + 24], "little")
+        return (data[pe:pe + 4] == b"PE\0\0"
+                and int.from_bytes(data[pe + 4:pe + 6], "little") == machine
+                and int.from_bytes(data[pe + 20:pe + 22], "little") >= 2
+                and int.from_bytes(data[pe + 24:pe + 26], "little") == 0x20b
+                and (chars & 2) == 2
+                and (library or (chars & 0x2000) == 0))
+    if kind == "macho":
+        if len(data) < 32:
+            return False
+        return (int.from_bytes(data[0:4], "little") == 0xfeedfacf
+                and int.from_bytes(data[4:8], "little") == machine
+                and int.from_bytes(data[12:16], "little") == (6 if library else 2))
+    return False
+
+
+def native_sidecar(path):
+    name = Path(path).name
+    roots = ("libwgpu_native", "wgpu_native", "libaccesskit-", "accesskit-", "libcarrot_draco",
+             "carrot_draco", "libktx", "ktx", "vcruntime140", "dxcompiler", "dxil")
+    return name.startswith(roots) and name.endswith((".so", ".so.4", ".dylib", ".dll"))
 
 
 def inspect(package):
-    """The manifest agrees with the files. Returns the manifest."""
+    """The manifest agrees with the files and the target's native headers. Returns the manifest."""
     with zipfile.ZipFile(package) as z:
         assert z.testzip() is None
         manifest = json.loads(z.read(MANIFEST))
@@ -51,11 +102,18 @@ def inspect(package):
         assert len(names) == len(set(names))
         assert set(names) == {row["path"] for row in manifest["files"]} | {MANIFEST}, names
         assert not any(Path(n).is_absolute() or ".." in Path(n).parts or "\\" in n for n in names), names
+        native_target = manifest["target"] in TARGET_IMAGES
         for row in manifest["files"]:
             content = z.read(row["path"])
             assert len(content) == row["bytes"], row
             assert hashlib.sha256(content).hexdigest() == row["sha256"], row
+            if native_target and native_sidecar(row["path"]):
+                assert target_image_matches(content, manifest["target"], library=True), (
+                    row["path"], manifest["target"])
         program = z.read(manifest["entry"])
+        if native_target:
+            assert target_image_matches(program, manifest["target"]), (
+                manifest["entry"], manifest["target"], program[:20])
         found = [word.decode() for word in EDITOR if word in program]
         assert not found, f"code of the editor is in the game: {found}"
         assert not any(n.endswith((".ct", "carrot.toml")) for n in names), "source code is in the package"
@@ -164,29 +222,87 @@ def linux_floor(package, at_most=None):
     return found
 
 
-def make(sprout, project, package):
+def make(sprout, project, package, target="desktop", env=None, engine=None):
     package = Path(package).resolve()
     package.unlink(missing_ok=True)
-    base = [str(Path(sprout).resolve()), "export", "desktop", "--project-root", str(Path(project).resolve())]
+    base = [str(Path(sprout).resolve()), "export", target, "--project-root", str(Path(project).resolve())]
+    if engine:
+        base += ["--engine", str(Path(engine).resolve())]
     began = time.monotonic()
-    done = subprocess.run([*base, "--output", str(package), "--json"], capture_output=True, timeout=1500)
+    done = subprocess.run([*base, "--output", str(package), "--json"], capture_output=True, timeout=1500, env=env)
     assert done.returncode == 0, (done.stdout, done.stderr.decode(errors="replace")[-4000:])
     receipt = json.loads(done.stdout)
     raw = package.read_bytes()
     assert hashlib.sha256(raw).hexdigest() == receipt["sha256"] and len(raw) == receipt["bytes"], receipt
     manifest = inspect(package)
+    assert manifest["target"] == receipt["target"], (manifest["target"], receipt["target"])
     assert manifest["entry"] == receipt["entry"] and len(manifest["files"]) + 1 == receipt["files"]
     assert receipt["missing"] == [], receipt
-    assert receipt["screen_reader"] or not os.environ.get("CARROT_ACCESSKIT_LIBRARY"), receipt
+    uses_reader = bool(os.environ.get("CARROT_ACCESSKIT_LIBRARY"))
+    if target == "desktop":
+        assert receipt["screen_reader"] or not uses_reader, receipt
     assert receipt["screen_reader"] == any("accesskit-" in Path(r["path"]).name for r in manifest["files"]), receipt
     packages = Path(os.environ.get("CARROT_PACKAGES", Path(__file__).resolve().parents[1] / ".toolchain/carrot/packages"))
     inspect_notices(package, packages)
     system_only(package, manifest)
     # An export never takes the place of a file without being told to.
-    again = subprocess.run([*base, "--output", str(package), "--json"], capture_output=True, timeout=300)
+    again = subprocess.run([*base, "--output", str(package), "--json"], capture_output=True, timeout=300, env=env)
     assert again.returncode != 0 and json.loads(again.stdout)["code"] == "output_exists", again.stdout
     assert package.read_bytes() == raw
     print(f"Made {package.name} in {time.monotonic() - began:.0f} s: {receipt['files']} files, {len(raw)} bytes")
+    return receipt, manifest
+
+
+def cross(sprout, project, target, wgpu=None, engine=None, emulator=None, sysroot=None, run_scene=False):
+    """Export a Studio scene project for another desktop target and verify it."""
+    if not (target in TARGET_IMAGES and target != "wasm32-browser"):
+        raise ValueError(f"unsupported cross target: {target}")
+    if bool(emulator) != bool(sysroot):
+        raise ValueError("--emulator and --sysroot must be supplied together")
+    env = os.environ.copy()
+    if wgpu:
+        target_key = {
+            "x86_64-unknown-linux-gnu": "X86_64_UNKNOWN_LINUX_GNU",
+            "aarch64-unknown-linux-gnu": "AARCH64_UNKNOWN_LINUX_GNU",
+            "x86_64-pc-windows-msvc": "X86_64_PC_WINDOWS_MSVC",
+            "aarch64-pc-windows-msvc": "AARCH64_PC_WINDOWS_MSVC",
+            "aarch64-apple-darwin": "AARCH64_APPLE_DARWIN",
+        }[target]
+        target_wgpu = str(Path(wgpu).resolve())
+        env[f"CARROT_WGPU_LIBRARY_{target_key}"] = target_wgpu
+        env["CARROT_WGPU_LIBRARY"] = target_wgpu
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+        work = Path(temp).resolve()
+        package = work / f"scene-{target}.zip"
+        receipt, manifest = make(sprout, project, package, target=target, env=env, engine=engine)
+        assert manifest["target"] == receipt["target"] == target, (manifest["target"], receipt["target"], target)
+        print(f"Cross scene {target}: {receipt['files']} files, {receipt['bytes']} bytes, entry {receipt['entry']}")
+        if not emulator:
+            print("Cross scene native/emulated gameplay not run; archive manifest, target and native headers verified.")
+            return
+        home = work / "home"
+        with zipfile.ZipFile(package) as archive:
+            archive.extractall(home)
+            for info in archive.infolist():
+                (home / info.filename).chmod(stat.S_IMODE(info.external_attr >> 16))
+        entry = home / manifest["entry"]
+        if target.endswith("-unknown-linux-gnu"):
+            command = [str(Path(emulator).resolve()), "-L", str(Path(sysroot).resolve()), str(entry),
+                       "--frames", "5", "--software"]
+            if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
+                command = ["xvfb-run", "-a", "-s", "-screen 0 1280x720x24 -nolisten tcp", *command]
+            elif not os.environ.get("DISPLAY") and run_scene:
+                raise AssertionError("--run-scene needs DISPLAY or xvfb-run for the scene window")
+            elif not os.environ.get("DISPLAY"):
+                print("Scene QEMU gameplay skipped: no DISPLAY or xvfb-run; archive manifest/target verified.")
+                return
+            done = subprocess.run(command, cwd=home, env=bare(), capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=120)
+            assert done.returncode == 0, (done.stdout[-4000:], done.stderr[-4000:])
+            assert "frames," in done.stdout, done.stdout[-4000:]
+            print(f"Cross scene {target} ran under QEMU: {done.stdout.strip().splitlines()[-3]}")
+        else:
+            print(f"Scene execution on {target} requires a machine of that system; archive verified.")
 
 
 def faults(sprout):
@@ -529,6 +645,15 @@ if __name__ == "__main__":
     media = jobs.add_parser("media")
     media.add_argument("sprout")
     media.add_argument("--pack", action="store_true", help="also export and inspect the resulting ZIP")
+    cross_job = jobs.add_parser("cross")
+    cross_job.add_argument("sprout")
+    cross_job.add_argument("project")
+    cross_job.add_argument("target")
+    cross_job.add_argument("--wgpu", help="graphics library built for the selected target")
+    cross_job.add_argument("--engine", help="Sprout source root for a project without code")
+    cross_job.add_argument("--emulator", help="optional qemu user-mode executable for Linux gameplay")
+    cross_job.add_argument("--sysroot", help="guest loader prefix used with --emulator")
+    cross_job.add_argument("--run-scene", action="store_true", help="require QEMU scene gameplay, not just archive verification")
     linux = jobs.add_parser("linux-floor")
     linux.add_argument("package")
     linux.add_argument("--at-most", type=glibc_version, help="fail if the bundle needs newer glibc symbols")
@@ -541,6 +666,11 @@ if __name__ == "__main__":
         faults(a.sprout)
     elif a.job == "media":
         media_selection(a.sprout, a.pack)
+    elif a.job == "cross":
+        try:
+            cross(a.sprout, a.project, a.target, a.wgpu, a.engine, a.emulator, a.sysroot, a.run_scene)
+        except (ValueError, AssertionError, OSError, subprocess.CalledProcessError) as e:
+            parser.exit(1, f"cross: {e}\n")
     elif a.job == "linux-floor":
         try:
             linux_floor(a.package, a.at_most)

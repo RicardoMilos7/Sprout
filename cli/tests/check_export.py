@@ -14,6 +14,7 @@ import runpy
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import uuid
 import zipfile
@@ -24,14 +25,18 @@ ap.add_argument("--chromium")
 ap.add_argument("--isolated-container",action="store_true")
 ap.add_argument("--linux-arm64-emulator", type=Path, help="optional qemu-aarch64-static for a real cross-export replay")
 ap.add_argument("--linux-arm64-sysroot", type=Path, help="guest loader prefix, containing lib/ld-linux-aarch64.so.1")
+ap.add_argument("--linux-arm64-wgpu", type=Path, help="optional ARM64 libwgpu_native.so for a real cross-export scene package")
+ap.add_argument("--linux-arm64-run-scene",action="store_true",help="require the cross-exported scene package to run under QEMU")
 a=ap.parse_args()
 if bool(a.linux_arm64_emulator) != bool(a.linux_arm64_sysroot):
     ap.error("--linux-arm64-emulator and --linux-arm64-sysroot must be supplied together")
 EXE=str(Path(a.sprout).resolve())
 REPO=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(REPO/"scripts"))
+from check_game_export import TARGET_IMAGES, native_sidecar, target_image_matches
 
-def command(root,args,success=True,timeout=300):
-    proc=subprocess.run([EXE,*args,"--json","--project-root",str(root)],capture_output=True,timeout=timeout)
+def command(root,args,success=True,timeout=300,env=None):
+    proc=subprocess.run([EXE,*args,"--json","--project-root",str(root)],capture_output=True,timeout=timeout,env=env)
     try: data=json.loads(proc.stdout)
     except Exception: raise AssertionError((proc.returncode,proc.stdout,proc.stderr.decode(errors="replace")[-2000:])) from None
     assert (proc.returncode==0)==success,(data,proc.stderr.decode(errors="replace")[-2000:])
@@ -52,9 +57,14 @@ def verify_zip(root, filename, receipt, extract_dir):
         m=json.loads(z.read("sprout-export.json"))
         assert m["entry"]==receipt["entry"] and m["target"]==receipt["target"] and m["profile"]=="release"
         assert set(names)=={d["path"] for d in m["files"]}|{"sprout-export.json"}
+        native_target=m["target"] in TARGET_IMAGES
+        if native_target:
+            assert target_image_matches(z.read(m["entry"]),m["target"]),(m["entry"],m["target"])
         for row in m["files"]:
             content=z.read(row["path"])
             assert len(content)==row["bytes"] and hashlib.sha256(content).hexdigest()==row["sha256"]
+            if native_target and native_sidecar(row["path"]):
+                assert target_image_matches(content,m["target"],library=True),(row["path"],m["target"])
             info=z.getinfo(row["path"])
             assert stat.S_IMODE(info.external_attr>>16)==row["mode"]
         z.extractall(extract_dir)
@@ -119,9 +129,11 @@ try:
     other_target = ("x86_64-unknown-linux-gnu" if native_receipt["target"] == "aarch64-unknown-linux-gnu"
                     else "aarch64-unknown-linux-gnu")
     for project in (REPO / "games/hop-demo", REPO / "games/room-demo"):
-        refused = command(project, ["export", other_target, "--output", f"blocked-{tag}.zip"], success=False)
-        assert refused["code"] == "desktop_scene_target", refused
+        plan = command(project, ["export", other_target, "--list-media"])
+        assert plan["files"] and not plan["omitted_media"], plan
         assert not (project / f"blocked-{tag}.zip").exists()
+        refused = command(project, ["export", "x86_64-apple-darwin", "--output", f"blocked-{tag}.zip"], success=False)
+        assert refused["code"] == "unsupported" and "supported" in refused["message"].lower(), refused
         no_staging(project)
     if a.linux_arm64_emulator:
         arm = command(native, ["export", "aarch64-unknown-linux-gnu", "--output", cross_zip])
@@ -138,6 +150,48 @@ try:
             )
             assert played.returncode == 0 and b"tick=487 score=3:1" in played.stdout, played
             print(f"ARM64 desktop export: {len(raw)} bytes, replayed 487 ticks/3:1 under QEMU user mode")
+    scene_wgpu = a.linux_arm64_wgpu
+    if scene_wgpu is None:
+        set_wgpu = os.environ.get("CARROT_WGPU_LIBRARY_AARCH64_UNKNOWN_LINUX_GNU")
+        if set_wgpu:
+            scene_wgpu = Path(set_wgpu)
+    if a.linux_arm64_emulator and other_target == "aarch64-unknown-linux-gnu" and scene_wgpu:
+        with tempfile.TemporaryDirectory() as work:
+            tmp = Path(work)
+            scene = tmp / "scene-project"
+            shutil.copytree(REPO / "games/screens-demo", scene,
+                            ignore=shutil.ignore_patterns("src", "src-browser", "web", "index.html",
+                                                          "sprout.web.json", "carrot.toml", "README.md"))
+            scene_zip = f"probe-scene-arm64-{tag}.zip"
+            env = os.environ.copy()
+            target_wgpu = str(scene_wgpu.resolve())
+            env["CARROT_WGPU_LIBRARY_AARCH64_UNKNOWN_LINUX_GNU"] = target_wgpu
+            env["CARROT_WGPU_LIBRARY"] = target_wgpu
+            scene_receipt = command(scene, ["export", "aarch64-unknown-linux-gnu",
+                                           "--output", scene_zip, "--engine", str(REPO)], timeout=1500, env=env)
+            assert scene_receipt["target"] == "aarch64-unknown-linux-gnu", scene_receipt
+            extract = tmp / "extract"
+            bundle, raw = verify_zip(scene, scene_zip, scene_receipt, extract)
+            entry = extract / bundle["entry"]
+            with entry.open("rb") as elf:
+                assert elf.read(20)[18:20] == b"\xb7\x00", "scene entry is not ARM64 ELF"
+            assert any(native_sidecar(row["path"]) for row in bundle["files"]), bundle
+            if a.linux_arm64_run_scene:
+                command_run = [str(a.linux_arm64_emulator.resolve()), "-L", str(a.linux_arm64_sysroot.resolve()),
+                               str(entry), "--frames", "5", "--software"]
+                if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
+                    command_run = ["xvfb-run", "-a", "-s", "-screen 0 1280x720x24 -nolisten tcp", *command_run]
+                elif not os.environ.get("DISPLAY"):
+                    raise AssertionError("--linux-arm64-run-scene needs DISPLAY or xvfb-run")
+                run_env = {k: os.environ[k] for k in ("HOME", "TMPDIR", "LANG", "DISPLAY", "XAUTHORITY",
+                                                       "XDG_RUNTIME_DIR") if k in os.environ}
+                run_env["PATH"] = os.defpath
+                ran = subprocess.run(command_run, cwd=extract, capture_output=True, timeout=120,
+                                     env=run_env)
+                assert ran.returncode == 0 and b"frames," in ran.stdout, (ran.stdout[-3000:], ran.stderr[-3000:])
+                print(f"ARM64 Studio scene export: {len(raw)} bytes, ran 5 frames under QEMU user mode")
+            else:
+                print(f"ARM64 Studio scene export: {len(raw)} bytes, manifest/target/native headers verified")
     denied=command(native,["export","android","--output",f"blocked-{tag}.apk"],success=False)
     assert denied["code"]=="mobile_export" and not (native/f"blocked-{tag}.apk").exists()
     denied=command(native,["export","desktop","--output",f"unsafe-{tag}.zip","--file","../outside"],success=False)

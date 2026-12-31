@@ -22,6 +22,18 @@ Put `@text:menu.play` in a world **Label**, **Screen Text** or **Screen Button**
 You can use the marker for a control's accessible name as well. Text without a
 marker is literal. To show the marker itself, type `@@text:menu.play`.
 
+List the font files each language needs in the same index. The paths are
+project-relative, use `.ttf`, `.otf`, `.ttc` or `.otc`, and are bundled into the
+exported game under `data/`:
+
+```json
+{"default":"en","languages":["en","es","ja"],
+ "fonts":{"es":["fonts/Inter-Espanol.ttf"],"ja":["fonts/NotoSansJP-Regular.otf"]}}
+```
+
+The exporter refuses a missing, linked or larger-than-32-MiB font, and keeps
+declared fonts even when unreferenced-media pruning is enabled.
+
 The native player and visual preview load the project default from the same
 files. A host that embeds Sprout can offer a language switch with
 `Playing.select_language("es")` without restarting the current scene. Runtime
@@ -93,7 +105,8 @@ fn greeting(texts: &mut GameTexts): Result<String, String> {
 
 Pass keys to catalog lookup as plain names; the `@text:` marker is for
 authored captions. `number`, `money`, and `date` use the selected language's
-Carrot `i18n` rules.
+Carrot `i18n` rules. Game systems can use `Res<Language>` for `number`, `short`,
+`percent`, `money`, and `date` formatting as well.
 
 In a game system, read the project catalog through its `Files` parameter. This
 uses the same approved overlays as the rest of the game's data. A real game

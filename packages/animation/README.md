@@ -24,7 +24,9 @@ machines for Sprout. Zero `unsafe` code; depends only on `sprout_math`.
   `retarget_pose`, `MorphWeights` / `blend_morph_weights`, `BlendSpace1D`,
   `extract_root_motion`, and `solve_two_bone_ik`.
 - **`state_machine`**: `AnimState`, `AnimTransition` (priority, easing,
-  any-state), `CrossfadeSnapshot`, `InterruptionMode`, and `AnimStateMachine`.
+  any-state; both serializable), `AnimStateMachineData` (`build()` validates
+  authored states/transitions and start index), `CrossfadeSnapshot`,
+  `InterruptionMode`, and `AnimStateMachine`.
 
 ## Verification
 

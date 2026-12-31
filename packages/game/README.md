@@ -342,11 +342,22 @@ plays. In place of a missing one there is a checkered cube, and the log says why
 
 What a file may hold:
 
-- GLB (glTF 2.0 binary) with its buffers and PNG or JPEG pictures inside. No `.gltf` with
-  files beside it, no Draco, Meshopt or KTX2, and no glTF extensions or `extras`.
-- Triangles without vertex colours. Joints, morph targets and animations make it a
+- GLB (glTF 2.0 binary), or `.gltf` with its local buffers and pictures beside it inside the
+  project. Absolute paths, parent traversal, links outside the project and network URLs are
+  refused. Pictures may be PNG, JPEG or KTX2. Meshopt, Draco geometry and KTX2/Basis textures
+  are read; when a required decoder is unavailable, the message says to install that provider or
+  re-export without the compression.
+- Vertex colours, normals, UVs, per-map texture transforms, unlit materials and HDR emissive
+  strength are drawn. Joints, morph targets and animations make it a
   [character](#animated-characters).
-- At most 100,000 triangles, 300,000 vertices, 64 MB, and pictures of 4096 pixels a side.
+- Optional unknown extensions and `extras` are skipped with a logged note instead of refusing
+  the model.
+- The single live-model limit profile is `ModelReadLimits.new()` in
+  [the importer README](../asset_import/README.md#project-model-files): 1,000,000 vertices and
+  triangles, a 136 MiB GLB (4 MiB JSON), 128 MiB of external sidecars, pictures up to 4096
+  pixels a side and a 256 MiB decoded picture budget. Static parts above 200,000 triangles are
+  split; larger skinned parts must be split before export. The eager packed-asset cooker keeps
+  its separate 8 MiB artifact ceiling.
 
 Models and materials are drawn in 3D scenes only. Metal reflects lights but not its
 surroundings, so a `metallic` of 1 looks dark. [Crate room](../../games/room-demo/README.md)
@@ -397,16 +408,19 @@ When a clip should change pitch with the game clock, use
 pitch by the effective game speed, clamped to the mixer range 0.05–8. At speed
 zero the chosen voice holds its sample cursor, including music/UI; ordinary
 music and UI keep playing. The `GameTime.sounds` switch disables this behavior.
-Changing speed while a cue is already playing does not restart it. Long native
-PCM16 WAVs use a bounded streaming decoder. For example, `music.seek(1800.0)`
-requests playback from the half-hour mark; `music.play()` resets the offset.
-The requested start is saved with the component, not the live audio-device
-cursor. Compressed streaming and gapless seek remain separate work.
+Changing speed while a cue is already playing does not restart it. Long WAV,
+Ogg Vorbis, MP3 and FLAC files (including tiny compressed files whose decoded
+PCM exceeds the short-clip limit) use bounded streaming decoders on their own
+refill threads. For example, `music.seek(1800.0)` requests playback from the
+half-hour mark; `music.play()` resets the offset. The requested start is saved
+with the component. In linked games, optional campaign audio receipts also save
+the exact live mixer cursor and fractional phase for restoration. Slow file
+reads stay off the frame and mixing callback.
 
 Every sound belongs to a bus: `effects` (a cue), `music` (a player), `dialogue` or `ui`.
 The resource `SoundLevels` holds the volume of each and of `all`.
 
-Sprout plays short WAV, Ogg Vorbis, MP3 and FLAC files through buffered decoding (with a bounded clip-size limit), and long native mono/stereo PCM16 WAV through streaming. It loads files
+Sprout plays short WAV, Ogg Vorbis, MP3 and FLAC files through buffered decoding (with a bounded clip-size limit), and long files of those formats through bounded streaming. It loads files
 up to 512 KB before they are needed; a larger one starts when it is loaded. Up to 64
 sounds are heard at once, and up to 64 cues can start in a frame. Without a sound device
 the game goes on and the console says that it is silent. If the device is unplugged,
@@ -1332,6 +1346,43 @@ removes it without restarting the base. Pausing the model holds both.
 Studio exposes the same fields for preview. An empty mask blends the whole
 pose, including morph weights; a named subtree preserves base morphs.
 Missing or non-unique bone names never apply a layer to an arbitrary joint.
+
+### Authored animation states
+
+States and transitions are ordinary serializable data. Attach
+`AnimationStates` next to a `Model3D`; the engine applies its `state` and
+`trigger` values before advancing the model clock, including on fixed
+root-motion ticks:
+
+```carrot
+let states = AnimationStates.new(
+    List.from([
+        AnimationState.new("Sway", "Sway", 1.0, true),
+        AnimationState.new("Hop", "Hop", 2.0, false),
+    ]),
+    List.from([
+        AnimationTransition.new("Sway", "Hop", "greet", 0.15),
+        AnimationTransition.new("Hop", "Sway", "calm", 0.25),
+    ]),
+    "Sway",
+)
+let _ = commands.spawn("Plant").with(Model3D.new("art/sapling.glb")).with(states)
+
+#[system]
+fn greet(plants: Query<&mut AnimationStates>) {
+    for states in plants.iter() {
+        states.request("greet") // or states.go("Hop")
+    }
+}
+```
+
+A transition matches `from` or any-state, its `trigger` and the highest
+`priority`; ties keep the earliest record. Its `fade` becomes the model's
+cross-fade duration, and the target state supplies clip, speed and looping.
+An empty `initial` starts at the first state. `request("...")` queues a trigger
+for the next engine update; `go("...")` changes state directly. Invalid or
+duplicate saved data is refused without changing the model. Studio lists the
+same component as built-in data so scenes can author and edit the graph.
 
 For custom rendering/attachments, the imported `Character` also exposes
 `bone_transform(&pose, "Hand")`, a model-space transform that can be composed

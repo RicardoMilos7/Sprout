@@ -11,6 +11,20 @@ function rgb(canvas,x,y){
   const scale=canvas.height/8;
   return Array.from(canvas.getContext("2d").getImageData(Math.floor(canvas.width/2+x*scale),Math.floor(canvas.height/2-y*scale),1,1).data).slice(0,3).join(",");
 }
+function click(doc,key){
+  const button=doc.querySelector(`button[data-sprout-key="${key}"]`);
+  require(button && !button.disabled,`missing enabled button ${key}`);
+  button.click();
+}
+async function load(frame){
+  const previous=frame.contentWindow?.sproutGarden?.app;
+  frame.src="./index.html";
+  await until(()=>{
+    const mounted=frame.contentWindow?.sproutGarden;
+    return mounted && mounted.app!==previous && frame.contentDocument.querySelector('[data-sprout-key="save"]');
+  },()=>`garden did not mount: ${frame.contentDocument?.querySelector("#status")?.textContent}`);
+  return frame.contentWindow.sproutGarden;
+}
 // Independent browser-pixel oracle for the production renderer. The game test
 // below additionally opens the actual originally exported Wasm page.
 export function verifyHost(){
@@ -45,25 +59,57 @@ export async function verify(){
   const host=verifyHost();
   const frame=document.createElement("iframe");
   frame.style.cssText="width:920px;height:780px;border:0";
-  frame.src="./index.html";document.body.append(frame);
+  const store=localStorage,key="sprout/slots/v1/org.sprout.game.sprout-world-demo/data/garden";
+  store.removeItem(key);
+  document.body.append(frame);
+  let originalSetItem,proto;
   try{
-    await until(()=>frame.contentWindow?.sproutGarden,()=>frame.contentDocument?.querySelector("#status")?.textContent);
-    const doc=frame.contentDocument, w=frame.contentWindow, mounted=w.sproutGarden, app=mounted.app, canvas=doc.querySelector("canvas");
+    let mounted=await load(frame);
+    let doc=frame.contentDocument,w=frame.contentWindow,app=mounted.app,canvas=doc.querySelector("canvas");
     const text=()=>doc.querySelector('[data-sprout-key="score"]')?.textContent;
     require(text()==="Seeds: 0","initial score missing");
+    require(doc.querySelector('[data-sprout-key="garden-title"]')?.textContent==="Seed Garden","authored screen title/data missing");
+    require(doc.querySelector('[data-sprout-key="garden-note"]')?.textContent==="Seed Garden — Collect the three seeds before the light fades.","authored screen text and ordinary data missing");
     require(rgb(canvas,-3,0)==="128,199,166","Gardener is not drawn");
     require(rgb(canvas,-1.5,0)==="242,193,78","seed is not drawn");
+    click(doc,"save");
+    await until(()=>store.getItem(key)!==null,"initial save did not reach browser Storage");
+    const saved=store.getItem(key);
+    require(saved.includes("Score")&&saved.includes("Seed"),"initial save lost game state");
     canvas.focus();
     canvas.dispatchEvent(new w.KeyboardEvent("keydown",{code:"ArrowRight",bubbles:true}));
     await until(()=>text()==="Seeds: 3",()=>`collection failed: ${text()} ${app.fault()}`);
     canvas.dispatchEvent(new w.KeyboardEvent("keyup",{code:"ArrowRight",bubbles:true}));
-    await until(()=>app.world.bodies.get("2").pose.x>1, "walker not moved");
+    await until(()=>app.world.bodies.get("2").pose.x>1,"walker not moved");
     const x=app.world.bodies.get("2").pose.x;
     require(rgb(canvas,-1.5,0)==="38,60,50","collected seed remains rendered");
     require(rgb(canvas,x,0)==="128,199,166","moved gardener not rendered");
     await new Promise(resolve=>setTimeout(resolve,150));
     require(app.world.bodies.get("2").pose.x===x,"released movement did not stop");
-    const t=app.timings().sort((a,b)=>a-b);
-    return JSON.stringify({browser:navigator.userAgent,firstMs:mounted.firstFrameMs,frames:t.length,p50Ms:t[Math.floor(t.length*.5)],p99Ms:t[Math.floor(t.length*.99)],x,score:text(),host,verified:"authored Stage, keyboard input, canvas pixels, score and release"});
-  }finally{frame.contentWindow?.sproutGarden?.app.dispose();frame.remove();}
+    proto=w.Storage.prototype;
+    originalSetItem=proto.setItem;
+    proto.setItem=function(k,v){if(k===key)throw new w.DOMException("Injected quota","QuotaExceededError");return originalSetItem.call(this,k,v);};
+    click(doc,"save");
+    await until(()=>doc.querySelector("#status").textContent.startsWith("slot garden:"),"refused write was not surfaced");
+    require(store.getItem(key)===saved,"failed save replaced previous checkpoint");
+    proto.setItem=originalSetItem;originalSetItem=null;
+    click(doc,"save");
+    await until(()=>store.getItem(key)!==saved,"new save did not replace initial checkpoint");
+    const saved3=store.getItem(key);
+    require(saved3.includes("Score")&&saved3.includes("Seed"),"save lost collected state");
+    const firstMs=mounted.firstFrameMs;
+    const fresh=await load(frame);
+    doc=frame.contentDocument;
+    require(text()==="Seeds: 0","fresh page did not reset live state");
+    click(doc,"load");
+    await until(()=>text()==="Seeds: 3",()=>`fresh page did not restore saved score: ${text()} ${fresh.app.fault()}`);
+    require(doc.querySelector('[data-sprout-key="garden-title"]')?.textContent==="Seed Garden","fresh page lost authored data screen");
+    await until(()=>fresh.app.timings().length>=120,"browser did not produce 120 frames",20000);
+    const t=fresh.app.timings().sort((a,b)=>a-b);
+    return JSON.stringify({browser:navigator.userAgent,firstMs,frames:t.length,p50Ms:t[Math.floor(t.length*.5)],p99Ms:t[Math.min(t.length-1,Math.floor(t.length*.99))],x,score:text(),host,verified:"authored Stage, authored screen/data, keyboard input, canvas pixels, real localStorage, quota refusal and fresh-page load"});
+  }finally{
+    if(originalSetItem)proto.setItem=originalSetItem;
+    frame.contentWindow?.sproutGarden?.app.dispose();
+    frame.remove();store.removeItem(key);
+  }
 }

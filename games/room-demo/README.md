@@ -17,7 +17,7 @@ something lies on it.
 | Way out | `Area` | Hears `Entered` |
 | Crates | `Model3D` with [crate.glb](art/crate.glb) | Nothing |
 | North walls | `Material` with colour, surface and normal maps | Nothing |
-| Sapling | `Model3D` with [sapling.glb](art/sapling.glb): joints, a morph target and three animations | `greet` plays "Sway", layers "Wave" on the Top bone and aims toward the walker in world space, then plays "Hop" beside it; a lantern follows the named Top bone |
+| Sapling | `Model3D` with [sapling.glb](art/sapling.glb): joints, a morph target and three animations; `AnimationStates` data | `furnish` writes Sway/Hop states and trigger transitions; `greet` sets `trigger` values, layers "Wave" on the Top bone and aims toward the walker in world space, then plays "Hop" beside it; a lantern follows the named Top bone |
 | Root-motion sapling | Another Model3D plus RootMotion, using the exact cubic keys from the same GLB | Hops by changing its owner transform on the fixed clock, with the imported root held in place |
 | Lamps, prize | `Model3D`, and a `Material` for the prize | `furnish` spawns them |
 
@@ -43,4 +43,9 @@ position while the game plays: this is game state, not just vertices
 moving in the renderer. The original SAPLING model, its weighted motion,
 and the root-held pose are shared by Studio and the player. The game test
 `Room root-motion sapling rises and lands through the furnished game Stage`
-checks the actual Startup system and simulation clock without a window.
+checks the actual Startup system and simulation clock without a window. The
+test `Room sapling data animation states hop and calm through the Stage` checks
+the authored `AnimationStates` graph, a system setting its values, the Model3D
+fade and clip wiring, and the named-bone lens attachment that uses the final
+layered and aimed pose. Studio's preview uses the same node fields and imported
+model pose.

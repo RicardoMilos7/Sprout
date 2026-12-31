@@ -337,6 +337,7 @@ or Vulkan with the packed path forced:
 SPROUT_SSAO_ONLY=1 SPROUT_TEST_GL=1 carrot run games/mesh-demo --locked -O0
 SPROUT_SSAO_ONLY=1 SPROUT_TEST_PACKED_DEPTH=1 carrot run games/mesh-demo --locked -O0
 SPROUT_SHADER_CUTOUT_ONLY=1 SPROUT_TEST_GL=1 carrot run games/mesh-demo --locked -O0
+SPROUT_SHADER_CUTOUT_ONLY=1 SPROUT_TEST_PACKED_DEPTH=1 carrot run games/mesh-demo --locked -O0
 ```
 
 With Mesa llvmpipe this exercises 101,376 GPU-versus-analytic pixels,

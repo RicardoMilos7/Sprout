@@ -52,6 +52,53 @@ recorded on the exact pin.
 Physical display, controller, touchscreen and screen-reader procedures are in
 [device qualification](device-qualification.md).
 
+## December 31 - Partial-issue follow-up (#163, #164, #165, #169, #178, #179, #180, #186, #187, #192, #193)
+
+Follow-up agents completed local implementation and focused test coverage for the
+previously partial issues. Exact-pin native results recorded centrally:
+
+- **#163 mods:** `packages/mods` 10/10, `packages/save_io` 12/12 and Player 185
+  tests cover all six content kinds, dependency/error reporting, path/ZIP/size
+  refusal, mod receipts and switching back safely.
+- **#164 translation:** `packages/l10n` 15/15, `packages/export` 20/20, Player 185
+  tests and the mounted Studio translations workspace test pass; declared language
+  fonts validate and export bundles required fonts. The 50k-key timing remains a
+  reference-PC gate.
+- **#165 saves:** `packages/save_io` 12/12 covers compressed campaigns, opt-out
+  field refusal, byte-limit refusal preserving old slots, atomic publish, metadata
+  and browser-readable receipts; reference-PC save-submit timing remains open.
+- **#169 screen designer:** `packages/screens` 30/30 and focused `editor/desktop`
+  tests cover grid columns, typed resource/event bindings, reusable pieces with
+  overrides/reset/update/error handling, language/size preview and mounted live
+  edits; the gated shared-library live-refresh test and a combined authored demo
+  remain open.
+- **#178 glTF:** `packages/asset_import` 37/37, Player 185 tests and script tests
+  9/9 cover sidecars, vertex colors, optional-extension notes, transforms/emissive/
+  unlit, Meshopt/Draco/Basis guidance, SMH5 pass-through, unified read limits and
+  the fuzz gate; long coverage-guided fuzz, configured providers and GPU pixels
+  remain open.
+- **#179 audio:** `packages/audio` 43/43, Player 185 tests and focused Game audio
+  tests cover four-codec bounded streaming, hour-long loop memory, nonblocking
+  producer, allocation-free mixing, pause/restore, save cursors, pitch following
+  game speed and scene playback; upstream #2337 seek latency and physical devices
+  remain open.
+- **#180 animation:** `packages/animation` 42/42, focused Game/Player/Editor tests
+  cover data-authored state/transition graphs, root motion and Studio preview;
+  Room demo compiles but cannot link without the native Jolt libraries here.
+- **#186 mesh/cutout:** Player 185 tests, focused render3d and game_shader 6/6 pass;
+  GPU benchmark/readback oracles remain hardware-gated.
+- **#187 lighting:** mounted scene-view/tile-pane lighting oracle, `tile_depth`
+  exact probes and `day_night_lamp` example added; level2d 15/15 and mounted oracle
+  test pass. Both examples compile on the exact pin, but runtime stopped before
+  rendering because `wgpu-native` was not available to the isolated example build;
+  real-GPU/physical display qualification remains open.
+- **#192 export targets:** target-aware scene packaging, image/header validation
+  and refusal reasons added; `packages/export` 20/20, CLI 2/2 and script 6/6 pass;
+  running packages on other real systems remains external.
+- **#193 web scenes:** world-profile payload/payload-builder and fresh Garden CLI
+  ZIP verifier/multipart checks added; CLI focused tests pass; native Jolt Hop/Room
+  browser physics remains explicitly refused and full browser execution pending.
+
 ## December 31 - Git plugin Studio flow (#191)
 
 The World panel's Git plugin flow now has an actual Radish Driver test in

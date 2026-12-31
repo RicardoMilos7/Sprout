@@ -1,0 +1,294 @@
+//! A mounted Studio scene view and the Tile map pane must show the same
+//! ambient colour/strength, radial lamp falloff and tile wall shadow. Expected
+//! channel values are computed here independently of `LightImage`.
+priv use images.{ColorType, Image, Rgba}
+priv use radish.{Driver, Input, Key, Modifiers}
+priv use sprout_level2d.{Atlas, Grid, LevelData, Light2d, Occluder, Pixel, TileDef}
+priv use sprout_math.Vec3f
+priv use tempfile.TempDir
+
+priv use pointer.{Pane, lens_of, mounted}
+priv use project.Project
+priv use studio.{Msg, Studio, studio_driver}
+priv use test_support.settle_startup
+priv use tiles.{TileEvent, fit}
+
+priv const ART: u32 = 0xc08040ff
+priv const AMBIENT: u32 = 0xff8040ff
+priv const LAMP_X: f64 = 48.0
+priv const LAMP_Y: f64 = 48.0
+priv const LAMP_RADIUS: f64 = 36.0
+priv const LAMP_STRENGTH: f64 = 4.0
+priv const MAP_X: f64 = -1.75
+priv const MAP_Y: f64 = 1.75
+// One pixel of a 16 px cell when a cell is 0.5 world units wide.
+priv const PIXEL_WORLD: f64 = 0.5 / 16.0
+
+/// Same radial reach as flat_art.wgsl and LightImage, computed directly from
+/// the authored channels for a point in level (layout) coordinates.
+priv fn expected(
+    art: u32,
+    ambient: u32,
+    energy: f64,
+    lx: f64,
+    ly: f64,
+    lamp_tint: u32,
+    strength: f64,
+    blocked: bool,
+): Rgba {
+    let dx = lx - LAMP_X
+    let dy = ly - LAMP_Y
+    let distance = (dx * dx + dy * dy).sqrt()
+    let away = (1.0 - distance / LAMP_RADIUS).clamp(0.0, 1.0)
+    let lamp_energy = strength * (lamp_tint & 255) as f64 / 255.0
+    let reach = if blocked { 0.0 } else { 1.0 - (-0.55 * lamp_energy * away * away * (3.0 - 2.0 * away)).exp() }
+    let mut out = [0 as u8; 3]
+    for i in 0..3 as usize {
+        let shift = 24 - 8 * i as u32
+        let base = (((ambient >> shift) & 255) as f64 * energy.clamp(0.0, 1.0)).round()
+        let tint = ((lamp_tint >> shift) & 255) as f64
+        let mask = (base + tint * reach).round().clamp(0.0, 255.0) as u32
+        let channel = ((art >> shift) & 255) as u32
+        out[i] = ((channel * mask + 127) / 255) as u8
+    }
+    Rgba.new(out[0], out[1], out[2], 255)
+}
+
+priv fn close(a: Rgba, b: Rgba, tolerance: i32): bool {
+    (a.r as i32 - b.r as i32).abs() <= tolerance
+        && (a.g as i32 - b.g as i32).abs() <= tolerance
+        && (a.b as i32 - b.b as i32).abs() <= tolerance
+        && a.a == b.a
+}
+
+priv fn scene_layout(ui: &Driver<Studio, Msg>, x: u32, y: u32): (f64, f64) {
+    let lens = lens_of(&ui.program, mounted(&ui.program, Pane.Two).unwrap())
+    let wx = lens.eye.x as f64 + (x as f64 + 0.5 - lens.cx) / lens.scale
+    let wy = lens.eye.y as f64 + (lens.cy - (y as f64 + 0.5)) / lens.scale
+    ((wx - MAP_X) / PIXEL_WORLD - 8.0, (MAP_Y - wy) / PIXEL_WORLD - 8.0)
+}
+
+priv fn scene_sample(ui: &mut Driver<Studio, Msg>, image: &Image, lx: f64, ly: f64): (Rgba, (f64, f64)) {
+    let lens = lens_of(&ui.program, mounted(&ui.program, Pane.Two).unwrap())
+    let world = Vec3f.new((MAP_X + (lx + 8.0) * PIXEL_WORLD) as f32, (MAP_Y - (ly + 8.0) * PIXEL_WORLD) as f32, 0.0)
+    let (px, py) = lens.project(world).unwrap()
+    let x = px.floor() as u32
+    let y = py.floor() as u32
+    let point = scene_layout(&*ui, x, y)
+    (image.get_pixel(x, y).unwrap(), point)
+}
+
+/// The destination window pixel that the tile canvas samples from source pixel
+/// (sx, sy), and the source pixel actually selected after nearest filtering.
+priv fn tile_destination(ui: &Driver<Studio, Msg>, sx: i32, sy: i32): (u32, u32, i32, i32) {
+    let node = &ui.program.tree.nodes[ui.program.tree.find_key("tile-canvas").unwrap()]
+    let (ox, oy, scale) = fit(node.bounds)
+    let x = (node.bounds.x + ox + (sx as f64 + 0.5) * scale).floor() as u32
+    let y = (node.bounds.y + oy + (sy as f64 + 0.5) * scale).floor() as u32
+    let actual_x = (((x as f64 + 0.5) - node.bounds.x - ox) / scale).floor() as i32
+    let actual_y = (((y as f64 + 0.5) - node.bounds.y - oy) / scale).floor() as i32
+    (x, y, actual_x, actual_y)
+}
+
+priv fn tile_source(ui: &Driver<Studio, Msg>, lx: f64, ly: f64): (i32, i32) {
+    let view = ui.program.model.tiles.view.unwrap().view()
+    let k = view.zoom_num as f64 / view.zoom_den as f64
+    (((lx - view.pan.x as f64) * k).floor() as i32, ((ly - view.pan.y as f64) * k).floor() as i32)
+}
+
+priv fn tile_layout_at(ui: &Driver<Studio, Msg>, sx: i32, sy: i32): (f64, f64) {
+    let view = ui.program.model.tiles.view.unwrap().view()
+    let k = view.zoom_num as f64 / view.zoom_den as f64
+    (view.pan.x as f64 + (sx as f64 + 0.5) / k, view.pan.y as f64 + (sy as f64 + 0.5) / k)
+}
+
+priv fn tile_sample(ui: &mut Driver<Studio, Msg>, image: &Image, lx: f64, ly: f64): (Rgba, (f64, f64)) {
+    let (sx, sy) = tile_source(&*ui, lx, ly)
+    let (x, y, actual_x, actual_y) = tile_destination(&*ui, sx, sy)
+    (image.get_pixel(x, y).unwrap(), tile_layout_at(&*ui, actual_x, actual_y))
+}
+
+priv fn press(ui: &mut Driver<Studio, Msg>, key: str) {
+    if !ui.click(key) {
+        if !ui.focus(key) {
+            panic(format("no {} to press", key).as_str())
+        }
+        let none = Modifiers { ctrl: false, shift: false, meta: false, alt: false }
+        let _ = ui.input(Input.KeyDown(Key.Enter, none))
+        let _ = ui.input(Input.KeyUp(Key.Enter, none))
+    }
+    settle_startup(ui)
+    ui.advance(0)
+    let _ = ui.program.frame()
+}
+
+priv fn seed(dir: &TempDir) {
+    fs
+        .write(
+            dir.join("scene.sprout.json").as_str(),
+            r#"{"version":2,"world":"0000000000000001","entities":[],"components":[]}"#.as_bytes(),
+        )
+        .unwrap()
+    let grid = Grid { kind: .Rect, width: 16, height: 16 }
+    let atlas = Atlas { width: 16, height: 16, tile_w: 16, tile_h: 16, margin: 0, gap: 0 }
+    let mut level = LevelData.empty(7, 7, grid, atlas, 1).unwrap()
+    level.palette.push(TileDef.sprite(1, 0))
+    for i in 0..49 as usize {
+        level.layers[0].cells[i] = 1
+    }
+    level.layout.lights.push(
+        Light2d { id: 1, center: Pixel.at(48, 48), radius: 36, rgba: 0xffffffff, strength256: 1024 },
+    )
+    level.layout.occluders.push(
+        Occluder {
+            id: 1,
+            origin: Pixel.at(64, 16),
+            vertices: [Pixel.at(0, 0), Pixel.at(4, 0), Pixel.at(4, 80), Pixel.at(0, 80)].to_list(),
+        },
+    )
+    level.validate().unwrap()
+    fs.write(dir.join("level.sprout.json").as_str(), json.to_string(&level).unwrap().as_bytes()).unwrap()
+    let mut px = List<u8>.new()
+    for _ in 0..256 {
+        px.extend_from_slice([192 as u8, 128, 64, 255][0..4])
+    }
+    let photo = Image.from_raw(16, 16, ColorType.Rgba8, px).unwrap()
+    fs.write(dir.join("tiles.png").as_str(), images.encode_png(&photo).unwrap().as_slice()).unwrap()
+}
+
+priv fn open(dir: &TempDir): Driver<Studio, Msg> {
+    let mut model = Studio.new(Project.open(dir.path()).unwrap()).unwrap()
+    model.code_offline = true
+    let mut ui = studio_driver(model, 1400.0, 1500.0)
+    settle_startup(&mut ui)
+    ui.program.send(Msg.NodeInside(false))
+    ui.program.send(Msg.NodeMake("TileMap".to_string()))
+    ui.program.send(Msg.NodeSet("texture".to_string(), "tiles.png".to_string()))
+    ui.program.send(Msg.NodeSet("cell".to_string(), "0.5".to_string()))
+    for (field, value) in [("position.0", "-1.75"), ("position.1", "1.75")] {
+        ui.program.send(Msg.Draft(field.to_string(), value.to_string()))
+        ui.program.send(Msg.Commit)
+    }
+    ui.program.send(Msg.NodeInside(false))
+    ui.program.send(Msg.NodeMake("AmbientLight2D".to_string()))
+    // Keep the light entity's editor marker away from the checked map pixels.
+    for (field, value) in [("position.0", "50"), ("position.1", "50")] {
+        ui.program.send(Msg.Draft(field.to_string(), value.to_string()))
+        ui.program.send(Msg.Commit)
+    }
+    ui.program.send(Msg.NodeSet("energy".to_string(), "1".to_string()))
+    ui.program.send(Msg.ViewportSelect(List<String>.new()))
+    ui.advance(0)
+    let _ = ui.program.frame()
+    ui
+}
+
+priv fn set_ambient(ui: &mut Driver<Studio, Msg>, energy: &str, color: &str) {
+    let mut id = String.new()
+    for row in ui.program.model.editor.scene().node_rows() {
+        if row.node.kind.as_str() == "AmbientLight2D" {
+            id = row.entity.clone()
+        }
+    }
+    assert(!id.is_empty())
+    ui.program.send(Msg.ViewportSelect([id].to_list()))
+    ui.program.send(Msg.NodeSet("energy".to_string(), energy.to_string()))
+    ui.program.send(Msg.Color(color.to_string()))
+    ui.program.send(Msg.ViewportSelect(List<String>.new()))
+    ui.advance(0)
+    let _ = ui.program.frame()
+}
+
+priv fn open_tiles(ui: &mut Driver<Studio, Msg>) {
+    ui.program.send(Msg.Open("tiles".to_string()))
+    ui.advance(0)
+    ui.program.send(Msg.Tiles(TileEvent.Open("level.sprout.json".to_string())))
+    let deadline = time.Instant.now()
+    while ui.program.model.tiles.loading || ui.program.model.tiles.docs.is_empty() {
+        ui.advance(1)
+        if deadline.elapsed().as_millis() > 5000 {
+            panic("level open did not settle")
+        }
+        time.sleep(time.Duration.from_millis(1))
+    }
+    ui.advance(0)
+    press(ui, "tile-part-map")
+    press(ui, "level-lit")
+    // Keep the light image, but leave Map mode so its wall outlines and lamp
+    // handles are not painted over the checked pixels.
+    press(ui, "tile-part-paint")
+}
+
+test "the mounted scene view and tile pane show identical ambient, lamp and wall shadow pixels" {
+    let dir = TempDir.new().unwrap()
+    seed(&dir)
+    let mut ui = open(&dir)
+    let points = [
+        ("lamp centre", 48.0, 48.0, false, 0),
+        ("lamp falloff", 30.0, 48.0, false, 1),
+        ("behind wall", 80.0, 48.0, true, 0),
+        ("outside radius", 0.0, 48.0, false, 0),
+    ]
+    let mut day_scene = List<Rgba>.new()
+    let day = ui.screenshot().unwrap()
+    for (_name, lx, ly, _, _) in points {
+        let (pixel, _) = scene_sample(&mut ui, &day, lx, ly)
+        assert_eq(pixel, Rgba.new(192, 128, 64, 255))?
+        day_scene.push(pixel)
+    }
+    open_tiles(&mut ui)
+    let mut day_tile = List<Rgba>.new()
+    let image = ui.screenshot().unwrap()
+    for (_name, lx, ly, _, _) in points {
+        let (pixel, _) = tile_sample(&mut ui, &image, lx, ly)
+        assert_eq(pixel, Rgba.new(192, 128, 64, 255))?
+        day_tile.push(pixel)
+    }
+
+    set_ambient(&mut ui, &"0.5", &"#ff8040")
+    let night_tile_image = ui.screenshot().unwrap()
+    let mut night_tile = List<Rgba>.new()
+    for (name, lx, ly, blocked, tolerance) in points {
+        let (pixel, at) = tile_sample(&mut ui, &night_tile_image, lx, ly)
+        let want = expected(ART, AMBIENT, 0.5, at.0, at.1, 0xffffffff, LAMP_STRENGTH, blocked)
+        if !close(pixel, want, tolerance) {
+            panic(format("tile {name}: got {:?} want {:?}", pixel, want).as_str())
+        }
+        night_tile.push(pixel)
+    }
+    // Uniform regions are exact authored values, not just close.
+    assert_eq(night_tile[0], Rgba.new(192, 128, 64, 255))?
+    assert_eq(night_tile[2], Rgba.new(96, 32, 8, 255))?
+    assert_eq(night_tile[3], Rgba.new(96, 32, 8, 255))?
+
+    ui.program.send(Msg.Open("scene".to_string()))
+    ui.advance(0)
+    let _ = ui.program.frame()
+    let night_scene_image = ui.screenshot().unwrap()
+    for i in 0..points.len() {
+        let (name, _lx, _ly, blocked, tolerance) = points[i]
+        let (pixel, at) = scene_sample(&mut ui, &night_scene_image, points[i].1, points[i].2)
+        let want = expected(ART, AMBIENT, 0.5, at.0, at.1, 0xffffffff, LAMP_STRENGTH, blocked)
+        if !close(pixel, want, tolerance) {
+            panic(format("scene {name}: got {:?} want {:?}", pixel, want).as_str())
+        }
+        if tolerance == 0 && !blocked && i == 0 {
+            assert_eq(pixel, Rgba.new(192, 128, 64, 255))?
+        }
+        if blocked {
+            assert_eq(pixel, Rgba.new(96, 32, 8, 255))?
+        }
+        if !close(pixel, night_tile[i], 2) {
+            panic(format("scene/tile {name}: {:?} vs {:?}", pixel, night_tile[i]).as_str())
+        }
+    }
+    assert_eq(day_scene.len(), 4)?
+    assert_eq(day_tile.len(), 4)?
+    println(
+        "PASS mounted scene and tile pane lighting: day 4/4 exact per pane; night lamp centre/falloff/wall/far = {:?} / {:?} / {:?} / {:?}",
+        night_tile[0],
+        night_tile[1],
+        night_tile[2],
+        night_tile[3],
+    )
+}

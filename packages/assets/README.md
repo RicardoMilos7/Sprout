@@ -109,6 +109,11 @@ shipped games do not need to link the offline codecs. No modern skinned
 animation, shader compiler, audio mixer or complete 3D resource pipeline is
 implied by these interchange types.
 
+Live project models (`.glb`, or `.gltf` with local sidecars) are read directly by
+`sprout_asset_import.ModelSource` with its single `ModelReadLimits` profile and are not limited
+to the 8 MiB cooked AssetStore payload above; see
+[project model files](../asset_import/README.md#project-model-files).
+
 Limits per operation: 512 catalog records, 64 dependencies per record, 16 KiB
 sidecar, 8 MiB per source or runtime payload, 32 MiB for a batch or pack.
 Scene text is limited to 1 MiB and 1,024 entities. Texture dimensions are
