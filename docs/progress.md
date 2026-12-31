@@ -493,6 +493,13 @@ The pinned compiler checked the Player targets, and the separate Stage
 example above ran on the native thread. Physical input-to-screen timings
 still require a real desktop.
 
+The World → Cost inspector reports the last frame's simulation-owner wait
+for parallel worker batches and the actual worker lanes that executed each
+system. Profiles do not take part in simulation state or hashes.
+The native exact-pin Game tests verified two independently active workers,
+serial/parallel replay parity and zero additional warmed heap requests.
+All three mailbox and named-tick checks also passed under ThreadSanitizer.
+
 ## Evidence conventions
 
 Report the precise commands, compiler identity and target, debug/release profile, test totals, and any unverified platforms. Keep measurements separate from performance goals.
