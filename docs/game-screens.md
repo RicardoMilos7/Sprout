@@ -549,3 +549,31 @@ code and the previous code in `commands.rebind` to persist a personal
 override, without changing the project's authored input map. The Keys
 window of [Ledger of the Realm](../games/realm-demo) is a working example.
 A focused text field keeps normal editing and clipboard shortcuts.
+## Authoring screen files from tools
+
+`ScreenDraft` in `sprout_screens` edits the same document the game loads.
+Insert controls, move them between rows and columns, set their properties, or
+replace a subtree. A batch that would make an invalid screen leaves the file
+and its undo history unchanged. A successful batch returns the matching small
+runtime changes for a preview. Call `write()` for the canonical screen file.
+
+```carrot
+priv use sprout_screens.{AuthorEdit, ScreenDraft, ScreenFile, Ui}
+
+fn add_options(): Result<String, String> {
+    let document = ScreenFile.new(Ui.column([Ui.button("Play").key("play")]))
+    let mut draft = ScreenDraft.open(document.write().as_str())?
+    let _ = draft.edit([AuthorEdit.Insert {
+        parent: List<u32>.new(),
+        at: 1,
+        element: Ui.button("Options").key("options"),
+    }].to_list())?
+    Result.Ok(draft.write())
+}
+```
+
+Give movable elements stable keys. Indices in an edit start at zero, from
+the root; a move's destination is relative to the tree before the move.
+`preview` takes any `Values` provider, such as a tool's example rows and
+strings, and returns both the runtime view and unresolved binding names
+without changing the original document. This API is headless.

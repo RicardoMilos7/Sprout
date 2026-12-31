@@ -1,0 +1,326 @@
+//! Transactional, renderer-neutral screen authoring. Commands manipulate the
+//! actual runtime view tree; there is no second layout or serialization model.
+priv use json
+
+priv use change.{Change, apply, compare}
+priv use element.{MAX_DEPTH, MAX_ELEMENTS, Setting, Ui}
+priv use file.{ScreenFile, Values, fill_in}
+priv use rich.Markup
+
+priv const MAX_STEPS: usize = 96
+priv const MAX_HISTORY: usize = 16 * 1024 * 1024
+priv const MAX_BATCH: usize = 256
+priv const MAX_DOCUMENT: usize = 4 * 1024 * 1024
+
+/// Addresses are zero-based child indices starting at the root. Move
+/// destinations and insertion positions refer to the tree before the move.
+enum AuthorEdit : Clone, Debug, Serialize, Deserialize {
+    Insert { parent: List<u32>, at: usize, element: Ui },
+    Remove { at: List<u32> },
+    Move { from: List<u32>, parent: List<u32>, at: usize },
+    Replace { at: List<u32>, element: Ui },
+    Settings { at: List<u32>, props: List<Setting> },
+}
+
+priv struct Step {
+    old: List<Change>,
+    new: List<Change>,
+    bytes: usize,
+}
+
+/// An editable screen, with compact inverse changes rather than full
+/// historical copies of its trees and tables.
+struct ScreenDraft {
+    priv screen: ScreenFile,
+    priv before: List<Step>,
+    priv after: List<Step>,
+    priv bytes: usize,
+}
+
+ScreenDraft {
+    /// Validate the same versioned document that the player reads.
+    fn open(text: str): Result<ScreenDraft, String> {
+        if text.len() > MAX_DOCUMENT {
+            return Result.Err("Screen document exceeds 4 MiB.".to_string())
+        }
+        let screen = ScreenFile.read(text)?
+        Result.Ok(ScreenDraft { screen, before: .new(), after: .new(), bytes: 0 })
+    }
+
+    fn root(&self): &Ui {
+        &self.screen.root
+    }
+
+    fn write(&self): String {
+        self.screen.write()
+    }
+
+    /// Resolve examples with the game's own binder without touching the
+    /// authored document. Missing names are returned alongside the preview.
+    fn preview<V: Values>(&self, values: &V, marks: &Markup): (Ui, List<String>) {
+        fill_in(self.root(), values, marks)
+    }
+
+    /// A drop, move or property edit is all-or-nothing. The returned runtime
+    /// delta is suitable for updating a preview without losing widget state.
+    fn edit(&mut self, commands: List<AuthorEdit>): Result<List<Change>, String> {
+        if commands.len() > MAX_BATCH {
+            return Result.Err("Too many edit commands in one screen transaction.".to_string())
+        }
+        let mut next = self.screen.root.clone()
+        for action in commands.into_iter() {
+            act(&mut next, action)?
+            guard_count(&next)?
+        }
+        if next == self.screen.root {
+            return Result.Ok(.new())
+        }
+        check(&next)?
+        let old = compare(&next, &self.screen.root)
+        let new = compare(&self.screen.root, &next)
+        let reversed_size = json.to_string(&old).map_err(|why| format("{}", why))?.len()
+        let cost = reversed_size + json.to_string(&new).map_err(|why| format("{}", why))?.len()
+        if cost > MAX_HISTORY {
+            return Result.Err("This change exceeds the screen undo budget.".to_string())
+        }
+        for item in self.after.iter() {
+            self.bytes -= item.bytes
+        }
+        self.after.clear()
+        while self.before.len() >= MAX_STEPS || self.bytes > MAX_HISTORY - cost {
+            self.bytes -= self.before.remove(0).bytes
+        }
+        self.screen.root = next
+        self.before.push(Step { old, new: new.clone(), bytes: cost })
+        self.bytes += cost
+        Result.Ok(new)
+    }
+
+    fn undo(&mut self): Result<List<Change>, String> {
+        self.step(true)
+    }
+
+    fn redo(&mut self): Result<List<Change>, String> {
+        self.step(false)
+    }
+
+    priv fn step(&mut self, back: bool): Result<List<Change>, String> {
+        let step = (if back { self.before.pop() } else { self.after.pop() }).ok_or(
+            "No screen edit in this direction.".to_string(),
+        )?
+        let changes = if back { step.old.clone() } else { step.new.clone() }
+        let mut next = self.screen.root.clone()
+        for change in changes.iter() {
+            if !apply(&mut next, change.clone()) {
+                if back {
+                    self.before.push(step)
+                } else {
+                    self.after.push(step)
+                }
+                return Result.Err("Screen edit no longer matches the document.".to_string())
+            }
+        }
+        self.screen.root = next
+        if back {
+            self.after.push(step)
+        } else {
+            self.before.push(step)
+        }
+        Result.Ok(changes)
+    }
+}
+
+/// Bound the walk before asking the runtime validator to recurse.
+priv fn guard_count(root: &Ui): Result<(), String> {
+    let mut budget = MAX_ELEMENTS
+    count_bounded(root, &mut budget, 1)
+}
+
+priv fn count_bounded(root: &Ui, budget: &mut usize, depth: usize): Result<(), String> {
+    if depth > MAX_DEPTH || *budget == 0 {
+        return Result.Err("Screen exceeds its depth or element count limit.".to_string())
+    }
+    *budget -= 1
+    if root.items.len() > *budget {
+        return Result.Err("Screen exceeds its element count limit.".to_string())
+    }
+    for child in root.items.iter() {
+        count_bounded(&child, budget, depth + 1)?
+    }
+    Result.Ok(())
+}
+
+priv fn check(root: &Ui): Result<(), String> {
+    if let Option.Some(why) = root.problem() {
+        return Result.Err(why)
+    }
+    if json.to_string_pretty(&ScreenFile.new((*root).clone())).map_err(|why| format("{}", why))?.len() > MAX_DOCUMENT {
+        return Result.Err("Screen document exceeds 4 MiB.".to_string())
+    }
+    Result.Ok(())
+}
+
+priv fn reach(root: &mut Ui, path: [u32]): Result<&mut Ui, String> {
+    if path.is_empty() {
+        return Result.Ok(&mut *root)
+    }
+    let i = path[0] as usize
+    if i >= root.items.len() {
+        return Result.Err("No element at the given screen address.".to_string())
+    }
+    reach(&mut root.items[i], path[1..path.len()])
+}
+
+priv fn cut(root: &mut Ui, path: [u32]): Result<Ui, String> {
+    if path.is_empty() {
+        return Result.Err("The screen root cannot be removed.".to_string())
+    }
+    let n = path.len() - 1
+    let parent = reach(root, path[0..n])?
+    let i = path[n] as usize
+    if i >= parent.items.len() {
+        return Result.Err("No element at the given screen address.".to_string())
+    }
+    Result.Ok(parent.items.remove(i))
+}
+
+priv fn insert(root: &mut Ui, parent: [u32], at: usize, element: Ui): Result<(), String> {
+    let to = reach(root, parent)?
+    if at > to.items.len() {
+        return Result.Err("There is no child position at the destination.".to_string())
+    }
+    to.items.insert(at, element)
+    Result.Ok(())
+}
+
+priv fn act(root: &mut Ui, command: AuthorEdit): Result<(), String> {
+    match command {
+        AuthorEdit.Insert { parent, at, element } => insert(root, parent.as_slice(), at, element),
+        AuthorEdit.Remove { at } => cut(root, at.as_slice()).map(|_| ()),
+        AuthorEdit.Replace { at, element } => {
+            *reach(root, at.as_slice())? = element
+            Result.Ok(())
+        }
+        AuthorEdit.Settings { at, props } => {
+            reach(root, at.as_slice())?.set = props
+            Result.Ok(())
+        }
+        AuthorEdit.Move { from, parent, at } => {
+            if from.is_empty() {
+                return Result.Err("The screen root cannot be moved.".to_string())
+            }
+            let mut parent = parent
+            let mut at = at
+            let n = from.len() - 1
+            let same = (0..n.min(parent.len())).all(|i| from[i] == parent[i])
+            if same && parent.len() == n && (from[n] as usize) < at {
+                at -= 1
+            } else if same && parent.len() > n {
+                if from[n] == parent[n] {
+                    return Result.Err("An element cannot be moved inside itself.".to_string())
+                }
+                if from[n] < parent[n] {
+                    parent[n] -= 1
+                }
+            }
+            let node = cut(root, from.as_slice())?
+            insert(root, parent.as_slice(), at, node)
+        }
+    }
+}
+
+test "screen draft inserts, nests, resizes and reorders in one transaction" {
+    let initial = ScreenFile.new(Ui.column([
+                Ui.text("Head").key("title"),
+                Ui.row([Ui.button("Close").key("close")]).key("toolbar"),
+            ])).write()
+    let mut draft = ScreenDraft.open(initial.as_str()).unwrap()
+    let delta = draft
+        .edit(
+            [
+                AuthorEdit.Insert {
+                    parent: [1 as u32].to_list(),
+                    at: 1,
+                    element: Ui.button("More").key("more"),
+                },
+                AuthorEdit.Move { from: [0 as u32].to_list(), parent: [1 as u32].to_list(), at: 0 },
+                AuthorEdit.Settings {
+                    at: [0 as u32, 0].to_list(),
+                    props: [Setting.Text("Welcome".to_string()), Setting.Width(120.0)].to_list(),
+                },
+                AuthorEdit.Move { from: [0 as u32, 2].to_list(), parent: [0 as u32].to_list(), at: 1 },
+            ].to_list(),
+        )
+        .unwrap()
+    let mut actual = ScreenFile.read(initial.as_str()).unwrap().root
+    for edit in delta.into_iter() {
+        assert(apply(&mut actual, edit))?
+    }
+    assert_eq(&actual, draft.root())?
+    assert_eq(draft.root().items[0].items[1].key.as_str(), "more")?
+    let captured = draft.write()
+    assert_eq(ScreenFile.read(captured.as_str()).unwrap().write(), captured)?
+    let _: List<Change> = draft.undo().unwrap()
+    assert_eq(draft.write(), initial)?
+    let _: List<Change> = draft.redo().unwrap()
+    assert_eq(draft.write(), captured)?
+}
+
+test "invalid moves or edits to leaf nodes do not leak a partial screen draft" {
+    let initial = ScreenFile.new(Ui.column([Ui.row([Ui.text("x").key("x")]).key("row")])).write()
+    let mut draft = ScreenDraft.open(initial.as_str()).unwrap()
+    let bad = draft.edit(
+        [
+            AuthorEdit.Settings { at: [0 as u32, 0].to_list(), props: [Setting.Text("y".to_string())].to_list() },
+            AuthorEdit.Move { from: [0 as u32].to_list(), parent: [0 as u32, 0].to_list(), at: 0 },
+        ].to_list(),
+    )
+    assert(bad.is_err())?
+    assert_eq(draft.write(), initial)?
+    let bad = draft.edit(
+        [
+            AuthorEdit.Insert { parent: [0 as u32, 0].to_list(), at: 0, element: Ui.button("Child") },
+        ].to_list(),
+    )
+    assert(bad.is_err())?
+    assert(draft.undo().is_err())?
+    assert_eq(draft.write(), initial)?
+}
+
+priv struct ExampleValues {}
+ExampleValues : Values {
+    fn value(&self, name: str): Option<String> {
+        if name == "gold" {
+            Option.Some("125".to_string())
+        } else {
+            Option.None
+        }
+    }
+    fn rows(&self, name: str): Option<List<Map<String, String>>> {
+        Option.None
+    }
+}
+
+test "preview uses runtime bindings and one label edit patches only one of 2,000 elements" {
+    let rows = (0..2000).map(|i| Ui.text("{{gold}}").key(format("row-{}", i).as_str())).collect<List<Ui>>()
+    let original = ScreenFile.new(Ui.column_of(rows)).write()
+    let mut draft = ScreenDraft.open(original.as_str()).unwrap()
+    let patch = draft
+        .edit(
+            [
+                AuthorEdit.Settings {
+                    at: [1999 as u32].to_list(),
+                    props: [Setting.Text("{{missing}}".to_string())].to_list(),
+                },
+            ].to_list(),
+        )
+        .unwrap()
+    assert_eq(patch.len(), 1)?
+    assert(json.to_string(&patch).unwrap().len() < 128)?
+    let (screen, missing) = draft.preview(&ExampleValues {}, &Markup.default())
+    assert_eq(missing, ["missing".to_string()].to_list())?
+    assert_eq(screen.items[1].set[0], Setting.Text("125".to_string()))?
+    assert_eq(screen.items[1999].key.as_str(), "row-1999")?
+    let _: List<Change> = draft.undo().unwrap()
+    assert_eq(draft.write(), original)?
+}
