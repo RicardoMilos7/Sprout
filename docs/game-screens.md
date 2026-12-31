@@ -396,6 +396,15 @@ a focusable screen element for it. In Atlas, Previous/Next updates that selectio
 land carries the same tooltip, menu and drag/drop actions as the map. A real screen element
 also gives the place a stable focus target and name for assistive technology.
 
+## Touchscreen
+
+A short tap presses a button or selects a table row. Hold for half a second to open the
+context menu, or the tooltip if there is no menu. If there are both, keep holding for
+about another three quarters of a second to switch from the menu to the tooltip. Lifting
+after a hold does not click the original widget. Sliding vertically scrolls a table; begin
+a table row drag sideways, then move toward its destination and lift. Touch can move a
+window at its title and resize it at a wider, 14-logical-pixel edge.
+
 ## Shortcuts
 
 `Ui.button("Armies").shortcut("armies")` is pressed by the action `armies` of
@@ -443,7 +452,7 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
 - A game cannot draw an element of its own or use other widgets of Radish.
 - A place in the world has a tooltip only for a pointer, not for the keyboard or a controller.
-- On a touchscreen, there is no way to open a context menu yet.
+- Native touch gestures have packet tests; physical touchscreen behavior still needs a device run.
 - **Shortcuts** are single keys or buttons, not chords such as Ctrl+S.
 - A text that is exactly as wide as its box can wrap one word too early
   ([carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286)). A `width` with some room

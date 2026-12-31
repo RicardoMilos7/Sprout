@@ -1,0 +1,238 @@
+//! Native game-screen touch handoff. The ordinary Radish translator still
+//! owns the primary finger, but a possible long press is not a click until
+//! its gesture has been decided.
+priv use radish.{App, Input, Kind, Program, WindowInput}
+priv use window.{TouchEvent, TouchPhase, WindowEvent}
+
+priv use frames.window_of
+priv use haul.screens_pointer
+priv use hud.{HudMsg, HudWindow}
+priv use input.Controls
+priv use table_view.TABLE_SHEET
+priv use tips.Over
+
+priv const OPEN_MS: u64 = 500
+priv const BOTH_MS: u64 = 1_250
+priv const SLOP: f64 = 10.0
+priv const TOUCH_EDGE: f64 = 14.0
+
+priv enum Mode : Copy, Clone, Eq {
+    Waiting,
+    Dragging,
+    Scrolling,
+    Menu,
+    Tip,
+}
+priv struct Contact : Clone {
+    first: TouchEvent,
+    at: (f64, f64),
+    last: (f64, f64),
+    began: u64,
+    world: bool,
+    window: bool,
+    scroll: bool,
+    mode: Mode,
+    tip: Option<(Over, usize)>,
+}
+
+/// One contact per game window. Synthetic packet tests pass their own
+/// monotonic time, so no sleeps, timer drift or host event synthesis is needed.
+struct TouchHands {
+    priv contact: Option<Contact>,
+}
+TouchHands {
+    fn new(): TouchHands {
+        TouchHands { contact: Option.None }
+    }
+    fn clear(&mut self) {
+        self.contact = Option.None
+    }
+
+    /// Advance a held finger before sending the game's next input frame.
+    fn advance<A: App<M> + HudWindow, M: Clone + HudMsg>(&mut self, app: &mut Program<A, M>, now: u64) {
+        let mut hand = self.contact.clone() orelse return
+        if !app.model.hud_listens() {
+            return
+        }
+        let elapsed = now.saturating_sub(hand.began)
+        let seen = app.tree.now_ms as f64
+        let (x, y) = hand.at
+        if hand.mode == Mode.Waiting && elapsed >= OPEN_MS {
+            let screens = &mut app.model.hud_mut().screens
+            screens.pointer = Option.Some(hand.at)
+            screens.by_keys = false
+            let (over, depth) = screens.over(&app.tree)
+            hand.tip = over.map(|t: Over| (t, depth))
+            if screens_pointer(&mut *app, &Input.ContextMenu(x, y)) {
+                hand.mode = Mode.Menu
+            } else if let Option.Some((tip, level)) = hand.tip.clone() {
+                let screens = &mut app.model.hud_mut().screens
+                let _ = screens.tips.pin(seen, Option.Some(tip), level, app.tree.focus_id)
+                app.view_dirty = true
+                hand.mode = Mode.Tip
+            }
+        }
+        if hand.mode == Mode.Menu && elapsed >= BOTH_MS {
+            if let Option.Some((tip, level)) = hand.tip.take() {
+                let screens = &mut app.model.hud_mut().screens
+                let _ = screens.close_popup()
+                let _ = screens.tips.pin(seen, Option.Some(tip), level, app.tree.focus_id)
+                app.view_dirty = true
+                hand.mode = Mode.Tip
+            }
+        }
+        self.contact = Option.Some(hand)
+    }
+
+    /// True if this packet belongs to a game-screen gesture. Noninteractive
+    /// scene input and secondary touches go through the ordinary host path.
+    fn packet<A: App<M> + HudWindow, M: Clone + HudMsg>(
+        &mut self,
+        app: &mut Program<A, M>,
+        translator: &mut WindowInput,
+        controls: &mut Controls,
+        event: &WindowEvent,
+        area: [f64; 4],
+        now: u64,
+    ): bool {
+        let t = match *event {
+            WindowEvent.Touch(t) => t.clone(),
+            _ => return false,
+        }
+        let logical = t.position.to_logical(translator.scale)
+        let (x, y) = (logical.x, logical.y)
+        if self.contact.is_none() {
+            if t.phase != TouchPhase.Started || !app.model.hud_listens() {
+                return false
+            }
+            let screens = &app.model.hud().screens
+            let (node, world) = screens.node_at(&app.tree, x, y)
+            // Opt in any interactive game-screen location; a world without
+            // an authored spot keeps the engine's existing raw touch path.
+            if node.is_none() && !(world && !screens.ground.set.is_empty()) {
+                return false
+            }
+            if translator.touch.is_some() {
+                return false
+            }
+            let _ = translator.translate(event)
+            let tree = &app.tree
+            let edge = match node {
+                Option.Some(i) => window_of(&app.tree, i).is_some_and(|pair| {
+                    let b = tree.nodes[pair.1].bounds
+                    x - b.x < TOUCH_EDGE
+                        || b.x + b.width - x < TOUCH_EDGE
+                        || y - b.y < 34.0
+                        || b.y + b.height - y < TOUCH_EDGE
+                }),
+                Option.None => false,
+            }
+            let scroll = match node {
+                Option.Some(i) => has_scroll(&app.tree, i),
+                Option.None => false,
+            }
+            // Let the game derive the world beneath this finger before the
+            // hold threshold, without delivering a gameplay touch press.
+            controls.pointer_event(&WindowEvent.CursorMoved { position: t.position }, area, false)
+            self.contact = Option.Some(Contact {
+                first: t,
+                at: (x, y),
+                last: (x, y),
+                began: now,
+                world,
+                window: edge,
+                scroll,
+                mode: Mode.Waiting,
+                tip: Option.None,
+            })
+            return true
+        }
+        let mut hand = self.contact.take().unwrap()
+        if t.id != hand.first.id {
+            self.contact = Option.Some(hand)
+            return false
+        }
+        let _ = translator.translate(event)
+        controls.pointer_event(&WindowEvent.CursorMoved { position: t.position }, area, false)
+        match t.phase {
+            TouchPhase.Moved => {
+                let dx = x - hand.at.0
+                let dy = y - hand.at.1
+                if hand.mode == Mode.Waiting && dx.abs().max(dy.abs()) >= SLOP {
+                    hand.mode = if hand.scroll && !hand.window && dy.abs() > dx.abs() {
+                        Mode.Scrolling
+                    } else {
+                        let screens = &mut app.model.hud_mut().screens
+                        let node = screens.node_at(&app.tree, hand.at.0, hand.at.1).0
+                        let grabbed = match node {
+                            Option.Some(i) if hand.window => screens.grab_window(
+                                &app.tree,
+                                i,
+                                hand.at.0,
+                                hand.at.1,
+                                TOUCH_EDGE,
+                            ),
+                            _ => false,
+                        }
+                        if !grabbed {
+                            send(app, Input.Down(hand.at.0, hand.at.1))
+                        }
+                        Mode.Dragging
+                    }
+                }
+                if hand.mode == Mode.Scrolling {
+                    send(app, Input.Scroll(hand.at.0, hand.at.1, hand.last.0 - x, hand.last.1 - y))
+                } else if hand.mode == Mode.Dragging {
+                    send(app, Input.Move(x, y))
+                }
+                hand.last = (x, y)
+                self.contact = Option.Some(hand)
+            }
+            TouchPhase.Ended => {
+                // Some hosts coalesce motion into the final packet. A
+                // distant release must not open a menu at the old location.
+                if hand.mode == Mode.Waiting && (x - hand.at.0).abs().max((y - hand.at.1).abs()) >= SLOP {
+                    return true
+                }
+                // A late Ended can arrive in the same poll as the first frame
+                // due to show the menu, so test the same clock before clicking.
+                self.contact = Option.Some(hand)
+                self.advance(app, now)
+                let hand = self.contact.take().unwrap()
+                if hand.mode == Mode.Waiting && (x - hand.at.0).abs().max((y - hand.at.1).abs()) < SLOP {
+                    if hand.world {
+                        controls.pointer_event(&WindowEvent.Touch(hand.first), area, true)
+                        controls.pointer_event(event, area, true)
+                    }
+                    send(app, Input.Down(hand.at.0, hand.at.1))
+                    send(app, Input.Up(x, y))
+                } else if hand.mode == Mode.Dragging {
+                    send(app, Input.Up(x, y))
+                }
+            }
+            TouchPhase.Cancelled => {
+                if hand.mode == Mode.Dragging {
+                    send(app, Input.Blur)
+                }
+            }
+            _ => self.contact = Option.Some(hand),
+        }
+        true
+    }
+}
+priv fn has_scroll<M>(tree: &radish.Tree<M>, at: usize): bool {
+    let mut i = at
+    while i > 0 {
+        let el = &tree.nodes[i].element
+        if el.kind == Kind.Scroll || el.key_name.as_str() == TABLE_SHEET {
+            return true
+        }
+        i = tree.nodes[i].parent
+    }
+    false
+}
+priv fn send<A: App<M> + HudWindow, M: Clone + HudMsg>(app: &mut Program<A, M>, input: Input) {
+    if !screens_pointer(&mut *app, &input) {
+        let _ = app.dispatch(input)
+    }
+}
