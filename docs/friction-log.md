@@ -58,3 +58,6 @@ Record each forced clone, workaround, unexpected `unsafe`, poor diagnostic or pe
   decision request, not a measured paired performance claim.
 
 - [carrot#2343](https://github.com/RicardoMilos7/carrot/issues/2343): partial numeric texture update is not exposed by the public GPU API. Sprout keeps a lazy padded storage backing for sparse updates; a full 2048×2048 R32 map otherwise avoids 16 MiB of backing allocation. The retained-byte calculation is not a GPU benchmark.
+
+- [carrot#2344](https://github.com/RicardoMilos7/carrot/issues/2344): native numeric image editing lacks a capability-gated public write-only storage binding. Keep explicit sampled image and storage buffer fallback; region uploads are tracked separately.
+- [carrot#2345](https://github.com/RicardoMilos7/carrot/issues/2345): Carrot Git dependency update can overwrite an intervening manifest edit. Sprout's review binds filename, manifest bytes and installed checkout, but cannot serialize external editors inside the upstream resolver.
