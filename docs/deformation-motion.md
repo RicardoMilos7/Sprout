@@ -41,3 +41,25 @@ contained 267/374 pixels with no overlap. Exact render3d source/test check
 and strict lint passed. Hardware rays, a moving AA reference comparison
 and reference desktop performance remain unverified; this is not a
 claim that #184 is fully implemented.
+
+The native player/Studio shared painter records the previous picture's actual
+sampled pose groups by entity ID and asset identity. A group can share a GPU
+stream only if its current pose **and** predecessor match. Reordered entities,
+reused mesh slots and newly split/merged pose groups therefore do not sample
+another character's prior deformation. Unidentified/new objects receive
+unknown motion on the first picture. A focused host regression covers lookup
+of three distinct entity IDs across two old groups and discarding stale IDs;
+it passes exact `carrot check packages/player --locked -j1 --tests` (the
+monolithic native Player test executable is not verified on this host).
+
+```sh
+SPROUT_SKIN_INSTANCES=1 carrot run games/skin-demo --locked --release -j1
+```
+
+Actual software Vulkan: 10,000 animated instances with one shared pose (three
+corners each), 512×512, one color draw and one deformation dispatch per frame.
+65,320 pixels changed. The GPU timestamp for the motion pass across eight
+measured frames was 6.040 ms median and 6.977 ms maximum. Whole-frame fenced
+times including warm-up across nine frames were 17.341 ms median and 117.813
+ms maximum. These are software-renderer results, not a reference gaming PC
+or independently posed 10,000-character measurement.
