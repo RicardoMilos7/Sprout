@@ -570,6 +570,12 @@ systems in the current scene. You can keep them for later, or choose **Remove an
 Undo restores the scene settings but does not restore the manifest dependency. Other scenes
 and prefabs are not changed by this action.
 
+To install a published plugin in Studio, open **World → Plugins → Add plugin** and enter
+its public HTTPS Git address and an exact version tag. Studio inspects that tag, asks
+Carrot to resolve the game's dependencies, and records the resolved commit. Installation
+does not launch the game. A plugin runs as native game code the next time you start the
+game, so only install code you trust. Version tags are never followed automatically.
+
 [`packages/plugins`](../plugins) has two to use or to start from, and
 [Thorn Path](../../games/plugin-demo/README.md) is a game with both.
 

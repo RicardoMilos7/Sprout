@@ -3,9 +3,13 @@
 //! has the keyword `sprout-plugin`; nothing else has to be declared.
 priv use std.path.Path
 priv use std.process.{Command, Stdio}
+priv use std.time.Duration
 
 priv use json
+priv use subprocess
+priv use tempfile.TempDir
 priv use toml
+priv use url.Url
 
 priv use module.HostError
 
@@ -367,6 +371,208 @@ fn add_plugin(root: str, folder: str): Result<PluginUse, HostError> {
     let way = way_to(home.as_str(), new.root.as_str())
     let _ = carrot(home.as_str(), ["add", "--path", way.as_str()].to_list())?
     Result.Ok(new)
+}
+
+/// A checked published plugin. Preserve the requested tag for display, but
+/// add the immutable commit to the game's package and lock files.
+struct GitPlugin : Clone, Eq, Debug {
+    name: String,
+    version: String,
+    url: String,
+    tag: String,
+    commit: String,
+}
+
+priv fn git_input(address: str, tag: str): Result<(), HostError> {
+    let remote = Url.parse(address).map_err(|why| wrong(format("Invalid Git address: {}", why)))?
+    if remote.scheme() != "https"
+        || remote.hostname().is_empty()
+        || !remote.username().is_empty()
+        || !remote.password().is_empty()
+        || remote.query().is_some()
+        || remote.fragment().is_some()
+        || address.len() > 1024
+        || address.chars().any(|c| c.is_whitespace() || c < ' ') {
+        return Result.Err(wrong("Use a public HTTPS Git address without credentials or URL parameters.".to_string()))
+    }
+    if tag.is_empty()
+        || tag.len() > 128
+        || tag.starts_with("-")
+        || tag.starts_with(".")
+        || tag.contains("..")
+        || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') {
+        return Result.Err(wrong("Choose one published Git tag such as v1.2.0.".to_string()))
+    }
+    Result.Ok(())
+}
+
+priv fn git(root: str, args: [str], capture: bool, local: bool): Result<String, HostError> {
+    let mut command = subprocess.Command.new("git")
+    command.cwd(root)
+    command.stdin(subprocess.Stdio.Null)
+    command.stderr(subprocess.Stdio.Null)
+    command.stdout(if capture { subprocess.Stdio.Pipe } else { subprocess.Stdio.Null })
+    command.env("GIT_CONFIG_NOSYSTEM", "1")
+    command.env("GIT_CONFIG_GLOBAL", Path.new(root).join(".no-global-git-config").as_str())
+    command.env("GIT_TERMINAL_PROMPT", "0")
+    command.env("GIT_CONFIG_COUNT", "0")
+    command.env("GIT_ALLOW_PROTOCOL", if local { "file" } else { "https" })
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
+        command.env_remove(key)
+    }
+    // The transport can only fetch data. No checkout, filters or hooks run
+    // while discovering the package's manifest.
+    command.arg("-c")
+    command.arg("core.hooksPath=")
+    for arg in args.iter() {
+        command.arg(arg)
+    }
+    let mut child = command.spawn().map_err(|why| wrong(format("Start Git: {}", why)))?
+    let answer = child.capture(Duration.from_secs(30)).map_err(|why| wrong(format("Read Git: {}", why)))?
+    if !answer.status.success() {
+        return Result.Err(wrong(format("Git {} failed. Check the URL, version tag and repository access.", args[0])))
+    }
+    encoding.from_utf8(answer.stdout.as_slice()).map_err(|_| wrong("Git returned invalid UTF-8.".to_string()))
+}
+
+priv fn probe(address: str, tag: str, local: bool): Result<GitPlugin, HostError> {
+    let dir = TempDir.new().map_err(|why| wrong(format("Prepare plugin inspection: {}", why)))?
+    let _ = git(dir.path(), ["init", "--quiet"].to_list().as_slice(), false, local)?
+    let reference = format("refs/tags/{}", tag)
+    let _ = git(
+        dir.path(),
+        ["fetch", "--quiet", "--depth=1", "--no-tags", "--", address, reference.as_str()].to_list().as_slice(),
+        false,
+        local,
+    )?
+    let found = git(dir.path(), ["rev-parse", "--verify", "FETCH_HEAD^{{commit}}"].to_list().as_slice(), true, local)?
+    let commit = found.trim()
+    if (commit.len() != 40 && commit.len() != 64) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Result.Err(wrong("The tag did not resolve to one commit.".to_string()))
+    }
+    let blob = format("{}:carrot.toml", commit)
+    let size = git(dir.path(), ["cat-file", "-s", blob.as_str()].to_list().as_slice(), true, local)?
+    let announced = usize.parse(size.trim()).map_err(|_| wrong("Git did not report a manifest size.".to_string()))?
+    if announced > 65536 {
+        return Result.Err(wrong("The plugin manifest exceeds 64 KiB.".to_string()))
+    }
+    let text = git(dir.path(), ["cat-file", "blob", blob.as_str()].to_list().as_slice(), true, local)?
+    let spec = parse_manifest(text.as_str()).map_err(|why| wrong(format("Git plugin manifest: {}", why)))?
+    if !spec.plugin
+        || spec.name.is_empty()
+        || spec.version.is_empty()
+        || spec.name.len() > 64
+        || spec.name.starts_with("-")
+        || !spec.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Result.Err(wrong(format("This tag needs a versioned package with the {} keyword.", PLUGIN_KEYWORD)))
+    }
+    let entry = format("{}:src/lib.ct", commit)
+    let _ = git(dir.path(), ["cat-file", "-e", entry.as_str()].to_list().as_slice(), false, local).map_err(
+        |_| wrong(
+            "The plugin is missing its generated src/lib.ct. Publish it with sprout game glue first.".to_string(),
+        ),
+    )?
+    Result.Ok(GitPlugin {
+        name: spec.name,
+        version: spec.version,
+        url: address.to_string(),
+        tag: tag.to_string(),
+        commit: commit.to_string(),
+    })
+}
+
+/// Inspect the immutable tag first, then ask Carrot to resolve compatibility
+/// and edit the manifest. This does not compile or run the plugin.
+fn add_git_plugin(root: str, address: str, tag: str): Result<GitPlugin, HostError> {
+    git_input(address, tag)?
+    let path = Path.new(root).join("carrot.toml")
+    let before = io.read_to_string(path.as_str()).map_err(|why| wrong(format("Read game manifest: {}", why)))?
+    let found = probe(address, tag, false)?
+    if io.read_to_string(path.as_str()).map_err(|why| wrong(format("Read game manifest: {}", why)))? != before {
+        return Result.Err(
+            wrong("The game manifest changed during inspection. Retry from the updated project.".to_string()),
+        )
+    }
+    let mut add = subprocess.Command.new("carrot")
+    add.cwd(root)
+    add.stdin(subprocess.Stdio.Null)
+    add.stdout(subprocess.Stdio.Null)
+    add.stderr(subprocess.Stdio.Pipe)
+    add.env("GIT_TERMINAL_PROMPT", "0")
+    for arg in ["add", found.name.as_str(), "--git", found.url.as_str(), "--rev", found.commit.as_str()] {
+        add.arg(arg)
+    }
+    let mut task = add.spawn().map_err(|why| wrong(format("Start the Carrot package resolver: {}", why)))?
+    let result = task
+        .capture(Duration.from_secs(90))
+        .map_err(|why| wrong(format("Resolve the pinned plugin: {}", why)))?
+    if !result.status.success() {
+        let detail = encoding.from_utf8(result.stderr.as_slice()) orelse "No UTF-8 resolver details.".to_string()
+        return Result.Err(
+            wrong(format("The plugin could not be resolved with this game's dependencies: {}", detail.trim())),
+        )
+    }
+    Result.Ok(found)
+}
+
+test "Git plugin input needs an explicit version tag and an unambiguous HTTPS address" {
+    assert(git_input("https://example.test/tide.git", "v2.3.4").is_ok())?
+    for address in [
+        "file:///tmp/tide",
+        "ssh://example.test/tide",
+        "https://a:b@example.test/tide",
+        "https://example.test/tide#x",
+        "https://example.test/tide?auth=hidden",
+    ] {
+        assert(git_input(address, "v2.3.4").is_err())?
+    }
+    for tag in ["", "-v1", "..", "v2.3 refs/heads/a", "a:b"] {
+        assert(git_input("https://example.test/tide", tag).is_err())?
+    }
+}
+
+test "a Git tag inspection reads the pinned plugin without checking it out" {
+    let dir = TempDir.new().unwrap()
+    let root = dir.path()
+    let _ = git(root, ["init", "--quiet"].to_list().as_slice(), false, true).unwrap()
+    fs.create_dir(dir.join("src").as_str()).unwrap()
+    fs
+        .write(
+            dir.join("carrot.toml").as_str(),
+            "[package]\nname = \"sprout_tide\"\nversion = \"1.2.3\"\nkeywords = [\"sprout-plugin\"]\n".as_bytes(),
+        )
+        .unwrap()
+    fs.write(dir.join("src/lib.ct").as_str(), "fn install() {{}}\n".as_bytes()).unwrap()
+    let _ = git(root, ["add", "carrot.toml", "src/lib.ct"].to_list().as_slice(), false, true).unwrap()
+    let _ = git(
+        root,
+        [
+            "-c",
+            "user.name=Sprout fixture",
+            "-c",
+            "user.email=sprout-fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "Fixture",
+        ]
+            .to_list()
+            .as_slice(),
+        false,
+        true,
+    ).unwrap()
+    let _ = git(root, ["tag", "v1.2.3"].to_list().as_slice(), false, true).unwrap()
+    fs.write(dir.join("carrot.toml").as_str(), "uncommitted change".as_bytes()).unwrap()
+    let found = probe(root, "v1.2.3", true).unwrap()
+    assert_eq((found.name.as_str(), found.version.as_str(), found.tag.as_str()), ("sprout_tide", "1.2.3", "v1.2.3"))?
+    assert_eq(found.commit.len(), 40)?
+    assert(probe(root, "missing", true).is_err())?
 }
 /// Take a plugin out of the manifest of the game at `root`. Its folder stays.
 fn remove_plugin(root: str, name: str): Result<(), HostError> {
