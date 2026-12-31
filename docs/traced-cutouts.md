@@ -68,5 +68,38 @@ all ten valid poses, tolerance 2e-5, including morph and nonuniform scale.
 
 These are software adapter/component results, not a fully mounted traced
 Player or a physical GPU budget. Animated CPU mirroring and lower-tree
-rebuild cost can grow with the number of unique poses/triangles; neither
-hardware BLAS refitting nor GPU-only dynamic ray deformation is claimed.
+rebuild cost can grow with the number of unique poses/triangles. GPU-only
+ray deformation is not claimed.
+
+### Opt-in acceleration-structure updates
+
+Keep ordinary `TraceScene.new(device, limits)` on the full-rebuild policy.
+For a measured target you can instead construct a scene with
+`TraceScene.new(device, limits, ShapeUpdates.PreferUpdate)`. On the ray-query
+path, the first same-size geometry change promotes just that mesh to a
+retained vertex-only GPU buffer and an update-capable BLAS. Later edits
+reuse the same storage and acceleration object; a synchronously refused
+update falls back to a full build. Actual refit versus rebuild is the
+provider's decision; the software traversal ignores this preference.
+`memory()` includes the additional known GPU buffer (36 bytes per triangle),
+not opaque driver-owned acceleration storage. Static geometry retains no
+additional GPU vertex data. Both paths publish the active top-level place
+count only after their updates succeed, so an invalid placement does not
+trace a mismatched tree/record combination. A valid retry restores it.
+
+```sh
+SPROUT_PREFER_BLAS_UPDATE=1 carrot run packages/render_trace --example dynamic_rays --locked --release -j1
+```
+
+A single pinned release binary exercised the 512-triangle, 12-edit workload
+in four full-rebuild / four update-preferred processes (ABBA twice), each
+with ten measured fenced updates. All nearest hit, capacity, memory and
+singular-placement rejection/recovery assertions passed. On Vulkan llvmpipe
+the median of the process medians was 683 µs (rebuild) versus 455 µs
+(update-preferred), with worst measured update 1,994 versus 1,450 µs, and
+known GPU storage 41,280 versus 59,712 bytes. Three of four paired medians
+were lower; earlier software runs showed mixed or slower results. Explicit
+software BVH runs passed both policy settings with identical memory
+(74,176 bytes). This is not a robust cross-driver finding or physical ray
+hardware qualification: the default remains rebuild and no guaranteed
+speedup or actual driver refit is claimed.

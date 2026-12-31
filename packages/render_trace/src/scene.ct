@@ -4,6 +4,7 @@
 //! trace it in a shader. On a device with `ray_query` the card has trees of its
 //! own instead, and hardware that searches them.
 priv use gpu.{
+    AccelerationStructureOptions,
     BindGroupBuilder,
     Blas,
     Buffer,
@@ -36,6 +37,17 @@ struct TracePlace : Copy, Clone {
     world: Transform3,
 }
 
+/// Build policy for changing same-topology ray geometry. The conservative
+/// default rebuild avoids relying on unmeasured driver update performance.
+/// ```
+/// use sprout_render_trace.ShapeUpdates
+/// assert(ShapeUpdates.Rebuild != ShapeUpdates.PreferUpdate)
+/// ```
+enum ShapeUpdates : Copy, Clone, Eq, Debug {
+    Rebuild,
+    PreferUpdate,
+}
+
 /// How much there is room for.
 struct TraceLimits : Copy, Clone, Eq, Debug {
     triangles: usize,
@@ -63,11 +75,18 @@ priv enum Tree {
     /// Boxes in a buffer, for the shader.
     Boxes(Buffer),
     /// The card's: one over all places, and one for each shape.
-    Card(Tlas, List<Blas>),
+    Card(Tlas, List<CardShape>),
+}
+
+priv struct CardShape {
+    blas: Blas,
+    // Only animated shapes keep the position buffer and allow updates.
+    points: Option<Buffer>,
 }
 
 struct TraceScene {
     priv limits: TraceLimits,
+    priv shape_updates: ShapeUpdates,
     priv shapes: List<Shape>,
     priv triangles: usize,
     priv nodes_used: usize,
@@ -116,7 +135,11 @@ priv fn push_node(out: &mut List<u32>, b: &Aabb, first: u32, second: u32) {
 }
 
 TraceScene {
-    fn new(device: &Device, limits: TraceLimits = TraceLimits.default()): Result<TraceScene, GpuError> {
+    fn new(
+        device: &Device,
+        limits: TraceLimits = TraceLimits.default(),
+        shape_updates: ShapeUpdates = .Rebuild,
+    ): Result<TraceScene, GpuError> {
         if limits.triangles == 0
             || limits.places == 0
             || limits.paints == 0
@@ -151,6 +174,7 @@ TraceScene {
         Result.Ok(
             TraceScene {
                 limits,
+                shape_updates,
                 shapes: .new(),
                 triangles: 0,
                 nodes_used: limits.places * 2,
@@ -206,7 +230,13 @@ TraceScene {
     fn memory(&self): u64 {
         let boxes: u64 = match self.tree {
             Tree.Boxes(nodes) => nodes.size(),
-            Tree.Card(_, _) => 0 as u64,
+            Tree.Card(_, trees) => trees.iter().fold(0 as u64, |sum, t| {
+                    sum +
+                        match t.points {
+                            Option.Some(points) => points.size(),
+                            Option.None => 0 as u64,
+                        }
+                }),
         }
         [&self.tris, &self.spots, &self.coats, &self.lamps, &self.texels].iter().fold(boxes, |sum, b| sum + b.size())
     }
@@ -233,7 +263,9 @@ TraceScene {
         let flat = trace_triangles(from)?
         let first = self.triangles
         let shape = if self.on_hardware() {
-            let (shape, own) = self.card_shape(device, from, flat.as_slice(), first)?
+            let (shape, corners) = self.card_rows(from, flat.as_slice(), first)
+            let own = new_card_shape(device, corners.as_slice(), false, false)?
+            device.queue()?.write_u32(&self.tris, (first * TRI_WORDS * 4) as u64, self.words.as_slice())?
             if let Tree.Card(_, mut trees) = self.tree {
                 trees.push(own)
             }
@@ -254,7 +286,8 @@ TraceScene {
         Result.Ok(self.shapes.len() as u32 - 1)
     }
     /// Replace the geometry of a stable mesh ID without consuming more
-    /// triangle/node capacity. Rebuild only this shape's lower tree. Both
+    /// triangle/node capacity. Update only this shape's lower tree, retaining
+    /// its GPU build storage after its first edit when PreferUpdate is enabled. Both
     /// software BVH and hardware BLAS paths retain exact draw corner order.
     /// Call place after success before tracing again. A different triangle
     /// count requires a different slot; validation happens before any upload.
@@ -269,10 +302,30 @@ TraceScene {
         let flat = trace_triangles(from)?
         self.places = 0
         let shape = if self.on_hardware() {
-            let (shape, own) = self.card_shape(device, from, flat.as_slice(), old.first_triangle as usize)?
+            let (shape, corners) = self.card_rows(from, flat.as_slice(), old.first_triangle as usize)
             if let Tree.Card(_, mut trees) = self.tree {
-                trees[id as usize] = own
+                let tree = &mut trees[id as usize]
+                if self.shape_updates == ShapeUpdates.Rebuild {
+                    *tree = new_card_shape(device, corners.as_slice(), false, false)?
+                } else if let Option.Some(points) = tree.points {
+                    // The same triangle count, point storage and BLAS allow
+                    // drivers to update in place. If a provider rejects the
+                    // update synchronously, replace it with a full build.
+                    if write_card(device, &tree.blas, &points, corners.as_slice()).is_err() {
+                        *tree = new_card_shape(device, corners.as_slice(), true, false)?
+                    }
+                } else {
+                    // Promote only a shape that actually changes. Static
+                    // geometry does not retain extra GPU position storage.
+                    *tree = match new_card_shape(device, corners.as_slice(), true, true) {
+                        Result.Ok(own) => own,
+                        Result.Err(_) => new_card_shape(device, corners.as_slice(), true, false)?,
+                    }
+                }
             }
+            device
+                .queue()?
+                .write_u32(&self.tris, (old.first_triangle as usize * TRI_WORDS * 4) as u64, self.words.as_slice())?
             shape
         } else {
             self.box_shape(device, from, flat.as_slice(), old.first_triangle as usize, old.root as usize)?
@@ -328,14 +381,11 @@ TraceScene {
             },
         )
     }
-    /// Build the hardware tree for this geometry and write the matching
-    /// shader attributes at the stable triangle offset.
-    priv fn card_shape(&mut self, device: &Device, from: [f32], flat: [Triangle], first: usize): Result<
-        (Shape, Blas),
-        GpuError,
-    > {
-        let mut corners = List<f32>.with_capacity(flat.len() * 9)
+    /// Hardware traversal keeps canonical triangle order. The vertex-only
+    /// build stream is transient on the CPU; shader words reuse scratch.
+    priv fn card_rows(&mut self, from: [f32], flat: [Triangle], first: usize): (Shape, List<f32>) {
         let mut bounds = Aabb.empty()
+        let mut corners = List<f32>.with_capacity(flat.len() * 9)
         self.words.clear()
         for (i, t) in flat.iter().enumerate() {
             for v in [t.v0, t.v1, t.v2] {
@@ -346,18 +396,7 @@ TraceScene {
             }
             push_triangle(&mut self.words, from, i, &t)
         }
-        let queue = device.queue()?
-        let points = device.buffer(corners.len() as u64 * 4, BufferUsage.blas_input())?
-        queue.write_f32(&points, 0, corners.as_slice())?
-        let sizes = [TriangleGeometry.new(flat.len() as u32 * 3)]
-        let own = device.create_blas_triangles(sizes[0..1])?
-        let mut geometry = own.geometry()?
-        geometry.triangle(&points, 12)?
-        let mut e = device.command_encoder()?
-        e.build_blas(&geometry)?
-        queue.submit(e.finish()?)?
-        queue.write_u32(&self.tris, (first * TRI_WORDS * 4) as u64, self.words.as_slice())?
-        Result.Ok((Shape { root: first as u32, first_triangle: first as u32, count: flat.len() as u32, bounds }, own))
+        (Shape { root: first as u32, first_triangle: first as u32, count: flat.len() as u32, bounds }, corners)
     }
     /// Add a picture for base colours: sRGB with straight alpha, from the top.
     fn add_picture(&mut self, device: &Device, width: u32, height: u32, pixels: [u8]): Result<u32, GpuError> {
@@ -554,6 +593,9 @@ TraceScene {
                 return Result.Err(trace_problem("unknown shape or material"))
             }
         }
+        // An unsuccessful write may have overwritten part of the previous
+        // tree. No ray may read that mismatched tree/record combination.
+        self.places = 0
         if self.on_hardware() {
             return self.place_on_card(device, all)
         }
@@ -578,7 +620,6 @@ TraceScene {
             // The tree is made for triangles; this one fills its box.
             boxes.push(Triangle.new(b.min, b.max, b.center()))
         }
-        self.places = all.len()
         if all.is_empty() {
             return Result.Ok(())
         }
@@ -602,7 +643,9 @@ TraceScene {
             let root = self.shapes[p.shape as usize].root
             push_place(&mut self.words, p, root, id)?
         }
-        queue.write_u32(&self.spots, 0, self.words.as_slice())
+        queue.write_u32(&self.spots, 0, self.words.as_slice())?
+        self.places = all.len()
+        Result.Ok(())
     }
     /// `place` where the card builds the tree.
     priv fn place_on_card(&mut self, device: &Device, all: [TracePlace]): Result<(), GpuError> {
@@ -613,24 +656,56 @@ TraceScene {
         }
         let mut e = device.command_encoder()?
         if let Tree.Card(mut top, trees) = self.tree {
+            // Include any instance a failed build could have installed when
+            // clearing the next submitted set of entries.
+            self.installed = self.installed.max(all.len())
             for (i, p) in all.iter().enumerate() {
                 let whole = p.world.matrix()
-                top.set_instance(i as u32, &trees[p.shape as usize], rows(whole.column_major()), i as u32)?
+                top.set_instance(i as u32, &trees[p.shape as usize].blas, rows(whole.column_major()), i as u32)?
             }
             for i in all.len()..self.installed {
                 top.clear_instance(i as u32)?
             }
             e.build_tlas(&top)?
         }
-        self.installed = all.len()
-        self.places = all.len()
         let queue = device.queue()?
         if !all.is_empty() {
             queue.write_u32(&self.spots, 0, self.words.as_slice())?
         }
-        queue.submit(e.finish()?)
+        queue.submit(e.finish()?)?
+        self.installed = all.len()
+        self.places = all.len()
+        Result.Ok(())
     }
 }
+// A provider may choose either an update or a complete acceleration build;
+// stable resources are useful in both cases. Queue ordering protects previous
+// submitted traces from the next shape's buffer upload.
+priv fn write_card(device: &Device, own: &Blas, points: &Buffer, corners: [f32]): Result<(), GpuError> {
+    let queue = device.queue()?
+    queue.write_f32(points, 0, corners)?
+    let mut geometry = own.geometry()?
+    geometry.triangle(points, 12)?
+    let mut e = device.command_encoder()?
+    e.build_blas(&geometry)?
+    queue.submit(e.finish()?)
+}
+priv fn new_card_shape(device: &Device, corners: [f32], moving: bool, prefer_update: bool): Result<
+    CardShape,
+    GpuError,
+> {
+    let points = device.buffer(corners.len() as u64 * 4, BufferUsage.blas_input())?
+    let sizes = [TriangleGeometry.new((corners.len() / 3) as u32)]
+    let mut options = AccelerationStructureOptions.new()
+    if prefer_update {
+        options.allow_update = true
+        options.update = .PreferUpdate
+    }
+    let own = device.create_blas_triangles(sizes[0..1], options)?
+    write_card(device, &own, &points, corners)?
+    Result.Ok(CardShape { blas: own, points: if moving { Option.Some(points) } else { Option.None } })
+}
+
 priv fn trace_triangles(from: [f32]): Result<List<Triangle>, GpuError> {
     if from.is_empty() || from.len() % 36 != 0 {
         return Result.Err(trace_problem("trace mesh needs whole triangles"))
