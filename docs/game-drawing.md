@@ -275,3 +275,8 @@ are the render resolution, each at most 512 pixels; ordinary UI sizing still con
 the placement. Up to two camera previews are rendered per game window. Preview
 captures are reused until the scene, made graphics or animation changes. A changed
 preview is captured and copied once; remove it from the view when it is not needed.
+
+To exercise both capture paths and prove that idle captures are reused, run
+`carrot run packages/player --example screen_cameras --locked -O0 -j1` with a
+working WGPU provider. The example changes one visible scene object and checks
+that both camera images update; it does not open a window or measure GPU speed.
