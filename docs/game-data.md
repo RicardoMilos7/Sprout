@@ -94,6 +94,10 @@ anything is wrong with it, the game keeps the data it had. An export with a mist
 - Turn on **Pick several entries** to change them together. A field where they differ says so.
 - Long lists in the Data panel and Inspector show 20 items per page. Search by an item's value
   or exact index, or use the arrow buttons to reach every row. Edits still target the original index.
+- `Map<String, T>` fields have separately editable keys and values. Renaming a key
+  keeps its value, and duplicate keys are refused. Top-level `Set<T>` fields support
+  adding and removing members without an order or duplicates. Sprout serializes
+  those sets as arrays, even on a compiler whose standard Set has no JSON serializer.
 - Every change is written at once, so a playing game shows it. **Undo** takes it back, unless
   another program changed the file since.
 - **Used by** lists what names the entry: other entries, objects and resources of every scene and
