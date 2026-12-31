@@ -1,0 +1,151 @@
+//! Bounded software equivalent of the flat GPU light mask. Work in physical
+//! preview-pixel coordinates; a projected light carries its two radius axes
+//! and its visibility outline, so rotated or scaled maps can use the same
+//! light-reach polygon as the game. No GPU or platform dependency.
+priv const MAX_PIXELS: usize = 4_194_304
+
+/// Multiply ambient RGB by authored strength; reserve the original alpha for
+/// scene coverage, not illumination. Used by both native and CPU painters.
+fn ambient_rgb(color: u32, energy: f32): u32 {
+    let mut out: u32 = 255
+    for shift in [24 as u32, 16, 8] {
+        let v = (((color >> shift) & 255) as f32 * energy.clamp(0.0, 1.0)).round() as u32
+        out |= v << shift
+    }
+    out
+}
+
+/// Separate RGB accumulation to avoid recoloring the scene as each lamp is
+/// processed. Without ambient preserve the old additive-only interpretation.
+struct LightImage {
+    priv w: usize,
+    priv h: usize,
+    priv multiply: bool,
+    priv mask: List<u8>,
+}
+LightImage {
+    fn new(w: usize, h: usize, ambient: Option<u32>): Option<LightImage> {
+        if w == 0 || h == 0 || w > MAX_PIXELS / h {
+            return Option.None
+        }
+        let base = ambient orelse 0
+        let mut mask = List<u8>.with_capacity(w * h * 3)
+        for _ in 0..w * h {
+            mask.push((base >> 24) as u8)
+            mask.push((base >> 16) as u8)
+            mask.push((base >> 8) as u8)
+        }
+        Option.Some(LightImage { w, h, multiply: ambient.is_some(), mask })
+    }
+    /// A lamp's radius axes map local normalized (-1..1) XY to screen pixels.
+    /// Even/odd scanline intervals rasterize the actual reach polygon once;
+    /// the visibility fan's internal edges do not double-add light.
+    fn lamp(
+        &mut self,
+        center: (f64, f64),
+        axis_x: (f64, f64),
+        axis_y: (f64, f64),
+        outline: [(f64, f64)],
+        color: u32,
+        energy: f64,
+    ) {
+        if outline.len() < 3 || !energy.is_finite() || energy <= 0.0 || !center.0.is_finite() || !center.1.is_finite() {
+            return
+        }
+        let det = axis_x.0 * axis_y.1 - axis_x.1 * axis_y.0
+        if !det.is_finite() || det.abs() < 1e-10 {
+            return
+        }
+        let mut top = f64.MAX
+        let mut bottom = -f64.MAX
+        for p in outline {
+            if !p.0.is_finite() || !p.1.is_finite() {
+                return
+            }
+            top = top.min(p.1)
+            bottom = bottom.max(p.1)
+        }
+        let y0 = (top - 0.5).ceil().clamp(0.0, self.h as f64) as usize
+        let y1 = (bottom - 0.5).ceil().clamp(0.0, self.h as f64) as usize
+        let mut crossings = List<f64>.with_capacity(outline.len())
+        let tint = [(color >> 24) as u8, (color >> 16) as u8, (color >> 8) as u8]
+        for y in y0..y1 {
+            let py = y as f64 + 0.5
+            crossings.clear()
+            for i in 0..outline.len() {
+                let a = outline[i]
+                let b = outline[(i + 1) % outline.len()]
+                if (a.1 <= py && py < b.1) || (b.1 <= py && py < a.1) {
+                    crossings.push(a.0 + (py - a.1) * (b.0 - a.0) / (b.1 - a.1))
+                }
+            }
+            crossings.sort_by(|a: &f64, b: &f64| a.total_cmp(*b))
+            for i in 0..crossings.len() / 2 {
+                let x0 = (crossings[i * 2] - 0.5).ceil().clamp(0.0, self.w as f64) as usize
+                let x1 = (crossings[i * 2 + 1] - 0.5).ceil().clamp(0.0, self.w as f64) as usize
+                let v = py - center.1
+                for x in x0..x1 {
+                    let u = x as f64 + 0.5 - center.0
+                    let s = (axis_y.1 * u - axis_y.0 * v) / det
+                    let t = (axis_x.0 * v - axis_x.1 * u) / det
+                    let away = (1.0 - (s * s + t * t).sqrt()).clamp(0.0, 1.0)
+                    // The exact radial profile in flat_art.wgsl. Clamp each
+                    // lamp just as RGBA8-unorm additive blending does.
+                    let reach = 1.0 - (-0.55 * energy * away * away * (3.0 - 2.0 * away)).exp()
+                    let n = (y * self.w + x) * 3
+                    for c in 0..3 as usize {
+                        self.mask[n + c] = (self.mask[n + c] as f64 + tint[c] as f64 * reach)
+                            .round()
+                            .clamp(0.0, 255.0) as u8
+                    }
+                }
+            }
+        }
+    }
+    /// Apply to a software-rendered scene of the same dimensions, with no
+    /// alpha modification. Caller owns the pixels; invalid size changes none.
+    fn apply(&self, pixels: &mut List<u8>): bool {
+        if pixels.len() != self.w * self.h * 4 {
+            return false
+        }
+        for i in 0..self.w * self.h {
+            for c in 0..3 as usize {
+                let col = pixels[i * 4 + c] as u32
+                let mask = self.mask[i * 3 + c] as u32
+                pixels[i * 4 + c] = if self.multiply {
+                    ((col * mask + 127) / 255) as u8
+                } else {
+                    (col + mask).min(255) as u8
+                }
+            }
+        }
+        true
+    }
+}
+
+test "light mask uses radial falloff, clips shadows, clamps addition, and retains alpha" {
+    let mut image = LightImage.new(5, 5, Option.Some(ambient_rgb(0x804020ff, 0.5))).unwrap()
+    let outline = [(0.0, 0.0), (3.0, 0.0), (3.0, 5.0), (0.0, 5.0)]
+    image.lamp((2.5, 2.5), (2.0, 0.0), (0.0, 2.0), outline[0..4], 0xff0000ff, 2.0)
+    let mut pixels = List<u8>.new()
+    for _ in 0..25 {
+        pixels.extend_from_slice([200 as u8, 100, 50, 128][0..4])
+    }
+    assert(image.apply(&mut pixels))?
+    // Center receives a red lamp, right side is occluded, left edge falls
+    // outside radius. Green, blue and coverage stay untouched by the red.
+    let at: usize = (2 * 5 + 2) * 4
+    let blocked: usize = (2 * 5 + 3) * 4
+    assert_eq(pixels[at], 184 as u8)?
+    assert_eq(pixels[blocked], 50 as u8)?
+    assert_eq(pixels[at + 1], pixels[blocked + 1])?
+    assert_eq(pixels[at + 2], pixels[blocked + 2])?
+    assert_eq(pixels[at + 3], 128 as u8)?
+    let mut additive = LightImage.new(1, 1, Option.None).unwrap()
+    let square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    additive.lamp((0.5, 0.5), (1.0, 0.0), (0.0, 1.0), square[0..4], 0xffffffff, 8.0)
+    let mut bright = [200 as u8, 100, 50, 128].to_list()
+    assert(additive.apply(&mut bright))?
+    assert_eq(bright, [255 as u8, 255, 255, 128].to_list())?
+    assert(LightImage.new(99999, 99999, Option.None).is_none())?
+}

@@ -100,3 +100,39 @@ Player/Studio test source checks passed. The tracked GPU oracle checks six
 exact colored interior pixels through the real Flat painter on three layers.
 Its source check passed; no native full Player executable or physical display
 run was obtained on this constrained build host.
+
+## Same illumination in the software scene and map previews
+
+The CPU-only 2D scene view now makes a bounded isolated image of its art,
+accumulates the authored base and lamps, then applies the same channel
+formula as the GPU. The level pane's **Lighting** toggle uses its currently
+edited visibility fans and the scene's ambient node, rather than a qualitative
+dark overlay. Without AmbientLight2D both paths use the existing additive-only
+interpretation. Device-frame guides and other Level controls are drawn after
+the light pass. Scene stand-ins remain approximate for sprites, effects and
+custom shaders; the lighting math itself uses the actual projected reach
+polygon, two radius axes and the native exponential falloff.
+
+The pure Level2D light image walks clipped scanline intervals once per lamp,
+so adjacent fan triangles do not double-add their shared edges. It caps its
+RGB mask to 4,194,304 physical pixels; the Studio CPU scene reduces preview
+scale only for larger panes. Existing unlit views draw as before, and the
+native game/Studio GPU light mask is unchanged. Upstream general-purpose
+CPU/GPU compositing support is tracked in [Carrot #2316](https://github.com/RicardoMilos7/carrot/issues/2316).
+
+```sh
+carrot test packages/level2d --locked --release 'light mask uses radial falloff'
+carrot run packages/player --example light_parity --locked --release -j1
+```
+
+Exact-pin Level2D suite: **15/15 passed** with strict lint, including a
+shadow-clipped red lamp, saturation, base multiplication and alpha retention.
+An isolated native harness using the tracked `light_parity` example and the
+real Level2D/RenderAdvanced modules compared two overlapping, differently
+tinted lamps (one clipped at a vertical shadow edge). On Linux x86_64 Vulkan
+llvmpipe the actual 64×48 GPU readback matched the software image across all
+**3,072 pixels / 12,288 channel values with maximum error 0**. This verifies
+light math and the native multiplication pass, not a fully rendered mounted
+Studio/Player on physical hardware. The software scene and Level pane
+integration were source-checked; the headless editor picture and actual
+user input remain unrun on the constrained cloud host.
