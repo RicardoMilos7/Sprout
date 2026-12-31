@@ -60,3 +60,19 @@ carrot test packages/net_link --locked
 carrot build games/net-demo --locked --release -o net-demo
 python scripts/check_net_demo.py net-demo
 ```
+
+### Join without blocking a window
+
+Use one JoinDesk beside the window or the game's connection supervisor.
+begin takes an owned JoinRoute, trust store, and password and returns
+immediately. Call poll after reading input on each frame; it yields one
+successful GameLink or the typed LinkError. No listener or admission check
+is bypassed. While pending, the game can keep drawing or mark the join as
+cancelled; cancel simply discards its eventual result. The single pending
+slot bounds repeated clicks. At final shutdown, the desk waits for an
+outstanding native connection attempt so its code cannot outlive the host.
+
+The native Tag demo uses this lane for both join and web. The headless TLS
+test deliberately holds admission behind a gate while polling more frames,
+then sends real UDP and checks that an untrusted certificate is reported.
+This is native loopback, not a physical-world multiplayer playtest.
