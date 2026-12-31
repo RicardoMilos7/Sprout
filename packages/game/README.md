@@ -1184,3 +1184,28 @@ across pages until entities or component membership actually change.
 ## Deterministic simulation
 
 Use [fixed-point amounts, seeded streams, and state traces](../../docs/guide/deterministic-games.md) to compare a game tick by tick across machines.
+
+### Authoritative fixed turns
+
+In a deterministic match, register a `LockstepMessage` input type and the same
+seat count and integer tick duration on every peer. For example,
+`app.lockstep_protocol<Orders>(2, 20_000_000)` declares a 50 Hz two-seat match.
+A fixed system receives `TurnInputs`: `tick()` is the accepted authority tick,
+`seats()` is the configured seat count, and `input<Orders>(seat)` is a validated
+command (or `None` if the authority chose neutral input). Seats arrive in index
+order, not arrival order. Gameplay must never trust the seat named within a
+packet; bind seat assignments to authenticated connections in the host.
+
+The host calls `Stage.tick_lockstep(turn)` (linked games) or
+`ScriptLibrary.tick_lockstep(turn)` (loaded game code) exactly once per turn.
+Malformed, stale, skipped, or out-of-range turns fail before changing the
+stage. It is an error to advance an active match with wall-clock ticks. Wait
+and present the last frame in the host while a peer is late. Ordinary Studio
+play can still use local frames before its first authoritative turn. The host
+also owns connection setup, display timing, and checkpoint/catch-up flow.
+
+The built-in native physics adapter is not used in authoritative ticks. Put
+match logic in deterministic fixed systems and compare only explicitly shared
+game state, not local UI, audio or graphics output. Player data and simulation
+code still have to match across peers. Save/restore retains the fixed clock;
+loading replay data is not a substitute for negotiating compatible versions.

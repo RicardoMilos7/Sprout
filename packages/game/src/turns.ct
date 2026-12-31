@@ -1,0 +1,176 @@
+//! The only inputs visible to authoritative fixed systems. Socket ownership,
+//! credentials, retries, and clocks stay in the host, not the game world.
+priv use sprout_net.{LOCKSTEP_INPUT_BYTES, LockstepMessage, LockstepTurn}
+
+priv use core.{Access, Cell, SystemParam}
+
+struct Protocol {
+    seats: usize,
+    step_ns: u64,
+    name: String,
+    accepts: Fn([u8]): bool,
+}
+Protocol {
+    fn new<M: LockstepMessage>(seats: usize, step_ns: u64): Protocol {
+        Protocol { seats, step_ns, name: M.path.to_string(), accepts: |bytes| M.decode(bytes).is_some() }
+    }
+    fn valid(&self, turn: &LockstepTurn): bool {
+        turn.seats.len() == self.seats && turn.seats.iter().all(|offered| {
+                    if let Option.Some(bytes) = *offered {
+                        bytes.len() <= LOCKSTEP_INPUT_BYTES && (self.accepts)(bytes.as_slice())
+                    } else {
+                        true
+                    }
+                })
+    }
+}
+
+struct ActiveTurn {
+    wire: LockstepTurn,
+    name: String,
+}
+
+/// The authenticated authority's ordered inputs, for `#[system(Fixed)]`.
+/// `tick()` is None in normal offline frames and other phases. A neutral seat
+/// returns None; a typed zero-byte payload is not the same as a neutral seat.
+struct TurnInputs {
+    priv cell: Cell,
+}
+TurnInputs : SystemParam {
+    fn access(_out: &mut Access) {
+        // Read-only, identical for all systems, and never borrowed by workers.
+        // The Stage installs and clears this between phase calls.
+    }
+    fn fetch(cell: &Cell): TurnInputs {
+        TurnInputs { cell: cell.share() }
+    }
+}
+TurnInputs {
+    priv fn current(&self): Option<&ActiveTurn> {
+        let slot = &self.cell.core().active_turn
+        match *slot {
+            Option.Some(turn) => Option.Some(&turn),
+            Option.None => Option.None,
+        }
+    }
+    fn tick(&self): Option<u64> {
+        self.current().map(|turn| turn.wire.tick)
+    }
+    fn seats(&self): usize {
+        self.current().map(|turn| turn.wire.seats.len()) orelse 0
+    }
+    fn input<M: LockstepMessage>(&self, seat: usize): Option<M> {
+        let active = self.current()?
+        if active.name.as_str() != M.path.as_str() || seat >= active.wire.seats.len() {
+            return Option.None
+        }
+        let offered = &active.wire.seats[seat]
+        match *offered {
+            Option.Some(bytes) => M.decode(bytes.as_slice()),
+            Option.None => Option.None,
+        }
+    }
+}
+
+priv use app.App
+priv use fixed.FixedTime
+priv use notes.Phase
+priv use params.Res
+priv use query.Query
+priv use stage.Stage
+priv use value.Component
+priv use vector.{Controls, Vec3}
+priv use wire.{Part, Placement, Setup, SystemNote}
+
+priv enum Order {
+    Add(u8),
+}
+Order : LockstepMessage {
+    fn encode(&self): List<u8> {
+        match *self {
+            Order.Add(n) => [n].to_list(),
+        }
+    }
+    fn decode(bytes: [u8]): Option<Order> {
+        if bytes.len() == 1 && bytes[0] <= 9 {
+            Option.Some(Order.Add(bytes[0]))
+        } else {
+            Option.None
+        }
+    }
+}
+priv struct Ledger {
+    sum: u64,
+    tick: u64,
+}
+Ledger : Component {}
+priv fn test_app(): App {
+    let mut game = App.new()
+    game.lockstep_protocol<Order>(2, 20_000_000).unwrap()
+    game.component<Ledger>("Ledger")
+    game.bind(
+        SystemNote.new("fixed ledger", Phase.Fixed),
+        |turn: TurnInputs, clock: Res<FixedTime>, ledgers: Query<&mut Ledger>|: () {
+            let tick = turn.tick() orelse return
+            if tick != clock.value.tick {
+                panic("checked turn reached the wrong fixed tick")
+            }
+            for ledger in ledgers.iter() {
+                for seat in 0..turn.seats() {
+                    if let Option.Some(Order.Add(amount)) = turn.input<Order>(seat) {
+                        ledger.sum = ledger.sum * 10 + amount as u64
+                    }
+                }
+                ledger.tick = tick
+            }
+        },
+    )
+    game.bind(SystemNote.new("no network input to presentation", Phase.Update), |turn: TurnInputs| {
+        if turn.tick().is_some() {
+            panic("presentation observed authoritative input")
+        }
+    })
+    game
+}
+
+test "typed lockstep runs exactly one fixed tick per authority turn and cannot resume on wall time" {
+    let mut stage = Stage
+        .new(
+            test_app(),
+            [Placement.new("national ledger", Vec3.zero()).with(Part.new("Ledger"))].to_list(),
+            Setup.new(),
+        )
+        .unwrap()
+    let turn = LockstepTurn {
+        tick: 1,
+        seats: [Option.Some([2 as u8].to_list()), Option.Some([7 as u8].to_list())].to_list(),
+    }
+    assert_eq(stage.tick_lockstep(turn.clone()).unwrap().frame, 1)?
+    assert_eq(stage.fixed_tick(), 1)?
+    let saved = stage.save().unwrap()
+    assert(saved.contains("27"))?
+    assert(stage.tick(0.1, Controls.none()).is_err())?
+    assert(stage.tick_lockstep(turn).is_err())?
+    assert(
+        stage
+            .tick_lockstep(
+                LockstepTurn {
+                    tick: 2,
+                    seats: List<Option<List<u8>>>.from([Option.None, Option.Some([255 as u8].to_list())]),
+                },
+            )
+            .is_err(),
+    )?
+    assert_eq(stage.save().unwrap(), saved)?
+    let mut continued = Stage.restore(test_app(), saved.as_str()).unwrap()
+    assert(continued.tick(0.1, Controls.none()).is_err())?
+    let second = LockstepTurn {
+        tick: 2,
+        seats: List<Option<List<u8>>>.from([Option.None, Option.Some([1 as u8].to_list())]),
+    }
+    stage.tick_lockstep(second.clone()).unwrap()
+    continued.tick_lockstep(second).unwrap()
+    assert_eq(continued.fixed_tick(), 2)?
+    assert_eq(continued.save().unwrap(), stage.save().unwrap())?
+    assert(continued.save().unwrap().contains("271"))?
+}
