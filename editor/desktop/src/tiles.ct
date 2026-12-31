@@ -9,6 +9,7 @@ priv use sprout_editor.{
     LEVEL_FILENAME,
     LevelDocument,
     LevelProject,
+    LevelSave,
     LevelSaveReceipt,
     LevelStroke,
     LevelViewport,
@@ -48,9 +49,21 @@ enum TileTool : Copy, Clone, Eq, Debug {
 }
 enum TileEvent : Clone {
     Load(bool),
-    Loaded(Result<Option<Shared<Mutex<Option<LevelDocument>>>>, String>),
+    Open(String),
+    Close(String),
+    Loaded(String, Result<Shared<Mutex<Option<Opened>>>, String>),
+    Files,
+    FileText(String),
+    FileList(String, Result<List<String>, String>),
+    FileChange(FileChange),
+    Changed(FileChange, String, String, String, Result<(), String>),
     Save,
-    Saved(Result<LevelSaveReceipt, String>),
+    SaveAll(bool),
+    Saved(List<(String, Result<LevelSaveReceipt, String>)>, bool),
+    RecoverDue(String, u64),
+    RecoveryWritten(String, Result<(), String>),
+    Recover(bool),
+    Dismissed(Result<(), String>),
     Undo,
     Redo,
     Tool(TileTool),
@@ -83,6 +96,20 @@ enum TileEvent : Clone {
     NewGap(i32),
     /// Everything but painting: see `level_desk`.
     Desk(DeskEvent),
+}
+const MAX_LEVEL_TABS: usize = 16
+priv const LEVEL_IDLE: u64 = 1500
+enum FileChange : Copy, Clone, Eq {
+    Copy,
+    Rename,
+    ConfirmDelete,
+    Delete,
+}
+struct Opened {
+    file: String,
+    doc: Option<LevelDocument>,
+    draft: Option<(LevelDocument, String)>,
+    recovery_error: String,
 }
 /// A layer that is not painted on: its tiles, how much they cover, and whether
 /// it is in front of the one that is.
@@ -117,8 +144,13 @@ struct Tiles {
     new_kind: GridKind,
     new_edge: u32,
     new_gap: u32,
-    // One more than the epoch of the document that the scene views show.
-    shown: u64,
+    // Include location as equally numbered documents have independent epochs.
+    shown: (String, u64),
+    file_entry: String,
+    files_open: bool,
+    files: List<String>,
+    ask_delete: bool,
+    recovery: List<Opened>,
 }
 Tiles {
     fn new(): Tiles {
@@ -146,11 +178,31 @@ Tiles {
             new_kind: GridKind.Rect,
             new_edge: 0,
             new_gap: 0,
-            shown: 0,
+            shown: (String.new(), 0),
+            file_entry: LEVEL_FILENAME.to_string(),
+            files_open: false,
+            files: .new(),
+            ask_delete: false,
+            recovery: .new(),
         }
     }
     fn dirty(&self): bool {
-        !self.docs.is_empty() && self.docs[0].dirty()
+        self.docs.iter().any(|d: &LevelDocument| d.dirty())
+    }
+    fn active_file(&self): str {
+        if self.docs.is_empty() {
+            LEVEL_FILENAME
+        } else {
+            self.docs[0].file()
+        }
+    }
+    priv fn tab(&mut self, i: usize) {
+        self.docs.swap(0, i)
+        self.files_open = false
+        self.reset_view()
+    }
+    priv fn open_tab(&self, file: str): Option<usize> {
+        self.docs.iter().position(|d: &LevelDocument| d.file() == file)
     }
     fn active_stroke(&self): bool {
         !self.stroke.is_empty() || self.desk.held.is_some()
@@ -191,23 +243,40 @@ Tiles {
         }
     }
     fn install(&mut self, doc: LevelDocument) {
-        let level = doc.level()
-        let view = match LevelViewport.new(level, LEVEL_W, LEVEL_H) {
+        self.docs.insert(0, doc)
+        self.files_open = false
+        self.reset_view()
+    }
+    priv fn reset_view(&mut self) {
+        self.stroke.clear()
+        self.desk = Desk.new()
+        self.ask_delete = false
+        if self.docs.is_empty() {
+            self.frame = Option.None
+            self.view = Option.None
+            self.others.clear()
+            return
+        }
+        let (candidate, fits_cell_budget, layer, tile) = {
+            let level = self.docs[0].level()
+            (
+                LevelViewport.new(level, LEVEL_W, LEVEL_H),
+                (level.width as u64) * (level.height as u64) <= 8192,
+                level.layers[0].style.id,
+                if level.palette.is_empty() { 0 as u32 } else { level.palette[0].id },
+            )
+        }
+        let view = match candidate {
             Result.Ok(v) => v,
             Result.Err(e) => {
                 self.status = format("Level view: {}", e)
                 return
             }
         }
-        let fits_cell_budget = (level.width as u64) * (level.height as u64) <= 8192
-        self.layer = level.layers[0].style.id
-        self.tile = if level.palette.is_empty() { 0 } else { level.palette[0].id }
+        self.layer = layer
+        self.tile = tile
         self.palette_page = 0
-        self.docs.clear()
-        self.docs.push(doc)
         self.view = Option.Some(view)
-        self.stroke.clear()
-        self.desk = Desk.new()
         self.cursor = Pixel.at(0, 0)
         self.status = "Drag to paint; each stroke is one undo step.".to_string()
         if fits_cell_budget {
@@ -491,19 +560,34 @@ Tiles {
         }
         self.rebuild()
     }
-    fn save(&mut self): Effect<Msg> {
-        if self.docs.is_empty() || self.saving {
+    fn save(&mut self, all: bool = false, play: bool = false): Effect<Msg> {
+        if self.docs.is_empty() || self.saving || !self.recovery.is_empty() {
             return Effect<Msg>.none()
         }
-        let job = match self.docs[0].prepare_save() {
-            Result.Ok(s) => s,
-            Result.Err(e) => {
-                self.status = format("Save level: {}", e)
-                return Effect<Msg>.none()
+        let mut jobs = List<(String, LevelSave)>.new()
+        for (i, doc) in self.docs.iter_mut().enumerate() {
+            if (i == 0 || all) && doc.dirty() {
+                let name = doc.file().to_string()
+                match doc.prepare_save() {
+                    Result.Ok(job) => jobs.push((name, job)),
+                    Result.Err(e) => {
+                        self.status = format("Save {}: {}", name, e)
+                        return Effect<Msg>.none()
+                    }
+                }
             }
         }
+        if jobs.is_empty() {
+            return Effect<Msg>.none()
+        }
         self.saving = true
-        Effect<Msg>.perform(|| Msg.Tiles(TileEvent.Saved(job.publish().map_err(|e| format("{}", e)))))
+        Effect<Msg>.perform(|| {
+            let mut replies = List<(String, Result<LevelSaveReceipt, String>)>.new()
+            for (file, job) in jobs.into_iter() {
+                replies.push((file, job.publish().map_err(|e| format("{}", e))))
+            }
+            Msg.Tiles(TileEvent.Saved(replies, play))
+        })
     }
 }
 /// Whether a tile map of the scene shows the level, and the picture that the
@@ -512,11 +596,11 @@ struct Look : Clone {
     mapped: bool,
     picture: Option<Picture>,
 }
-priv fn look_of(ui: &Studio): Look {
+priv fn look_of(ui: &Studio, file: str): Look {
     let mut out = Look { mapped: false, picture: Option.None }
     let chosen = ui.editor.selection()
     for row in ui.editor.scene().node_rows() {
-        if row.node.kind.as_str() != "TileMap" || row.node.text("level").as_str() != LEVEL_FILENAME {
+        if row.node.kind.as_str() != "TileMap" || row.node.text("level").as_str() != file {
             continue
         }
         let on = chosen.contains(&row.entity)
@@ -611,79 +695,310 @@ priv fn fresh_level(look: &Look, kind: GridKind, tile: u32, cut: (u32, u32), wid
     }
     Result.Ok(data)
 }
-priv fn read_level(root: str, create: Option<(Look, GridKind, u32, (u32, u32), u32, u32)>): Result<
-    Option<Shared<Mutex<Option<LevelDocument>>>>,
+priv fn read_level(root: str, file: str, create: Option<(Look, GridKind, u32, (u32, u32), u32, u32)>): Result<
+    Shared<Mutex<Option<Opened>>>,
     String,
 > {
-    let p = LevelProject.open(root).map_err(|e| format("{}", e))?
+    let p = LevelProject.open(root, file: file).map_err(|e| format("{}", e))?
+    let (mut draft, recovery_error) = match p.recovery() {
+        Result.Ok(d) => (d, String.new()),
+        Result.Err(e) => (Option.None, format("Could not read the level recovery copy: {}", e)),
+    }
     let doc = if let Option.Some((look, kind, tile, cut, wide, high)) = create {
-        Option.Some(p.create(fresh_level(&look, kind, tile, cut, wide, high)?).map_err(|e| format("{}", e))?)
+        if draft.is_some() {
+            p.load().map_err(|e| format("{}", e))?
+        } else {
+            Option.Some(p.create(fresh_level(&look, kind, tile, cut, wide, high)?).map_err(|e| format("{}", e))?)
+        }
     } else {
         p.load().map_err(|e| format("{}", e))?
     }
-    match doc {
-        Option.Some(d) => Result.Ok(Option.Some(Shared.new(Mutex.new(Option.Some(d))))),
-        Option.None => Result.Ok(Option.None),
+    Result.Ok(
+        Shared.new(Mutex.new(Option.Some(Opened { file: file.to_string(), doc, draft: draft.take(), recovery_error }))),
+    )
+}
+priv fn open_level(ui: &mut Studio, name: String, create: bool): Effect<Msg> {
+    let look = if create { look_of(&*ui, name.as_str()) } else { Look { mapped: false, picture: Option.None } }
+    let t = &mut ui.tiles
+    if t.loading || t.saving || !t.recovery.is_empty() {
+        return Effect<Msg>.none()
     }
+    if let Option.Some(i) = t.open_tab(name.as_str()) {
+        t.tab(i)
+        return Effect<Msg>.none()
+    }
+    if t.docs.len() == MAX_LEVEL_TABS {
+        t.status = "Close a saved level before opening another.".to_string()
+        return Effect<Msg>.none()
+    }
+    t.loading = true
+    let root = ui.project.root.clone()
+    let create = if create {
+        Option.Some((look, t.new_kind, t.new_tile, (t.new_edge, t.new_gap), t.new_wide, t.new_high))
+    } else {
+        Option.None
+    }
+    Effect<Msg>.perform(|| {
+        let answer = read_level(root.as_str(), name.as_str(), create)
+        Msg.Tiles(TileEvent.Loaded(root, answer))
+    })
 }
 fn update(ui: &mut Studio, event: TileEvent): Effect<Msg> {
+    let before = ui.tiles.shown.clone()
     let out = act_on(ui, event)
-    // The scene views show the level as it is being painted.
-    let now = if ui.tiles.docs.is_empty() { 0 as u64 } else { ui.tiles.docs[0].epoch().wrapping_add(1) }
-    if now != ui.tiles.shown {
-        ui.tiles.shown = now
-        let mut level = Option<LevelData>.None
-        if !ui.tiles.docs.is_empty() {
-            level = Option.Some((*ui.tiles.docs[0].level()).clone())
-        }
-        ui.art.paint_level(LEVEL_FILENAME, level)
-        ui.look_epoch = ui.look_epoch.wrapping_add(1)
+    // Keep an independent unsaved overlay in the scene for every opened file.
+    if ui.tiles.docs.is_empty() {
+        return out
     }
+    let doc = &ui.tiles.docs[0]
+    let name = doc.file().to_string()
+    let now = (name.clone(), doc.epoch())
+    if now == before {
+        return out
+    }
+    ui.tiles.shown = now
+    ui.art.paint_level(name.as_str(), Option.Some((*doc.level()).clone()))
+    ui.look_epoch = ui.look_epoch.wrapping_add(1)
     out
 }
+/// Schedule idle recovery even when a typed field committed inside another
+/// Studio event did not return a tile-specific effect.
+fn schedule_draft(ui: &Studio, before: (String, u64), effect: Effect<Msg>): Effect<Msg> {
+    let t = &ui.tiles
+    if t.docs.is_empty() || t.shown == before || !t.docs[0].dirty() {
+        return effect
+    }
+    let doc = &t.docs[0]
+    let name = doc.file().to_string()
+    let timer = format("studio.level.{}", sprout_editor.recovery_digest(name.as_str()))
+    Effect<Msg>.batch(
+        [effect, Effect<Msg>.debounce(timer.as_str(), LEVEL_IDLE, Msg.Tiles(TileEvent.RecoverDue(name, doc.epoch())))],
+    )
+}
+
 priv fn act_on(ui: &mut Studio, event: TileEvent): Effect<Msg> {
     let look = match event {
-        TileEvent.Load(true) | TileEvent.Sheet | TileEvent.NewTile(_) => look_of(&*ui),
+        TileEvent.NewTile(_) if ui.tiles.files_open || ui.tiles.docs.is_empty() => look_of(
+            &*ui,
+            ui.tiles.file_entry.as_str(),
+        ),
+        TileEvent.Sheet | TileEvent.NewTile(_) => look_of(&*ui, ui.tiles.active_file()),
         _ => Look { mapped: false, picture: Option.None },
     }
-    // What was typed belongs to what was chosen then.
     if ui.draft.clone().is_some_and(|d| d.0.starts_with("level:")) {
         match event {
-            TileEvent.Loaded(_) | TileEvent.Saved(_) => {}
+            TileEvent.Loaded(_, _)
+                | TileEvent.Saved(_, _)
+                | TileEvent.RecoverDue(_, _)
+                | TileEvent.RecoveryWritten(_, _) => {}
             _ => ui.draft = Option.None,
         }
     }
+    match event {
+        TileEvent.Load(create) => {
+            let file = ui.tiles.file_entry.trim().to_string()
+            return open_level(ui, file, create)
+        }
+        TileEvent.Open(file) => {
+            ui.activate("tiles")
+            return open_level(ui, file, false)
+        }
+        _ => {}
+    }
     let t = &mut ui.tiles
     match event {
-        TileEvent.Loaded(_) | TileEvent.Saved(_) | TileEvent.Cancel => {}
+        TileEvent.Loaded(_, _)
+            | TileEvent.Saved(_, _)
+            | TileEvent.RecoverDue(_, _)
+            | TileEvent.RecoveryWritten(_, _)
+            | TileEvent.FileList(_, _)
+            | TileEvent.Cancel => {}
         _ => t.context = true,
     }
     match event {
-        TileEvent.Load(create) => {
-            if t.loading || t.saving || t.dirty() {
-                t.status = "Save or finish the open level first.".to_string()
+        TileEvent.Loaded(root, result) => {
+            if root != ui.project.root {
                 return Effect<Msg>.none()
             }
-            t.loading = true
-            let root = ui.project.root.clone()
-            let create = if create {
-                Option.Some((look, t.new_kind, t.new_tile, (t.new_edge, t.new_gap), t.new_wide, t.new_high))
-            } else {
-                Option.None
-            }
-            return Effect<Msg>.perform(|| Msg.Tiles(TileEvent.Loaded(read_level(root.as_str(), create))))
-        }
-        TileEvent.Loaded(result) => {
             t.loading = false
             match result {
-                Result.Ok(Option.Some(shared)) => if let Option.Some(d) = shared.get().lock(|x| std.mem.take(x)) {
-                    t.install(d)
+                Result.Ok(shared) => if let Option.Some(mut loaded) = shared.get().lock(|x| std.mem.take(x)) {
+                    if loaded.draft.is_some() {
+                        t.status = format("Unsaved work was found for {}.", loaded.file)
+                        t.recovery.push(loaded)
+                    } else if let Option.Some(d) = loaded.doc.take() {
+                        t.install(d)
+                        if !loaded.recovery_error.is_empty() {
+                            t.status = loaded.recovery_error
+                        }
+                    } else {
+                        t.status = format("{} was not found. Choose New level to create it.", loaded.file)
+                    }
                 }
-                Result.Ok(
-                    Option.None,
-                ) => t.status = "No level.sprout.json found. Choose New level to create one.".to_string(),
                 Result.Err(e) => t.status = format("Level not opened: {}", e),
             }
+        }
+        TileEvent.Files => {
+            t.files_open = !t.files_open
+            t.ask_delete = false
+            if t.files_open {
+                let root = ui.project.root.clone()
+                return Effect<Msg>.perform(|| {
+                    let answer = LevelProject.open(root.as_str()).and_then(|p| p.files()).map_err(|e| format("{}", e))
+                    Msg.Tiles(TileEvent.FileList(root, answer))
+                })
+            }
+        }
+        TileEvent.Close(file) => {
+            if t.loading || t.saving || !t.recovery.is_empty() {
+                return Effect<Msg>.none()
+            }
+            let i = t.open_tab(file.as_str()) orelse return Effect<Msg>.none()
+            if t.docs[i].dirty() {
+                t.status = format("Save {} before closing it.", file)
+            } else {
+                let _ = t.docs.remove(i)
+                if i == 0 {
+                    t.reset_view()
+                }
+                ui.art.paint_level(file.as_str(), Option.None)
+                ui.look_epoch = ui.look_epoch.wrapping_add(1)
+            }
+        }
+        TileEvent.FileText(s) => {
+            t.file_entry = s
+            t.ask_delete = false
+        }
+        TileEvent.FileList(root, answer) => if root == ui.project.root {
+            match answer {
+                Result.Ok(names) => t.files = names,
+                Result.Err(e) => t.status = format("List levels: {}", e),
+            }
+        }
+        TileEvent.FileChange(FileChange.ConfirmDelete) => t.ask_delete = true,
+        TileEvent.FileChange(kind) => {
+            if t.docs.is_empty() || t.saving || t.loading || !t.recovery.is_empty() {
+                return Effect<Msg>.none()
+            }
+            if t.docs[0].dirty() {
+                t.status = "Save this level before changing its file.".to_string()
+                return Effect<Msg>.none()
+            }
+            if kind == FileChange.Delete && !t.ask_delete {
+                return Effect<Msg>.none()
+            }
+            t.ask_delete = false
+            let root = ui.project.root.clone()
+            let from = t.docs[0].file().to_string()
+            let to = t.file_entry.trim().to_string()
+            if kind != FileChange.Delete && t.open_tab(to.as_str()).is_some() {
+                t.status = "That level is already open.".to_string()
+                return Effect<Msg>.none()
+            }
+            let stamp = t.docs[0].disk_fingerprint() orelse return Effect<Msg>.none()
+            t.saving = true
+            return Effect<Msg>.perform(|| {
+                let outcome = match LevelProject.open(root.as_str(), file: from.as_str()) {
+                    Result.Ok(p) => match kind {
+                        FileChange.Copy => p.duplicate(to.as_str(), stamp.as_str()),
+                        FileChange.Rename => p.rename(to.as_str(), stamp.as_str()),
+                        FileChange.Delete => p.delete(stamp.as_str()),
+                        FileChange.ConfirmDelete => Result.Ok(()),
+                    }
+                    Result.Err(e) => Result.Err(e),
+                }
+                let answer = outcome.map_err(|e| format("{}", e))
+                Msg.Tiles(TileEvent.Changed(kind, from, to, stamp, answer))
+            })
+        }
+        TileEvent.Changed(kind, from, to, stamp, answer) => {
+            t.saving = false
+            match answer {
+                Result.Err(e) => t.status = format("Level file: {}", e),
+                Result.Ok(()) => {
+                    if kind == FileChange.Rename {
+                        if let Option.Some(i) = t.open_tab(from.as_str()) {
+                            if let Result.Err(e) = t.docs[i].mark_renamed(to.as_str(), stamp.as_str()) {
+                                t.status = format("Level renamed on disk. Reopen {}: {}", to, e)
+                                return Effect<Msg>.none()
+                            }
+                        }
+                        ui.art.paint_level(from.as_str(), Option.None)
+                        t.files.retain(|p: &String| p.as_str() != from.as_str())
+                    } else if kind == FileChange.Delete {
+                        if let Option.Some(i) = t.open_tab(from.as_str()) {
+                            let _ = t.docs.remove(i)
+                            if i == 0 {
+                                t.reset_view()
+                            }
+                        }
+                        ui.art.paint_level(from.as_str(), Option.None)
+                        t.files.retain(|p: &String| p.as_str() != from.as_str())
+                    }
+                    if kind != FileChange.Delete && !t.files.contains(&to) {
+                        t.files.push(to.clone())
+                    }
+                    t.files.sort_by(|a: &String, b: &String|: Ordering { a.as_str().cmp(&b.as_str()) })
+                    t.status = match kind {
+                        FileChange.Copy => format("Copied level to {}.", to),
+                        FileChange.Rename => format(
+                            "Renamed to {}. Point any TileMap using the old name to this file.",
+                            to,
+                        ),
+                        _ => format("Deleted {}.", from),
+                    }
+                    ui.look_epoch = ui.look_epoch.wrapping_add(1)
+                }
+            }
+        }
+        TileEvent.RecoverDue(file, epoch) => {
+            let i = t.open_tab(file.as_str()) orelse return Effect<Msg>.none()
+            if t.docs[i].epoch() != epoch || !t.docs[i].dirty() {
+                return Effect<Msg>.none()
+            }
+            let job = match t.docs[i].prepare_recovery() {
+                Result.Ok(job) => job,
+                Result.Err(e) => {
+                    t.status = format("Level recovery: {}", e)
+                    return Effect<Msg>.none()
+                }
+            }
+            return Effect<Msg>.perform(
+                || Msg.Tiles(TileEvent.RecoveryWritten(file, job.publish().map_err(|e| format("{}", e)))),
+            )
+        }
+        TileEvent.RecoveryWritten(file, answer) => {
+            if let Result.Err(e) = answer {
+                if let Option.Some(i) = t.open_tab(file.as_str()) {
+                    if t.docs[i].dirty() {
+                        t.status = format("Recovery copy for {}: {}", file, e)
+                    }
+                }
+            }
+        }
+        TileEvent.Recover(use_draft) => {
+            let mut loaded = t.recovery.pop() orelse return Effect<Msg>.none()
+            let (draft, stamp) = loaded.draft.take() orelse return Effect<Msg>.none()
+            if use_draft {
+                t.install(draft)
+                t.status = "Recovered level. Save to publish these edits.".to_string()
+            } else {
+                if let Option.Some(doc) = loaded.doc.take() {
+                    t.install(doc)
+                }
+                let root = ui.project.root.clone()
+                let file = loaded.file
+                return Effect<Msg>.perform(|| {
+                    let answer = LevelProject
+                        .open(root.as_str(), file: file.as_str())
+                        .and_then(|p| p.discard_recovery(stamp.as_str()))
+                        .map_err(|e| format("{}", e))
+                    Msg.Tiles(TileEvent.Dismissed(answer))
+                })
+            }
+        }
+        TileEvent.Dismissed(answer) => if let Result.Err(e) = answer {
+            t.status = format("Recovery copy was not discarded: {}", e)
         }
         TileEvent.NewTile(by) => { t.new_tile = (look.tile_size(t.new_tile) as i32 + by).max(8).min(128) as u32 }
         TileEvent.NewWide(by) => t.new_wide = (t.new_wide as i32 + by).max(8).min(256) as u32,
@@ -692,24 +1007,23 @@ priv fn act_on(ui: &mut Studio, event: TileEvent): Effect<Msg> {
         TileEvent.NewEdge(by) => t.new_edge = (t.new_edge as i32 + by).max(0).min(64) as u32,
         TileEvent.NewGap(by) => t.new_gap = (t.new_gap as i32 + by).max(0).min(64) as u32,
         TileEvent.Save => return t.save(),
-        TileEvent.Saved(result) => {
+        TileEvent.SaveAll(play) => return t.save(all: true, play: play),
+        TileEvent.Saved(items, play) => {
             t.saving = false
-            let ok = match result {
-                Result.Ok(r) if !t.docs.is_empty() => match t.docs[0].mark_saved(&r) {
-                    Result.Ok(()) => {
-                        t.status = format("Saved level.sprout.json (revision {}).", r.version())
-                        true
-                    }
+            let mut ok = true
+            for (file, result) in items.into_iter() {
+                let i = t.open_tab(file.as_str()) orelse continue
+                let saved = match result {
+                    Result.Ok(r) => t.docs[i].mark_saved(&r).map_err(|e| format("{}", e)),
+                    Result.Err(e) => Result.Err(e),
+                }
+                match saved {
+                    Result.Ok(()) => t.status = format("Saved {}.", file),
                     Result.Err(e) => {
-                        t.status = format("Stale save acknowledgement: {}", e)
-                        false
+                        t.status = format("{} was not saved: {}", file, e)
+                        ok = false
                     }
                 }
-                Result.Err(e) => {
-                    t.status = format("Level was not saved: {}", e)
-                    false
-                }
-                _ => false,
             }
             if !ok {
                 if ui.close_after_save {
@@ -719,10 +1033,13 @@ priv fn act_on(ui: &mut Studio, event: TileEvent): Effect<Msg> {
                 ui.note("Level save failed. Your edits remain open.".to_string())
             } else {
                 ui.finish_close_if_ready()
+                if play && !ui.tiles.dirty() {
+                    return ui.play_command("play.toggle")
+                }
             }
         }
         _ => {
-            if t.docs.is_empty() {
+            if t.docs.is_empty() || !t.recovery.is_empty() || t.saving {
                 return Effect<Msg>.none()
             }
             match event {
@@ -1089,6 +1406,80 @@ priv fn palette_row(t: &Tiles, kit: &Kit, picture: Option<Shared<Image>>): Eleme
     )
     row_of(group).spacing(3.0).align_children(Align.Center).shrink(0.0)
 }
+priv fn tabs(t: &Tiles, kit: &Kit): Element<Msg> {
+    let mut list = List<Element<Msg>>.new()
+    if !t.docs.is_empty() {
+        list.push(kit.icon_button("folder", "Manage level files", act(TileEvent.Files), "tile-files", t.files_open))
+        for (i, one) in t.docs.iter().enumerate() {
+            let path = one.file().to_string()
+            let key = format("tile-tab:{}", path)
+            let label = format("{}{}", path, if one.dirty() { " *" } else { "" })
+            list.push(
+                kit
+                    .choice(label.as_str(), act(TileEvent.Open(path)), key.as_str(), i == 0, !t.loading && !t.saving)
+                    .ellipsize(),
+            )
+        }
+        let name = t.active_file().to_string()
+        list.push(
+            kit.icon_button(
+                "close",
+                "Close active saved level",
+                act(TileEvent.Close(name)),
+                "tile-close",
+                false,
+                !t.docs[0].dirty() && !t.saving && !t.loading,
+                24.0,
+            ),
+        )
+    } else {
+        list.push(kit.labelled("folder", "Browse level files", act(TileEvent.Files), "tile-files", t.files_open))
+    }
+    radish.wrap_of(list).spacing(4.0)
+}
+priv fn choose_file(t: &Tiles, kit: &Kit): Element<Msg> {
+    let mut controls = List<Element<Msg>>.new()
+    controls.push(
+        radish
+            .text_input<Msg>(t.file_entry.as_str(), "levels/garden.sprout.json")
+            .on_input(|s: String| act(TileEvent.FileText(s)))
+            .named("Project relative level file")
+            .key("tile-file-name")
+            .height(26.0)
+            .grow(),
+    )
+    if !t.docs.is_empty() && t.files_open {
+        let can_change = !t.docs[0].dirty() && !t.loading && !t.saving
+        let make =
+            can_change && sprout_editor.valid_level_path(t.file_entry.trim()) && t.file_entry.trim() != t.active_file()
+        controls.push(
+            kit.choice("Copy active", act(TileEvent.FileChange(FileChange.Copy)), "tile-file-copy", false, make),
+        )
+        controls.push(
+            kit.choice("Rename active", act(TileEvent.FileChange(FileChange.Rename)), "tile-file-rename", false, make),
+        )
+        let (label, action) = if t.ask_delete {
+            ("Confirm delete", FileChange.Delete)
+        } else {
+            ("Delete active", FileChange.ConfirmDelete)
+        }
+        controls.push(
+            kit.choice(label, act(TileEvent.FileChange(action)), "tile-file-delete", t.ask_delete, can_change),
+        )
+    }
+    row_of(controls).spacing(4.0).align_children(Align.Center)
+}
+priv fn recovery_panel(t: &Tiles, kit: &Kit, opened: &Opened): Element<Msg> {
+    column([
+        kit.title("Recover a tile level"),
+        kit.body(format("Unsaved work for {} was found. The saved file has not changed.", opened.file).as_str()),
+        row([
+            kit.choice("Recover edits", act(TileEvent.Recover(true)), "tile-recover", true),
+            kit.choice("Use saved file", act(TileEvent.Recover(false)), "tile-recovery-discard", false),
+        ]).spacing(6.0),
+        kit.body(t.status.as_str()),
+    ]).padding(10.0).spacing(8.0).key("tile-recovery")
+}
 /// What the pane shows before any level is open.
 priv fn start_panel(t: &Tiles, kit: &Kit, look: &Look): Element<Msg> {
     let small = |icon: str, name: str, event: TileEvent, key: str|: Element<Msg> {
@@ -1135,7 +1526,7 @@ priv fn start_panel(t: &Tiles, kit: &Kit, look: &Look): Element<Msg> {
     let start = column([
         kit.empty(
             "tiles",
-            "No level open",
+            if t.docs.is_empty() { "No level open" } else { "Level files" },
             if look.picture.is_some() {
                 "New level: its palette is every tile of the picture."
             } else if look.mapped {
@@ -1144,6 +1535,7 @@ priv fn start_panel(t: &Tiles, kit: &Kit, look: &Look): Element<Msg> {
                 "A TileMap node shows the level and gives it a picture."
             },
         ),
+        choose_file(t, kit).shrink(0.0),
         row_of(sizes).spacing(4.0).align_children(Align.Center).shrink(0.0),
         row([
             spacer<Msg>().grow(),
@@ -1160,14 +1552,31 @@ priv fn start_panel(t: &Tiles, kit: &Kit, look: &Look): Element<Msg> {
             spacer<Msg>().grow(),
         ]).shrink(0.0),
     ]).padding(18.0).spacing(12.0).align_children(Align.Stretch).shrink(0.0)
-    radish.scroll(start).key("tile-start").grow()
+    let mut rows = List<Element<Msg>>.from([start])
+    if t.files_open {
+        for name in t.files.iter().take(512) {
+            rows.push(
+                kit.choice(
+                    name.as_str(),
+                    act(TileEvent.Open((*name).clone())),
+                    format("tile-path:{}", name).as_str(),
+                    name.as_str() == t.active_file(),
+                    !t.loading && !t.saving,
+                ),
+            )
+        }
+    }
+    radish.scroll(radish.column_of(rows).spacing(4.0)).key("tile-start").grow()
 }
 fn panel(ui: &Studio, kit: &Kit): Element<Msg> {
     let t = &ui.tiles
     let s = &kit.skin
-    let look = look_of(ui)
-    if t.docs.is_empty() {
-        return start_panel(t, kit, &look)
+    if !t.recovery.is_empty() {
+        return recovery_panel(t, kit, &t.recovery[0])
+    }
+    let look = look_of(ui, if t.files_open || t.docs.is_empty() { t.file_entry.trim() } else { t.active_file() })
+    if t.docs.is_empty() || t.files_open {
+        return column([tabs(t, kit), start_panel(t, kit, &look)]).spacing(4.0)
     }
     let image = look.picture.clone().map(|p| p.pixels.clone())
     let d = &t.docs[0]
@@ -1292,8 +1701,9 @@ fn panel(ui: &Studio, kit: &Kit): Element<Msg> {
             .styled(Style.new().foreground(s.muted).font_size(12.0)),
     )
     let controls = radish.column_of(parts).spacing(4.0).align_children(Align.Stretch)
-    row([
+    let content = row([
         kit.scroll(controls.padding_each(0.0, 12.0, 0.0, 0.0)).key("tile-controls").width(356.0).shrink(0.0),
         canvas_view(t, image).width(80.0),
-    ]).padding(8.0).spacing(10.0).align_children(Align.Stretch)
+    ]).padding(8.0).spacing(10.0).align_children(Align.Stretch).grow()
+    column([tabs(t, kit).shrink(0.0), content]).spacing(2.0)
 }

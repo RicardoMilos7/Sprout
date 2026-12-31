@@ -90,6 +90,16 @@ the tile's picture, and `one_way` makes it hold up only what comes from above.
 
 ## The parts of the level pane
 
+In Studio, **Tile map → Manage level files** opens the file controls. Type an
+existing project-relative level name, choose one of the files listed, or
+create a new one. Double-click a TileMap in the scene hierarchy to open its
+level. Up to 16 levels can be open at once; each tab has its own edit history,
+dirty marker, and crash recovery draft. Only saved tabs can be closed or have
+their file renamed, copied or deleted. A delete asks again. Rename changes
+the file name; use the TileMap Inspector to point existing nodes to the new
+path. Before **Play**, Studio asks whether to save every open edited level,
+rather than running against an older file unseen by the editor.
+
 Studio's **Tile map** pane has four parts. Each change is one command of the level and one
 step to undo, and `sprout remote` and the command line take the same commands.
 
