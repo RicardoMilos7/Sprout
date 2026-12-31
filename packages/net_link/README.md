@@ -210,3 +210,35 @@ authority. Browser 49 frames (37 during join), native 62 frames (41 during
 join), both x=600, peer discovery, permitted and rejected RPCs, and two
 clean leaves / two replies on the authority. Local IPv4 loopback, not
 physical machines, latency benchmark, or H3 200-seat test.
+
+### Real local HTTP/3 fleet receipt (#194)
+
+The bounded native `h3_fleet` example and `scripts/check_h3_fleet.py` exercise
+actual local Chromium sessions against the same H3 actor, provider and common
+LinkServer admission counter. They keep all seats simultaneously live, refuse
+one additional *valid* ticket after capacity is reached, verify eight mixed
+64-byte datagram and 1,200-byte ordered packet echoes per seat, then retire and
+re-admit a seat and verify its echo. Every payload is compared byte-for-byte;
+the server must end with no live seats. The browser uses a disposable short-lived
+leaf pin and trusted HTTPS origin, never disabled TLS verification.
+
+    carrot build packages/net_link --example h3_fleet -O 0 -j1 -o h3-fleet
+    python scripts/check_h3_fleet.py ./h3-fleet --seats 32 --provider /absolute/provider.so --chromium /absolute/chromium
+
+Actual Linux x86-64 cloud observations, exact Carrot 46770beb526b, Chromium
+156.0.8078.159, native example O0 and debug provider:
+
+| live seats | exact echoes | join p50 / p99 ms | echo p50 / p99 ms | sampled server peak RSS KiB | peak threads | observed process CPU ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 257 | 20.9 / 41.1 | 5.0 / 9.1 | 16,824 | 15 | 260 |
+| 48 | 385 | 24.8 / 45.0 | 5.3 / 8.0 | 17,864 | 15 | 300 |
+
+Each run refused the excess valid seat, recycled the retired seat and ended
+with zero remaining. These are one-run local loopback observations: joins
+occurred in batches of four, all peers stayed live for eight mixed waves, and
+latencies include browser polling/scheduling. RSS/thread/CPU are sampled
+process counters, not a physical reference PC or network-load guarantee.
+The provider's hard 64-session cap does not support a configured 200-seat
+H3 authority; [Carrot #2342](https://github.com/RicardoMilos7/carrot/issues/2342)
+tracks a larger bounded configuration. The separately tested 200-seat WSS
+fleet is not a 200-seat H3 result.

@@ -223,3 +223,11 @@ restores per variant, exact 7,792,326-byte quoted Save and 7,792,338-byte
 Restore parity after every round. Median 168.159→141.941 ms (15.59% lower).
 [Raw receipt](../games/realm-demo/benchmarks/reload-boundary-linux.json)
 records scope and samples; the 1-second whole-dev-build target remains open.
+
+#194 real Chromium H3 local fleet gates: 32 and 48 simultaneous authenticated
+sessions, one excess legitimate seat refused, reclaimed seat admitted,
+257/385 exact mixed reliable/datagram echoes, zero remaining sessions.
+Observed native O0 server peak RSS 16,824/17,864 KiB and 15 threads; loopback
+join p50/p99 20.9/41.1ms and 24.8/45.0ms; echo 5.0/9.1ms and 5.3/8.0ms.
+Not a physical network or reference-hardware claim. The provider caps at 64
+and upstream #2342 tracks the 200-seat requirement.

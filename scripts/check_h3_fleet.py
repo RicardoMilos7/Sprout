@@ -115,7 +115,7 @@ def sampler(process, stop, record):
                 fields = path.with_name("stat").read_text().rsplit(")", 1)[1].split()
                 record["cpuMsObserved"] = max(record.get("cpuMsObserved", 0),
                     (int(fields[11]) + int(fields[12])) * 1000 / ticks_per_second)
-        except (FileNotFoundError, KeyError, ValueError):
+        except (OSError, KeyError, ValueError):
             return
 
 
