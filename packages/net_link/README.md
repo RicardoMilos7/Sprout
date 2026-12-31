@@ -51,8 +51,10 @@ reports refusals and timeouts, retains a bounded incoming queue, and rejects
 sends when the browser's buffer is saturated. Call close() to cancel a pending
 join or close a live seat. It does not expose a way to turn off trusted TLS;
 the browser needs a certificate it already trusts. The Studio's web export
-does not automatically connect NetClient yet. There is no WebTransport while
-the compiler pin has no WebTransport server implementation.
+does not automatically connect NetClient yet. The [browser yard sample](../../games/net-demo/web/README.md)
+links the actual compiled NetClient and this bridge to a native game authority.
+There is no WebTransport while the compiler pin has no WebTransport server
+implementation.
 
 The same module passes five Node transition and queue tests and is exercised
 over actual trusted WSS, including policy refusal and 200 simultaneous seats

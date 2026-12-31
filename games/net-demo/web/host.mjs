@@ -39,10 +39,8 @@ function packets(bytes) {
 
 /** One actual compiled Sprout NetClient (not a JS replica). */
 export async function connect(url, password, source = undefined, signal = undefined) {
-    const link = new BrowserLink(url, password);
-    let app, snapshot;
-    const abort = () => link.close();
-    if (signal?.aborted) abort();
+    let app, snapshot, link;
+    const abort = () => link?.close();
     signal?.addEventListener("abort", abort, { once: true });
     try {
         app = await instantiate(source, { functions: {
@@ -68,9 +66,13 @@ export async function connect(url, password, source = undefined, signal = undefi
             },
         }});
         if (app.run() !== 0) throw Error("Wasm entry point failed");
+        // Start admission after the guest is ready; frames can immediately
+        // continue while TLS/the admission callback waits.
+        if (signal?.aborted) throw Error("join cancelled");
+        link = new BrowserLink(url, password);
     } catch (e) {
         signal?.removeEventListener("abort", abort);
-        link.close();
+        link?.close();
         app?.dispose();
         throw e;
     }

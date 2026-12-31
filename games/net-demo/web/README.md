@@ -16,7 +16,7 @@ Build both real clients and the native server with the pinned compiler:
 carrot build games/net-demo --example systems --locked --offline -j1 -o systems
 mkdir -p net-site
 carrot build games/net-demo/web --target wasm32-browser --release --locked --offline -j1 -o net-site/sprout.wasm
-cp games/net-demo/web/{index.html,host.mjs,verify.mjs} net-site/
+cp games/net-demo/web/{index.html,host.mjs,proof.mjs,verify.mjs} net-site/
 cp packages/net_link/browser/link.mjs net-site/
 python3 scripts/check_net_browser.py ./systems net-site
 ```
@@ -24,17 +24,27 @@ python3 scripts/check_net_browser.py ./systems net-site
 The check runs three independent processes. A native server accepts the
 native UDP Stage and actual compiled browser Wasm client at the same time.
 Node 22 or newer supplies the browser-compatible WebSocket API, using
-only the generated certificate for the temporary server.
+only the generated authority for the temporary server. On Linux, an installed
+Chromium and certutil (libnss3-tools) also run the same proof in a real browser:
+
+```sh
+python3 scripts/check_net_browser.py ./systems net-site --chromium "$CHROMIUM"
+```
+
+The Chrome runner imports the one-day, disposable CA into a new test profile
+and validates the IP-SAN leaf with NSS. It does not change the normal user
+profile, disable TLS verification or switch off the browser sandbox.
 
 For the interactive page, start `systems serve DIRECTORY` (create DIRECTORY
 first) and use the listener port in DIRECTORY/port. Use
 `python3 -m http.server 8000 --bind 127.0.0.1 --directory net-site`, open the
 page, enter `wss://127.0.0.1:PORT/` and game pass
-`ordinary-replication-demo`. The browser must trust the authority's certificate
-(DIRECTORY/trusted.pem). The browser will reject an untrusted listener; use an
-isolated testing profile and explicitly trust only that test certificate, or
-use your own normally trusted deployment certificate. There is no insecure
-WebSocket or disabled TLS option.
+`ordinary-replication-demo`. The browser must trust the authority's public CA certificate
+(DIRECTORY/trusted.pem); the authority creates it for this test session and
+signs the IP-SAN leaf (DIRECTORY/leaf.pem). Neither private key is written.
+The browser will reject an untrusted listener; use an isolated testing profile
+and remove that profile when finished. Do not alter your everyday browser's
+trust settings. There is no insecure WebSocket or disabled TLS option.
 
 Move with the arrow keys or W/A/S/D, and ask the server for the 41→42 response.
 Start a second client in another tab to see synchronized peers, or run
@@ -45,5 +55,18 @@ admission and lifecycle policy. Do not reuse the sample pass for a service.
 
 On destruction, the WebSocket bridge sends the guest's disconnect result,
 closes the socket, and drops the native-shaped guest state exactly once.
-Cancellation during module loading immediately closes the pending WebSocket.
+Cancellation during module loading prevents a late connection; cancellation during admission closes the pending WebSocket.
 Physical-browser or two-computer testing is separate from the Node-Wasm gate.
+
+## Measured execution
+
+On Linux x86-64, exact Carrot `21d84931de7f`, the release browser module was
+**81,013 bytes** and its generated ES loader **29,447 bytes**. Real wasm32-browser
+under Node's WebSocket API and a separate native UDP Stage joined the same
+native authority. The native Stage ran 61 frames (40 waiting), the Wasm
+client 46 (34 waiting). Both reached x=600, saw another seat, received 42,
+reported the invalid RPC, and departed; the server recorded two responses and
+two departures. The actual Wasm packet-batch test also passed (1/1). This is
+network and Wasm runtime evidence, not a physical browser-rendering or WAN
+benchmark. The real Chromium test is in hosted CI; local execution was blocked
+by the missing Chromium binary and unavailable browser download.
