@@ -1,0 +1,388 @@
+//! Resolve a project-selected set of loose content mods into a bounded,
+//! immutable overlay. This layer never builds or loads native code.
+priv use std.path.Path
+priv use std.serialize.deny_unknown_fields
+
+priv use crypto
+priv use json
+priv use semver
+priv use tempfile.TempDir
+
+/// Readable project permission and selection file. A missing file enables no mods.
+const MODS_CONFIG: str = "sprout.mods.json"
+priv const MAX_MODS: usize = 64
+priv const MAX_FILES: usize = 512
+priv const MAX_FILE: usize = 8 * 1024 * 1024
+priv const MAX_TOTAL: usize = 64 * 1024 * 1024
+priv const MAX_MANIFEST: usize = 64 * 1024
+
+/// The author opts into specific content and thereby limits what a mod can overlay.
+enum ContentKind : Copy, Clone, Eq, Debug, Serialize, Deserialize {
+    Picture,
+    Model,
+    Sound,
+    Data,
+    Text,
+    Scene,
+}
+
+#[deny_unknown_fields]
+struct ModConfig : Deserialize {
+    allowed: List<ContentKind>,
+    enabled: List<String>,
+}
+
+/// Exact requirements avoid changing the outcome when another version appears.
+#[deny_unknown_fields]
+priv struct Requirement : Deserialize {
+    id: String,
+    version: String,
+}
+
+#[deny_unknown_fields]
+priv struct Manifest : Deserialize {
+    id: String,
+    name: String,
+    version: String,
+    requires: List<Requirement>,
+    files: List<String>,
+}
+
+/// Receipt bytes can be retained in saves by the host. A version alone does
+/// not establish that the actual mounted contents agree.
+struct ModStamp : Clone, Eq, Debug, Serialize, Deserialize {
+    id: String,
+    version: String,
+    sha256: String,
+}
+
+struct ModFile {
+    name: String,
+    mod_id: String,
+    kind: ContentKind,
+    bytes: List<u8>,
+}
+
+struct ModConflict : Clone, Eq, Debug {
+    path: String,
+    previous: String,
+    winner: String,
+}
+
+struct ModFault : Clone, Eq, Debug {
+    mod_id: String,
+    message: String,
+}
+
+/// An independent immutable overlay. A failed candidate never publishes a
+/// partial override or displaces a previously working mod.
+struct ModPlan {
+    mounted: List<ModStamp>,
+    conflicts: List<ModConflict>,
+    faults: List<ModFault>,
+    priv files: Map<String, ModFile>,
+}
+
+ModPlan {
+    fn empty(): ModPlan {
+        ModPlan { mounted: .new(), conflicts: .new(), faults: .new(), files: .new() }
+    }
+
+    fn file(&self, path: str): Option<&ModFile> {
+        self.files.get(&path.to_string())
+    }
+
+    fn names(&self): List<String> {
+        let mut names = self.files.iter().map(|(name, _)| name.as_str().to_string()).collect<List<String>>()
+        names.sort()
+        names
+    }
+
+    /// Compare the installed content against saved receipts, in saved order.
+    fn differences(&self, saved: [ModStamp]): List<ModFault> {
+        let mut out = List<ModFault>.new()
+        for needed in saved.iter() {
+            match self.mounted.iter().find(|here| here.id == needed.id) {
+                Option.None => out.push(ModFault { mod_id: needed.id.clone(), message: "Mod is missing.".to_string() }),
+                Option.Some(found) if found.version != needed.version || found.sha256 != needed.sha256 => out.push(
+                    ModFault { mod_id: needed.id.clone(), message: "Mod version or content differs.".to_string() },
+                ),
+                _ => {}
+            }
+        }
+        if out.is_empty()
+            && (saved.len() != self.mounted.len() || saved.iter().zip(self.mounted.iter()).any(|(a, b)| a.id != b.id)) {
+            out.push(ModFault { mod_id: String.new(), message: "Enabled mod set or order differs.".to_string() })
+        }
+        out
+    }
+}
+
+/// Parse the config and mount the listed roots in that order. Dependencies
+/// mount before their dependents; the last valid provider wins a conflict.
+/// Broken roots are reported while independent roots remain usable.
+fn open_mods(project: str): Result<ModPlan, String> {
+    let path = Path.new(project).join(MODS_CONFIG)
+    if !fs.exists(path.as_str()) {
+        return Result.Ok(ModPlan.empty())
+    }
+    let root = fs.canonicalize(project).map_err(|why| format("Open project: {}", why))?
+    let cfg = read_text(root.as_str(), MODS_CONFIG)?
+    let config = json.from_str<ModConfig>(cfg.as_str()).map_err(|why| format("{}: {}", MODS_CONFIG, why))?
+    mount(root.as_str(), &config)
+}
+
+/// Build a new selection against an existing project. Keep the old plan
+/// until this result is acceptable to the game and its current scene.
+fn mount(project: str, config: &ModConfig): Result<ModPlan, String> {
+    if config.enabled.len() > MAX_MODS || config.allowed.len() > 6 {
+        return Result.Err("Too many enabled mods or content permissions.".to_string())
+    }
+    let root = fs.canonicalize(project).map_err(|why| format("Open project: {}", why))?
+    let mut plan = ModPlan.empty()
+    let mut total = 0 as usize
+    let mut count = 0 as usize
+    let mut seen = Set<String>.new()
+    for id in config.enabled.iter() {
+        if !seen.insert(id.clone()) {
+            continue
+        }
+        let mut stack = List<String>.new()
+        let mut staged = List<Ready>.new()
+        let mut bytes = total
+        let mut files = count
+        let mut host = Scan {
+            root: root.as_str(),
+            allowed: config.allowed.as_slice(),
+            mounted: plan.mounted.as_slice(),
+            stack: &mut stack,
+            staged: &mut staged,
+            bytes: &mut bytes,
+            files: &mut files,
+        }
+        if let Result.Err(message) = host.visit(id.as_str(), "") {
+            plan.faults.push(ModFault { mod_id: id.clone(), message })
+            continue
+        }
+        for ready in staged.into_iter() {
+            for file in ready.files.into_iter() {
+                let key = file.name.clone()
+                if let Option.Some(other) = plan.files.get(&key) {
+                    plan.conflicts.push(ModConflict {
+                        path: key.clone(),
+                        previous: other.mod_id.clone(),
+                        winner: file.mod_id.clone(),
+                    })
+                }
+                plan.files.insert(key, file)
+            }
+            plan.mounted.push(ready.stamp)
+        }
+        total = bytes
+        count = files
+    }
+    Result.Ok(plan)
+}
+
+priv struct Ready {
+    stamp: ModStamp,
+    files: List<ModFile>,
+}
+
+priv struct Scan {
+    root: str,
+    allowed: [ContentKind],
+    mounted: [ModStamp],
+    stack: &mut List<String>,
+    staged: &mut List<Ready>,
+    bytes: &mut usize,
+    files: &mut usize,
+}
+
+Scan {
+    priv fn visit(&mut self, id: str, required: str): Result<(), String> {
+        if !valid_id(id) {
+            return Result.Err(format("Invalid mod id: {}", id))
+        }
+        if let Option.Some(found) = self.mounted.iter().find(|m| m.id.as_str() == id) {
+            return version(id, required, found.version.as_str())
+        }
+        if let Option.Some(found) = self.staged.iter().find(|m| m.stamp.id.as_str() == id) {
+            return version(id, required, found.stamp.version.as_str())
+        }
+        let key = id.to_string()
+        if self.stack.contains(&key) {
+            return Result.Err(format("Mod dependency cycle: {} -> {}", self.stack.join(" -> "), id))
+        }
+        if self.stack.len() + self.staged.len() + self.mounted.len() >= MAX_MODS {
+            return Result.Err("The mod dependency graph exceeds its limit.".to_string())
+        }
+        let config_path = format("mods/{}/mod.sprout.json", id)
+        let body = read_text(self.root, config_path.as_str())?
+        let label = config_path.as_str()
+        let config = json.from_str<Manifest>(body.as_str()).map_err(|why| format("{}: {}", label, why))?
+        if config.id.as_str() != id
+            || config.name.trim().is_empty()
+            || config.name.len() > 128
+            || semver.Version.parse(config.version.as_str()).is_err()
+            || config.requires.len() > MAX_MODS
+            || config.files.len() > MAX_FILES - *self.files {
+            return Result.Err(format("{}: invalid id, name, version or counts", config_path))
+        }
+        version(id, required, config.version.as_str())?
+        self.stack.push(key)
+        for needs in config.requires.iter() {
+            if semver.Version.parse(needs.version.as_str()).is_err() {
+                return Result.Err(format("{} needs an exact semantic version of {}.", id, needs.id))
+            }
+            self.visit(needs.id.as_str(), needs.version.as_str())?
+        }
+        let mut digest = crypto.Sha256.new()
+        digest.update(body.as_bytes())
+        let mut items = List<ModFile>.new()
+        let mut unique = Set<String>.new()
+        let mut names = config.files
+        names.sort()
+        for file in names.into_iter() {
+            let kind = content(file.as_str()).ok_or(format("{}: unsupported content {}", id, file))?
+            if !self.allowed.contains(&kind) || !unique.insert(file.to_lowercase()) {
+                return Result.Err(format("{}: content {} is forbidden or duplicated.", id, file))
+            }
+            if self.mounted.len() + self.staged.len() >= MAX_MODS || *self.files >= MAX_FILES {
+                return Result.Err("Too many files in the mod selection.".to_string())
+            }
+            let path = format("mods/{}/content/{}", id, file)
+            let max = MAX_FILE.min(MAX_TOTAL - *self.bytes)
+            let data = read_short(self.root, path.as_str(), max)?
+            *self.bytes += data.len()
+            *self.files += 1
+            digest.update(crypto.sha256(data.as_slice()).as_slice())
+            items.push(ModFile { name: file, mod_id: id.to_string(), kind, bytes: data })
+        }
+        let _ = self.stack.pop()
+        let stamped = digest.finish()
+        let sha256 = stamped.iter().map(|b| format("{:02x}", b)).collect<List<String>>().join("")
+        self.staged.push(Ready {
+            stamp: ModStamp { id: id.to_string(), version: config.version, sha256 },
+            files: items,
+        })
+        Result.Ok(())
+    }
+}
+
+priv fn version(id: str, need: str, found: str): Result<(), String> {
+    if need.is_empty() || need == found {
+        Result.Ok(())
+    } else {
+        Result.Err(format("{} requires version {}, but {} is installed.", id, need, found))
+    }
+}
+
+priv fn valid_id(id: str): bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+priv fn content(file: str): Option<ContentKind> {
+    if file.len() > 512
+        || file.contains("\\")
+        || file.contains(":")
+        || file.split("/").count() > 16
+        || file
+            .split("/")
+            .any(|part|
+                part.is_empty()
+                || part.starts_with(".")
+                || part.ends_with(".")
+                || part.ends_with(" ")
+                || part.chars().any(|c| c < ' ' || c == '\u{7f}')) {
+        return Option.None
+    }
+    let end = file.rsplit(".").next() orelse ""
+    let kind = if file.starts_with("data/locales/") && end == "json" {
+        ContentKind.Text
+    } else if file.starts_with("data/") && ["json", "csv", "toml", "txt"].contains(&end) {
+        ContentKind.Data
+    } else if file.starts_with("art/") && ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tga", "qoi"].contains(&end) {
+        ContentKind.Picture
+    } else if file.starts_with("art/") && end == "glb" {
+        ContentKind.Model
+    } else if file.starts_with("art/") && ["wav", "ogg", "mp3", "flac"].contains(&end) {
+        ContentKind.Sound
+    } else if file == "scene.sprout.json"
+        || ((file.starts_with("scenes/") || file.starts_with("prefabs/")) && file.ends_with("/scene.sprout.json")) {
+        ContentKind.Scene
+    } else {
+        return Option.None
+    }
+    Option.Some(kind)
+}
+
+priv fn read_text(root: str, file: str): Result<String, String> {
+    let bytes = read_short(root, file, MAX_MANIFEST)?
+    encoding.from_utf8(bytes.as_slice()).map_err(|_| format("{} is not UTF-8.", file))
+}
+
+priv fn read_short(root: str, file: str, max: usize): Result<List<u8>, String> {
+    let at = Path.new(root).join(file)
+    let info = fs.metadata(at.as_str()).map_err(|why| format("{}: {}", file, why))?
+    let exact = fs.canonicalize(at.as_str()).map_err(|why| format("{}: {}", file, why))?
+    if !info.is_file()
+        || info.is_symlink()
+        || info.size > max as u64
+        || exact.replace("\\", "/") != at.as_str().replace("\\", "/") {
+        return Result.Err(format("{} is not a bounded ordinary mod file.", file))
+    }
+    let mut source = fs.File.open(at.as_str()).map_err(|why| format("{}: {}", file, why))?
+    let mut data = List<u8>.with_capacity(info.size as usize)
+    loop {
+        let room = (max + 1 - data.len()).min(65536)
+        let n = source.read(&mut data, room).map_err(|why| format("{}: {}", file, why))?
+        if data.len() > max {
+            return Result.Err(format("{} grew beyond the mod byte limit.", file))
+        }
+        if n == 0 {
+            break
+        }
+    }
+    Result.Ok(data)
+}
+
+test "loose mods enforce permissions, load dependency order and preserve healthy roots" {
+    let dir = TempDir.new().unwrap()
+    for name in ["base", "autumn", "bad"] {
+        fs.create_dir_all(dir.join(format("mods/{}/content/data", name).as_str()).as_str()).unwrap()
+    }
+    fs.write(dir.join(MODS_CONFIG).as_str(), r#"{"allowed":["Data"],"enabled":["bad","autumn"]}"#.as_bytes()).unwrap()
+    fs
+        .write(
+            dir.join("mods/base/mod.sprout.json").as_str(),
+            r#"{"id":"base","name":"Base","version":"1.0.0","requires":[],"files":["data/shop.json"]}"#.as_bytes(),
+        )
+        .unwrap()
+    fs
+        .write(
+            dir.join("mods/autumn/mod.sprout.json").as_str(),
+            r#"{"id":"autumn","name":"Autumn","version":"1.0.0","requires":[{"id":"base","version":"1.0.0"}],"files":["data/shop.json"]}"#.as_bytes(),
+        )
+        .unwrap()
+    fs
+        .write(
+            dir.join("mods/bad/mod.sprout.json").as_str(),
+            r#"{"id":"bad","name":"Bad","version":"1.0.0","requires":[],"files":["data/../../src/main.ct"]}"#.as_bytes(),
+        )
+        .unwrap()
+    fs.write(dir.join("mods/base/content/data/shop.json").as_str(), "10".as_bytes()).unwrap()
+    fs.write(dir.join("mods/autumn/content/data/shop.json").as_str(), "20".as_bytes()).unwrap()
+    let plan = open_mods(dir.path()).unwrap()
+    assert_eq(plan.mounted.len(), 2)?
+    assert_eq((plan.mounted[0].id.as_str(), plan.mounted[1].id.as_str()), ("base", "autumn"))?
+    assert_eq(plan.faults[0].mod_id.as_str(), "bad")?
+    assert_eq(plan.conflicts[0].previous.as_str(), "base")?
+    assert_eq(encoding.from_utf8(plan.file("data/shop.json").unwrap().bytes.as_slice()).unwrap().as_str(), "20")?
+    fs.write(dir.join("mods/autumn/content/data/shop.json").as_str(), "21".as_bytes()).unwrap()
+    let changed = open_mods(dir.path()).unwrap()
+    assert_eq(changed.differences(plan.mounted.as_slice())[0].mod_id.as_str(), "autumn")?
+    assert_eq(encoding.from_utf8(plan.file("data/shop.json").unwrap().bytes.as_slice()).unwrap().as_str(), "20")?
+}
