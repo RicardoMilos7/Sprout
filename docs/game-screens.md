@@ -241,6 +241,19 @@ reference-machine budgets. The mounted test's `--measure --quick` also
 shortens the unrelated scrolling demonstration without reducing the 20
 opening frames or the 35 warm-day iterations in either sort mode.
 
+An actual 1920 × 1080 native run on the cloud's **llvmpipe software GPU**
+(Release, same exact compiler, `-- --measure --quick`) transferred
+4,754,725 bytes across all 20 opening frames and mounted at most 1,363
+retained elements. Its opening CPU median/worst was 14.17/18.27 ms;
+GPU-fenced median/worst was 14.21/38.83 ms. The 400-cell day results were
+4.53/9.66 ms CPU and 4.96/15.03 ms fenced without sorting, and
+5.29/9.02 ms CPU and 10.72/13.70 ms fenced while sorted on that changed
+column. Three immediate repeats showed substantial timing variation while
+other native builds were running (including fenced opening peaks 35–99 ms
+and sorted daily medians 13–15 ms). This is a real mounted, linked and
+rendered path, but **not a passing reference-PC timing receipt**. The
+reference hardware was unavailable; run the strict command above there.
+
 ## Text with colours, icons and links
 
 ```carrot,ignore
