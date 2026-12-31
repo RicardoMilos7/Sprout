@@ -68,3 +68,10 @@ Filed against the pinned Carrot compiler and official packages during Sprout imp
 - [carrot#2314](https://github.com/RicardoMilos7/carrot/issues/2314): Provide a safe Option.as_ref so migration code can inspect an optional owned value without copying
 - [carrot#2315](https://github.com/RicardoMilos7/carrot/issues/2315): Decision: add an opt-in compatible C++ exception runtime for freestanding browser Wasm archives
 - [carrot#2316](https://github.com/RicardoMilos7/carrot/issues/2316): Radish/graphics: scoped additive and multiply composition with matching CPU and GPU canvas output
+
+### Workaround details
+
+- [carrot#2311](https://github.com/RicardoMilos7/carrot/issues/2311): directly checking or building a Wasm library can include its native-only tests. A small browser consumer still checks and runs; keep that separate from the native test suite.
+- [carrot#2313](https://github.com/RicardoMilos7/carrot/issues/2313): a capturing iterator predicate allocates even when it cannot escape the lookup. Stage's reload schema comparison uses a direct loop instead.
+- [carrot#2314](https://github.com/RicardoMilos7/carrot/issues/2314): a safe `Option.as_ref` is unavailable at the pin. Keep lifetime-safe owned storage for the uncommon filtered migration input.
+- [carrot#2315](https://github.com/RicardoMilos7/carrot/issues/2315): decision on opt-in compatible C++ Wasm exception linkage. Freestanding exception-free C objects work; Sprout still needs a production browser physics bridge, not the native archive.
