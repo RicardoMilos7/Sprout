@@ -227,3 +227,24 @@ All four produced the correct rational phase and zero PCM sum. The memory
 bound is independent of duration here; random access to a compressed stream
 that needs history replay is not necessarily fast. The slow MP3 replay
 stays on the decoder worker rather than the audio callback.
+
+The linked native Player gate passed all five selected Release tests on
+Linux x86-64, exact Carrot 46770beb526b: native background campaign file
+replay of the host receipt; exact fractional prepared-clip restore and
+ended-voice behavior; actual long WAV active seek, supersession and held
+start; plus the existing long WAV pause/restart and seek regressions.
+The active seek test compares every sample of each transition block against
+the nonzero PCM interval, rather than only testing that a new voice exists.
+It also verifies that the latest requested generation becomes the persisted
+cursor and that a paused replacement does not advance. These are software
+mixer/decoder receipts, not physical DAC/driver validation.
+
+The final native `sprout_audio` Release suite passed 41/41, including
+four-codec seek/loop/refill tests, decoder cancellation, coherent playhead
+publication, held/rejected/cancelled replacement and exact no-gap crossfade
+PCM. Its existing allocation probes remain identical for one and 1,000
+operations: 30 allocations / 15,240 bytes for mixer blocks and 30 /
+12,176 bytes for reusable stream generations (setup included).
+Two native game-package tests also passed: audio metadata round-trips both
+compressed and readable campaign formats, checks duplicate/invalid/stale
+receipt rejection, and attaches only matching immutable COW rows.

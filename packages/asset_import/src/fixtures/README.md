@@ -36,3 +36,11 @@ of these fixtures: `triangle.glb`, `rich.glb`, and the five files of the same
 name in `upstream/` (basis-required, colors-alpha, draco-flat,
 material-extensions, meshopt-triangles). They retain CC0-1.0 provenance.
 The other corpus entries are synthetic bytes, not third-party media.
+
+`upstream/distinct-uv.glb` is a valid CC0 extension of the material fixture,
+generated with `python packages/asset_import/src/fixtures/distinct_uv.py`.
+All five material maps have distinct authored coordinate channels; base uses
+texture-transform override TEXCOORD_1, metallic/roughness uses TEXCOORD_0,
+normal/occlusion/emission use 2/3/4. Tests require SMH5 raw coordinates and
+source-set metadata to round-trip independently. Older equal-stream fixtures
+remain SMH4.

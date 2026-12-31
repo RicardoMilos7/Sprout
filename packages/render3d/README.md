@@ -342,7 +342,7 @@ SPROUT_SHADER_CUTOUT_ONLY=1 SPROUT_TEST_GL=1 carrot run games/mesh-demo --locked
 With Mesa llvmpipe this exercises 101,376 GPU-versus-analytic pixels,
 8,256 contact probes, 3,072 exact direct/emissive preservation pixels,
 resize, and exact custom cutout shadow/SSAO images (sun, lamp, contact).
-This is an actual native software driver receipt, not a physical GPU budget.
+This is an actual native software driver receipt, not a physical GPU budget. On providers without direct depth loads, temporal history/upscaling and live traced lighting still require a future equivalent sampling path; the Player and Studio game view choose full-size FXAA/raster instead of launching unsupported shaders. Explicit temporal/traced APIs return a capability error before pipeline creation. 2D and other spatial antialiasing choices are unchanged.
 
 
 ### Draw the right mesh for the view

@@ -1,13 +1,15 @@
-//! SMH2/SMH3/SMH4: a static model with authored normals, tangents, texture coordinates,
+//! SMH2/SMH3/SMH4/SMH5: a static model with authored normals, tangents, texture coordinates,
 //! materials and the images they use. Everything is little endian.
 //!
-//! - header: "SMH2", "SMH3", or "SMH4", then u32 counts of vertices, indices, parts, materials, images
+//! - header: "SMH2", "SMH3", "SMH4", or "SMH5", then u32 counts of vertices, indices, parts, materials, images
 //! - SMH2 vertices: 12 f32 each: position, normal, tangent + handedness, UV
 //! - SMH3 adds four linear RGBA f32 per vertex, including alpha
 //! - indices: u32, three per counterclockwise triangle
 //! - parts: u32 first index, index count and material
 //! - SMH2/3 materials: 23 words, see `material`
 //! - SMH4 retains the colored stride and adds per-map UV metadata and unlit
+//! - SMH5 adds four raw per-map UV pairs per vertex (metal/roughness, normal,
+//!   occlusion, emission), with the base-color coordinates in the original UV
 //! - images: u32 width and height each, then all RGBA8 pixels in the same order
 priv use identity.{AssetError, MAX_SOURCE}
 priv use source.u32le
@@ -18,6 +20,7 @@ const MAX_MODEL_IMAGES: usize = 128
 priv const HEAD: usize = 24
 priv const VERTEX: usize = 48
 priv const VERTEX_COLOR: usize = 64
+priv const VERTEX_UVS: usize = 96
 priv const PART: usize = 12
 priv const MATERIAL: usize = 92
 priv const MATERIAL_EXTENDED: usize = 212
@@ -84,7 +87,7 @@ struct ModelMap : Copy, Clone, Eq, Debug {
     wrap_u: ModelWrap,
     wrap_v: ModelWrap,
     linear: bool,
-    /// Authored effective UV set, with the selected coordinate stream in ModelVertex.uv.
+    /// Authored effective source UV set. The artifact retains the matching raw coordinates per map.
     texcoord: u32,
     transform: ModelUvTransform,
 }
@@ -151,10 +154,13 @@ struct ModelImage {
     pixels: List<u8>,
 }
 
-/// A model being cooked. `encode` keeps SMH2 for the legacy representation,
-/// or writes SMH3 when any vertex needs a color.
+/// A model being cooked. Older SMH2/3/4 layouts remain byte-compatible when
+/// all maps have a common coordinate stream. SMH5 adds only distinct map UVs.
 struct ModelData {
     vertices: List<ModelVertex>,
+    /// Empty when all maps use the primary UV. Otherwise exactly one row for
+    /// each vertex: metal/roughness, normal, occlusion, emission (in map order).
+    secondary_uvs: List<[[f32; 2]; 4]>,
     indices: List<u32>,
     parts: List<ModelPart>,
     materials: List<ModelMaterial>,
@@ -162,10 +168,36 @@ struct ModelData {
 }
 ModelData {
     fn new(): ModelData {
-        ModelData { vertices: .new(), indices: .new(), parts: .new(), materials: .new(), images: .new() }
+        ModelData {
+            vertices: .new(),
+            secondary_uvs: .new(),
+            indices: .new(),
+            parts: .new(),
+            materials: .new(),
+            images: .new(),
+        }
+    }
+    /// Append a vertex and its four additional material-coordinate channels.
+    /// No secondary allocation for common-UV geometry. First distinct row
+    /// initializes earlier rows from the original per-vertex primary UV.
+    fn push_mapped_vertex(&mut self, vertex: ModelVertex, secondary: [[f32; 2]; 4]) {
+        if self.secondary_uvs.is_empty() && secondary != [vertex.uv; 4] {
+            self.secondary_uvs.reserve(self.vertices.len() + 1)
+            for before in self.vertices.iter() {
+                self.secondary_uvs.push([before.uv; 4])
+            }
+            self.secondary_uvs.push(secondary)
+        } else if !self.secondary_uvs.is_empty() {
+            self.secondary_uvs.push(secondary)
+        }
+        self.vertices.push(vertex)
     }
     fn encode(&self): Result<List<u8>, AssetError> {
-        let mut extended = false
+        let multi = !self.secondary_uvs.is_empty()
+        if multi && self.secondary_uvs.len() != self.vertices.len() {
+            return Result.Err(AssetError.InvalidSource)
+        }
+        let mut extended = multi
         for m in self.materials.iter() {
             if m.unlit {
                 extended = true
@@ -179,7 +211,7 @@ ModelData {
             }
         }
         let colored = extended || self.vertices.iter().any(|v| v.color != [1.0 as f32; 4])
-        let stride = if colored { VERTEX_COLOR } else { VERTEX }
+        let stride = if multi { VERTEX_UVS } else if colored { VERTEX_COLOR } else { VERTEX }
         let material_stride = if extended { MATERIAL_EXTENDED } else { MATERIAL }
         let mut size =
             HEAD as u64 +
@@ -195,7 +227,15 @@ ModelData {
         }
         let mut out = List<u8>.with_capacity(size as usize)
         out.extend_from_slice(
-            if extended { "SMH4".as_bytes() } else if colored { "SMH3".as_bytes() } else { "SMH2".as_bytes() },
+            if multi {
+                "SMH5".as_bytes()
+            } else if extended {
+                "SMH4".as_bytes()
+            } else if colored {
+                "SMH3".as_bytes()
+            } else {
+                "SMH2".as_bytes()
+            },
         )
         for n in [
             self.vertices.len(),
@@ -206,13 +246,18 @@ ModelData {
         ] {
             word(&mut out, n as u32)
         }
-        for v in self.vertices.iter() {
+        for (i, v) in self.vertices.iter().enumerate() {
             real(&mut out, v.position[0..3])
             real(&mut out, v.normal[0..3])
             real(&mut out, v.tangent[0..4])
             real(&mut out, v.uv[0..2])
             if colored {
                 real(&mut out, v.color[0..4])
+            }
+            if multi {
+                for uv in self.secondary_uvs[i] {
+                    real(&mut out, uv[0..2])
+                }
             }
         }
         for i in self.indices.iter() {
@@ -316,6 +361,7 @@ struct ModelView : Copy, Clone {
     images: usize,
     priv colored: bool,
     priv extended: bool,
+    priv multi: bool,
     priv data: [u8],
 }
 struct ModelImageView {
@@ -328,7 +374,9 @@ ModelView {
         f32.from_bits(u32le(self.data, at))
     }
     priv fn vertex_stride(&self): usize {
-        if self.colored {
+        if self.multi {
+            VERTEX_UVS
+        } else if self.colored {
             VERTEX_COLOR
         } else {
             VERTEX
@@ -376,6 +424,26 @@ ModelView {
                 color,
             },
         )
+    }
+    /// Whether this artifact contains its own secondary material UV rows.
+    fn has_secondary_uvs(&self): bool {
+        self.multi
+    }
+    /// Raw non-base map coordinates in metal/roughness, normal, occlusion,
+    /// emission order. Older files use their shared primary coordinate.
+    fn secondary_uvs(&self, n: usize): Option<[[f32; 2]; 4]> {
+        if n >= self.vertices {
+            return Option.None
+        }
+        if !self.multi {
+            return Option.Some([self.vertex(n)?.uv; 4])
+        }
+        let at = HEAD + n * self.vertex_stride() + VERTEX_COLOR
+        let mut out: [[f32; 2]; 4] = [[0.0; 2]; 4]
+        for i in 0..4 as usize {
+            out[i] = [self.f(at + i * 8), self.f(at + i * 8 + 4)]
+        }
+        Option.Some(out)
     }
     fn index(&self, n: usize): Option<u32> {
         if n >= self.indices {
@@ -506,16 +574,13 @@ ModelView {
 
 /// Check the framing only. Every accessor above stays inside `data` after it.
 fn model(data: [u8]): Result<ModelView, AssetError> {
-    if data.len() < HEAD
-        || data[0] != 83
-        || data[1] != 77
-        || data[2] != 72
-        || (data[3] != 50 && data[3] != 51 && data[3] != 52) {
+    if data.len() < HEAD || data[0] != 83 || data[1] != 77 || data[2] != 72 || (data[3] < 50 || data[3] > 53) {
         return Result.Err(AssetError.InvalidSource)
     }
-    let extended = data[3] == 52
+    let extended = data[3] >= 52
     let colored = data[3] >= 51
-    let stride = if colored { VERTEX_COLOR } else { VERTEX }
+    let multi = data[3] == 53
+    let stride = if multi { VERTEX_UVS } else if colored { VERTEX_COLOR } else { VERTEX }
     let mut n: [usize; 5] = [0; 5]
     for i in 0..5 as usize {
         n[i] = u32le(data, 4 + i * 4) as usize
@@ -536,6 +601,7 @@ fn model(data: [u8]): Result<ModelView, AssetError> {
         images: n[4],
         colored,
         extended,
+        multi,
         data,
     }
     let table = v.image_base()
@@ -792,7 +858,9 @@ test "SMH3 retains linear vertex RGBA including transparent coverage, legacy sta
     assert_eq(colored.len(), old.len() + 16 * 3)?
     let checked = model(colored.as_slice())?
     for i in 0..3 as usize {
-        let Option.Some(vertex) = checked.vertex(i) else { panic("checked vertex missing") }
+        let Option.Some(vertex) = checked.vertex(i) else {
+            panic("checked vertex missing")
+        }
         assert_eq(vertex.color, m.vertices[i].color)?
     }
     assert_eq(checked.index(2), Option.Some(2 as u32))?
@@ -834,4 +902,26 @@ test "SMH4 preserves each UV transform and unlit flags without changing legacy m
     slot.texcoord = 8
     m.materials[0].base_color_map = Option.Some(slot)
     assert(m.encode().is_err())?
+}
+
+test "SMH5 preserves independent raw material UV rows and leaves older models shared" {
+    let legacy = sample()
+    let bytes = legacy.encode()?
+    let old = model(bytes.as_slice())?
+    assert(!old.has_secondary_uvs())?
+    assert_eq(old.secondary_uvs(0).unwrap(), [old.vertex(0).unwrap().uv; 4])?
+
+    let mut cooked = sample()
+    let first = cooked.vertices[0]
+    let row: [[f32; 2]; 4] = [[0.125, 0.25], [0.375, 0.5], [0.625, 0.75], [0.875, 1.0]]
+    // Append a mapped vertex after already-populated common-UV geometry.
+    cooked.push_mapped_vertex(first, row)
+    assert_eq(cooked.secondary_uvs.len(), cooked.vertices.len())?
+    let file = cooked.encode()?
+    assert_eq(file[3], 53)?
+    let view = model(file.as_slice())?
+    assert(view.has_secondary_uvs())?
+    assert_eq(view.secondary_uvs(0).unwrap(), [first.uv; 4])?
+    assert_eq(view.secondary_uvs(view.vertices - 1).unwrap(), row)?
+    assert_eq(view.vertex(view.vertices - 1).unwrap().uv, first.uv)?
 }
