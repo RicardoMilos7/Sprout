@@ -5,15 +5,16 @@ import {textFunction} from './interop.mjs';
 const game = 'org.sprout.game.browser-saves';
 const progress = `sprout/slots/v1/${game}/data/checkpoint`;
 const prefs = `sprout/slots/v1/${game}/config/player`;
+const campaign = `sprout/slots/v1/${game}/data/campaign`;
 function expect(condition, message) { if (!condition) throw new Error(message); }
 
 export async function verify() {
-  // The verifier runs in its own temporary origin and touches only these two keys.
+  // The verifier runs in its own temporary origin and touches only its three keys.
   const storage = globalThis.localStorage;
-  storage.removeItem(progress); storage.removeItem(prefs);
-  async function launch(action, functions = gameSaveFunctions(game, storage, textFunction)) {
+  storage.removeItem(progress); storage.removeItem(prefs); storage.removeItem(campaign);
+  async function launch(action, functions = gameSaveFunctions(game, storage, textFunction), method = 'checkpoint') {
     const app = await instantiate(undefined, {functions});
-    try { return app.callExport('checkpoint', action); }
+    try { return app.callExport(method, action); }
     finally { app.dispose(); }
   }
   try {
@@ -37,6 +38,22 @@ export async function verify() {
     storage.setItem(progress, damaged);
     expect(await launch(0) === -2, 'did not reject modified save with stale checksum');
     expect(storage.getItem(progress) === damaged && storage.getItem(prefs) === settings, 'load wrote to storage');
-    return 'Web Storage: fresh Wasm instance restores 37 seeds + volume 11; missing, cross-game, quota and corruption rejected';
-  } finally { storage.removeItem(progress); storage.removeItem(prefs); }
+    const own = gameSaveFunctions(game, storage, textFunction);
+    expect(await launch(1, own, 'campaign_checkpoint') === 42, 'failed to save readable campaign');
+    const readable = storage.getItem(campaign);
+    const envelope = JSON.parse(readable);
+    expect(readable.includes('\n  '), 'campaign is not pretty JSON');
+    expect(envelope.slot_notes.unix_seconds > 0, 'campaign has no publication date');
+    expect(envelope.slot_notes.values[0].value === 'winter', 'campaign lost its title');
+    expect(envelope.slot_notes.picture.rgba.join(',') === '21,77,201,255', 'campaign lost its chosen picture');
+    expect(await launch(0, own, 'campaign_checkpoint') === 42, 'fresh Wasm did not restore readable campaign');
+    expect(await launch(1, gameSaveFunctions(game, full, textFunction), 'campaign_checkpoint') === -1,
+      'readable campaign quota failure was hidden');
+    expect(storage.getItem(campaign) === readable, 'failed campaign save replaced old data');
+    storage.setItem(campaign, readable.replace('winter', 'summer'));
+    expect(await launch(0, own, 'campaign_checkpoint') === -2, 'readable index checksum not checked by the loader');
+    expect(storage.getItem(progress) === damaged && storage.getItem(prefs) === settings,
+      'campaign operation touched another slot');
+    return 'Web Storage: fresh Wasm restores legacy and readable campaign, date/title/RGBA preview; missing, cross-game, quota and payload/index corruption rejected';
+  } finally { storage.removeItem(progress); storage.removeItem(prefs); storage.removeItem(campaign); }
 }

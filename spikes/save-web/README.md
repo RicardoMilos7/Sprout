@@ -39,5 +39,15 @@ The fixture mounts a fresh compiled Wasm instance for every command. With a
 real isolated origin it saves 37 seeds and volume 11, restores both instead of
 the new game's deliberately different defaults, then proves a missing save,
 a denied namespace, an injected quota failure, and a damaged checksum are not
-accepted. Only the two fixture keys are removed after the test. The browser
-profile, page, and compiled output are temporary.
+accepted. A second fixture explicitly enables campaign slots and writes a
+pretty readable JSON save through the same browser capabilities, including
+the game's title, publication date and chosen RGBA thumbnail. A fresh Wasm
+instance restores it; quota failure preserves the previous readable value and
+a stale index checksum is rejected. The verifier touches only three fixture
+keys. The browser profile, page, and compiled output are temporary.
+
+The 1 MiB host-call limit still applies. The browser adapter provides
+read/write capabilities, not an atomic multi-key catalog rename: ordinary
+native slot menu operations require a custom host-backed store that can
+supply those semantics. Large browser campaign storage needs a bounded bulk
+transfer and transactional storage design; see Carrot #2320.
