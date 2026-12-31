@@ -16,8 +16,12 @@ and bundled ELF libraries without running them. The generic exported Pong
 ZIP (297,973 bytes) from Debian 13 needed glibc **2.34** and completed its
 487-tick, 3:1 replay using the Debian 12 **2.36** loader and libraries. This
 used the older userspace on the cloud kernel, not an older desktop with its
-own graphics stack. Cross-OS packaging and full Studio scene replay on an
-older Linux desktop remain open.
+own graphics stack. Standalone programs now also accept explicit desktop
+target triples. From Linux x64, the real CLI exported a **266,612-byte** Linux
+ARM64 Pong ZIP with the Debian 12 ARM64 sysroot. The extracted ARM64 executable
+ran the same 487 ticks and 3:1 outcome under QEMU user mode. This is not a
+physical ARM64 or Windows/macOS run. Cross-OS **Studio scene** packaging and
+full Studio scene replay on an older Linux desktop remain open.
 ## Deterministic simulation (#158)
 
 - `packages/game/examples/deterministic_ticks.ct` runs a real registered fixed

@@ -22,7 +22,11 @@ ap=argparse.ArgumentParser()
 ap.add_argument("sprout")
 ap.add_argument("--chromium")
 ap.add_argument("--isolated-container",action="store_true")
+ap.add_argument("--linux-arm64-emulator", type=Path, help="optional qemu-aarch64-static for a real cross-export replay")
+ap.add_argument("--linux-arm64-sysroot", type=Path, help="guest loader prefix, containing lib/ld-linux-aarch64.so.1")
 a=ap.parse_args()
+if bool(a.linux_arm64_emulator) != bool(a.linux_arm64_sysroot):
+    ap.error("--linux-arm64-emulator and --linux-arm64-sysroot must be supplied together")
 EXE=str(Path(a.sprout).resolve())
 REPO=Path(__file__).resolve().parents[2]
 
@@ -71,6 +75,7 @@ asset_dir=native/f".probe-assets-{tag}"
 asset_dir.mkdir()
 pack_name=f"probe-assets-{tag}.spk"
 native_zip=f"probe-desktop-{tag}.zip"
+cross_zip=f"probe-arm64-{tag}.zip"
 web_zip=f"probe-web-{tag}.zip"
 arcade_zip=f"probe-arcade-{tag}.zip"
 try:
@@ -111,6 +116,28 @@ try:
             assert not (bad/"bad.zip").exists()
             no_staging(bad)
         print("Native exported Pong ran exact 487-tick score 3:1")
+    other_target = ("x86_64-unknown-linux-gnu" if native_receipt["target"] == "aarch64-unknown-linux-gnu"
+                    else "aarch64-unknown-linux-gnu")
+    for project in (REPO / "games/hop-demo", REPO / "games/room-demo"):
+        refused = command(project, ["export", other_target, "--output", f"blocked-{tag}.zip"], success=False)
+        assert refused["code"] == "desktop_scene_target", refused
+        assert not (project / f"blocked-{tag}.zip").exists()
+        no_staging(project)
+    if a.linux_arm64_emulator:
+        arm = command(native, ["export", "aarch64-unknown-linux-gnu", "--output", cross_zip])
+        assert arm["target"] == "aarch64-unknown-linux-gnu", arm
+        with tempfile.TemporaryDirectory() as work:
+            dest = Path(work)
+            bundle, raw = verify_zip(native, cross_zip, arm, dest)
+            entry = dest / bundle["entry"]
+            with entry.open("rb") as elf:
+                assert elf.read(20)[18:20] == b"\xb7\x00", "not an ARM64 ELF executable"
+            played = subprocess.run(
+                [str(a.linux_arm64_emulator.resolve()), "-L", str(a.linux_arm64_sysroot.resolve()), str(entry)],
+                cwd=dest, capture_output=True, timeout=30, env={"PATH": os.defpath},
+            )
+            assert played.returncode == 0 and b"tick=487 score=3:1" in played.stdout, played
+            print(f"ARM64 desktop export: {len(raw)} bytes, replayed 487 ticks/3:1 under QEMU user mode")
     denied=command(native,["export","android","--output",f"blocked-{tag}.apk"],success=False)
     assert denied["code"]=="mobile_export" and not (native/f"blocked-{tag}.apk").exists()
     denied=command(native,["export","desktop","--output",f"unsafe-{tag}.zip","--file","../outside"],success=False)
@@ -162,7 +189,7 @@ try:
                 dest,a.chromium,a.isolated_container,tmp,verifier=arcade/"verify.mjs",need_gpu=False)
     no_staging(arcade)
 finally:
-    for root,name in [(native,pack_name),(native,native_zip),(browser,web_zip),(arcade,arcade_zip)]:
+    for root,name in [(native,pack_name),(native,native_zip),(native,cross_zip),(browser,web_zip),(arcade,arcade_zip)]:
         path=root/name
         if path.exists(): path.unlink()
     shutil.rmtree(asset_dir)

@@ -174,13 +174,23 @@ folder with real key presses; CI does so on machines without Sprout.
 
 ```sh
 sprout export desktop --project-root games/pong --output pong-release.zip
+sprout export aarch64-unknown-linux-gnu --project-root games/pong --output pong-arm64.zip
 sprout export web --project-root games/sprites-web --file verify.mjs --output web-release.zip
 sprout export web --project-root games/pong/web --file host.mjs --output pong-web.zip
 ```
 
-The supported native desktop target is the **current supported host** (Linux,
-Windows, Apple Silicon macOS). For a package with several binary targets,
-select `--bin NAME`. The browser target is `web` or `wasm32-browser`; it requires
+`desktop` packages a program for this machine. A standalone Carrot program can
+also request `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` or `aarch64-apple-darwin`.
+Supply Carrot's target SDK, compiler driver and native libraries before a
+cross build, for example `CARROT_CC_AARCH64_UNKNOWN_LINUX_GNU` and
+`CARROT_SYSROOT_AARCH64_UNKNOWN_LINUX_GNU`. The ZIP verifies the requested CPU
+and executable format. It includes your explicit `--file` resources, not the
+other system's library files or a Studio scene player. To export a Studio
+scene project today, run `sprout export desktop` on its target system.
+
+For a package with several binary targets, select `--bin NAME`. The browser
+target is `web` or `wasm32-browser`; it requires
 the game's own root `index.html`. Build the host to load the generated
 `sprout.mjs` and `sprout.wasm` in the same directory, as the real sprite sample
 does. This tool deliberately does not invent a generic asynchronous WebGPU
