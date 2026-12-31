@@ -772,8 +772,14 @@ its siblings, or edit its label, size, spacing and alignment. Pick a resource va
 game event without typing its name. Screen Undo and Redo only change the open draft. Save writes
 the ordinary `*.screen.json` file atomically and refuses to overwrite a file another editor changed.
 
-The preview uses the same native Radish controls as the running game. Switch its dimensions or
-language, and supply example bindings such as
+The palette includes tables, tabs, choices, charts, diagrams, drawing and scene
+camera panes, as well as common form controls. A **Table** starts with sortable
+sample rows; **Rich text and tooltip** starts with a styled caption and a real
+tooltip. Use **Wrap as window** to make the entire screen a movable window.
+Choose an anchor on a non-window root to position the screen over the game.
+
+The preview uses the same native Radish controls and authored project theme
+and markup styles as the running game. Switch its dimensions or language, and supply example bindings such as
 `{"values":{"treasury":"120"},"rows":{"cities":[{"name":"Harbor"}]}}`.
 Clicking a control previews its event without starting your game. Use the existing settings
 syntax for richer details, including bindings and event names. The headless
