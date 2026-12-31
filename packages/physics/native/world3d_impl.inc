@@ -71,16 +71,7 @@ int32_t sp3_resource_stats(sp3_world *world,sp2_resources *out) {
 void sp3_destroy(sp3_world *world) { delete world; }
 
 namespace sprout_jolt_detail {
-JPH::Body *make_body3d(JPH::BodyInterface &api,const sp3_body_desc &d) {
-    JPH::Ref<JPH::ConvexShape> shape;
-    if (d.shape == SP3_BOX) {
-        const float convex = std::min({0.025f,d.half_extents.x*0.1f,d.half_extents.y*0.1f,d.half_extents.z*0.1f});
-        shape = new JPH::BoxShape(vector3(d.half_extents), convex);
-    } else if (d.shape == SP3_CAPSULE && d.half_extents.y > 0) {
-        shape = new JPH::CapsuleShape(d.half_extents.y,d.half_extents.x);
-    } else {
-        shape = new JPH::SphereShape(d.half_extents.x);
-    }
+JPH::Body *make_convex_body3d(JPH::BodyInterface &api,const sp3_body_desc &d,const JPH::Shape *shape) {
     const auto motion = d.motion == SP2_STATIC ? JPH::EMotionType::Static
                       : d.motion == SP2_KINEMATIC ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic;
     JPH::BodyCreationSettings settings(shape,position3(d.position),rotation3(d.rotation),motion,
@@ -102,6 +93,19 @@ JPH::Body *make_body3d(JPH::BodyInterface &api,const sp3_body_desc &d) {
     }
     return api.CreateBody(settings);
 }
+JPH::Body *make_body3d(JPH::BodyInterface &api,const sp3_body_desc &d) {
+    JPH::Ref<JPH::ConvexShape> shape;
+    if (d.shape == SP3_BOX) {
+        const float convex = std::min({0.025f,d.half_extents.x*0.1f,d.half_extents.y*0.1f,d.half_extents.z*0.1f});
+        shape = new JPH::BoxShape(vector3(d.half_extents), convex);
+    } else if (d.shape == SP3_CAPSULE && d.half_extents.y > 0) {
+        shape = new JPH::CapsuleShape(d.half_extents.y,d.half_extents.x);
+    } else {
+        shape = new JPH::SphereShape(d.half_extents.x);
+    }
+    return make_convex_body3d(api,d,shape);
+}
+
 void primitive_slot3d(BodySlot &slot,const sp3_body_desc &d) {
     slot.shape=d.shape;slot.motion=d.motion;slot.sensor=d.sensor;slot.mesh_triangles=0;
 }
@@ -132,6 +136,34 @@ int32_t sp3_spawn_batch(sp3_world *world,const sp3_body_desc *descs,uint32_t cou
     return spawn_primitive_batch(world,descs,count,out,valid_body3,make_body3d,primitive_slot3d);
 }
 static_assert(sizeof(sp3_mesh_desc)==40 && sizeof(sp3_triangle)==12);
+// A caller supplies local scaled positions, never indices or imported pointers
+// to the solver. Jolt owns the resulting hull and computes its mass/inertia.
+int32_t sp3_spawn_hull(sp3_world *world,const sp3_body_desc *desc,const sp3_vec *points,uint32_t count,sp2_handle *out) {
+    if (!world || !desc || !points || !out || count<4 || count>4096 || world->parallel_workers) return SP2_ARGUMENT;
+    // Shape fields are ignored for this constructor; retain all other body validation.
+    sp3_body_desc d=*desc; d.shape=SP3_BOX; d.half_extents={1,1,1};
+    if (!valid_body3(d)) return SP2_ARGUMENT;
+    for (uint32_t i=0;i<count;++i) if (!valid_vec(points[i],1000)) return SP2_ARGUMENT;
+    try {
+        JPH::Array<JPH::Vec3> verts; verts.reserve(count);
+        for (uint32_t i=0;i<count;++i) verts.push_back(vector3(points[i]));
+        const JPH::ConvexHullShapeSettings settings(verts,0.01f);
+        auto shape=settings.Create();
+        if (shape.HasError()) return SP2_ARGUMENT;
+        auto &api=world->system.GetBodyInterface();
+        auto *body=make_convex_body3d(api,d,shape.Get());
+        if (!body) return SP2_LIMIT;
+        const auto id=body->GetID(); const auto i=id.GetIndex();
+        if (i>=world->bodies.size()) { api.DestroyBody(id); return SP2_NATIVE; }
+        auto &slot=world->bodies[i];
+        if (slot.alive || slot.retired || slot.generation==UINT32_MAX) { api.DestroyBody(id); return SP2_LIMIT; }
+        ++slot.generation; slot.id=id; slot.alive=true; slot.motion=d.motion; slot.shape=4; slot.sensor=d.sensor; slot.mesh_triangles=0;
+        body->SetUserData((uint64_t(slot.generation)<<32)|i);
+        api.AddBody(id,d.motion==SP2_STATIC ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+        *out={world->registration.id,i,slot.generation}; return SP2_OK;
+    } catch (...) { return SP2_NATIVE; }
+}
+
 int32_t sp3_spawn_mesh(sp3_world *world,const sp3_mesh_desc *desc,
     const sp3_vec *vertices,uint32_t vertex_count,const sp3_triangle *triangles,uint32_t triangle_count,sp2_handle *out) {
     constexpr uint32_t max_mesh_items=262144,max_world_triangles=1048576;
