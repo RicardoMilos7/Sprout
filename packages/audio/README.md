@@ -150,3 +150,35 @@ Automatic campaign-save live listener-cursor persistence and gapless active
 seek remain outstanding. Logical seeks can replay codec history on the worker;
 a slow source must keep the producer ring ahead of the consumer. Physical
 device and slow-disk latency need separate validation.
+
+### Long-file decoder measurement (#179)
+
+The example `file_stream` and `bench/check_file_stream.py` generate and
+measure 60-second and 3,600-second mono 8 kHz silence fixtures locally. On a
+Linux x86-64 cloud host with the exact compiler pin 46770beb526b and Release
+example, using a small isolated C wait4 launcher to avoid an inherited Python
+RSS floor, each process read 8,192 interpolated output frames. All frame
+counts, source rates, rational phase and zero PCM sums were exact:
+
+| codec | 60 s RSS KiB | 1 h RSS KiB | 1 h open / first block ms |
+| --- | ---: | ---: | ---: |
+| WAV | 1320 | 1320 | 0 / 0 |
+| FLAC | 1320 | 1320 | 1 / 0 |
+| MP3 | 1320 | 1320 | 16 / 6 |
+| Ogg Vorbis | 1576 | 1572 | 9 / 0 |
+
+Single observations, not physical-device or worst-case disk benchmarks.
+The actual native package suite passed 34/34 Release tests on that compiler,
+including generated nonzero four-codec block/loop/restored-position and
+worker/mixer PCM parity tests. Existing one-versus-1,000-block mixer
+allocation probes both recorded 30 allocations / 15,240 requested bytes
+including setup: zero additional allocation requests or bytes in the hot
+path. This is separate from the producer's bounded codec allocations.
+
+    carrot build packages/audio --example file_stream --release -j1 -o file-stream
+    python packages/audio/bench/check_file_stream.py ./file-stream
+
+The optional --tail gate performs an actual near-end seek then reads across
+the final/first source boundary; compressed history replay can take much
+longer. This measurement requires FFmpeg and a C compiler only for the
+generated fixtures and isolated measurement launcher, not to play a file.

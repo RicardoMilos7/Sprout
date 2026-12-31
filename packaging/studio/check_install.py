@@ -25,13 +25,14 @@ def run(cmd,cwd,env):
 
 
 def verify_notices(root):
-    from notices import NATIVE, TERMS
+    from notices import TERMS, source_paths
     listed=(root/'licenses/README.md').read_text(encoding='utf-8')
-    for name,terms in TERMS.values():
+    known=source_paths(root, strict=True)
+    for key in known:
+        name,terms=TERMS[key]
         if f'| {name} | {terms} |' not in listed: raise ValueError(f'licenses/README.md does not list {name}')
     for link in re.findall(r'\]\((?!https:)([^)]+)\)',listed):
         if not (root/'licenses'/link).is_file(): raise ValueError(f'licenses/README.md names a missing file: {link}')
-    known={'sprout-engine':'LICENSE', **NATIVE}
     rows=json.loads((root/'licenses/sources.json').read_text())
     if not isinstance(rows,list) or len(rows)!=len(known) or {r.get('component') for r in rows}!=set(known):
         raise ValueError('incomplete original-notice manifest')
@@ -56,6 +57,9 @@ def check(root,windows=False,allow_dev_llvm=False,gpu=False,require_notices=Fals
     root=root.resolve()
     marker=json.loads((root/'sprout-install.json').read_text())
     if require_notices: verify_notices(root)
+    from draco import NAMES, verify as verify_draco
+    provider = root/'toolchain/lib'/NAMES[marker['platform']]
+    if provider.exists(): verify_draco(provider)
     if require_archives and not marker.get('engineLibraryArchives'):
         raise ValueError('release installer did not include checked engine libraries')
     if marker.get('engineLibraryArchives'):

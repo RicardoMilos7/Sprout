@@ -86,6 +86,8 @@ def prepare(payload):
     # Do this on the build runner while exact Homebrew dependency bytes exist.
     binaries=[*payload.joinpath('bin').iterdir(), *payload.joinpath('programs').iterdir(),
               payload/'toolchain/bin/carrot', payload/'lib/libwgpu_native.dylib',payload/'lib/libaccesskit-0.24.0.dylib']
+    draco = payload/'toolchain/lib/libcarrot_draco.dylib'
+    if draco.is_file(): binaries.append(draco)
     link_closure(binaries, payload/'lib')
     overview(payload)  # with what Homebrew has just added
     # This launcher is later copied to Contents/MacOS without an SDK lib/
@@ -125,6 +127,8 @@ def make(payload,out_dir,unsigned=False):
         # The hardened runtime loads only libraries of the same publisher, and ad hoc has none.
         sign=['codesign','--force','--sign',identity]
         if not unsigned: sign+=['--timestamp','--options','runtime']
+        draco = root/'toolchain/lib/libcarrot_draco.dylib'
+        if draco.is_file(): natives.append(draco)
         closed=link_closure(natives,root/'lib')
         # The newest actual deployment minimum across editor/compiler/providers
         # governs this bundle, not a guessed macOS version.

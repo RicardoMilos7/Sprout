@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess as sp
+from draco import NAMES as DRACO_NAMES
 
 NATIVE={'carrot':'toolchain/LICENSE',
         'jolt-mit':'packages/physics/licenses/Jolt-MIT.txt',
@@ -33,6 +34,9 @@ TERMS={'sprout-engine':('Sprout: engine, Studio, command line and templates','MI
        'carrot-sans':('Inter, the font Carrot Sans','OFL-1.1'),
        'carrot-mono':('DejaVu, the font Carrot Mono','Bitstream-Vera'),
        'unicode-data':('Unicode tables','Unicode-3.0')}
+DRACO_NOTICES={'draco-license':'toolchain/lib/LICENSE-DRACO','draco-notice':'toolchain/lib/NOTICE-DRACO.md'}
+TERMS.update({'draco-license':('draco-core native geometry decoder','Apache-2.0'),
+              'draco-notice':('Carrot Draco bridge and original dependency notice','MIT / Apache-2.0')})
 DXC_NOTICES={'dxc-ms':'LICENSE-MS.txt','dxc-llvm':'LICENSE-LLVM.txt','dxc-mit':'LICENSE-MIT.txt'}
 TERMS.update({'dxc-ms':('Microsoft DirectX Shader Compiler and validator, official binaries','Microsoft binary distribution terms'),
               'dxc-llvm':('DirectX Shader Compiler LLVM components','UIUC'),
@@ -68,8 +72,7 @@ def copy_notice(source,dest):
     else: shutil.copyfile(source,dest)
 
 
-def first_party(root,strict=False):
-    inventory=[]
+def source_paths(root, strict=False):
     existing=[('sprout-engine','LICENSE')] if strict or (root/'LICENSE').exists() else []
     dxc = root/'programs'
     extra = []
@@ -77,7 +80,18 @@ def first_party(root,strict=False):
         for dll in ('dxcompiler.dll', 'dxil.dll'):
             required(dxc/dll)
         extra = [(key, 'programs/'+name) for key, name in DXC_NOTICES.items()]
-    for key,path in [*existing,*NATIVE.items(),*extra]:
+    codec = root/'toolchain/lib'
+    providers = [codec/name for name in DRACO_NAMES.values() if (codec/name).exists()]
+    if providers:
+        if len(providers) != 1: raise ValueError('mixed native Draco target providers')
+        required(providers[0])
+        extra.extend(DRACO_NOTICES.items())
+    return dict([*existing,*NATIVE.items(),*extra])
+
+
+def first_party(root,strict=False):
+    inventory=[]
+    for key,path in source_paths(root,strict).items():
         source=required(root/path);dest=root/'licenses'/key/source.name
         copy_notice(source,dest)
         inventory.append({'component':key,'source':path,'file':dest.relative_to(root).as_posix(),'sha256':digest(dest)})
@@ -117,7 +131,10 @@ def rust_notices(root,carrot,platform):
     do not accidentally interpret a proc-macro's SPDX ID as an actual notice."""
     triple=TRIPLES[platform]
     # The graphics library is built from the same workspace.
-    listing=sp.check_output(['cargo','tree','--locked','--offline','--target',triple,'-p','carrot_driver','-p','carrot_gpu_provider',
+    providers=['-p','carrot_driver','-p','carrot_gpu_provider']
+    if (root/'toolchain/lib'/DRACO_NAMES[platform]).is_file():
+        providers.extend(['-p','carrot_draco_provider'])
+    listing=sp.check_output(['cargo','tree','--locked','--offline','--target',triple,*providers,
                              '--edges','normal','--prefix','none','--format','{p}'],cwd=carrot,text=True)
     selected={tuple(m.groups()) for line in listing.splitlines() if
               (m:=re.match(r'^([A-Za-z0-9_-]+) v([^ ]+)(?: |$)',line))}

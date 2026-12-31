@@ -9,8 +9,8 @@ class LicenseListTests(unittest.TestCase):
     def test_every_part_has_a_license_and_a_text_that_exists(self):
         import json, re, tempfile
         from pathlib import Path
-        from notices import NATIVE, TERMS, DXC_NOTICES, first_party, overview
-        self.assertEqual(set(TERMS),{'sprout-engine',*NATIVE,*DXC_NOTICES})
+        from notices import NATIVE, TERMS, DXC_NOTICES, DRACO_NOTICES, first_party, overview
+        self.assertEqual(set(TERMS),{'sprout-engine',*NATIVE,*DXC_NOTICES,*DRACO_NOTICES})
         with tempfile.TemporaryDirectory() as t:
             root=Path(t)
             for f in ['LICENSE',*NATIVE.values()]:
@@ -49,6 +49,17 @@ class NoticeTests(unittest.TestCase):
         (self.root/'LICENSE').write_text('notice')
         (self.root/notices.NATIVE['webgpu-c']).unlink()
         with self.assertRaises(ValueError): notices.first_party(self.root,True)
+
+    def test_draco_provider_requires_original_notices(self):
+        (self.root/'LICENSE').write_text('publisher notice\n')
+        provider=self.root/'toolchain/lib/libcarrot_draco.so'
+        provider.parent.mkdir(parents=True,exist_ok=True)
+        provider.write_bytes(b'provider fixture')
+        with self.assertRaises(ValueError): notices.first_party(self.root,True)
+        for key, path in notices.DRACO_NOTICES.items():
+            (self.root/path).write_text(key)
+        rows=notices.first_party(self.root,True)
+        self.assertEqual({row['component'] for row in rows}, {'sprout-engine',*notices.NATIVE,*notices.DRACO_NOTICES})
 
     def test_conflicting_output_never_silently_overwrites_a_notice(self):
         f=self.root/'LICENSE';f.write_text('a\n')

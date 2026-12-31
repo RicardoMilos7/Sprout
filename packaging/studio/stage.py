@@ -19,6 +19,7 @@ from archives import PORTABLE_ENGINE, finalize
 from notices import first_party
 import windows_runtime
 import dxc
+import draco
 
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = {"linux-x64": ("linux", "x86_64", "libwgpu_native.so"),
@@ -139,6 +140,8 @@ def stage(args, native_env=None):
             checked_copy(src, out / (name+ext), True)
         checked_copy(args.graphics, out/'lib'/graphics)
         checked_copy(args.reader, out/'lib'/args.reader.name)
+        if getattr(args, 'draco', None) is not None:
+            draco.stage(args.draco, args.platform, carrot, compiler_rev, out, tracked, checked_copy)
         libs = ['sprout_physics2d.lib', 'Jolt.lib'] if family == 'win32' else ['libsprout_physics2d.a', 'libJolt.a']
         for name in libs: checked_copy(args.physics/name, out/'lib'/name)
         if family == 'win32':
@@ -146,6 +149,8 @@ def stage(args, native_env=None):
             checked_copy(args.llvm_dll, out/'toolchain/bin/LLVM-C.dll')
             if args.runtime_dll is None or args.runtime_dll.name != windows_runtime.NAME: raise ValueError(f"{windows_runtime.NAME} is required for Windows")
             for place in windows_runtime.PLACES: checked_copy(args.runtime_dll, out/place/windows_runtime.NAME)
+            if getattr(args, 'draco', None) is not None:
+                checked_copy(args.runtime_dll, out/'toolchain/lib'/windows_runtime.NAME)
             if dxc_dir is not None:
                 # Load the pin from the same immutable engine tree as the
                 # staged exporter. The publisher explicitly requested this.
@@ -182,6 +187,7 @@ def parser():
         p.add_argument('--'+arg,type=Path,required=True)
     p.add_argument('--llvm-dll',type=Path)
     p.add_argument('--runtime-dll',type=Path)
+    p.add_argument('--draco', type=Path, help='native Draco provider built from the exact pinned compiler')
     p.add_argument('--dxc-redist', type=Path, help='publisher-reviewed pinned DXC directory (Windows only)')
     p.add_argument('--seed-libraries', action='store_true', help='prepare exact dev/release archives for new games')
     return p

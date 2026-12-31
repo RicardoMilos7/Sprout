@@ -8,6 +8,7 @@ import subprocess as sp
 import sys
 
 from stage import ROOT, parser, stage, version
+from draco import NAMES as DRACO_NAMES
 from notices import first_party, llvm_notices, overview, rust_notices, rust_std_notices
 from windows_runtime import find
 
@@ -28,7 +29,7 @@ def build(v, output, scratch):
         env['LIBRARY_PATH']=prefix+'/lib'+os.pathsep+env.get('LIBRARY_PATH','')
     # Upstream's release link: no standalone user needs a developer LLVM SDK.
     if not win: env['CARROT_STATIC_LLVM']='1'
-    call(['cargo','build','--release','--locked','-p','carrot_driver'],cwd=src,env=env)
+    call(['cargo','build','--release','--locked','-p','carrot_driver','-p','carrot_draco_provider'],cwd=src,env=env)
     ext = '.exe' if win else ''
     compiler=src/'target/release'/('carrot'+ext)
     if not win:
@@ -49,7 +50,8 @@ def build(v, output, scratch):
         call(cmd,cwd=ROOT,env=env)
     args=['--engine',str(ROOT),'--version',v,'--platform',target,'--output',str(output),
           '--carrot-source',str(src),'--studio',str(app),'--cli',str(cli),'--launcher',str(launcher),
-          '--compiler',str(compiler),'--graphics',gpu,'--reader',reader,'--physics',str(libs),'--seed-libraries']
+          '--compiler',str(compiler),'--graphics',gpu,'--reader',reader,'--physics',str(libs),'--seed-libraries',
+          '--draco',str(compiler.parent/DRACO_NAMES[target])]
     if win and env.get('SPROUT_DXC_REDIST_DIR'):
         args += ['--dxc-redist', str(Path(env['SPROUT_DXC_REDIST_DIR']).resolve())]
     if win: args+=['--llvm-dll',str(Path(env['LLVM_SYS_231_PREFIX'])/'bin/LLVM-C.dll'),'--runtime-dll',str(find())]

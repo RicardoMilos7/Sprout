@@ -21,7 +21,10 @@ def dependencies(payload):
     # program. Derive the minimum from the actual shipped ELF version needs;
     # deferred libraries (Vulkan/X11) and the linker are explicit runtime deps.
     versions=[];sonames=set()
-    for f in [*(payload/'bin').iterdir(),*(payload/'programs').iterdir(),payload/'toolchain/bin/carrot',payload/'lib/libwgpu_native.so',payload/'lib/libaccesskit-0.24.0.so']:
+    native = [*(payload/'bin').iterdir(),*(payload/'programs').iterdir(),payload/'toolchain/bin/carrot',payload/'lib/libwgpu_native.so',payload/'lib/libaccesskit-0.24.0.so']
+    draco = payload/'toolchain/lib/libcarrot_draco.so'
+    if draco.is_file(): native.append(draco)
+    for f in native:
         info=subprocess.check_output(['readelf','--version-info',f],text=True)
         versions += [tuple(map(int,v.split('.'))) for v in re.findall(r'Name: GLIBC_(\d+\.\d+(?:\.\d+)?)',info)]
         dyn=subprocess.check_output(['readelf','-d',f],text=True)
