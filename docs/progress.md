@@ -378,8 +378,25 @@ its 10,000 provinces after every system. World shows count and wall time for
 resource comparisons in the sampled frame. `carrot test packages/game --locked
 "ten unused" "tracked rows" "real writes" "1024 mutable"` passed four native
 Linux x86-64 regressions on compiler `21d84931de7f`; unused and shared-only
-mutable parameters produced exactly zero resource comparisons. The 10-system,
-10,000-row release example `resource_cost` measures each path independently.
+mutable parameters produced exactly zero resource comparisons.
+
+```sh
+carrot run packages/game --example resource_cost --locked --release -j1
+```
+
+Compiler `21d84931de7f`, Linux x86-64 cloud host, 10 systems and 10,000 rows,
+61 measured frames per case:
+
+| Path | Median frame | p95 frame | Comparisons/frame |
+| --- | ---: | ---: | ---: |
+| Mutable parameter unused | 3.064 µs | 3.295 µs | 0 |
+| Mutable parameter read only | 3.175 µs | 3.355 µs | 0 |
+| Explicit eager mutable loan, emulating old behavior | 5.792 ms | 8.741 ms | 10 |
+| One edited row, full-resource keys | 5.647 ms | 8.650 ms | 10 |
+| One edited row, incremental keys | 6.821 µs | 7.270 µs | 10 |
+
+This is a focused in-process Stage workload: the same systems, row count and
+frame path, not a graphics measurement or a claim about unsupported targets.
 
 ## Evidence conventions
 
