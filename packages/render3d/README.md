@@ -384,3 +384,31 @@ assuming they are heightfields. Supply those meshes' own authored LODs.
 The native regression ray-checks 1,089 positions on a jagged patch, including
 all four mixed-resolution boundaries; compares full/coarse hit depth to the
 declared bound; tests flat, nonfinite, over-limit and nondivisible inputs.
+
+### Picture-space selection building blocks
+
+`ScreenIndex` groups projected bounding rectangles of drawable parts, with
+object IDs and layer bitmasks, independently of physics. It uses compact
+Morton keys, stable radix sorting, and a balanced tree; a query traverses a
+fixed stack and invokes the provided callback for each candidate without a
+query-time allocation. The order is spatial, so the narrow phase must use
+the actual surface depth rather than the index order. `ScreenTriangle` tests
+points with inclusive barycentric weights and finite concave outlines by
+testing both containment and edge intersections. A caller can use the weights
+for perspective-correct depth or to sample an alpha mask.
+
+Run these gates with the pinned compiler:
+
+```sh
+carrot test packages/render3d --locked --release 'screen broad phase' 'screen triangle'
+carrot test packages/render3d --locked --release --ignored -v 'screen selection index'
+```
+
+On Linux x64 (Carrot `21d84931de7f`, release, exact module source run in
+isolation), 10,000 indexed rectangles matched a brute-force scan for point
+and box queries; a 1,000-query sample reported a 2.201 ms build, point
+p50/p99 0.291/0.511 µs and box p50/p99 1.202/2.604 µs. Those numbers
+measure **only** broad-phase CPU candidates, not a game-view pick including
+camera transforms, model intersection, alpha or UI occlusion, and not the
+reference Windows PC. This is a building block for #149; it does not yet
+connect selection to the live game host.
