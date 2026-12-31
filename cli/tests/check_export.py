@@ -119,6 +119,7 @@ try:
 
     for project,opts,code in [
         (REPO/"games/hop-demo", [], "web_scene_runtime"),
+        (REPO/"games/room-demo", [], "web_scene_runtime"),
         (native, [], "web_host"),
         (browser, ["--engine", str(native)], "export_engine"),
     ]:

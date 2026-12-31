@@ -186,6 +186,8 @@ image or other resource with repeatable `--file PROJECT_RELATIVE_PATH`.
 A Studio project containing only a native game-script library is **not** a
 browser program. Use a static browser entry and host, or export that game for
 desktop. The CLI reports a missing web host or native-only game before compiling.
+See [browser scene export status](../docs/browser-scene-export.md) for what
+that means for Cliff Hop, Crate Room and the network demo.
 When exporting a game outside the source tree, pass `--engine /path/to/Sprout`
 or set `SPROUT_ROOT` to that directory. The generic package includes the engine’s
 original text under `licenses/Sprout-MIT.txt`. A generated project’s
