@@ -3,7 +3,7 @@ priv use std.io.IoErrorKind
 priv use std.path.Path
 priv use std.target.{Os, os}
 
-priv use appdirs.{StorageKind, create_storage_dir, load_settings_text, storage_dir}
+priv use appdirs.{StorageKind, create_storage_dir, storage_dir}
 priv use sprout_game.{
     MAX_CAMPAIGN_BYTES,
     MAX_READABLE_HEADER_BYTES,
@@ -107,8 +107,26 @@ DiskSlots : SlotStore {
             return Result.Err("supply a host save store on the web".to_string())
         }
         let path = self.path(area, name, false)?
-        let text = load_settings_text(path.as_str(), MAX_SLOT_BYTES).map_err(|why| format("cannot read slot: {}", why))?
-        text.ok_or(format("no saved slot named {}", name))
+        let mut options = fs.OpenOptions.new()
+        options.read(true)
+        options.no_follow(true)
+        let mut file = options.open(path.as_str()).map_err(|why| {
+                if why.kind() == IoErrorKind.NotFound {
+                    format("no saved slot named {}", name)
+                } else {
+                    format("cannot open slot: {}", why)
+                }
+            })?
+        let meta = file.metadata().map_err(|why| format("cannot inspect opened slot: {}", why))?
+        if !meta.is_file() || meta.is_symlink() || meta.size > MAX_SLOT_BYTES as u64 {
+            return Result.Err("slot is not a regular file of an allowed size".to_string())
+        }
+        let mut bytes = List<u8>.with_capacity(meta.size as usize)
+        file.read_exact(&mut bytes, meta.size as usize).map_err(|why| format("cannot read slot: {}", why))?
+        if file.read(&mut bytes, 1).map_err(|why| format("cannot finish slot: {}", why))? != 0 {
+            return Result.Err("slot grew while it was read".to_string())
+        }
+        String.from_utf8(bytes).map_err(|_| "slot is not UTF-8".to_string())
     }
     fn write(&mut self, area: SaveArea, name: str, text: str): Result<(), String> {
         if os == Os.Browser || os == Os.Wasi {
@@ -192,58 +210,42 @@ DiskSlots {
                 continue
             }
             let path = self.path(area, name, false)?
-            // A game may publish a replacement while its menu is listing.
-            // Retry one changed stat rather than mislabeling a complete atomic
-            // predecessor/replacement as a corrupt file because sizes differ.
-            let mut observed = Option<SlotInfo>.None
-            for attempt in 0..2 {
-                let meta = match fs.metadata(path.as_str()) {
-                    Result.Ok(m) => m,
-                    Result.Err(why) if why.kind() == IoErrorKind.NotFound => break,
-                    Result.Err(why) => return Result.Err(format("cannot inspect slot: {}", why)),
-                }
-                if !meta.is_file() || meta.is_symlink() {
-                    break
-                }
-                let mut notes = SlotNotes.empty()
-                notes.unix_seconds = meta.modified.max(0) as u64
-                let mut why = String.new()
-                match read_notes(path.as_str(), meta.size) {
-                    Result.Ok(found) => if let Option.Some(index) = found {
-                        notes = index
-                        if notes.unix_seconds == 0 {
-                            // Transport checkpoints can have no publication
-                            // time. Once on disk they still have a useful date.
-                            notes.unix_seconds = meta.modified.max(0) as u64
-                        }
-                    }
-                    Result.Err(problem) => why = problem,
-                }
-                let after = match fs.metadata(path.as_str()) {
-                    Result.Ok(m) => m,
-                    Result.Err(problem) if problem.kind() == IoErrorKind.NotFound => break,
-                    Result.Err(problem) => return Result.Err(format("cannot inspect slot: {}", problem)),
-                }
-                if !after.is_file() || after.is_symlink() {
-                    break
-                }
-                if meta.size != after.size || meta.modified != after.modified {
-                    if attempt == 0 {
-                        continue
-                    }
-                    notes = SlotNotes.empty()
-                    notes.unix_seconds = after.modified.max(0) as u64
-                    why = "slot changed during catalog read; refresh to see its preview".to_string()
-                }
-                observed = Option.Some(SlotInfo { name: name.to_string(), bytes: after.size, notes, problem: why })
-                break
+            // Size, date and header belong to one open file, even when a
+            // complete replacement is published at its name while listing.
+            let mut options = fs.OpenOptions.new()
+            options.read(true)
+            options.no_follow(true)
+            let mut file = match options.open(path.as_str()) {
+                Result.Ok(f) => f,
+                Result.Err(why) if why.kind() == IoErrorKind.NotFound => continue,
+                Result.Err(why) => return Result.Err(format("cannot open slot: {}", why)),
             }
-            if let Option.Some(row) = observed {
-                if slots.len() >= 128 {
-                    return Result.Err("slot catalog contains more than 128 saves".to_string())
-                }
-                slots.push(row)
+            let meta = file.metadata().map_err(|why| format("cannot inspect opened slot: {}", why))?
+            if !meta.is_file() || meta.is_symlink() {
+                continue
             }
+            let mut notes = SlotNotes.empty()
+            notes.unix_seconds = meta.modified.max(0) as u64
+            let mut why = String.new()
+            match read_notes(&mut file, meta.size) {
+                Result.Ok(found) => if let Option.Some(index) = found {
+                    notes = index
+                    if notes.unix_seconds == 0 {
+                        notes.unix_seconds = meta.modified.max(0) as u64
+                    }
+                }
+                Result.Err(problem) => why = problem,
+            }
+            let after = file.metadata().map_err(|why| format("cannot recheck opened slot: {}", why))?
+            if meta.size != after.size || meta.modified != after.modified {
+                notes = SlotNotes.empty()
+                notes.unix_seconds = after.modified.max(0) as u64
+                why = "slot changed during catalog read; refresh to see its preview".to_string()
+            }
+            if slots.len() >= 128 {
+                return Result.Err("slot catalog contains more than 128 saves".to_string())
+            }
+            slots.push(SlotInfo { name: name.to_string(), bytes: after.size, notes, problem: why })
         }
         slots.sort_by(|a, b| a.name.cmp(&b.name))
         Result.Ok(slots)
@@ -277,11 +279,10 @@ DiskSlots {
         fs.remove_file(path.as_str()).map_err(|why| format("cannot delete slot: {}", why))
     }
 }
-priv fn read_notes(path: str, size: u64): Result<Option<SlotNotes>, String> {
+priv fn read_notes(file: &mut fs.File, size: u64): Result<Option<SlotNotes>, String> {
     if size < 4 {
         return Result.Err("empty or truncated save prefix".to_string())
     }
-    let mut file = fs.File.open(path).map_err(|why| format("cannot open slot: {}", why))?
     let mut header = List<u8>.new()
     file.read_exact(&mut header, 4).map_err(|why| format("cannot read slot header: {}", why))?
     if header.as_slice().starts_with("SPS2".as_bytes()) {
@@ -630,4 +631,41 @@ test "readable catalog validates only its bounded first-line index, not a giant 
     let rows = disk.index_slots(SaveArea.Progress).unwrap()
     assert_eq(rows.len(), 2)?
     assert(rows[1].problem.contains("index checksum") && disk.read_pack("wrong-index", limit).is_err())?
+}
+
+test "descriptor-bound slot preview survives pathname replacement; oversized and linked slots are refused" {
+    let dir = tempfile.TempDir.new().unwrap()
+    let (data, config) = (dir.join("data"), dir.join("config"))
+    let mut disk = DiskSlots.in_folders(data.as_str(), config.as_str()).unwrap()
+    disk.write(SaveArea.Progress, "prior", r#"{"old":1}"#).unwrap()
+    let source = disk.load_target("prior").unwrap()
+    // Native Linux/Mac file handles retain the predecessor across a rename.
+    // On Windows a sharing policy can forbid this move; check the portable
+    // oversize and no-replace operations independently of that policy.
+    if os == Os.Linux || os == Os.MacOs {
+        let parked = disk.load_target("parked").unwrap()
+        let mut options = fs.OpenOptions.new()
+        options.read(true)
+        options.no_follow(true)
+        let mut predecessor = options.open(source.as_str()).unwrap()
+        let size = predecessor.metadata().unwrap().size
+        fs.rename_new(source.as_str(), parked.as_str()).unwrap()
+        disk.write(SaveArea.Progress, "prior", "bad replacement").unwrap()
+        assert_eq(predecessor.metadata().unwrap().size, size)?
+        assert(read_notes(&mut predecessor, size).unwrap().is_none())?
+        let alias = Path.new(data.as_str()).join("progress-alias.sprout.json")
+        let mut link = process.Command.new("ln")
+        link.arg("-s")
+        link.arg(parked.as_str())
+        link.arg(alias.as_str())
+        assert(link.status().unwrap().success())?
+        assert(disk.read(SaveArea.Progress, "alias").is_err())?
+        assert(disk.index_slots(SaveArea.Progress).unwrap().iter().all(|row| row.name.as_str() != "alias"))?
+    }
+    let large = disk.save_target(SaveArea.Progress, "too-large").unwrap()
+    let mut file = fs.File.create(large.as_str()).unwrap()
+    file.seek(std.rw.SeekFrom.Start(MAX_SLOT_BYTES as u64)).unwrap()
+    file.write_all("x".as_bytes()).unwrap()
+    drop(file)
+    assert(disk.read(SaveArea.Progress, "too-large").is_err())?
 }
