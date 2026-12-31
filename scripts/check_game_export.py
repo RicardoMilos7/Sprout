@@ -181,6 +181,54 @@ def faults(sprout):
     print("A project without code exports too.")
 
 
+
+def media_selection(sprout, pack=False):
+    """Use the true desktop CLI; optionally build and read its resulting ZIP."""
+    repo = Path(__file__).resolve().parents[1]
+    source = repo / "games" / "room-demo"
+    sprout = Path(sprout).resolve()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+        game = Path(temp).resolve() / "room"
+        shutil.copytree(source, game, ignore=shutil.ignore_patterns("target", "exports", ".sprout*"))
+        manifest = game / "carrot.toml"
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace("../../packages", (repo / "packages").as_posix()),
+                            encoding="utf-8")
+        for file in ("sprout-test-dynamic.png", "sprout-test-unused.png"):
+            shutil.copyfile(game / "art/bricks.png", game / "art" / file)
+        (game / "data").mkdir(exist_ok=True)
+        (game / "data/sprout-test-runtime.txt").write_text("Kept even without an authored reference.", encoding="utf-8")
+        cmd = [str(sprout), "export", "desktop", "--project-root", str(game), "--json"]
+        keep = "art/sprout-test-dynamic.png"
+        unused = "art/sprout-test-unused.png"
+        required = {keep, "art/bricks.png", "art/crate.glb", "data/sprout-test-runtime.txt"}
+
+        def call(*args, expected=0, timeout=30):
+            result = subprocess.run([*cmd, *args], capture_output=True, timeout=timeout)
+            assert result.returncode == expected, (result.stdout, result.stderr)
+            return json.loads(result.stdout)
+
+        default = call("--list-media")
+        assert {keep, unused} <= set(default["unreferenced_media"]), default
+        assert {keep, unused} <= set(default["files"]) and not default["omitted_media"], default
+        options = ["--omit-unreferenced-media", "--file", keep]
+        slim = call("--list-media", *options)
+        assert required <= set(slim["files"]), slim
+        assert unused in slim["unreferenced_media"] and unused in slim["omitted_media"], slim
+        assert unused not in slim["files"] and keep not in slim["unreferenced_media"], slim
+        assert not slim["missing"], slim
+        assert not (game / "target").exists() and not list(game.rglob("*.zip")), "listing must not build or write a ZIP"
+        bad = call("--list-media", "--output", "plan.zip", expected=2)
+        assert bad["code"] == "usage", bad
+        if pack:
+            archive = game / "trimmed.zip"
+            receipt = call("--output", str(archive), *options, timeout=1500)
+            assert receipt["omitted_media"] == slim["omitted_media"], receipt
+            contents = inspect(archive)["files"]
+            names = {row["path"].split("/data/", 1)[-1].removeprefix("data/") for row in contents}
+            assert required <= names and unused not in names, names
+    print("Scene media plan retained the model, material, dynamic keep-list and data; omitted only unreferenced media."
+          + (" Verified in the packaged archive." if pack else ""))
+
 def windows_keys(process, title):
     import ctypes
     from ctypes import wintypes
@@ -399,6 +447,9 @@ if __name__ == "__main__":
     two.add_argument("--need-keys", action="store_true")
     two.add_argument("--need-sound", action="store_true")
     two.add_argument("--software", action="store_true", help="draw on the processor, as without a graphics card")
+    media = jobs.add_parser("media")
+    media.add_argument("sprout")
+    media.add_argument("--pack", action="store_true", help="also export and inspect the resulting ZIP")
     four = jobs.add_parser("names")
     four.add_argument("package")
     a = parser.parse_args()
@@ -406,6 +457,8 @@ if __name__ == "__main__":
         make(a.sprout, a.project, a.package)
     elif a.job == "faults":
         faults(a.sprout)
+    elif a.job == "media":
+        media_selection(a.sprout, a.pack)
     elif a.job == "names":
         names(a.package)
     else:

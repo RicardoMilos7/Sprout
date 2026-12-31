@@ -2,6 +2,18 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## December 31 — Desktop export media selection (#192)
+
+The desktop scene exporter now reports authored media references and can skip
+unreferenced assets when requested. A no-build preview and repeated
+`--file` keep rules use the same file plan as the ZIP. `data/` always stays.
+
+The package regression exercises the default and trimmed plans, including
+an authored model, audio, screen image, icon, data directory and dynamic
+keep rule. The native export workflow additionally compares the true CLI
+preview with the actual archive. Cross-OS packaging and an older-Linux
+runtime floor are separate acceptance checks still open.
+
 ## December 29 — Two players over a bad network (#58)
 
 Measured on Windows 11 x64. The same check runs on Linux and macOS in the M0 workflow.

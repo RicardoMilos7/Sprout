@@ -108,6 +108,8 @@ From a writable projects folder, use `sprout game new my_game --starter platform
 ```sh
 sprout export desktop --project-root games/hop-demo
 sprout export desktop --project-root games/hop-demo --output hop.zip --replace
+sprout export desktop --project-root games/room-demo --list-media --json
+sprout export desktop --project-root games/room-demo --output room.zip --omit-unreferenced-media
 ```
 
 A project with a scene and no program of its own becomes a ZIP with everything
@@ -121,7 +123,7 @@ Sprout nor Carrot has to be there.
 | --- | --- |
 | The program | The game's code, linked with Sprout's player. Nothing of Studio is in it |
 | `wgpu_native` | The graphics library; on Windows also `vcruntime140.dll`, which it needs |
-| `data/` | The scenes, prefabs, controls, settings, and **every** picture and sound of the project |
+| `data/` | Scenes, prefabs, controls, settings and project data; pictures, models and sounds are kept by default |
 | `licenses/` | The licences of the libraries and fonts inside |
 | `sprout-export.json` | The size and SHA-256 of each file |
 
@@ -141,7 +143,16 @@ It also holds how the picture is made, in the same window under **Picture**:
 
 [What each looks like and costs](../games/aa-demo/README.md). With `--software` edges are not smoothed.
 
-- `--file PATH` adds another file of the project, such as a level that code reads.
+- `--list-media` previews source-file selection without compiling or creating
+  a ZIP. With `--json`, see `files`, `missing`, `unreferenced_media` and
+  `omitted_media`. A regular desktop export adds those last two media lists
+  to its build receipt.
+- `--omit-unreferenced-media` leaves out media not named by authored scenes,
+  prefabs, materials, screens or the game icon. It does **not** analyze
+  arbitrary game code or templated file names. It keeps all project `data/`.
+  Preview the result and list any dynamically loaded files with repeatable
+  `--file PATH` before making the trimmed archive. Without opt-in, all media
+  is still shipped.
 - `--replace` puts the package in place of an older one.
 - `--engine FOLDER` names the folder with Sprout's source for a project without
   code. A project with code names it in its `carrot.toml`.
