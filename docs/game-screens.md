@@ -164,7 +164,8 @@ unfold a tree. Tab leaves the table.
 }] }
 ```
 
-**What it costs** with 10,000 rows and 12 columns (release build, Radeon RX 7800 XT, 1920×1080,
+**Original reference-machine baseline**, before progressive opening and dirty-key merging,
+with 10,000 rows and 12 columns (release build, Radeon RX 7800 XT, 1920×1080,
 [table_speed](../packages/player/examples/table_speed.ct) and
 [day_speed](../games/realm-demo/examples/day_speed.ct)):
 
@@ -189,12 +190,52 @@ Bump the revision when anything the view reads for that row changes. Use
 `row` if you cannot account for every dependency. A reordered item falls
 back to recreating its row rather than showing another item's data.
 
-`table_speed` checks the 16 ms initial-open budget and then sends 400 changed
-rows through the mounted player in both unsorted and edited-sort-column order.
-`day_speed` times the actual warm ledger game separately from its first
-frame. Both commands fail if the warm day median exceeds 5 ms or the longest
-exceeds 16 ms. For diagnostics on other machines pass `-- --measure` to print
-the results without enforcing the reference-machine budgets.
+For a large, stable numbered data set, `KeptRows.numbered_rows` takes the
+whole typed slice, a revision reader, a budget of **previously unseen** rows
+per refresh, and one row factory. It returns the currently materialized
+prefix; render a loading counter while it is shorter than the source.
+The framework schedules subsequent refreshes even if no resource changed.
+Already-present dirty rows update immediately; increase the record revision
+whenever any cell dependency changes. The realm demo builds 512 new rows
+per simulation frame, and its daily updates edit exactly 400 distinct rows.
+
+```carrot,ignore
+table.rows = kept.numbered_rows(
+    lands,
+    |land: &Land| land.revision,
+    512,
+    |i: usize, land: &Land, key: str| TableRow.new(key, [
+        TableCell.text(land.name.as_str()),
+        TableCell.number(land.gold as f64),
+    ]),
+)
+```
+
+On Linux x86-64 Release at exact Carrot `21d84931de7f`, the native
+`carrot run games/realm-demo --example day_speed --locked --release -j1`
+workload measured a **3.30 ms** first frame, 19 further opening frames
+with median **2.27 ms** and longest **3.65 ms**, and 400-row daily updates
+with median **1.80 ms** and longest **2.18 ms**. The pre-change run on the
+same host reported first frame **30.59 ms** and daily median/worst
+**5.97 / 8.69 ms**. This measures the game Stage, not host layout,
+GPU completion, physical display or the reference PC.
+
+The Player keeps lowercase text and numeric sort keys for stable rows. It
+refreshes keys only for changed and newly appended rows, then merges those
+into the existing sorted order, preserving selection and scroll anchors.
+
+`table_speed` opens a mounted 10,000 × 12 ledger in 20 bounded slices and
+checks that only visible rows are laid out. Every slice includes validation,
+packed JSON transport, retained layout, rendering submission and GPU queue
+completion; it reports CPU submission and GPU-complete timings separately.
+It also sends exactly 400 changed rows through the mounted Player in both
+unsorted and edited-sort-column order. `day_speed` times the real Stage
+while opening the ledger and during warm days. Both commands fail if an
+opening frame exceeds 16 ms, or the warm day median exceeds 5 ms or longest
+exceeds 16 ms. Use `-- --measure` to print results without enforcing these
+reference-machine budgets. The mounted test's `--measure --quick` also
+shortens the unrelated scrolling demonstration without reducing the 20
+opening frames or the 35 warm-day iterations in either sort mode.
 
 ## Text with colours, icons and links
 
@@ -622,34 +663,3 @@ The first command returns a preview without writing. Use `--apply` to replace
 `screens/front.screen.json` only after the edits validate against the saved
 file. To create the command input from Carrot, serialize a list of
 `AuthorEdit`s with `json.to_string`.
-
-
-For a large, stable numbered data set, `KeptRows.numbered_rows` takes the
-whole typed slice, a revision reader, a budget of **previously unseen** rows
-per refresh, and one row factory. It returns the currently materialized
-prefix; render a loading counter while it is shorter than the source.
-The framework schedules subsequent refreshes even if no resource changed.
-Already-present dirty rows update immediately; increase the record revision
-whenever any cell dependency changes. The realm demo builds 512 new rows
-per simulation frame, and its daily updates edit exactly 400 distinct rows.
-
-```carrot,ignore
-table.rows = kept.numbered_rows(
-    lands,
-    |land: &Land| land.revision,
-    512,
-    |i: usize, land: &Land, key: str| TableRow.new(key, [
-        TableCell.text(land.name.as_str()),
-        TableCell.number(land.gold as f64),
-    ]),
-)
-```
-
-On Linux x86-64 Release at exact Carrot `21d84931de7f`, the native
-`carrot run games/realm-demo --example day_speed --locked --release -j1`
-workload measured a **3.30 ms** first frame, 19 further opening frames
-with median **2.27 ms** and longest **3.65 ms**, and 400-row daily updates
-with median **1.80 ms** and longest **2.18 ms**. The pre-change run on the
-same host reported first frame **30.59 ms** and daily median/worst
-**5.97 / 8.69 ms**. This measures the game Stage, not host layout,
-GPU completion, physical display or the reference PC.
