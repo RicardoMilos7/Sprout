@@ -49,7 +49,7 @@ no WebTransport: Carrot has no server for it.
 - At most 64 players join at the same moment, four from one address, and each read of a
   joining player may take 5 s. That stops a careless client, not a determined attack: put
   a public server behind a service that filters traffic.
-- Each WebSocket player costs the server two threads.
+- Dedicated servers park WebSocket peers on the shared reactor; use the explicit embedded mode for a small unloadable library.
 - `connect` and `connect_web` wait for the network. In a game with a window, call them on
   another thread.
 
@@ -133,3 +133,21 @@ CPU time **13.07 → 3.84 seconds** (process CPU, not wall time). The reactor
 CPU range was 2.77–4.62 seconds on the shared runner. This is a loopback fleet
 measurement, not a physical two-computer session or a WAN capacity claim.
 `--reactor-only` skips the thread-per-peer comparison on small hosts.
+
+### Ordinary Sprout game systems
+
+`ClientDesk.open` constructs the transport and NetClient on one native worker.
+Keep its value in a transient resource (do not mark it as a save resource).
+For opaque handles, implement the game's `ChangeKey` for the public lifecycle
+state; put actual observed gameplay data in a separate serializable resource.
+A fixed system submits `SeatStep.move_by(x, y)` (and optional `SeatCall` RPCs).
+A frame system calls `poll` and applies the returned `SeatView`. A busy submit
+returns the entire original command; retain any one-shot RPC until it is
+accepted, and keep only the latest continuous movement sample. If a call is
+not playing or rejected by its registered RPC schema, the result tells the
+system why. `SeatStep.depart()` sends a disconnect and closes the socket on
+the worker; allow it to finish before destroying the resource. Final Drop
+joins the owned worker rather than letting it outlive an unloadable game.
+
+See the actual [normal game systems sample and three-process verification](../../games/net-demo/README.md#replicated-networking-from-ordinary-game-systems).
+The desk is native; the web bridge carries the same pure `sprout_net` packets.

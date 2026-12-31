@@ -67,3 +67,27 @@ At Carrot pin `21d84931de7f`, QUIC and HTTP/3 server primitives are available,
 but the public package does not provide a WebTransport session server. Keep
 WSS as the browser route until a server implementation can be tested end to
 end in a browser; plain QUIC or HTTP/3 support alone does not provide that API.
+
+## Replicated networking from ordinary game systems
+
+The headless [systems example](examples/systems.ct) is a real
+`sprout_game.Stage` with resources and registered Startup, Fixed and Update
+systems. The transient Network resource owns a ClientDesk. Fixed submits
+movement and RPC commands; Update applies completed replicated state, observes
+another player and consumes a server RPC. The socket and NetClient never run
+on those system calls. A schema-rejected RPC is reported as a typed error.
+
+```sh
+carrot build games/net-demo --example systems --locked --offline -j1 -o systems
+python3 scripts/check_net_systems.py ./systems
+```
+
+The runner starts **three independent processes**, a server and two actual
+game Stages, one using sealed UDP and one using WSS. The server deliberately
+holds each seat's admission for 500 ms. On Linux x86-64, exact Carrot
+`21d84931de7f`, the UDP Stage advanced 63 frames (41 waiting), and the WSS
+Stage advanced 62 (39 waiting). Both saw the other player, moved to x=600,
+verified the server's 41→42 response, observed rejection of an unknown RPC
+and departed. The authoritative server recorded exactly two responses and
+two departures, x=600. These are native local processes, not the two-computer
+LAN qualification above.

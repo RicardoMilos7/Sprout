@@ -1,0 +1,323 @@
+//! An ordinary replicated sprout_game, not a lockstep Stage. The only code
+//! that knows the socket is the ClientDesk worker. Fixed systems supply input;
+//! Update sees the completed view and consumes typed RPC events.
+
+use std.io.read_to_string
+
+use sprout_game.{App, ChangeKey, Component, Controls, Part, Phase, Res, ResMut, Setup, Stage, SystemNote}
+use sprout_net.{
+    ClientState,
+    InputCommand,
+    NetEntityState,
+    NetRules,
+    NetServer,
+    RpcArg,
+    RpcArgKind,
+    RpcDescriptor,
+    RpcRegistry,
+    ServerEvent,
+    step_entity_state,
+}
+use sprout_net_link.{ClientDesk, JoinRoute, LinkRules, LinkServer, SeatCall, SeatCallError, SeatStep}
+use tls.{ServerConfig, TrustStore}
+use x509
+
+const PING: u16 = 1
+const PONG: u16 = 2
+const SAMPLE_PASS: str = "ordinary-replication-demo"
+
+struct Address {
+    port: u16,
+    certificate: String,
+    web: bool,
+}
+Address : Component {}
+struct Network {
+    // Opaque runtime-only resource: don't call App.keep_resource on this.
+    desk: Option<ClientDesk>,
+}
+Network : Component {}
+// Network is runtime-only; the visible gameplay state is Receipt. Only the
+// local mailbox lifecycle counts as a change of this opaque resource.
+Network : ChangeKey {
+    fn change_key(&self): String {
+        match self.desk {
+            Option.None => "no desk".to_string(),
+            Option.Some(desk) => if desk.busy() { "busy".to_string() } else { "idle".to_string() }
+        }
+    }
+}
+
+struct Receipt : Default {
+    frames: u64,
+    waiting: u64,
+    pixels_x: i32,
+    seeing_peer: bool,
+    pong: bool,
+    rejected: bool,
+    sent: bool,
+    left: bool,
+    complaint: String,
+}
+Receipt : Component {}
+
+fn walk(state: NetEntityState, command: InputCommand): NetEntityState {
+    step_entity_state(state, command, 60)
+}
+fn registry(): RpcRegistry {
+    let mut r = RpcRegistry.new()
+    r.register(RpcDescriptor {
+            id: PING,
+            name: "ask".to_string(),
+            direction: .ClientToServer,
+            reliability: .ReliableOrdered,
+            arg_types: [RpcArgKind.Int].to_list(),
+        }).unwrap()
+    r.register(RpcDescriptor {
+            id: PONG,
+            name: "answer".to_string(),
+            direction: .ServerToClient,
+            reliability: .ReliableOrdered,
+            arg_types: [RpcArgKind.Int].to_list(),
+        }).unwrap()
+    r
+}
+fn connect(address: Res<Address>, network: ResMut<Network>, receipt: ResMut<Receipt>) {
+    let mut network = network
+    let mut receipt = receipt
+    let result = start_client(address.value)
+    match result {
+        Result.Ok(desk) => network.write().desk = Option.Some(desk),
+        Result.Err(why) => receipt.write().complaint = format("{}", why),
+    }
+}
+fn start_client(address: &Address): Result<ClientDesk> {
+    let mut trust = TrustStore.empty()
+    let pem = read_to_string(address.certificate.as_str())?
+    trust.add_pem(pem.as_str())?
+    let route = if address.web {
+        JoinRoute.Web { url: format("wss://127.0.0.1:{}/", address.port) }
+    } else {
+        JoinRoute.Udp { host: "127.0.0.1".to_string(), port: address.port }
+    }
+    Result.Ok(
+        ClientDesk.open(
+            route,
+            trust,
+            SAMPLE_PASS.to_string(),
+            if address.web { "Web".to_string() } else { "Udp".to_string() },
+            NetRules.standard(0),
+            registry(),
+            walk,
+        )?,
+    )
+}
+fn fixed(network: ResMut<Network>, receipt: ResMut<Receipt>) {
+    let mut network = network
+    let mut receipt = receipt
+    let result = receipt.write()
+    let lane = &mut network.write().desk
+    if let Option.Some(mut desk) = *lane {
+        if result.left || !result.complaint.is_empty() || desk.busy() {
+            return
+        }
+        let done = result.pong && result.rejected && result.pixels_x >= 600 && result.seeing_peer
+        let mut input = if done { SeatStep.depart() } else { SeatStep.move_by(1, 0) }
+        let ping = !result.sent && result.pixels_x > 0
+        if ping {
+            input.calls.push(SeatCall { id: PING, args: [RpcArg.Int(41)].to_list() })
+            input.calls.push(SeatCall { id: 99, args: .new() })
+        }
+        if desk.submit(input).is_ok() && ping {
+            result.sent = true
+        }
+    }
+}
+fn observe(network: ResMut<Network>, receipt: ResMut<Receipt>) {
+    let mut network = network
+    let mut receipt = receipt
+    let result = receipt.write()
+    result.frames += 1
+    let lane = &mut network.write().desk
+    if let Option.Some(mut desk) = *lane {
+        match desk.poll() {
+            Result.Err(why) => result.complaint = format("client worker: {:?}", why),
+            Result.Ok(Option.Some(Result.Err(why))) => result.complaint = format("{}", why),
+            Result.Ok(Option.Some(Result.Ok(view))) => {
+                match view.state {
+                    ClientState.Playing => {
+                        if let Option.Some(own) = view.own {
+                            result.pixels_x = own.x
+                        }
+                        result.seeing_peer = result.seeing_peer || !view.others.is_empty()
+                        for call in view.calls.iter() {
+                            if call.id == PONG && call.args.len() == 1 {
+                                if let RpcArg.Int(42) = call.args[0] {
+                                    result.pong = true
+                                }
+                            }
+                        }
+                        for (id, why) in view.rejected.iter() {
+                            if id == 99 && why == SeatCallError.Rejected(.UnknownRpc) {
+                                result.rejected = true
+                            }
+                        }
+                    }
+                    ClientState.Joining => result.waiting += 1,
+                    ClientState.Left => result.left = true,
+                    _ => result.complaint = format("unexpected state {:?}", view.state),
+                }
+            }
+            Result.Ok(Option.None) => {
+                if desk.busy() && result.pixels_x == 0 {
+                    result.waiting += 1
+                }
+            }
+        }
+    }
+}
+fn file(folder: str, name: str): String {
+    std.path.Path.new(folder).join(name).as_str().to_string()
+}
+fn run(folder: str, web: bool): Result<()> {
+    let mut app = App.for_game("org.sprout.net.systems")
+    app.resource<Address>("Address")
+    app.resource<Network>("Network")
+    app.resource<Receipt>("Receipt")
+    app.bind(SystemNote.new("ask to join", Phase.Startup), connect)
+    app.bind(SystemNote.new("send input", Phase.Fixed), fixed)
+    app.bind(SystemNote.new("apply replicated view", Phase.Update), observe)
+    let mut setup = Setup.new()
+    setup.resources.push(
+        Part
+            .new("Address")
+            .with("port", read_to_string(file(folder, "port").as_str())?.as_str())
+            .with("certificate", file(folder, "trusted.pem").as_str())
+            .with("web", if web { "true" } else { "false" }),
+    )
+    let mut stage = Stage.new(app, .new(), setup)?
+    let start = time.Instant.now()
+    while start.elapsed() < time.Duration.from_secs(16) {
+        let began = time.Instant.now()
+        let _ = stage.tick(1.0 / 60.0, Controls.none())?
+        // The Stage, not a manually patched network object, owns the systems
+        // and resource. Probe the actual reflected results as Studio would.
+        let insight = stage.inspect(0)
+        let values = insight.resources.iter().find(|r| r.name == "Receipt").unwrap()
+        let receipt = sprout_game.read_part<Receipt>(values)
+        if !receipt.complaint.is_empty() {
+            return Result.Err(IoError.Os { kind: .Other, os_code: .None, message: receipt.complaint.clone() })
+        }
+        if receipt.left {
+            println(
+                "SYSTEMS {} frames={} waiting={} x={} peer={} pong={} rejected={} left={}",
+                if web { "wss" } else { "udp" },
+                receipt.frames,
+                receipt.waiting,
+                receipt.pixels_x,
+                receipt.seeing_peer,
+                receipt.pong,
+                receipt.rejected,
+                receipt.left,
+            )
+            if receipt.waiting >= 12
+                && receipt.pixels_x >= 600
+                && receipt.seeing_peer
+                && receipt.pong
+                && receipt.rejected {
+                return Result.Ok(())
+            }
+            break
+        }
+        let elapsed = began.elapsed().as_millis()
+        time.sleep(time.Duration.from_millis((17 as u64).saturating_sub(elapsed)))
+    }
+    Result.Err(
+        IoError.Os {
+            kind: .Other,
+            os_code: .None,
+            message: "systems did not finish their replicated session".to_string(),
+        },
+    )
+}
+
+fn serve(folder: str): Result<()> {
+    let (cert, key) = x509.generate_self_signed(["127.0.0.1"], 2)?
+    let pem = cert.to_pem()
+    let config = ServerConfig.from_pem(pem.as_str(), key.to_pem().as_str())?
+    fs.write(file(folder, "trusted.pem").as_str(), pem.as_bytes())?
+    let mut wire = LinkServer.open("127.0.0.1:0", config, LinkRules { max_links: 2 }, |pass| {
+        // Intentional admission delay. Both independent clients must continue
+        // running game systems while this callback waits.
+        time.sleep(time.Duration.from_millis(500))
+        pass == SAMPLE_PASS
+    })?
+    fs.write(file(folder, "port").as_str(), wire.port().to_string().as_bytes())?
+    let mut server = NetServer.new(NetRules.standard(random_seed()), registry(), random_seed())
+    let mut world = List<NetEntityState>.new()
+    let mut answers: usize = 0
+    let mut left: usize = 0
+    let mut max_movement: i32 = 0
+    let start = time.Instant.now()
+    while start.elapsed() < time.Duration.from_secs(20) {
+        let begin = time.Instant.now()
+        let now = start.elapsed().as_millis()
+        for (seat, data) in wire.receive().into_iter() {
+            server.receive(now, seat, data.as_slice())
+        }
+        for e in server.events().into_iter() {
+            match e {
+                ServerEvent.Joined { player, name: _ } => {
+                    world.push(NetEntityState { entity_id: player, x: 0, y: 0, vx: 0, vy: 0, flags: 0 })
+                    server.control(player, player)
+                }
+                ServerEvent.Left { player: _ } => left += 1,
+                _ => {}
+            }
+        }
+        for c in server.calls().into_iter() {
+            if c.id == PING && c.args.len() == 1 {
+                if let RpcArg.Int(41) = c.args[0] {
+                    server.call(now, c.player, PONG, [RpcArg.Int(42)].to_list().as_slice())?
+                    answers += 1
+                }
+            }
+        }
+        for (id, input) in server.inputs().into_iter() {
+            if let Option.Some(entity) = world.iter_mut().find(|s| s.entity_id == id) {
+                *entity = walk(*entity, input)
+                max_movement = max_movement.max(entity.x)
+            }
+        }
+        server.publish(now, world.clone())
+        for (seat, packet) in server.outgoing().into_iter() {
+            wire.send(seat, packet)
+        }
+        if left == 2 && answers == 2 && max_movement > 0 {
+            println("AUTHORITY left={} replies={} x={}", left, answers, max_movement)
+            return Result.Ok(())
+        }
+        time.sleep(time.Duration.from_millis((17 as u64).saturating_sub(begin.elapsed().as_millis())))
+    }
+    Result.Err(
+        IoError.Os {
+            kind: .Other,
+            os_code: .None,
+            message: format("authority stopped: left={} replies={} x={}", left, answers, max_movement),
+        },
+    )
+}
+fn main(): Result<()> {
+    let args = std.env.args()
+    if args.len() != 3 {
+        return Result.Err(
+            IoError.Os { kind: .Other, os_code: .None, message: "systems (serve|udp|wss) DIRECTORY".to_string() },
+        )
+    }
+    match args[1].as_str() {
+        "serve" => serve(args[2].as_str()),
+        "udp" => run(args[2].as_str(), false),
+        "wss" => run(args[2].as_str(), true),
+        _ => Result.Err(IoError.Os { kind: .Other, os_code: .None, message: "unknown mode".to_string() }),
+    }
+}
