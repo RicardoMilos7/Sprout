@@ -3,9 +3,10 @@
 priv use std.io.IoErrorKind
 priv use std.path.Path
 
+priv use crypto
 priv use filelock.{FileLock, LockMode}
 priv use sprout_commands.{MAX_SCENE_BYTES, Session}
-priv use sprout_data.{DataText, Library, is_data_file, name_trouble}
+priv use sprout_data.{DataDoc, DataText, Library, MAX_DATA_BYTES, is_data_file, name_trouble}
 priv use sprout_game_scene.SceneBook
 priv use tempfile.TempFile
 
@@ -209,11 +210,119 @@ priv fn read_bounded(at: str, max: usize): Result<Option<String>, String> {
         Option.Some(encoding.from_utf8(bytes.as_slice()).map_err(|_| "The project file is not UTF-8.".to_string())?),
     )
 }
-priv fn put(at: str, text: str): Result<(), String> {
+priv fn put(at: str, text: str, replace: bool = true): Result<(), String> {
     let parent = Path.new(at).parent().ok_or("Project file has no parent.".to_string())?
     let mut pending = TempFile.new_in(parent.as_str()).map_err(|e| format("{}", e))?
     pending.write_all(text.as_bytes()).map_err(|e| format("{}", e))?
-    pending.persist_closed(at).map_err(|e| format("{}", e))
+    (if replace { pending.persist_closed(at) } else { pending.persist_noclobber_closed(at) }).map_err(
+        |e| format("{}", e),
+    )
+}
+
+/// A checked content-preserving relocation. Entry identities are type/name,
+/// not filenames, so scene, prefab and data references stay valid.
+struct DataFileMove : Clone, Eq, Debug {
+    from: String,
+    to: String,
+    priv bytes: usize,
+    priv digest: String,
+}
+
+fn plan_data_file_move(root: str, from: str, to: str): Result<DataFileMove, String> {
+    if !from.starts_with("data/")
+        || !to.starts_with("data/")
+        || !is_data_file(from)
+        || !is_data_file(to)
+        || from.to_lowercase() == to.to_lowercase() {
+        return Result.Err("Choose different portable .data.json names under data/.".to_string())
+    }
+    let root = fs.canonicalize(root).map_err(|e| format("{}", e))?
+    let src = project_file(root.as_str(), from)?
+    let dst = project_file(root.as_str(), to)?
+    absent(dst.as_str(), to)?
+    let text = read_bounded(src.as_str(), MAX_DATA_BYTES as usize)?.ok_or(format("{} is missing.", from))?
+    let _ = DataDoc.read(&DataText { file: from.to_string(), text: text.clone() })?
+    Result.Ok(DataFileMove {
+        from: from.to_string(),
+        to: to.to_string(),
+        bytes: text.len(),
+        digest: digest(text.as_str()),
+    })
+}
+
+priv fn digest(text: str): String {
+    let encoded = crypto.sha256(text.as_bytes())
+    encoding.hex_encode(encoded.as_slice())
+}
+
+priv fn absent(target: str, name: str): Result<(), String> {
+    match fs.metadata(target) {
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => Result.Ok(()),
+        Result.Err(why) => Result.Err(format("{}: {}", name, why)),
+        Result.Ok(_) => Result.Err(format("{} already exists. Nothing was replaced.", name)),
+    }
+}
+
+priv fn unchanged(path: str, expected: str): bool {
+    (read_bounded(path, expected.len()) orelse Option.None).is_some_and(|s| s.as_str() == expected)
+}
+
+/// Publish without overwriting an existing file. Undo reverses the exact
+/// same move, but refuses to remove bytes changed since it was planned.
+fn apply_data_file_move(root: str, move_: &DataFileMove, back: bool = false): Result<(), String> {
+    let root = fs.canonicalize(root).map_err(|e| format("{}", e))?
+    let lock = Path.new(root.as_str()).join(".sprout-data-rename.lock")
+    let _ = read_bounded(lock.as_str(), 1024)?
+    let _lock = FileLock
+        .try_lock(lock.as_str(), LockMode.Exclusive)
+        .map_err(|e| format("{}", e))?
+        .ok_or("Another editor is renaming data.".to_string())?
+    let (from, to) = if back {
+        (move_.to.as_str(), move_.from.as_str())
+    } else {
+        (move_.from.as_str(), move_.to.as_str())
+    }
+    if !from.starts_with("data/") || !to.starts_with("data/") || !is_data_file(from) || !is_data_file(to) {
+        return Result.Err("Only ordinary data files can be moved.".to_string())
+    }
+    let src = project_file(root.as_str(), from)?
+    let dst = project_file(root.as_str(), to)?
+    absent(dst.as_str(), to)?
+    let text = read_bounded(src.as_str(), move_.bytes)?.ok_or(format("{} is missing.", from))?
+    if text.len() != move_.bytes || digest(text.as_str()) != move_.digest {
+        return Result.Err(format("{} changed; nothing was written.", from))
+    }
+    let expected = text.as_str()
+    put(dst.as_str(), expected, replace: false)?
+    if unchanged(src.as_str(), expected) && fs.remove_file(src.as_str()).is_ok() {
+        return Result.Ok(())
+    }
+    if unchanged(dst.as_str(), expected) && fs.remove_file(dst.as_str()).is_ok() {
+        return Result.Err(format("{} changed or could not be removed. The destination was rolled back.", from))
+    }
+    Result.Err(format("The move stopped. Check both {} and {}; neither newer file was removed.", from, to))
+}
+
+test "data-file relocation preserves names and bytes, and never overwrites a conflicting target" {
+    let dir = tempfile.TempDir.new().unwrap()
+    fs.create_dir(dir.join("data").as_str()).unwrap()
+    let from = "data/market.data.json"
+    let to = "data/autumn.data.json"
+    let text = r#"{"type":"Crop","entries":{"apple":{"next":"apple"}}}"#
+    fs.write(dir.join(from).as_str(), text.as_bytes()).unwrap()
+    let move_ = plan_data_file_move(dir.path(), from, to).unwrap()
+    fs.write(dir.join(to).as_str(), "other".as_bytes()).unwrap()
+    assert(apply_data_file_move(dir.path(), &move_).is_err())?
+    assert_eq(io.read_to_string(dir.join(to).as_str()).unwrap().as_str(), "other")?
+    fs.remove_file(dir.join(to).as_str()).unwrap()
+    apply_data_file_move(dir.path(), &move_).unwrap()
+    assert(!fs.exists(dir.join(from).as_str()))?
+    assert_eq(io.read_to_string(dir.join(to).as_str()).unwrap().as_str(), text)?
+    let files = sprout_data.read_data(dir.path())
+    assert(Library.read(files.as_slice()).find("Crop", "apple").is_some())?
+    apply_data_file_move(dir.path(), &move_, back: true).unwrap()
+    assert_eq(io.read_to_string(dir.join(from).as_str()).unwrap().as_str(), text)?
+    assert(plan_data_file_move(dir.path(), from, "data/../src/script.data.json").is_err())?
 }
 
 /// Publish one validated batch for the CLI or Studio. Each file is replaced

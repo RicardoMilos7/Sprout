@@ -101,6 +101,11 @@ anything is wrong with it, the game keeps the data it had. An export with a mist
   `DataId` references in data, scenes and prefabs, including unsaved edits in the current scene.
   Plain text is unchanged. Check the Console for code literals to review by hand.
 - Mistakes are listed without building the game. Click one to open its line.
+- Select an entry, give its sheet a new `data/*.data.json` path and choose **Move file**.
+  The original folder or an existing destination folder may be used, but the destination
+  must not already contain a file. Entry identities do not change, and **Undo** moves
+  the exact same file back if neither path has been changed. Literal file paths in custom
+  game code should still be reviewed.
 
 ## Review a rename from the terminal
 
@@ -113,7 +118,7 @@ sprout game rename-data ./my-game --data-type Crop --old-entry wheat --new-entry
 
 The first command never writes. Add `--json` for a script-readable report. The apply command
 compares the files against their observed contents before writing and refuses a missing or
-conflicting file. Only data entry names and typed references change; it does not rename a file or
+conflicting file. Only data entry names and typed references change; the command does not move a file or
 rewrite arbitrary screen bindings and code strings. In Studio, undo the rename before undoing older
 scene or data edits that used it.
 
