@@ -63,8 +63,11 @@ pushed to this branch while their remaining hosted/native gates run.
 - #178: project reading now preserves supported Meshopt, Draco and Basis
   extensions and HDR emissive strength. Native asset_import **27/27** with
   actual configured codecs, strict lint. Backward-compatible SMH3 retains
-  vertex RGBA, including alpha; source-checked static/skinned paths and renderer
-  oracle, native pixel qualification pending.
+  vertex RGBA, including alpha. SMH4 retains independent per-map UV affine
+  transforms/effective set, unlit and HDR emission; native asset serialization
+  **4/4** across SMH2/3/4, source and strict lint checks passed. Distinct
+  underlying UV streams on a primitive are still refused; actual importer and
+  rendered pixel qualification remain pending.
 - #197: child-only lazy row retention and independent roving cell/Tab focus.
   Actual native Player Driver **10/10** with the corrected compiler, including
   direct focus of previously non-Tab cells and moving stripe/identity. Mounted
@@ -74,20 +77,37 @@ pushed to this branch while their remaining hosted/native gates run.
   remain separate gates.
 - #179: official bounded cancellable FileDecoder integration for four codecs,
   producer-owned streams and decoded-size policy. Native Release audio suite **34/34** (real WAV/FLAC/MP3/Vorbis files, rational interpolation, saved phase, producer/mixer PCM parity, no underruns, cancellation). Live listener cursor serialization is not
-  implied by requested-start serialization.
+  implied by requested-start serialization. Actual Release 60s vs 3600s
+  8kHz mono silence files, 8192 interpolated frames: peak RSS KiB WAV
+  1320/1320, FLAC 1320/1320, MP3 1320/1320, Vorbis 1576/1572. Hot-path
+  allocation run 1 vs 1000 mixer blocks: both 30 allocations/15240 bytes
+  (setup). No physical playback or worst-case disk claim.
 - #165/#193: atomic no-replace and descriptor-bound bounded reads source-check
   with native save and project code; game_data 7/7 and competing native
   no-clobber 2/2. Node storage adapter roundtripped 2,097,153 UTF-8 bytes
-  with quota, cancel and cross-namespace refusal; actual authored Stage ran
-  in Node and real HeadlessChrome with a temporary projected startup, not
-  yet the final CLI ZIP. Full native save_io attempt was host-killed; no
-  false runtime pass. Final multipart browser and CLI artifact gates pending.
+  with quota, cancel and cross-namespace refusal. Full Stage Release Wasm
+  passed actual Chromium via the production Commands.save_slot/load_slot
+  path: fresh instance, readable/legacy campaign, >2 MiB UTF-8 transfer,
+  partial/cancelled, quota, cross-game and checksum refusal. Actual authored
+  scene Market ran in Node and real HeadlessChrome with a temporary projected
+  startup; final CLI ZIP gate remains pending. Full native save_io attempt
+  was host-killed; no false runtime pass.
 - #194: opt-in secure WebTransport integration, separate UDP port and bounded
   actor sharing seats, exact HTTPS origin/path, ticket and framed fallback.
   Native source and Node WSS regressions pass; actual Sprout HTTP/3 run pending.
 - #157: ordinary resource handlers can opt into bounded owned disjoint worker
   projections with deterministic publish and serial barriers. Source checks
-  pass; actual worker rendezvous and benchmark gates pending.
+  pass; actual native Debug **3/3** passed after ordering change-window
+  receipts, including 24 exact serial/parallel Stage saves, two distinct
+  workers rendezvousing, and pre-start alias rejection. TSan and throughput
+  measurements pending.
+- #195: typed one-pass compatible-value restoration and diagnostics source
+  checks pass; no performance gain claimed until compared against same pin.
+- #169: portable screen suite **25/25**, Studio visual authoring path source
+  checked. Mounted native gesture regression pending.
+- #192: native Linux Draco runtime stage and original LICENSE/NOTICE bytes
+  verified; launcher source checks Linux/Windows/Apple Silicon; publisher
+  signatures and hardware remain unverified.
 - Media provenance and notice checks pass with upstream repaired packages.
   All 62 Python tooling tests passed before subsequent source changes; the
   media inventory suite was rerun on each new fixture checkpoint.
@@ -98,4 +118,4 @@ See [Blocked work](blocked.md#december-31-open-issue-integration-additional-upst
 
 ## Upstream-first handoff
 
-Upstream repairs are open in [Carrot PR #2335](https://github.com/RicardoMilos7/carrot/pull/2335). This development branch temporarily pins its public, exact head `46770beb526bb20bfa7976a1c317b33d1c7c1755` (0.14.0, LLVM 23.1.9); the locally built compiler reports that revision, and all 29 tracked lockfiles were refreshed offline. This is not a released or merged Carrot revision. Replace the pin with the corresponding accepted revision after upstream CI and merge, and rerun the gates. The PR contains 43 issue closure references; #2306 normally trusted public-CA browser evidence and #2331 WASI GPU capability remain open. The browser screen-scene export is a source-checked work in progress, not a fully validated browser runner. Resume using an exact tested revision of the upstream fix branch; keep physical-device and hosted-CI receipts explicit.
+Upstream repairs are open in [Carrot PR #2335](https://github.com/RicardoMilos7/carrot/pull/2335). This development branch temporarily pins its public, exact head `46770beb526bb20bfa7976a1c317b33d1c7c1755` (0.14.0, LLVM 23.1.9); the locally built compiler reports that revision, and all 29 tracked lockfiles were refreshed offline. This is not a released or merged Carrot revision. Replace the pin with the corresponding accepted revision after upstream CI and merge, and rerun the gates. The PR contains 43 issue closure references; #2306 normally trusted public-CA browser evidence and #2331 WASI GPU capability remain open. The browser screen-scene export has real staged Wasm runner evidence, but final CLI archive verification remains in progress. Resume using an exact tested revision of the upstream fix branch; keep physical-device and hosted-CI receipts explicit.

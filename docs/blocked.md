@@ -109,3 +109,5 @@ passes with the new pin. See [integration status](open-issue-integration-2026-12
 - [carrot#2324](https://github.com/RicardoMilos7/carrot/issues/2324): the interpreter cannot resize an initially empty List; minimal native test passes. Use native test evidence for affected Stage/codec paths.
 
 - [carrot#2325](https://github.com/RicardoMilos7/carrot/issues/2325): dynamic skip/assume tries to write a native test-result file on the browser target (E0315). Use static target skips for native-only cases and real portable workload for the rest.
+
+- [carrot#2336](https://github.com/RicardoMilos7/carrot/issues/2336): safe mutable Option projection (Option.as_mut). Current owned parallel resource projection safely takes/reinserts the value; this is an ergonomic gap, not a runtime blocker.
