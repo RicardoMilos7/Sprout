@@ -93,8 +93,15 @@ each row of that list, and the fields of the row are its values. `ValueFrom`, `O
 `EnabledIf` and `VisibleIf` take the name of a value. Open a screen with
 `screens.open("welcome")`; a value is set after that.
 
-The files are written by hand for now. A designer for them in Studio is
-[#169](https://github.com/RicardoMilos7/Sprout/issues/169).
+The [Screens workspace in Studio](../editor/README.md#author-game-screens-in-studio)
+works directly on these files. Its development **Design** mode uses the actual
+mounted Player widgets for selection and drag targets, and **Interact with
+preview** restores the ordinary runtime widgets without starting game code.
+Palette insertion, nested relocation and snapped resizing use the same
+transaction and undo history as headless commands. The document remains
+unchanged until **Save**. Remaining designer acceptance work (including reusable
+parameterized pieces and live authoring updates into a running game) is tracked
+in [#169](https://github.com/RicardoMilos7/Sprout/issues/169).
 
 ## Elements
 
@@ -227,14 +234,18 @@ GPU completion, physical display or the reference PC.
 The Player keeps lowercase text and numeric sort keys for stable rows. It
 refreshes keys only for changed and newly appended rows, then merges those
 into the existing sorted order, preserving selection and scroll anchors.
-Moving row geometry and alternating backgrounds use an ordinary outer row
-around its lazily retained cell content. Plain top-of-table cell deltas can
-retain unchanged cell revisions; structural, focused, wrapped, filtered,
-scrolled or asset changes conservatively invalidate the whole table. The
-child-only memo API gap is tracked in Carrot #2309; Radish's existing whole-
-span memo contract is respected. Eleven native focused Board and actual
-Radish Driver tests passed, including two-position sorted moves, overlapping
-even-row scrolling, changed accessible text and correct keyboard/focus.
+The upgraded Carrot pin lets each keyed row retain only its cell descendants
+with Radish `lazy_content`; moving geometry, zebra paint and semantics reconcile
+normally. Plain top-of-table cell deltas can retain unchanged cell revisions;
+structural, focused, wrapped, filtered, scrolled or asset changes conservatively
+invalidate the whole table. Focusable cells are independent of sequential Tab
+order: keyboard and assistive-technology focus can reach a specific mounted
+cell, and Tab enters or leaves the ledger once. An input from a directly
+focused cell carries its actual row and column rather than an old roving
+cursor. At pin `46770beb526b`, ten native `table_tests` Driver regressions
+passed including sorted movement, scroll overlap with unchanged cell IDs,
+stripe changes, direct focus, Enter, and Tab/Shift-Tab out. This is a behavior
+receipt, not evidence that every measured frame meets the reference budget.
 
 `table_speed` opens a mounted 10,000 × 12 ledger in 20 bounded slices and
 checks that only visible rows are laid out. Every slice includes validation,
@@ -256,7 +267,7 @@ carrot run games/realm-demo --example day_speed --locked --release -j1
 
 An earlier actual 1920 × 1080 native run, before the final moving-row wrapper,
 on the cloud's **llvmpipe software GPU**
-(Release, same exact compiler, `-- --measure --quick`) transferred
+(Release, the earlier compiler pin, `-- --measure --quick`) transferred
 4,754,725 bytes across all 20 opening frames and mounted at most 1,363
 retained elements. Its opening CPU median/worst was 14.17/18.27 ms;
 GPU-fenced median/worst was 14.21/38.83 ms. The 400-cell day results were
@@ -317,6 +328,10 @@ Ui.rich(marks.read_with("[good]+{{n}}[/] [gold] from [link=land/7]**{{who}}**[/]
   sends an event of your own. The player presses it, or reaches it with Tab and presses Enter.
 - **Lines** wrap by the rules of Unicode. `.lines(2)` shows two at most and ends with `…`, and
   `.side(Place.End)` moves the text to the other side. Hebrew starts at the right by itself.
+  Weighted System fallback uses the same native weight for measuring and painting;
+  the native provider retains script coverage where it can supply the glyphs. A
+  machine without native font providers still requires Carrot's provider-free
+  multilingual fallback ([#2283](https://github.com/RicardoMilos7/carrot/issues/2283)).
 - **In a table:** `TableCell.rich(…)`, or `{ "Markup": "…" }` among the `looks` in a file.
   `wrapping()` makes each row as tall as its text, and `following()` keeps a log at its end until
   the player scrolls up. Enter in a cell follows its first link.

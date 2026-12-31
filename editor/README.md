@@ -781,6 +781,20 @@ Choose an anchor on a non-window root to position the screen over the game.
 The preview uses the same native Radish controls and authored project theme
 and markup styles as the running game. Switch its dimensions or language, and supply example bindings such as
 `{"values":{"treasury":"120"},"rows":{"cities":[{"name":"Harbor"}]}}`.
-Clicking a control previews its event without starting your game. Use the existing settings
-syntax for richer details, including bindings and event names. The headless
-`sprout game edit-screen` command uses the same document and undoable edit model.
+
+The development **Design** mode selects the real mounted widget when you click
+it. Drag a palette item, an outline row or a visible element into a container
+to insert or nest it. Dropping near a sibling's edge reorders; the green guide
+shows the landing area. Drag the selected element's lower-right handle to resize
+on a four-logical-pixel grid. Release commits one undoable edit; Escape or an
+invalid/self-descendant drop does not change the document. Click **Interact with
+preview** to test actual widget events, typed values and tabs without starting
+game code; **Design screen** returns to visual editing. Inspector fields remain
+available for exact dimensions and properties in both modes. Actual physical
+mouse/touch interaction on every supported desktop is not implied by the
+retained-driver tests.
+
+Use the existing settings syntax for richer details, including bindings and
+payload fields. The headless `sprout game edit-screen` command uses the same
+document and undoable edit model. Parameterized reusable pieces and live editing
+into an already running game remain tracked in #169.
