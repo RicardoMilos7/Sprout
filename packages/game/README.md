@@ -421,13 +421,17 @@ look for collisions.
 | Component | What it is |
 | --- | --- |
 | `RigidBody` | A body. `motion` is `Static`, `Kinematic` (goes where its `velocity` takes it, and carries who stands on it) or `Dynamic` (falls and is pushed) |
-| `Collider` | Its shape: `Box`, `Sphere` (a circle in 2D) or `Capsule`. A `sensor` only notices |
+| `Collider` | Its shape: `Box`, `Sphere` (a circle in 2D), `Capsule` or `Model`. A `sensor` only notices |
 | `PhysicsJoint` | Ties its body to `other`: `Fixed`, `Hinge` or `Distance` |
 | `CharacterController` | A capsule that walks, climbs steps and slopes and jumps. Its `Transform` is at its feet |
 
 `plane` is `XY` for 2D and `XYZ` for 3D; the two never touch. The resource `Physics` holds
 `gravity` and `enabled_layers`. A collider has a `layer` from 0 to 31 and a `mask` of the
-layers it touches.
+layers it touches. In a 3D scene `Collider.shape = Model` takes its shape from the same
+object's `Model3D`: static bodies use all placed triangles, and moving bodies use a convex
+hull of the same points. Studio's collider card names why a model cannot be used (XY body,
+missing `Model3D`, bad file, zero scale, degenerate or over-budget hull) instead of silently
+falling back to a box.
 
 ```carrot
 #[system]
@@ -465,6 +469,9 @@ fn look_down(eyes: Query<&Transform, With<Eye>>, physics: PhysicsQueries, log: L
 - `ContactStarted` and `ContactEnded` name both entities, `a` and `b`, in no useful order.
 - A ray is `PhysicsCast.ray(plane, from, way)`, where `way` is as long as the ray. With a
   `radius` it is a ball that is swept along. `exclude` leaves one entity out.
+- `PhysicsQueries.sweep(PhysicsSweep.box(...))` or `.capsule(...)` sweeps a box or capsule
+  with a fixed starting turn along a displacement, in 2D or 3D. Turns are in degrees, like
+  `Transform`, just as `PhysicsSweep` documents.
 - The anchors of a joint are places on its two bodies, in metres from their middles. A
   hinge is at the angle 0 when both bodies are turned alike.
 - Bodies keep their speed, sleep, contacts and joints when newer code is swapped in.
@@ -1095,6 +1102,36 @@ position-sensitive key from those edits instead of rescanning the list. Use
 rebuilt from the saved values. A resource with a custom serializer should
 implement `ChangeKey` using the row key and its other relevant fields. See
 `games/realm-demo` and `carrot run packages/game --example resource_cost --locked --release`.
+
+`Stage.resource_comparison()` returns the count and nanoseconds spent comparing
+resources since the start of the last frame; `Stage.inspect()` carries that
+same sample to Studio, where **World** prints `Resource comparisons: count ·
+time`. A game can log `write()` only after deciding a change is needed, or use
+`TrackedRows.edit()` so the key updates from the touched row instead of a full
+scan.
+
+### Measuring resource comparison cost
+
+[`packages/game/examples/resource_cost.ct`](examples/resource_cost.ct) runs
+10 systems over 10,000 rows in five matched cases: an unused `ResMut`, a
+read-only `ResMut`, an eager mutable `write()` loan, one flat edit (full
+resource keys), and one `TrackedRows.edit` (incremental keys). It prints median
+and p95 frame time plus median sampled comparison time over 61 frames. Use the
+same compiler, profile and host for comparisons:
+
+```sh
+git rev-parse HEAD
+carrot --version
+carrot run packages/game --example resource_cost --locked --release -j1
+```
+
+The unused and read-only cases must report `0 comparisons/frame`; the other
+three report 10 comparisons/frame. This is a headless CPU Stage workload, not a
+graphics or reference-PC measurement. The current local Linux figure (Carrot
+`21d84931de7f`, cloud x86-64 host) is in [docs/progress.md](../../docs/progress.md#resource-change-windows-198);
+a reference-PC receipt is still open and should be recorded with its host and
+compiler identity rather than inferred from another machine.
+
 No OS or GPU is required for the [runnable headless example](examples/changes.ct):
 
 ```sh

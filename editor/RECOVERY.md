@@ -154,3 +154,30 @@ source/type check passed with tests enabled. The full Radish driver test
 is in `code_ui_tests.ct`; its local full-desktop native link exceeded
 the shared runner's memory. This receipt does not claim that driver
 test, physical desktop interaction, Windows or macOS execution.
+
+## Unsaved tile levels
+
+Each open tile level gets one durable draft after **1.5 seconds without an
+edit**, keyed by its project-relative name under `.sprout-level-drafts/`. The
+draft stores the canonical `LevelData` and the exact saved-file digest (or no
+file for a never-saved level); it never writes or renames the level itself.
+Opening that file asks **Recover edits** or **Use saved file**. Recovering
+creates a dirty document with a fresh undo history and leaves the saved file
+untouched until Save. A draft is ignored when the saved base changed or the
+file disappeared, so an external save or delete is never overwritten by
+recovery.
+
+A successful save retires only its own matching draft; undo back to the saved
+revision or a deliberate discard retires it too and supersedes older queued
+worker writes. Other open levels keep their independent dirty state, undo
+history and drafts. Choosing **Discard and close** removes recovery copies for
+open code and level documents before the window closes; the scene journal
+keeps its own explicit Keep/Restore behavior. As with scene drafts, the last
+1.5 seconds before a crash can be missing, and no power-loss guarantee is
+claimed.
+
+```sh
+carrot check editor --tests --locked
+carrot test editor --locked --filter 'clean undo retires'
+carrot test editor/desktop --locked --filter 'two dirty level tabs'
+```

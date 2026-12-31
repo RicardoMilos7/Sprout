@@ -400,14 +400,19 @@ Skeletal and morph animation do not deform collision shapes.
 
 `games/room-demo` uses the original scaled floor geometry as a GLB model
 collider rather than manually matching a box. Native Linux exact-pin tests
-exercise source revision replacement, shape ownership and actual Jolt contact.
-The authored room run and other operating systems require their own checks.
+exercise source revision replacement, shape ownership and actual Jolt contact,
+including a moving model body built from an imported convex hull. The authored
+room run walks on that floor in `play_physics`; other operating systems require
+their own checks.
 
-Studio exposes the Model shape in its collider inspector and the static
-collision overlay samples the actual cached bind-pose triangles (up to 2,048
-per model, 8,192 in a view). The same overlay is available in Play, with no
-file reads on the viewport path. It intentionally does not draw the visible,
-possibly concave source as if it were the dynamic convex hull. A native
-linked Stage regression additionally creates the Model3D through reflected
-parts and settles a rigid body on its floor, independently of the direct
-provider tests.
+Studio exposes the Model shape in its collider inspector. The static collision
+overlay samples the actual cached bind-pose triangles (up to 2,048 per model,
+8,192 in a view); a moving body draws the convex hull outline cached from those
+same placed points, with coplanar face diagonals folded away. The same overlay
+is available in Play, with no file reads on the viewport path. When a Model
+collider cannot be used, the Inspector card names the bounded reason before
+launch: XY body, missing RigidBody or Model3D, missing model file, zero scale,
+unreadable or invalid model, or a hull with fewer than four non-coplanar points
+or more than 4,096 unique points. A native linked Stage regression additionally
+creates the Model3D through reflected parts and settles a rigid body on its
+floor, independently of the direct provider tests.

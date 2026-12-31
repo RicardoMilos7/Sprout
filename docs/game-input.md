@@ -109,8 +109,11 @@ with an explicit project map and user configuration file. The portable
 Sprout reports it and refuses nothing. The usual names, such as `pad_a` or `left` beside `move_x`, do
 not count. Studio's **Input** panel says the same while you edit a binding.
 
-The window **Keys** of [games/realm-demo](../games/realm-demo/src/council.ct) does all of this. While
-a screen is open, Tab, Enter and Escape belong to it and cannot be learned there.
+The window **Keys** of [games/realm-demo](../games/realm-demo/src/council.ct) does all of this.
+While recording with `commands.record_key()`, the host captures combinations and Tab, Enter
+or Escape before screen navigation, so those keys are learnable too. The **Cancel** button or
+closing the window calls `commands.record_key(false)`. Outside recording, Tab, Enter and
+Escape keep belonging to the screen.
 
 ## Verify
 

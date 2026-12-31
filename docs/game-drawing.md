@@ -247,15 +247,18 @@ vertices and rendered silhouettes with
 and Stage handoff regressions are in
 `carrot test packages/player --locked --lib 'screen query'`. Reference-PC
 point and box timing is separate; use the ignored 10,000-object host benchmark
-under the same package and report the prepared query times and buildup time.
+with `carrot test packages/player --locked --release --lib 'screen query 10000' --include-ignored`
+and report the prepared query time and point/box medians and p99s. No reference-PC
+timing receipt is recorded on this branch.
 
 ## Textures in game screens
 
 For a color texture made by `Graphics.texture`, pass `texture.name().as_str()` to
-`Ui.picture`. The open screen keeps the texture alive, just as a sprite or material
-does. A changed texture appears in the next game picture without re-opening the view;
-an unchanged texture does not rebuild the UI image. Screen previews use a bounded
-512-pixel maximum edge from the original RGBA data, with no GPU readback.
+`Ui.picture` or to `DrawMark.Image` in a drawing. The open screen keeps the texture alive,
+just as a sprite or material does. A changed texture appears in the next game picture
+without re-opening the view; an unchanged texture does not rebuild the UI image. Screen
+previews use a bounded 512-pixel maximum edge from the original RGBA data, with no GPU
+readback.
 
 ## Draw a screen element
 
@@ -272,8 +275,9 @@ Marks are lines, rectangles, ovals, images or text, painted in list order. Give 
 drawing a name that means something without its pixels. To make it interactive,
 attach `.sends(&Survey { point: ScreenPoint.default() }, into: "point")`; a press
 reports a `ScreenPoint` in the drawing's original units after any layout resize.
-Keyboard or assistive activation chooses the center. Unchanged views keep their
-retained picture and the game sends no new marks.
+Keyboard or assistive activation chooses the center. Accessible tools see a named
+Canvas with an activate action. Unchanged views keep their retained picture and the
+game sends no new marks.
 
 ## A scene camera in an element
 

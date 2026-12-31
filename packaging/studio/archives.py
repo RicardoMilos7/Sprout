@@ -24,6 +24,17 @@ STORE = Path("toolchain/bin/lib/carrot")
 MANIFEST = STORE / "sprout-archives.json"
 INSTALL = Path("sprout-install.json")
 PROFILES = ("dev", "release")
+# Options that change Carrot's archive key or whether archives may be linked at
+# all. The shipped cache contains only ordinary dev/release builds; anything
+# else must fall back to source instead of reusing an artifact made elsewhere.
+FLAGS = {
+    "debug": False,
+    "sanitize": [],
+    "targetCpu": "generic",
+    "checkingAllocator": False,
+    "packageFlags": False,
+    "directArchives": False,
+}
 TRIPLES = {
     "linux-x64": "x86_64-unknown-linux-gnu",
     "macos-arm64": "aarch64-apple-darwin",
@@ -140,7 +151,7 @@ def seed(root: Path, info: dict, native_env=None):
         "schema": 1, "engineCommit": info["engineCommit"], "engineVersion": info["version"],
         "compilerCommit": info["compilerCommit"], "compilerSha256": compiler_hash,
         "llvmVersion": info["llvmVersion"], "target": TRIPLES[info["platform"]],
-        "profiles": list(PROFILES), "files": rows,
+        "profiles": list(PROFILES), "flags": dict(FLAGS), "files": rows,
     }
     (root / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Staged {len(rows)} checked/compiled library files.", flush=True)
@@ -167,20 +178,30 @@ def finalize(root: Path, native_env=None):
 
 def verify(root: Path, info: dict) -> dict:
     """Check the shipping receipt, not just the presence of cache filenames."""
-    manifest = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("missing or unreadable library archive receipt") from error
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
+        raise ValueError("invalid library archive receipt")
     if (manifest.get("schema"), manifest.get("engineCommit"), manifest.get("engineVersion"),
-        manifest.get("compilerCommit"), manifest.get("llvmVersion"), manifest.get("target"), manifest.get("profiles")
+        manifest.get("compilerCommit"), manifest.get("llvmVersion"), manifest.get("target"),
+        manifest.get("profiles"), manifest.get("flags")
     ) != (1, info["engineCommit"], info["version"], info["compilerCommit"], info["llvmVersion"],
-          TRIPLES[info["platform"]], list(PROFILES)):
+          TRIPLES[info["platform"]], list(PROFILES), FLAGS):
         raise ValueError("the library archive receipt does not match the installed SDK")
     compiler = compiler_at(root)
-    compiler_hash = digest(compiler)
-    if manifest.get("compilerSha256") != compiler_hash or (
-        root / STORE / "compiler"
-    ).read_text(encoding="ascii").strip() != f"{compiler.stat().st_size} {compiler_hash}":
+    try:
+        compiler_hash = digest(compiler)
+        recorded = (root / STORE / "compiler").read_text(encoding="ascii").strip()
+    except OSError as error:
+        raise ValueError("missing compiler identity for library archives") from error
+    if manifest.get("compilerSha256") != compiler_hash or recorded != f"{compiler.stat().st_size} {compiler_hash}":
         raise ValueError("library archives belong to a different compiler binary")
     expected = {}
     for row in manifest["files"]:
+        if not isinstance(row, dict) or not isinstance(row.get("file"), str):
+            raise ValueError("invalid library archive receipt entry")
         path = Path(row["file"])
         if not (
             (path.parent == STORE and CONSTANTS.fullmatch(path.name))
@@ -190,8 +211,11 @@ def verify(root: Path, info: dict) -> dict:
         expected[path] = row
         if file_record(root, path) != row:
             raise ValueError(f"changed SDK library file: {path.name}")
-    actual = {p.relative_to(root) for p in (root / STORE / "libraries").iterdir()}
-    actual |= {p.relative_to(root) for p in (root / STORE).glob("*.bstd")}
+    try:
+        actual = {p.relative_to(root) for p in (root / STORE / "libraries").iterdir()}
+        actual |= {p.relative_to(root) for p in (root / STORE).glob("*.bstd")}
+    except OSError as error:
+        raise ValueError("missing SDK library directory") from error
     if (actual != expected.keys()
             or not any(p.name.startswith("sprout_game-") and p.suffix == ".ctlib" for p in actual)
             or not any(p.name.startswith("sprout_game-") and p.suffix in (".a", ".lib") for p in actual)):

@@ -84,10 +84,27 @@ Existing projects using the SDK's original `packages/` paths still build.
 The read-only `toolchain/bin/lib/carrot` directory holds Carrot's ordinary
 `.ctlib`, `.code`, and native archive files for the exact shipped binary, host
 triple, and dev/release profiles. `sprout-archives.json` there records the
-engine commit and version, compiler binary hash and pin, target, profiles,
-and file sizes and digests. macOS and Windows finalize this cache **after**
-relocating/signing the compiler but before packaging it. No archive is
-compiled with a different compiler and rebranded.
+engine commit and version, compiler binary hash and pin, LLVM version, target,
+profiles, default build flags (`debug`, sanitizer, CPU, checking-allocator,
+package-override and direct-archive choices), and each file's size and SHA-256
+digest. The manifest is checked against the installed SDK receipt and compiler
+bytes before a new game is qualified. macOS and Windows finalize this cache
+**after** relocating/signing the compiler but before packaging it. No archive
+is compiled with a different compiler and rebranded.
+
+The staged target is always the SDK's own native desktop triple. A desktop
+export for that same target can reuse the archives. Browser, Android and iOS
+exports, cross-target desktop builds, debugger-symbol builds, sanitizers,
+non-default CPU targets, package profile overrides and ordinary `carrot test`
+checking allocators use different Carrot archive keys or refuse library
+linking, so they keep normal source resolution and cannot select a host
+archive for another target. A stale engine commit, compiler binary or pin,
+profile list, flag set, target or file digest is rejected by the installed
+receipt check; a missing or damaged file is ignored by Carrot's own archive
+lookup and rebuilt from source instead of linked. The receipt tests in
+`packaging/studio/test_archives.py`, `test_stage.py` and
+`test_check_install.py` exercise these rejection paths, staging checksums and
+notices, and the clean-install new-game qualification without a compiler.
 
 Builds outside that profile (for example browser/mobile, debugger symbols,
 sanitizers, or locally changed engine code) keep normal Carrot source
@@ -103,7 +120,10 @@ The clean-installer check builds a Mover game in empty caches both ways,
 checks the shipped-file digests, records cold times and the Unix link inputs,
 and compares the game's two-frame output. It does not imply a native cache
 for WebAssembly, Android, iOS or every optional plugin. Source workspaces
-and their tests do not require an installed archive cache.
+and their tests do not require an installed archive cache. Installed SDK
+caches are never written by games; updating or uninstalling Studio replaces or
+removes the cache with the installation, while deleting a game's `target/`
+directory or its `CARROT_HOME` cache resets only that user's builds.
 
 ## CI and unsafe code
 

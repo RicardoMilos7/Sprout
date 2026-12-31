@@ -40,16 +40,30 @@ exported versions. With an actual controller (not synthetic events):
 - Navigate from the 10,000-row ledger to its tabs, select several entries,
   change sort/search/scroll position, enter nested menus and choices, invoke
   a tooltip and dismiss pinned tips and stacked windows one level at a time.
-- Move and resize a nonmodal window without using the pointer. Grab selected
-  rows, move focus to a valid and invalid destination, place, cancel, and
-  verify the refusal text and restored focus.
+- Move and resize a nonmodal window without using the pointer, and bring a
+  window to the front by moving focus into it. Grab selected rows, move focus
+  to a valid and invalid destination, place, cancel, and verify the preview,
+  green/bad drop edge, refusal text and restored focus, including live
+  announcements and window move/resize status.
 - On a Windows touchscreen, tap a row and sortable header, scroll a long table,
-  and use a modal dialog. Test a long-press menu or tooltip and verify scroll
-  gestures don't dismiss/activate unrelated items.
+  and use a modal dialog. Long-press a button, table row, world place and a
+  tooltip-only control; where both exist hold longer to switch from menu to
+  tooltip. Verify scroll gestures don't dismiss/activate unrelated items, and
+  drag or resize a window by its title and edge with a finger.
 - With Windows Narrator or NVDA, macOS VoiceOver, and Linux Orca, listen to
-  actual speech: headers, row/column, selection, tabs, menus, button labels,
-  dialog prompt and links. Confirm keyboard focus matches the announced
-  control, and dismissal restores it. Record any missing names or states.
+  actual speech: headers, row/column, selection, tabs, menus, submenu
+  expanded/open state, choice expanded state, button labels, dialog prompt and
+  links. Confirm keyboard focus matches the announced control, and dismissal
+  restores it. Record any missing names or states.
+- With the game's `data/ui/game-theme.json`, inspect themes at 1280×720 and
+  3840×2160 at 75% and 200% scale, check nine-slice window/button/check/choice
+  frames and state sounds, missing-icon checkerboard logging, live reload, and
+  mod-supplied theme override. Exercise colour-blind palettes, reduced motion
+  and the OS high-contrast setting.
+- On a physical keyboard, verify bare S versus Ctrl+S, Ctrl+Shift, Alt and Cmd
+  combinations, and button shortcut labels. Open the Keys window, learn a
+  combination and Tab/Enter/Escape, cancel with Cancel, close and reopen Play,
+  and type/copy/paste in a focused game field without firing shortcuts.
 
 ## Audio and real input
 

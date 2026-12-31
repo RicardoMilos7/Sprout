@@ -655,11 +655,12 @@ selection through the player's normal mod switch so files and saved receipts agr
 ## Touchscreen
 
 A short tap presses a button or selects a table row. Hold for half a second to open the
-context menu, or the tooltip if there is no menu. If there are both, keep holding for
-about another three quarters of a second to switch from the menu to the tooltip. Lifting
-after a hold does not click the original widget. Sliding vertically scrolls a table; begin
-a table row drag sideways, then move toward its destination and lift. Touch can move a
-window at its title and resize it at a wider, 14-logical-pixel edge.
+context menu of a button, table row or world place, or the tooltip of an element that has
+no menu. If there are both, keep holding for about another three quarters of a second to
+switch from the menu to the tooltip. Lifting after a hold does not click, select or drag the
+original widget. Sliding vertically scrolls a table; begin a table row drag sideways, then
+move toward its destination and lift. Touch can move a window at its title and resize it at
+a wider, 14-logical-pixel edge. A vertical scroll gesture does not open a menu or tooltip.
 ## Charts
 
 ```carrot,ignore
@@ -676,7 +677,9 @@ weight. Other series share an evenly spaced axis. Up to 20 series of 4,800 sampl
 be drawn with a bounded set of points that preserves peaks. Move over the chart or
 focus it and use Left and Right to read the original values. Home and End go to the
 ends; Page Up and Page Down go 12 samples at a time. Values are both written and
-exposed to accessibility tools, not only drawn in color.
+exposed to accessibility tools, not only drawn in color: the mounted chart reader is a
+slider named by the chart title with the exact unthinned readout as its value, and the
+status line is a live region. Legend names are text beside the colour swatch.
 
 For the chart data and geometry check, run
 `carrot run packages/screens --example plot_speed --release --locked`. On Linux x86-64
@@ -704,7 +707,8 @@ Ui.diagram(
 
 Drag on empty space to pan and use the wheel there to zoom around the pointer. Focus the
 diagram to pan with arrows, zoom with Page Up/Down, or press Home to reset. Tab reaches the
-ordinary view nodes.
+ordinary view nodes. The diagram canvas is a named focusable Canvas with a keyboard-control
+description for assistive tools.
 
 ## Shortcuts
 
@@ -752,9 +756,10 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
 
 - **Web:** a game with a scene cannot be exported to the web yet, so neither can its screens.
 - A game cannot draw an element of its own or use other widgets of Radish.
-- A place in the world has a tooltip only for a pointer, not for the keyboard or a controller.
+- A spot passed only to `screens.spot` has a tooltip or menu for the pointer. To let the
+  keyboard or a controller reach a world place, mirror it in a focusable screen element as
+  [Atlas](games/atlas-demo/README.md) does with its selected land.
 - Native touch gestures have packet tests; physical touchscreen behavior still needs a device run.
-- **Shortcuts** are single keys or buttons, not chords such as Ctrl+S.
 - A text that is exactly as wide as its box can wrap one word too early
   ([carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286)). A `width` with some room
   avoids it.
@@ -790,21 +795,26 @@ only runs when something it reads has changed.
 
 ### Shortcut combinations and rebinding
 
-In `input.sprout.json`, use `key.KeyS` for S, `key.Ctrl+KeyS` or
-`key.Ctrl+Shift+KeyS` for distinct combinations, and `key.Cmd+KeyS` for
-Command on macOS (Super elsewhere). A modified shortcut never fires the
-bare action for the same key. Legacy profiles with no combination for a
-key keep their original behavior. A control made with `.shortcut(action)`
-shows the complete binding, for example Ctrl+Shift+S or ⌃⇧S.
+In `input.sprout.json`, use `key.KeyS` for S, `key.Ctrl+KeyS`,
+`key.Ctrl+Shift+KeyS` or `key.Ctrl+Alt+KeyP` for distinct combinations,
+and `key.Cmd+KeyS` for Command on macOS (Super elsewhere). Modifier order
+is irrelevant when matching or comparing bindings. A modified shortcut
+never fires the bare action for the same key. Legacy profiles with no
+combination for a key keep their original behavior. A control made with
+`.shortcut(action)` shows the complete binding, for example Ctrl+Shift+S
+or ⌃⇧S, and Studio's **Input** panel likewise tells a bare S from Ctrl+S
+and ignores usual shared controls such as `left` beside `move_x`.
 
 A rebinding view calls `commands.record_key()` in its update system. The
 next non-modifier key reaches `player.captured` without activating a game
-action or moving screen focus; Tab, Enter, and Escape are all learnable.
-Offer a Cancel button calling `commands.record_key(false)`. Use the recorded
-code and the previous code in `commands.rebind` to persist a personal
-override, without changing the project's authored input map. The Keys
-window of [Ledger of the Realm](../games/realm-demo) is a working example.
-A focused text field keeps normal editing and clipboard shortcuts.
+action or moving screen focus; combinations with Ctrl/Shift/Alt and Tab,
+Enter, and Escape are all learnable. Offer a Cancel button calling
+`commands.record_key(false)`. Use the recorded code and the previous code
+in `commands.rebind` to persist a personal override, without changing the
+project's authored input map. The Keys window of
+[Ledger of the Realm](../games/realm-demo) is a working example. A focused
+text field keeps normal editing and clipboard shortcuts and never triggers
+a game shortcut while typing.
 ## Authoring screen files from tools
 
 `ScreenDraft` in `sprout_screens` edits the same document the game loads.

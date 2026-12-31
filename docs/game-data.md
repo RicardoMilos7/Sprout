@@ -101,19 +101,23 @@ anything is wrong with it, the game keeps the data it had. An export with a mist
 - Standard Carrot enums with payloads show typed fields for the chosen variant in both panels.
   Switching back restores the current session’s draft for each selected object or row. Custom
   serialization (such as `#[tag]`) uses an authored JSON field instead of guessed controls.
+- While a game plays, these controls change its live values through the runtime poke path without
+  changing the edited scene or its Undo history. A live Set keeps the game’s sorted member order
+  when shown before the next inspection report.
 - `#[edit(min: ..., max: ...)]` bounds what Studio writes. Game code can set other values.
 - Every change is written at once, so a playing game shows it. **Undo** takes it back, unless
   another program changed the file since.
 - **Used by** lists what names the entry: other entries, objects and resources of every scene and
-  prefab, and text in the code that is exactly its name. Renaming an entry also updates typed
-  `DataId` references in data, scenes and prefabs, including unsaved edits in the current scene.
-  Plain text is unchanged. Check the Console for code literals to review by hand.
+  prefab, typed event payloads in screens and widget pieces, and text in the code that is exactly
+  its name. Renaming an entry updates typed `DataId` references in data, scenes, prefabs, screens
+  and widget event payloads, including unsaved edits in the current scene. Plain text, screen
+  bindings and code strings are unchanged. Check the Console for code literals to review by hand.
 - Mistakes are listed without building the game. Click one to open its line.
 - Select an entry, give its sheet a new `data/*.data.json` path and choose **Move file**.
   The original folder or an existing destination folder may be used, but the destination
   must not already contain a file. Entry identities do not change, and **Undo** moves
-  the exact same file back if neither path has been changed. Literal file paths in custom
-  game code should still be reviewed.
+  the exact same file back if neither path has been changed. Code literals that name the
+  old file path are listed with file and line for review; they are not rewritten.
 
 ## Review a rename from the terminal
 
@@ -126,9 +130,19 @@ sprout game rename-data ./my-game --data-type Crop --old-entry wheat --new-entry
 
 The first command never writes. Add `--json` for a script-readable report. The apply command
 compares the files against their observed contents before writing and refuses a missing or
-conflicting file. Only data entry names and typed references change; the command does not move a file or
-rewrite arbitrary screen bindings and code strings. In Studio, undo the rename before undoing older
-scene or data edits that used it.
+conflicting file. Only data entry names and typed references change, including typed `DataId`
+fields of screen events; the command does not rewrite arbitrary screen bindings or code strings.
+In Studio, undo the rename before undoing older scene or data edits that used it.
+
+To rename a data file instead, use `--old-file` and `--new-file`:
+
+```sh
+sprout game rename-data ./my-game --old-file data/crops.data.json --new-file data/produce.data.json
+sprout game rename-data ./my-game --old-file data/crops.data.json --new-file data/produce.data.json --apply
+```
+
+This is the same checked no-overwrite move as **Move file**. Code literals that name the old
+path are listed with file and line, and are not rewritten.
 
 A component with a `DataId` field offers the entries in the Inspector.
 

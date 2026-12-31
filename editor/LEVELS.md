@@ -34,12 +34,16 @@ complete copies remain. None of these calls edit or unlink a scene or follow
 a link out of the project. As with other portable project IO, a hostile
 concurrent OS process is outside the cooperative lock protocol.
 
-Recovery is also keyed by the project-relative name. A recovery draft is
-durable separately from the level and is available only when its saved base
-still matches. It recovers the last idle snapshot, not the undo journal from
-a dead process. An external save never gets overwritten by recovery. A
-successful explicit level save supersedes its matching draft. The local
-`.sprout-level.lock` and `.sprout-level-drafts/` are ignored in Git.
+Recovery is also keyed by the project-relative name. After 1.5 seconds without
+an edit, each dirty open level publishes one durable draft under
+`.sprout-level-drafts/` without touching the saved file. A draft is offered
+only when its saved base still matches; recovery installs a dirty document with
+a fresh undo history, not the undo journal from a dead process. An external save
+never gets overwritten by recovery. A successful explicit level save supersedes
+its matching draft; undo back to the saved revision or an explicit discard
+retires it and rejects older queued worker writes. Retiring one level leaves
+other open levels' drafts untouched. The local `.sprout-level.lock` and
+`.sprout-level-drafts/` are ignored in Git.
 
 For headless command use, `level.load` takes either `snapshot` text or
 `{"path":"levels/highland.sprout.json"}`. Path loading returns the exact
@@ -161,5 +165,7 @@ carrot test editor --locked --release
 
 Tests use real temporary project files, owned worker saves, exact save
 acknowledgments, malformed/oversized/external file rejection, ordered gesture
-cancellation, grid and layer mapping, and one-command undo/redo. They do not
-claim physical desktop pointer/device testing.
+cancellation, grid and layer mapping, and one-command undo/redo. Named-level
+tests also cover independent drafts, clean-undo retirement against queued
+writes, multiple open dirty tabs across restart, and discarding only one saved
+level's recovery. They do not claim physical desktop pointer/device testing.

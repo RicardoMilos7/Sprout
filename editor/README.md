@@ -426,6 +426,9 @@ another plugin needs it.
 plugin, enter its public HTTPS repository and exact version tag. Studio verifies the tag and
 checks any declared `sprout_game` dependency range before it writes a pinned revision to the
 game's `carrot.toml`. The next **Play** builds the plugin with the game. Install only code you trust.
+Tag, compatibility and installer failures are shown beside the Git form and in the console; a
+missing tag reports the bounded Git reason there. The real Studio widget test uses an offline
+local tagged repository, so a live public HTTPS server remains a separate qualification gate.
 
 For shared recommendations, add a `plugins.sprout.json` file at the project root and click
 **Read project plugin catalog**. Choosing an entry fills in the form without installing it:
@@ -584,9 +587,14 @@ The pane shows the active layer with the picture of the first tile map that show
 the level, or of the selected one. Without a picture each tile is a colour. It uses the
 level's actual rectangular, diamond or hex geometry and layer parallax. Scene and level files have separate edit histories.
 **Save and close** waits for both dirty documents; a failed level write or an
-external file change leaves the editor open with its edits intact. Only entity
-scenes currently have a crash-recovery journal. See [Tile authoring](LEVELS.md)
-for the shared commands, file format and limits.
+external file change leaves the editor open with its edits intact. Each open
+level also has its own crash-recovery draft after 1.5 seconds without an edit,
+stored under `.sprout-level-drafts/`. Reopening that file offers **Recover edits**
+(a dirty document with a fresh undo history) or **Use saved file** when the saved
+base still matches; a successful save, undo back to the saved state, or an
+explicit discard retires only that file's draft while other open levels keep
+theirs. Recovery keeps the last idle snapshot, not its undo journal. See
+[Tile authoring](LEVELS.md) for the shared commands, file format and limits.
 
 From the repo root, these diagnostics exercise distinct paths:
 

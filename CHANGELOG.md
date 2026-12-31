@@ -20,7 +20,8 @@ qualification.
 - Desktop scene exports can preview unreferenced media with `--list-media` and leave it out with `--omit-unreferenced-media`. Files used at runtime by name can be kept with `--file`; the default still ships all media (#192).
 - Context menus can open submenus or choice lists, stay in the picture at its edges, and restore focus one level at a time with the keyboard or controller (#175).
 - ResMut.read() and unused parameters skip resource comparisons; take a mutable loan only where needed with write(). TrackedRows compares rows touched by an edit; Studio World shows comparison cost (#198).
-- SDK archives can be preseeded for the bundled compiler to accelerate installed builds (#170).
+- Packaged Studio SDKs can ship checked and native engine libraries for the SDK's own dev and release builds. Fresh Mover games reuse them offline, compile only game code, and fall back to engine source when the engine commit, compiler binary, target, profile or build flags differ; browser/mobile and cross-target exports never reuse host artifacts (#170). See [installed engine archives](docs/development.md#installed-engine-archives).
+- Worlds can hold 300,000 transformless simulation entities that stay out of the render frame delta until they gain a transform. Scenes, prefabs and saves share one documented content limit, while `App.set_entity_capacity` raises the small default live capacity for large simulations; bench receipts cover tick, memory per entity and reverse relations with thousands of sources (#156).
 - Game-time pitch and bounded WAV streaming are opt-in (#179).
 - Bounded fixed-point simulation and seeded random streams can be checked with deterministic replay receipts (#158).
 - Exclusive.give(entity, component) applies required game components immediately without changing the behavior of direct, raw ECS access. Camera smoothing in Studio Play keeps presentation time during a pause, like the exported player (#200).

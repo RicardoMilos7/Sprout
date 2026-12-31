@@ -2,6 +2,126 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## December 31 - Game screen themes, menus, shortcuts, touch and pointer-free play (#145, #172-#175)
+
+Focused automated tests were added or strengthened for these issues and the Studio
+Input panel bug below was fixed. On the exact pinned toolchain `46770beb526b`, the full
+Player suite passes 172 tests with 0 failed and 4 ignored, `packages/input` passes 21/21,
+both Studio Input-panel tests and all other new `editor/desktop` tests pass, realm-demo
+passes 2/2 and atlas-demo 1/1, and the `screen_skin` example passes at 1280x720 and
+3840x2160 at 0.75 and 2.0 scale (36 atlas quads each) plus approved-mod reload.
+Physical display, controller, touchscreen and screen-reader trials were not performed.
+
+- **Themes (#145):** the mounted skin example now defines pressed/disabled state frames
+  for button, check and choice, asserts missing icons use the visible pink checkerboard and
+  log once, checks `check_accessibility` and control bounds at 720p/4K and 75/200% scale,
+  and verifies pressed state sound cues from keyboard activation. Native skin tests cover
+  blue-orange and purple-gold palettes, reduced motion and high contrast retaining
+  typography.
+- **Menus (#175):** tests now assert the submenu stays inside the picture, exposes the
+  Menu role and open-expanded state to accessibility, closes exactly one level with
+  Escape as well as Left/Right and controller buttons, and reports the choice control's
+  expanded state while its answer list is open and closed.
+- **Shortcuts (#174):** added Alt and Command chord parsing/label/matching tests, real
+  Keys-window learning of combinations, Tab/Enter/Escape and Cancel, and plain-letter
+  typing consumed by a focused field. Fixed Studio's Input panel to ignore usual
+  shared-purpose controls (`left`/`move_x`, `pad_a`/`jump`) exactly as runtime shares do.
+- **Touch (#173):** added native packet tests for long-pressing a table row menu and a
+  tooltip-only control without selecting or dragging, and for moving a window by its
+  title with a finger; scroll suppression and 14 px edge resize remain covered.
+- **Without a pointer (#172):** added keyboard/controller bring-to-front test, live
+  region "Drop allowed" announcement test, and full Stage playthroughs of realm-demo
+  (tooltip, province menu, recruit/select, shortcut Armies, drop regiment, court, Keys)
+  and atlas-demo (next/previous selected land, tooltip, menu hand-over, banner plant,
+  tray give-up) using only keyboard/screen actions and drop events, never a pointer.
+
+Verification commands for an exact-pin environment:
+
+```sh
+carrot test packages/player --locked -j1
+carrot test packages/input --locked
+carrot test editor/desktop --locked "Studio's Input panel distinguishes" "Studio's Input panel ignores"
+carrot test games/realm-demo --locked
+carrot test games/atlas-demo --locked
+carrot run packages/player --example screen_skin --locked -O0 -j1
+```
+
+The full Player, Input, Studio Input-panel and `screen_skin` example results above were
+recorded on the exact pin.
+
+Physical display, controller, touchscreen and screen-reader procedures are in
+[device qualification](device-qualification.md).
+
+## December 31 - Git plugin Studio flow (#191)
+
+The World panel's Git plugin flow now has an actual Radish Driver test in
+`editor/desktop/src/plugin_git_ui_tests.ct`. It creates a real local tagged Git
+repository, loads a project against an explicit `LocalFixture` transport, and
+drives the rendered form and plugin panel: a project `plugins.sprout.json`
+catalog fills the form without installing, a missing tag reports a bounded Git
+reason beside the form, a pinned tag installs and appears as game code, update
+checks report no newer tag or a reviewed compatible tag, applying the review
+pins the new commit, an incompatible `sprout_game` range is explained before
+any install/build, and removal previews leftover component/resource/disabled
+system settings before project cleanup and exact undo. Install/update results
+also appear as an inline form notice instead of only in the console.
+
+To verify with the exact pinned toolchain:
+
+```sh
+carrot lint editor/desktop --deny-warnings
+carrot test packages/script_host --locked --filter 'Git plugin input'
+carrot test editor/desktop --locked --filter 'real dialogs'
+```
+
+The new GUI test passes on the exact pinned toolchain `46770beb526b` (local
+tagged repository, with `CARROT_HOME`/`CARROT_PACKAGES` passed through Carrot's
+test isolation). `packages/script_host` passes 67/67 and
+`carrot lint editor/desktop --deny-warnings` reports no warnings. The same
+Git/Carrot resolution path is used; a live public HTTPS repository and public
+server response remain unqualified.
+
+## December 31 - Data rename across screens and files (#189)
+
+Data entry renames now include typed `DataId` values inside screen and widget-piece
+event payloads in the same checked, reversible file batch as data, scenes and
+prefabs. Studio's **Used by** and the CLI preview report screen/piece files that
+name the entry. Data file moves remain checked no-overwrite relocations and are
+now available from the CLI with `rename-data --old-file ... --new-file ...`
+(preview, `--apply`, and `--json`); Studio and the CLI list code literals that
+name the old path with file and line without rewriting them.
+
+Focused tests were added in `packages/script_host/src/data_rename.ct`,
+`editor/desktop/src/data_ui_tests.ct`, and `cli/src/main.ct`. On the exact pinned
+toolchain `46770beb526b`, `packages/script_host` passes 67/67 (including the
+typed screen/widget payload rename and CLI-facing service tests), the Studio
+Data-panel rename test passes, and the CLI `rename-data` focused test passes
+1/1. The existing 10k-row bulk pipeline measurement (local at the earlier pin)
+is not a reference-PC Studio latency claim; the reference-PC under-0.3s budget
+remains open.
+
+## December 31 - Tile level crash recovery (#190)
+
+Tile levels now keep independent crash-recovery drafts per project-relative
+file, separate from the entity scene journal. A dirty open level publishes its
+draft after 1.5 seconds idle; reopening offers **Recover edits** (dirty, fresh
+undo) or **Use saved file** when the saved base is unchanged. Saving, undoing
+back to the saved revision, or explicitly discarding retires only that file's
+draft and blocks older queued worker writes; other open levels keep their own
+history and recovery. **Discard and close** removes open code and level
+recovery copies.
+
+Added service coverage for clean-undo retirement versus a queued write and
+cross-file isolation, plus a Studio test that journals two dirty level tabs,
+retires one on undo, recovers both sequentially across restart, and saves one
+while the other stays dirty and recoverable. On the exact pinned toolchain
+`46770beb526b`, `carrot test editor --locked --filter 'clean undo retires'`
+passes 1/1 and the Studio tile suite passes 11/11 (including named level tabs,
+recovery, save conflict, per-file journaling across restart, pointer gestures,
+and tile painting). Running the tile tests also caught and fixed a pinned-Radish
+layout regression where the tile canvas stayed 80 px wide; it now stretches to
+the dock pane. No long-running interactive GUI crash soak was performed.
+
 ## December 31 — Desktop export media selection (#192)
 
 The desktop scene exporter now reports authored media references and can skip
@@ -387,13 +507,42 @@ display measurements.
 ## Resource change windows (#198)
 
 The linked realm demo uses explicit edits to cached rows rather than scanning
-its 10,000 provinces after every system. World shows count and wall time for
-resource comparisons in the sampled frame. `carrot test packages/game --locked
-"ten unused" "tracked rows" "real writes" "1024 mutable"` passed four native
-Linux x86-64 regressions on compiler `21d84931de7f`; unused and shared-only
-mutable parameters produced exactly zero resource comparisons.
+its 10,000 provinces after every system. World prints `Resource comparisons:
+count · time` from the sampled frame's `Insight.resource_comparison`; Stage
+resets the count and nanoseconds at the start of each frame, and unused or
+read-only `ResMut` parameters add neither a sample nor time. `Stage.inspect()`
+and `Stage.inspect_world()` both carry that sample, and a game report keeps it
+across JSON (`packages/editor_play/src/game_link.ct`). The mounted World widget
+test in `editor/desktop/src/resource_ui_tests.ct` checks microsecond, zero and
+millisecond captions and their removal when no frame has been sampled.
+
+Existing native Linux x86-64 regressions on compiler `21d84931de7f`:
+`carrot test packages/game --locked "ten unused" "tracked rows" "real writes"
+"1024 mutable"` passed four tests; unused and shared-only mutable parameters
+produced exactly zero resource comparisons. The new focused regressions pass on
+the exact pinned compiler `46770beb526b`:
 
 ```sh
+carrot test packages/game --locked "changed() follows" "ten unused" "1024 mutable" "a view gives pictures"
+carrot test editor/desktop --locked "World shows resource comparison"
+carrot test packages/editor_play --locked "report keeps the sampled frame"
+```
+
+Recorded exact-pin results: `packages/game` 4/4, `editor/desktop` 1/1 and
+`packages/editor_play` 1/1.
+
+`changed()` still means the final value differs from the previous value: a
+`write()` returning the same value, a write changed and reverted within one
+call, and an unused or read-only mutable parameter all leave later
+`Res`/`ResMut.changed()` false. A mutable `write()` costs one final comparison
+per call (three for the loan/same/revert systems; four on the frame with a real
+edit), while systems that never call `write()` cost zero.
+
+Local benchmark recipe (same compiler, profile and machine for both sides):
+
+```sh
+git rev-parse HEAD
+carrot --version
 carrot run packages/game --example resource_cost --locked --release -j1
 ```
 
@@ -410,6 +559,34 @@ Compiler `21d84931de7f`, Linux x86-64 cloud host, 10 systems and 10,000 rows,
 
 This is a focused in-process Stage workload: the same systems, row count and
 frame path, not a graphics measurement or a claim about unsupported targets.
+The remaining gate is a reference-PC receipt; no reference-PC number is claimed
+here, and the existing local figures are attributed to their compiler and host
+above.
+
+## Installed engine archives (#170)
+
+The Studio packager seeds ordinary Carrot `.ctlib`, `.code` and native archives
+for the SDK's own host triple and dev/release profiles, after the final
+compiler signature or relocation changes its identity. The read-only
+`toolchain/bin/lib/carrot/sprout-archives.json` receipt names the engine and
+compiler commits, compiler hash, LLVM version, host target, profiles, default
+build flags, sizes and SHA-256 digests. Staging also records the portable engine
+mirror and original notices under `licenses/sources.json`. The no-compiler
+tests in `packaging/studio` cover invalid receipts (wrong commit, compiler pin,
+target, profile and flags), seed filtering and hashing, portable-engine/notice
+staging, host-only archive targets, and `check_install.py` empty-cache archive
+consumption, source-only rejection and source behavior comparison.
+
+The Linux receipts in [studio evidence](../packaging/studio/evidence/) were
+recorded with compiler `21d84931de7f`: a 20-archive Mover cold build took
+1.600s versus 20.102s from source, and a same-size damaged archive was rebuilt
+from source in 12.354s versus 1.168s healthy with identical two-frame output.
+The branch pin has since moved to `46770beb526b`, so these are not current-pin
+receipts; hosted Linux/macOS/Windows package, reuse, fallback and cold-budget
+gates remain pending. On this host the packaging Python unit suite passed
+51 tests with 2 skipped, the whole-world benchmark gate tests passed 5/5, and
+export notice/export tests passed 5/5; the packaging unit suite now runs on
+every Desktop debug matrix job.
 
 ## Simulation-scale worlds (#156)
 
@@ -447,7 +624,12 @@ relations **7.261/13.240 µs**. RSS grew by 60,424,192 bytes from before Stage
 creation to the first live frame, about **201.4 bytes/entity** for this
 workload. Those figures are not a reference-PC or renderer claim. The
 workflow compares three alternating same-machine pairs when the base uses
-the same workload and compiler, reporting repeated slowdowns above 10%.
+the same workload and compiler, reporting repeated slowdowns above 10%. Its
+Python tests exercise `main()` end to end with mocked builds: a reproducible
+slowdown writes the report and exits nonzero with the offending metric, while
+exactly 10% and faster runs pass. The workflow also writes a summary of
+measurements and regressions to the job summary and uploads the JSON report
+even when the benchmark step fails. The hosted run receipt remains pending.
 
 The authored fixture read and mounted all **300,000** objects at the same
 compiler, profile and host. Its 26,700,069-byte scene took **971 ms** to parse,

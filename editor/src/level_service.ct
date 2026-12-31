@@ -241,13 +241,18 @@ LevelProject {
         }
         Result.Ok(())
     }
-    priv fn retire_draft(&self, base: &Option<String>) {
-        let path = self.draft_path(false) orelse return
-        let text = (read_text(path.as_str(), MAX_LEVEL_BYTES + 2048) orelse Option.None) orelse return
-        let draft = decode_draft(text.as_str(), self.file()) orelse return
-        if draft.base == *base {
-            let _ = fs.remove_file(path.as_str())
+    /// Remove only this file's draft when it was based on the expected saved
+    /// bytes. Corrupt or foreign drafts stay for explicit inspection.
+    priv fn retire_draft(&self, base: &Option<String>): Result<(), LevelServiceError> {
+        let path = self.draft_path(false)?
+        let Option.Some(text) = read_text(path.as_str(), MAX_LEVEL_BYTES + 2048)? else {
+            return Result.Ok(())
         }
+        let draft = decode_draft(text.as_str(), self.file())?
+        if draft.base == *base {
+            fs.remove_file(path.as_str()).map_err(|e| LevelServiceError.Io(format("{e}")))?
+        }
+        Result.Ok(())
     }
     priv fn disk_base(&self): Result<Option<String>, LevelServiceError> {
         let path = self.checked_file()?
@@ -440,6 +445,28 @@ LevelRecovery {
     }
 }
 
+/// A clean undo or explicit discard retires only this file's matching draft.
+/// The shared sequence watermark prevents an older queued dirty write from
+/// recreating the draft, while a later edit can still journal normally.
+struct LevelRetire {
+    priv project: LevelProject,
+    priv expected: Option<String>,
+    priv sequence: u64,
+    priv drafted: Shared<Mutex<u64>>,
+}
+LevelRetire {
+    fn publish(self): Result<(), LevelServiceError> {
+        let _guard = self.project.exclusive()?
+        if self.sequence < self.drafted.get().lock(|v| *v) {
+            return Result.Ok(())
+        }
+        let outcome = self.project.retire_draft(&self.expected)
+        let sequence = self.sequence
+        self.drafted.get().lock(|v| { *v = sequence })
+        outcome
+    }
+}
+
 /// UI revision metadata wraps the authoritative LevelSession. Only actual
 /// commands add revision markers. There is no second tile buffer or command
 /// history, and undo revisits the saved revision without claiming a new save.
@@ -456,6 +483,7 @@ struct LevelDocument {
     priv acknowledged: u64,
     priv draft_sequence: u64,
     priv drafted: Shared<Mutex<u64>>,
+    priv recovery_retired: bool,
     priv published: Shared<Mutex<u64>>,
     priv backward: List<Revision>,
     priv forward: List<Revision>,
@@ -476,6 +504,7 @@ LevelDocument {
             acknowledged: 0,
             draft_sequence: 0,
             drafted: Shared.new(Mutex.new(0 as u64)),
+            recovery_retired: false,
             published: Shared.new(Mutex.new(0 as u64)),
             backward: .new(),
             forward: .new(),
@@ -488,6 +517,9 @@ LevelDocument {
         self.base.clone()
     }
     fn prepare_recovery(&mut self): Result<LevelRecovery, LevelServiceError> {
+        if !self.dirty() || self.recovery_retired {
+            return Result.Err(LevelServiceError.Changed)
+        }
         if self.draft_sequence == u64.MAX {
             return Result.Err(LevelServiceError.Limit)
         }
@@ -505,6 +537,30 @@ LevelDocument {
                 sequence: self.draft_sequence,
             },
         )
+    }
+    /// Forget the draft for this document's current saved base and supersede
+    /// older queued recovery writes. Used when undo returns to clean, an
+    /// explicit close discards edits, or the user chooses the saved file.
+    fn prepare_retire_recovery(&mut self): Result<LevelRetire, LevelServiceError> {
+        if self.draft_sequence == u64.MAX {
+            return Result.Err(LevelServiceError.Limit)
+        }
+        self.draft_sequence += 1
+        self.recovery_retired = true
+        Result.Ok(
+            LevelRetire {
+                project: self.project.clone(),
+                expected: self.base.clone(),
+                sequence: self.draft_sequence,
+                drafted: self.drafted.clone(),
+            },
+        )
+    }
+    /// Retire this document's recovery draft now. Closing a window is rare
+    /// and already waits for other recovery cleanup; normal edits stay on
+    /// the worker path through `prepare_retire_recovery`.
+    fn retire_recovery(&mut self): Result<(), LevelServiceError> {
+        self.prepare_retire_recovery()?.publish()
     }
     /// Retarget a clean document after the file service publishes its rename.
     /// The identity and history don't change.
@@ -567,6 +623,7 @@ LevelDocument {
             self.forward.clear()
             self.current = revision
             self.epoch_value += 1
+            self.recovery_retired = false
         }
         changed
     }
@@ -580,12 +637,14 @@ LevelDocument {
         self.current = mark.before
         self.forward.push(mark)
         self.epoch_value += 1
+        self.recovery_retired = false
     }
     priv fn record_redo(&mut self) {
         let mark = self.forward.pop().unwrap()
         self.current = mark.after
         self.backward.push(mark)
         self.epoch_value += 1
+        self.recovery_retired = false
     }
     fn undo(&mut self): Result<(), LevelServiceError> {
         self.admit(false)?
@@ -714,7 +773,9 @@ LevelSave {
             return Result.Err(LevelServiceError.Changed)
         }
         write_level(path.as_str(), text.as_str(), self.expected.is_some())?
-        self.project.retire_draft(&self.expected)
+        // Journal cleanup failure never turns a published level save into an
+        // error; a later open reports the leftover draft explicitly.
+        let _ = self.project.retire_draft(&self.expected)
         let sequence = self.sequence
         self.published.get().lock(|v| { *v = sequence })
         drop(guard)

@@ -49,25 +49,31 @@ explain what is cached. The installer check names reused archives and compares
 the cold build with an all-source build. The native release and unsigned
 rehearsal jobs require the archive receipt with `--require-archives`,
 independently of `--require-notices`. An older source-only installation can
-still be checked with the notices option alone.
+still be checked with the notices option alone. Unit coverage in
+`packaging/studio` checks the manifest against wrong engine commits, compiler
+pins, targets, profiles and flags; verifies seeding, notices and checksums;
+and exercises `check_install.py` archive consumption, including the
+source-only rejection path, without needing a built compiler.
 
-[Linux dev smoke receipt](evidence/engine-archives-linux-dev.json): with the
-exact `21d84931de7f` compiler, the installed-layout launcher made a Mover game
-using an SDK in a relocated folder with spaces. The cold offline build took
-1.600 seconds with the SDK's archives and 20.102 seconds from source, with
-separate clean caches. The linker used 20 named installed archives and no
-engine archive was regenerated. The two native builds ran two frames and
-produced the same game output. This is one dev-profile pair using the debug
-compiler from the pin, not a signed installer, a release-profile comparison,
-or a result from another OS or the reference PC.
+[Linux dev smoke receipt](evidence/engine-archives-linux-dev.json): recorded
+with compiler `21d84931de7f` (before the current `46770beb` pin), the
+installed-layout launcher made a Mover game using an SDK in a relocated folder
+with spaces. The cold offline build took 1.600 seconds with the SDK's archives
+and 20.102 seconds from source, with separate clean caches. The linker used 20
+named installed archives and no engine archive was regenerated. The two native
+builds ran two frames and produced the same game output. This is one
+dev-profile pair using the debug compiler from that pin, not a signed
+installer, a release-profile comparison, or a result from another OS or the
+reference PC. Current-pin package and cold-budget gates remain pending.
 
-[Exact-pin damaged-archive rehearsal](evidence/engine-archives-linux-corrupt-dev.json):
-the installed receipt rejected a same-size modification of its 28,933,778-byte
-game archive. With a fresh writable cache, the compiler did not link the
-damaged copy and linked an archive rebuilt from source instead. The Linux Mover
-CLI produced the same two-frame result and one live body. The healthy cold
-build took 1.168 seconds and the deliberately damaged build took 12.354 seconds
-in that separate local dev run. No installed system package was modified.
+[Damaged-archive rehearsal](evidence/engine-archives-linux-corrupt-dev.json):
+also recorded with `21d84931de7f`, the installed receipt rejected a same-size
+modification of its 28,933,778-byte game archive. With a fresh writable cache,
+the compiler did not link the damaged copy and linked an archive rebuilt from
+source instead. The Linux Mover CLI produced the same two-frame result and one
+live body. The healthy cold build took 1.168 seconds and the deliberately
+damaged build took 12.354 seconds in that separate local dev run. No installed
+system package was modified.
 
 Extraction is not an OS installation, and checksum generation is not signing.
 No installer, signature, signing identity, notarization ticket or tag is implied

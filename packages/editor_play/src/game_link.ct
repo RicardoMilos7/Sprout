@@ -5,7 +5,8 @@ priv use std.channel.{Channel, TryRecv, TrySend}
 priv use std.serialize.default
 
 priv use json
-priv use sprout_game.{Controls, Insight, LogLevel, LogLine, Poke, Tally}
+priv use sprout_game.{Controls, Insight, LogLevel, LogLine, Poke, ResourceComparison, Tally}
+priv use sprout_game.Stage
 
 priv use game_run.{GamePhase, StepTimes}
 priv use host.ChildExit
@@ -311,7 +312,7 @@ struct GameStatus : Clone, Debug {
 }
 
 /// The editor's end: owns the game process.
-struct GameHost {
+struct ProcessHost {
     priv child: process.Child,
     priv orders: Channel<String>,
     priv inbox: Shared<Mutex<Inbox>>,
@@ -321,10 +322,10 @@ struct GameHost {
     priv exit: Option<ChildExit>,
 }
 
-GameHost {
+ProcessHost {
     /// Open the game in a new process of `executable`, which must be this very
     /// program. Pass scripts only when the user asked to play: they are run.
-    fn start(executable: str, launch: &GameLaunch): Result<GameHost, PlayError> {
+    fn start(executable: str, launch: &GameLaunch): Result<ProcessHost, PlayError> {
         let current = env.current_exe().map_err(|_| PlayError.InvalidExecutable)?
         if executable != current.as_str() {
             return Result.Err(PlayError.InvalidExecutable)
@@ -379,7 +380,7 @@ GameHost {
             }),
         )
         Result.Ok(
-            GameHost { child, orders, inbox, workers, leaving: Option.None, killed: false, exit: Option.None },
+            ProcessHost { child, orders, inbox, workers, leaving: Option.None, killed: false, exit: Option.None },
         )
     }
     /// Give an order. False if the game cannot take it, being gone or stuck.
@@ -483,7 +484,7 @@ GameHost {
     }
 }
 
-GameHost : Drop {
+ProcessHost : Drop {
     fn drop(&mut self) {
         self.orders.close()
         if self.exit.is_none() && self.child.kill().is_ok() {
@@ -491,6 +492,249 @@ GameHost : Drop {
         }
         for mut worker in mem.replace(&mut self.workers, List<thread.Thread<()>>.new()).into_iter() {
             let _ = worker.join_timeout(time.Duration.from_millis(500))
+        }
+    }
+}
+
+/// A running Stage owned by the same process, with the exact order and
+/// inspection path of a game window. Tests use it without a compiler or child.
+priv struct LocalHost {
+    priv stage: Stage,
+    priv watched: u64,
+    priv insight: Option<Insight>,
+    priv phase: GamePhase,
+    priv frame: u64,
+    priv logs: List<LogLine>,
+    priv values: List<Tally>,
+    priv exit: Option<ChildExit>,
+    priv stopping: bool,
+}
+
+LocalHost {
+    priv fn new(stage: Stage): LocalHost {
+        LocalHost {
+            stage,
+            watched: 0,
+            insight: Option.None,
+            phase: GamePhase.Running,
+            frame: 0,
+            logs: .new(),
+            values: .new(),
+            exit: Option.None,
+            stopping: false,
+        }
+    }
+    priv fn say(&mut self, level: LogLevel, text: String) {
+        self.logs.push(
+            LogLine { level: level, frame: self.frame, system: String.new(), text: text },
+        )
+    }
+    priv fn look(&mut self) {
+        self.insight = Option.Some(self.stage.inspect(self.watched))
+    }
+    priv fn tick_once(&mut self) {
+        match self.stage.tick(1.0 / 60.0, Controls.none()) {
+            Result.Ok(frame) => {
+                self.frame = frame.frame
+                for line in frame.logs.clone().into_iter() {
+                    self.logs.push(line)
+                }
+                if !frame.values.is_empty() {
+                    self.values = frame.values.clone()
+                }
+            }
+            Result.Err(e) => {
+                self.phase = GamePhase.Failed
+                self.say(LogLevel.Error, format("{}", e))
+            }
+        }
+    }
+    fn order(&mut self, order: &GameOrder): bool {
+        if self.exit.is_some() {
+            return false
+        }
+        match order.op.as_str() {
+            "pause" => {
+                if self.phase == GamePhase.Running {
+                    self.phase = GamePhase.Paused
+                }
+            }
+            "resume" => {
+                if self.phase == GamePhase.Paused {
+                    self.phase = GamePhase.Running
+                }
+            }
+            "step" => {
+                if self.phase == GamePhase.Paused {
+                    self.tick_once()
+                    self.look()
+                }
+            }
+            "stop" => {
+                self.stopping = true
+                self.exit = Option.Some(
+                    ChildExit { code: Option.Some(0), signal: Option.None, success: true, termination_requested: true },
+                )
+                return false
+            }
+            "watch" => {
+                self.watched = match order.poke.clone() {
+                    Option.Some(p) => p.entity,
+                    Option.None => 0,
+                }
+                self.look()
+            }
+            "poke" => {
+                if let Option.Some(what) = order.poke.clone() {
+                    if let Result.Err(e) = self.stage.poke(&what) {
+                        self.say(LogLevel.Warning, format("{}", e))
+                    }
+                    self.look()
+                }
+            }
+            "switch" => {
+                if let Option.Some(what) = order.poke.clone() {
+                    if let Result.Err(e) = self.stage.switch(what.part.as_str(), order.on) {
+                        self.say(LogLevel.Warning, format("{}", e))
+                    }
+                }
+            }
+            "restart" => {
+                self.frame = 0
+                self.phase = GamePhase.Running
+            }
+            _ => {}
+        }
+        true
+    }
+    fn stop(&mut self) {
+        if self.exit.is_none() {
+            self.stopping = true
+            self.exit = Option.Some(
+                ChildExit { code: Option.Some(0), signal: Option.None, success: true, termination_requested: true },
+            )
+        }
+    }
+    fn poll(&mut self): GameStatus {
+        if self.phase == GamePhase.Running && self.exit.is_none() {
+            self.tick_once()
+            self.look()
+        }
+        let report = GameReport {
+            phase: self.phase,
+            frame: self.frame,
+            objects: 0,
+            speed: 1.0,
+            fps: 60.0,
+            frame_ms: 16.0,
+            times: StepTimes { calls: 0, total_ns: 0, last_ns: 0, max_ns: 0 },
+            problem: String.new(),
+            values: List<Tally>.new(),
+            logs: List<LogLine>.new(),
+            lost_logs: 0,
+            insight: Option.None,
+            answer: Option.None,
+        }
+        GameStatus {
+            pid: 0,
+            phase: self.phase,
+            stopping: self.stopping,
+            silent: false,
+            ended: self.exit.is_some(),
+            report: Option.Some(report),
+        }
+    }
+}
+
+priv enum Backend {
+    Process(ProcessHost),
+    Local(LocalHost),
+}
+
+/// The editor's end of a running game: a child process in Studio, or a Stage
+/// run in process for tests. Both take the same orders and report the same way.
+struct GameHost {
+    priv backend: Backend,
+}
+
+GameHost {
+    /// Open the game in a new process of `executable`, which must be this very
+    /// program. Pass scripts only when the user asked to play: they are run.
+    fn start(executable: str, launch: &GameLaunch): Result<GameHost, PlayError> {
+        let host = ProcessHost.start(executable, launch)?
+        Result.Ok(GameHost { backend: Backend.Process(host) })
+    }
+    /// Run an already-built Stage in process, for native Driver/edit tests.
+    fn local(stage: Stage): GameHost {
+        GameHost { backend: Backend.Local(LocalHost.new(stage)) }
+    }
+    /// Give an order. False if the game cannot take it, being gone or stuck.
+    fn order(&mut self, order: &GameOrder): bool {
+        match self.backend {
+            Backend.Process(mut host) => host.order(order),
+            Backend.Local(mut host) => host.order(order),
+        }
+    }
+    /// Ask the game to leave. `poll` ends it if it does not.
+    fn stop(&mut self) {
+        match self.backend {
+            Backend.Process(mut host) => host.stop(),
+            Backend.Local(mut host) => host.stop(),
+        }
+    }
+    /// Never waits. Call it regularly until the status says `ended`.
+    fn poll(&mut self): GameStatus {
+        match self.backend {
+            Backend.Process(mut host) => host.poll(),
+            Backend.Local(mut host) => host.poll(),
+        }
+    }
+    /// Lines written since the last call and how many more were dropped.
+    fn take_logs(&mut self): (List<LogLine>, u32) {
+        match self.backend {
+            Backend.Process(mut host) => host.take_logs(),
+            Backend.Local(mut host) => (mem.replace(&mut host.logs, List<LogLine>.new()), 0),
+        }
+    }
+    /// The inside of the game as last reported; `GameOrder.watch` asks for it.
+    fn insight(&self): Option<Insight> {
+        match self.backend {
+            Backend.Process(host) => host.insight(),
+            Backend.Local(host) => host.insight.clone(),
+        }
+    }
+    /// What came of the last order that asked for an answer.
+    fn answer(&self): Option<GameAnswer> {
+        match self.backend {
+            Backend.Process(host) => host.answer(),
+            Backend.Local(host) => Option.None,
+        }
+    }
+    /// The numbers of the game's resources, such as a score.
+    fn values(&self): List<Tally> {
+        match self.backend {
+            Backend.Process(host) => host.values(),
+            Backend.Local(host) => host.values.clone(),
+        }
+    }
+    fn child_exit(&self): Option<ChildExit> {
+        match self.backend {
+            Backend.Process(host) => host.child_exit(),
+            Backend.Local(host) => host.exit,
+        }
+    }
+    /// Bounded symbolized source frames; addresses have no file to open.
+    fn source_frames(&self): List<String> {
+        match self.backend {
+            Backend.Process(host) => host.source_frames(),
+            Backend.Local(host) => List<String>.new(),
+        }
+    }
+    /// What the process printed about its own end.
+    fn last_words(&self): String {
+        match self.backend {
+            Backend.Process(host) => host.last_words(),
+            Backend.Local(host) => String.new(),
         }
     }
 }
@@ -526,6 +770,48 @@ test "reports replace each other, while lines and values are kept" {
         inbox.take("noise")
     }
     assert_eq(inbox.lost_logs, 3 as u32)?
+}
+
+test "a report keeps the sampled frame's resource comparison cost" {
+    let mut inbox = Inbox.new()
+    let report = GameReport {
+        phase: GamePhase.Running,
+        frame: 7,
+        objects: 2,
+        speed: 1.0,
+        fps: 60.0,
+        frame_ms: 16.6,
+        times: StepTimes { calls: 1, total_ns: 5, last_ns: 5, max_ns: 5 },
+        problem: String.new(),
+        values: .new(),
+        logs: .new(),
+        lost_logs: 0,
+        insight: Option.Some(
+            Insight {
+                frame: 7,
+                object: 0,
+                systems: .new(),
+                observers: .new(),
+                states: .new(),
+                resources: .new(),
+                resource_comparison: ResourceComparison { count: 3, nanos: 12_000 },
+                parallel_wait_ns: 0,
+                events: .new(),
+                listing: Option.None,
+                components: .new(),
+                counts: .new(),
+                screens: .new(),
+                made: .new(),
+            },
+        ),
+        answer: Option.None,
+    }
+    inbox.take(format("{}{}", MARK, json.to_string(&report).unwrap()).as_str())
+    let seen = inbox.insight.unwrap()
+    assert_eq(
+        (seen.frame, seen.resource_comparison.count, seen.resource_comparison.nanos),
+        (7 as u64, 3 as u64, 12_000 as u64),
+    )?
 }
 
 test "the first real panic and its source frames survive a long stderr tail" {
