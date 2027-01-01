@@ -92,3 +92,12 @@ TAA improved spatial agreement and trail error on this scene (+8.727 dB,
 29.4% less trail error); temporal flicker error increased with both
 reconstruction modes. This is not a claim that every metric improved.
 The full AA executable and reference graphics hardware were not run here.
+
+## On a graphics card
+
+2027-01-01, Windows, Radeon RX 7800 XT, Direct3D 12: `carrot run games/skin-demo`
+matched ten poses against the CPU and 332 pixels of the motion image with a largest
+normalized error of 0.000020. The walking character of `games/aa-demo` at 960x540
+gave PSNR 31.16 (off), 40.21 (taa) and 38.01 (tsr67); Vulkan gave 31.16, 40.20 and
+38.01. The table is in the [demo's README](../games/aa-demo/README.md). The time with
+many independently posed characters (`--crowd`) is not measured yet.

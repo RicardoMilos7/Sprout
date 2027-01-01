@@ -110,6 +110,28 @@ few broken spots in wires: use 67 % or more when it is fast enough.
 highlight becomes a wide one, and it is no steadier. It is offered
 (`ForwardRenderer.set_specular_filter`) and off.
 
+## A character that bends
+
+`walker` is a robot of six skinned parts that walks across the yard while its arms, legs
+and body move, so each of its corners has a motion of its own. On the same card, with
+Direct3D 12 (Vulkan gives the same, within 0.01 dB):
+
+| | `off` | `fxaa` | `smaa` | `msaa4` | `taa` | `tsr67` |
+| --- | --- | --- | --- | --- | --- | --- |
+| PSNR | 31.2 | 34.6 | 34.4 | 37.3 | 40.2 | 38.0 |
+| flicker | 0.09 | 0.07 | 0.06 | 0.03 | 0.18 | 0.25 |
+| trail | 2.7 | 2.1 | 1.8 | 1.0 | 2.8 | 4.4 |
+
+`taa` is closest, but changes more from frame to frame than no smoothing does.
+
+`--crowd` times many characters that each hold a pose of their own, six parts of 576
+corners each. It prints the motion pass alone, all passes, and the time from the first
+new pose to the finished picture:
+
+```sh
+carrot run games/aa-demo --release --locked -- --crowd 1,100,500 --size 1920x1080
+```
+
 ## What it costs
 
 Milliseconds on the RX 7800 XT for the whole yard, and until the picture is finished,
@@ -171,9 +193,8 @@ Games made in Studio draw 2D as `doubled`, unless their edges are `off`.
   ([carrot#2264](https://github.com/RicardoMilos7/carrot/issues/2264)).
 - `msaa4_cut` finds the holes in the shader. The alpha-to-coverage of the graphics card would
   also store the lower opacity, so that what is behind the whole picture shines through.
-- Characters and particles have no motion of their own for each vertex, only that of the
-  whole object. What bends is smoothed less while it moves; it does not smear, because
-  colors that the new frame cannot explain are dropped.
+- Blended particles and sprites have no motion on purpose: no point of them is one surface
+  from frame to frame. Where they cover a pixel, its history is marked as unknown.
 - Without a graphics card, games draw without smoothing: there is no time for more passes.
 - SMAA has no diagonal patterns, and is Sprout's own version without the published tables.
 - Nothing here makes up frames, and nothing comes from a maker of graphics cards.
