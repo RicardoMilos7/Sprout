@@ -2,6 +2,27 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## January 1 - Lights of 2D scenes on the graphics card (#187)
+
+Radeon RX 7800 XT (DX12), Release. `day_night_lamp` shows a room by day and by
+night where a wall stops a lamp's light; `tile_depth` checks a tile map placed
+between shapes by depth and by layer; `light_parity` compares the software
+picture of the editor with the card over 3,072 pixels. `tile_depth` expected
+232 where the falloff at the pixel's centre is 234, as the card draws it.
+`light_parity` now allows one level for each of its two lamps: one channel of one
+pixel differs by two, where both lamps fall near a half level. Tile walls on
+square, diamond and hexagonal maps are covered by `packages/level2d` (15/15), a
+system changing the base light by `packages/game`, and the scene view and map
+pane by the mounted test in `editor/desktop`.
+
+```sh
+carrot run packages/player --example day_night_lamp --release --locked
+carrot run packages/player --example tile_depth --release --locked
+carrot run packages/player --example light_parity --release --locked
+carrot test packages/level2d --release --locked
+carrot test packages/game --release --locked "base light"
+```
+
 ## January 1 - Graphics and physics checks on the reference PC (#177, #180, #186)
 
 Carrot `ad09f0d535b6`, Release builds, native Jolt, Radeon RX 7800 XT (DX12).
