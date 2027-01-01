@@ -49,13 +49,15 @@ def check():
     check_case(exe, ["packages/schedule", "--test", "frame_cost", "inline setup"],
                "inline setup and one frame", "inline setup and one thousand frames",
                rounds="1000 frames")
-    # The caps bound setup itself, not only the growth after it.
+    # The caps bound setup itself, not only the growth after it. A batch holds
+    # its jobs and results, and one byte a slot for the worker that ran it. Input
+    # keeps with each control whether a modifier change released its chord.
     check_case(exe, ["packages/jobs", "serial allocation probe", "--lib"],
                "serial allocation probe one frame", "serial allocation probe one hundred frames",
-               max_allocs=3, max_bytes=4097, rounds="100 frames")
+               max_allocs=3, max_bytes=4225, rounds="100 frames")
     check_case(exe, ["packages/input", "input allocation probe", "--lib"],
                "input allocation probe one frame", "input allocation probe one thousand frames",
-               max_allocs=5, max_bytes=25504, rounds="1000 frames")
+               max_allocs=5, max_bytes=27552, rounds="1000 frames")
     check_case(exe, ["packages/input", "named input edge allocation probe", "--lib"],
                "named input edge allocation probe one tick", "named input edge allocation probe one thousand ticks",
                rounds="1000 ticks")

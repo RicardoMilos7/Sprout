@@ -8,8 +8,8 @@ These were the blockers at the earlier pin (`21d84931de7f`, a `main` build of 0.
 Read this list at every new pin: run the case of the issue first, then undo the
 workaround, then remove the line.
 
-At the pin of the open-issue branch (`ad09f0d535b6`, January 1, 2027) only #2264 and #2347 are
-open in Carrot. The other rows have their fix in the pin and still need the step on the right.
+At the pin of the open-issue branch (`ad09f0d535b6`, January 1, 2027) only #2264, #2347 and
+#2349 are open in Carrot. The other rows have their fix in the pin and still need the step on the right.
 
 | Issue | What is wrong | Come back and do this |
 | --- | --- | --- |
@@ -17,6 +17,7 @@ open in Carrot. The other rows have their fix in the pin and still need the step
 | [carrot#2273](https://github.com/RicardoMilos7/carrot/issues/2273) | On macOS the graphics library has its build folder as its name, so an exported game contains a path of its developer. | Remove `otool -D` from `system_only` in `scripts/check_game_export.py`: the name must then hold no path. |
 | [carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286) | A paragraph that is as wide as its text wraps at many positions. | Nothing to undo. Take the picture `--run point:640/400` of `games/atlas-demo` again: the tooltip and the texts below the map must be on one line each, and remove the limit from `docs/game-screens.md`. |
 | [carrot#2347](https://github.com/RicardoMilos7/carrot/issues/2347) | `?` on a view into a value without a name frees the value before the view is used. | Read the snapshot in place in `counted` and `row_number` of `packages/player/src/table_tests.ct`. |
+| [carrot#2349](https://github.com/RicardoMilos7/carrot/issues/2349) | On macOS, `build -g -o` of a shared library leaves its `.dSYM` beside the staged copy, not beside the output. | Remove `keep_dsym` and `copy_file` from `packages/script_host/src/project.ct` and check that the Apple Silicon debugger check passes. |
 
 Undone at `ad09f0d535b6`: data errors follow the path and the position of the reader
 ([#2274](https://github.com/RicardoMilos7/carrot/issues/2274),
