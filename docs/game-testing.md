@@ -142,6 +142,23 @@ With a native pool the four frames run four parallel batches; the actual
 headless-Chromium Wasm run executes no native batch even when four workers
 are requested. Both produce growth 12, heat 24 and harvest 30.
 
+A system that needs longer than a tick hands a **copy** of its data to
+`TickWork` and names the tick that reads the answer. The game sees it at that
+tick on every machine: a fast one does not see it sooner, and a slow one waits
+for it there. Register such a system with `App.system1` and its siblings, so the
+closure can own the `TickWork`; the test "a system gets a long calculation on a
+copy at the tick it named" in [kernel_tests.ct](../packages/game/src/kernel_tests.ct)
+is a whole example. A pending calculation is not part of a save, so start it
+again after a load.
+
+The desktop CI runs the job pool, the mailbox and the parallel game systems
+under ThreadSanitizer on Linux. To do the same on a Linux PC:
+
+```sh
+carrot test packages/jobs --locked --sanitize thread
+carrot test packages/game "parallel" --locked --sanitize thread
+```
+
 ## Whole-game scale gate
 
 ```sh
