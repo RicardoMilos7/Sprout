@@ -13,7 +13,7 @@ class InstalledArchiveConsumptionTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name) / "sdk"
+        self.root = Path(temp.name).resolve() / "sdk"
         self.root.mkdir()
         self.commit = "abcdef1234567890abcdef1234567890abcdef12"
         self.marker = {
