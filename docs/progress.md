@@ -40,7 +40,7 @@ Measured on the [reference PC](reference-hardware.md) with Carrot
 
 | Issue | Budget | Measured |
 | --- | --- | --- |
-| #146 charts, 20 lines × 4,800 months | 60 FPS (16.7 ms) | **Was 183 ms** a frame with new data. Now median 5.8 ms, worst 8.0 ms with new data in every frame; 2.7 ms to paint again unchanged |
+| #146 charts, 20 lines × 4,800 months | 60 FPS (16.7 ms) | **Was 183 ms** a frame with new data. Now median 5.8 ms, worst 8.0 ms with new data in every frame; 2.7 ms to paint again unchanged. With the pointer on the chart, its tooltip and new data in every frame, while a game and a screen recorder ran: median 8.9–9.8 ms, p99 14–16 ms in two runs of three and 30 ms in the third |
 | #149 10,000 objects | point 0.1 ms, box 1 ms | Prepared picture: point 0.8–1.1 µs (p99 2.3 µs), box 54–72 µs (p99 142 µs). **The first query after the world or camera changes prepares for 9–12 ms** |
 | #164 50,000 texts | load 500 ms | 46–57 ms; two languages of 50,000 each 93–104 ms |
 | #165 300,000 entities | save costs under 16 ms | **Every tick cost 220 ms** with saves enabled and all rows changing. Now 1.26 ms, as without saves; asking for the save 2.1–2.6 ms; worst tick while it writes 2.7 ms |

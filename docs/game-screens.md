@@ -679,7 +679,8 @@ Ui.chart(income).key("income")
 A chart can be a line, area, bar, stacked bar or pie. Give each pie series one nonnegative
 weight. Other series share an evenly spaced axis. Up to 20 series of 4,800 samples can
 be drawn with a bounded set of points that preserves peaks. Move over the chart or
-focus it and use Left and Right to read the original values. Home and End go to the
+focus it and use Left and Right to read the original values: a tooltip beside the value
+and a line under the chart show them. Home and End go to the
 ends; Page Up and Page Down go 12 samples at a time. Values are both written and
 exposed to accessibility tools, not only drawn in color: the mounted chart reader is a
 slider named by the chart title with the exact unthinned readout as its value, and the
