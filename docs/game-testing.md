@@ -95,7 +95,10 @@ order of their files and lines. Such a group ends:
   observer;
 - between two systems that `after` or `before` puts in order, and between groups
   that are ordered;
-- at a system that a condition (`run_if`) decides on.
+- before a system whose condition (`run_if`) looks at what one in the group
+  changes. Conditions are asked just before a group starts, so a system whose
+  condition changes something other than its own `Local`, or uses `Commands`,
+  runs alone.
 
 A system with `Exclusive`, `Screens`, `Graphics`, `Tiles`, `PhysicsQueries` or
 `KeptRows` runs alone, as before, and so do observers. A system also runs alone

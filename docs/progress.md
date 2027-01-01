@@ -881,7 +881,8 @@ Ordinary systems that share no data run at the same time, each recording its
 logs, event positions and lent values for itself until they are added to the
 game in schedule order. On Windows x86-64 (Ryzen 7 5800X3D), the `sprout_game`
 tests compare the saves and logs of 30 ticks of a game with queries, events,
-locals, commands, change filters and observers on 1, 2 and 8 threads.
+locals, commands, change filters and observers on 1, 2 and 8 threads, and of a
+game with run conditions on 1 and 8.
 
 ```sh
 carrot test packages/game "parallel" --locked
