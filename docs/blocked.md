@@ -17,6 +17,7 @@ At the pin of the open-issue branch (`ad09f0d535b6`, January 1, 2027) only #2264
 | [carrot#2273](https://github.com/RicardoMilos7/carrot/issues/2273) | On macOS the graphics library has its build folder as its name, so an exported game contains a path of its developer. | Remove `otool -D` from `system_only` in `scripts/check_game_export.py`: the name must then hold no path. |
 | [carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286) | A paragraph that is as wide as its text wraps at many positions. | Nothing to undo. Take the picture `--run point:640/400` of `games/atlas-demo` again: the tooltip and the texts below the map must be on one line each, and remove the limit from `docs/game-screens.md`. |
 | [carrot#2347](https://github.com/RicardoMilos7/carrot/issues/2347) | `?` on a view into a value without a name frees the value before the view is used. | Read the snapshot in place in `counted` and `row_number` of `packages/player/src/table_tests.ct`. |
+| [carrot#2350](https://github.com/RicardoMilos7/carrot/issues/2350) | The built-in shaper of the system fonts draws Chinese and Japanese punctuation in its vertical forms, and puts Thai and Hindi marks over the wrong letters. | Nothing to undo. Draw the four texts of the issue in a screen, compare them with a Windows text field, remove the limit from `docs/game-screens.md` and `games/realm-demo/README.md`, and close #144. |
 | [carrot#2349](https://github.com/RicardoMilos7/carrot/issues/2349) | On macOS, `build -g -o` of a shared library leaves its `.dSYM` beside the staged copy, not beside the output. | Remove `keep_dsym` and `copy_file` from `packages/script_host/src/project.ct` and check that the Apple Silicon debugger check passes. |
 
 Undone at `ad09f0d535b6`: data errors follow the path and the position of the reader
@@ -24,8 +25,9 @@ Undone at `ad09f0d535b6`: data errors follow the path and the position of the re
 [#2275](https://github.com/RicardoMilos7/carrot/issues/2275)), tables cut text with `ellipsize()`
 and say their rows ([#2278](https://github.com/RicardoMilos7/carrot/issues/2278),
 [#2281](https://github.com/RicardoMilos7/carrot/issues/2281)), and rich text has one face with
-the letters of the system ([#2283](https://github.com/RicardoMilos7/carrot/issues/2283); the
-pictures of the `games/realm-demo` chronicle in other scripts are still to take for #144).
+the letters of the system ([#2283](https://github.com/RicardoMilos7/carrot/issues/2283); their
+pictures found [#2350](https://github.com/RicardoMilos7/carrot/issues/2350), which #144 waits
+for).
 
 Done at the earlier pin (December 30, 2026): windows open on Windows with Carrot's own graphics
 library ([#2262](https://github.com/RicardoMilos7/carrot/issues/2262)), Studio's event loop
