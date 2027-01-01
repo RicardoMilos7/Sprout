@@ -264,6 +264,10 @@ Give every row a key that stays its own. Selection, focus, folded rows and the p
 follow the keys when rows come, go or change. Give the table a height or `grow()`: only the rows
 that can be seen are laid out.
 
+**Screen readers** get the rows that are laid out, with their columns and what is selected. A
+table also says how many rows it has in all and which one each row is, and a tree its levels and
+what is folded. A list and a tree of one column without a title say no number of rows.
+
 **Keys:** the arrows, Home, End and Page Up and Down move a cell; Space selects, with Shift a
 range; Enter opens, presses a button in the cell, or sorts by the title. Left and Right fold and
 unfold a tree. Tab leaves the table.
@@ -769,8 +773,6 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
   ([carrot#2283](https://github.com/RicardoMilos7/carrot/issues/2283)). Latin, Greek, Cyrillic
   and Hebrew letters are there.
 - Screen files and `screens/text.markup.json` are read when the game starts.
-- Screen readers get the rows that are laid out, with their columns and what is selected, but not
-  how many there are in all ([carrot#2281](https://github.com/RicardoMilos7/carrot/issues/2281)).
 
 ## How screens cross to the host
 

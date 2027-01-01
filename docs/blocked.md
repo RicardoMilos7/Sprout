@@ -8,20 +8,25 @@ These were the blockers at the earlier pin (`21d84931de7f`, a `main` build of 0.
 Read this list at every new pin: run the case of the issue first, then undo the
 workaround, then remove the line.
 
-Still open in Carrot:
+At the pin of the open-issue branch (`ad09f0d535b6`, January 1, 2027) only #2264 and #2347 are
+open in Carrot. The other rows have their fix in the pin and still need the step on the right.
 
 | Issue | What is wrong | Come back and do this |
 | --- | --- | --- |
 | [carrot#2264](https://github.com/RicardoMilos7/carrot/issues/2264) | A shader that writes `sample_mask` crashes AMD's Vulkan driver. | Remove the test for Vulkan in `color_pipes` of `packages/render3d/src/forward.ct` and both in `games/aa-demo/src/check.ct`, then run `games/aa-demo --check --backend vulkan`. |
 | [carrot#2273](https://github.com/RicardoMilos7/carrot/issues/2273) | On macOS the graphics library has its build folder as its name, so an exported game contains a path of its developer. | Remove `otool -D` from `system_only` in `scripts/check_game_export.py`: the name must then hold no path. |
-| [carrot#2274](https://github.com/RicardoMilos7/carrot/issues/2274) | The path in a `DeError` leaves out the place in a list and the key of a map. | Let `blame` in `packages/game/src/entries.ct` follow the path alone, and remove what searches by line, column and field name. |
-| [carrot#2275](https://github.com/RicardoMilos7/carrot/issues/2275) | `u128` says it implements `Deserialize`, but reading one does not compile. | In `problems` of `packages/game/src/entries.ct`, reach the items of a list through an interface implemented for `List<T>` instead of `T.params`. |
-| [carrot#2278](https://github.com/RicardoMilos7/carrot/issues/2278) | `ellipsize()` cuts text that fits, at some scales. | In `inside` of `packages/player/src/table_view.ct`, use `text(…).ellipsize()` for all sides, without the paragraph. |
-| [carrot#2281](https://github.com/RicardoMilos7/carrot/issues/2281) | A table that only has its visible rows cannot tell screen readers how many there are. | Say row and number of rows in `packages/player/src/table_view.ct`, and remove the limit from `docs/game-screens.md`. |
-| [carrot#2283](https://github.com/RicardoMilos7/carrot/issues/2283) | On a plain Windows PC no face has Arabic, Chinese, Japanese, Korean, Hindi or Thai letters. | Remove the choice of a face in `packages/player/src/rich_text.ct`, take pictures of the chronicle of `games/realm-demo` in these scripts, and close #144. |
 | [carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286) | A paragraph that is as wide as its text wraps at many positions. | Nothing to undo. Take the picture `--run point:640/400` of `games/atlas-demo` again: the tooltip and the texts below the map must be on one line each, and remove the limit from `docs/game-screens.md`. |
+| [carrot#2347](https://github.com/RicardoMilos7/carrot/issues/2347) | `?` on a view into a value without a name frees the value before the view is used. | Read the snapshot in place in `counted` and `row_number` of `packages/player/src/table_tests.ct`. |
 
-Done at this pin (December 30, 2026): windows open on Windows with Carrot's own graphics
+Undone at `ad09f0d535b6`: data errors follow the path and the position of the reader
+([#2274](https://github.com/RicardoMilos7/carrot/issues/2274),
+[#2275](https://github.com/RicardoMilos7/carrot/issues/2275)), tables cut text with `ellipsize()`
+and say their rows ([#2278](https://github.com/RicardoMilos7/carrot/issues/2278),
+[#2281](https://github.com/RicardoMilos7/carrot/issues/2281)), and rich text has one face with
+the letters of the system ([#2283](https://github.com/RicardoMilos7/carrot/issues/2283); the
+pictures of the `games/realm-demo` chronicle in other scripts are still to take for #144).
+
+Done at the earlier pin (December 30, 2026): windows open on Windows with Carrot's own graphics
 library ([#2262](https://github.com/RicardoMilos7/carrot/issues/2262)), Studio's event loop
 borrows and has no `unsafe` ([#2263](https://github.com/RicardoMilos7/carrot/issues/2263)), a game's
 controls have a theme of their own in Studio ([#2270](https://github.com/RicardoMilos7/carrot/issues/2270)),
