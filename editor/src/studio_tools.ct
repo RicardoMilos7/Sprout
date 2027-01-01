@@ -1,0 +1,533 @@
+//! The tools that a game adds to Studio, without a window: `studio/tools.json` names
+//! them, each is a Carrot program under `studio/` that is built and started for one
+//! request at a time, and what it answers becomes one step of Undo. The programs are
+//! the game's own code and run with your rights; the process boundary keeps a crash or
+//! a hang of theirs from Studio and from unsaved work, and is no sandbox.
+priv use std.hash.Hasher
+priv use std.path.Path
+priv use std.process.Stdio
+priv use std.serialize.{default, deny_unknown_fields}
+
+priv use json
+priv use sprout_commands.{Command, CommandError, decode_command}
+priv use sprout_studio_tool.{
+    Content,
+    FileWrite,
+    Inspected,
+    SceneEntity,
+    TOOL_PROTOCOL,
+    ToolAnswer,
+    ToolAsk,
+    ToolCall,
+    ToolFile,
+}
+priv use tempfile.TempDir
+
+priv use model.EditorModel
+priv use project_files.{FileStep, read_project_file}
+priv use recovery.recovery_digest
+priv use tool_protocol.run_trusted_tool
+
+/// The list of a game's tools, from its folder.
+const TOOL_LIST: str = "studio/tools.json"
+priv const FOLDERS: str = "assets data languages screens"
+priv const MAX_TOOLS: usize = 16
+priv const MAX_MENU: usize = 16
+priv const MAX_FILES: usize = 256
+priv const MAX_FILE: usize = 8 * 1024 * 1024
+priv const MAX_ALL_FILES: usize = 16 * 1024 * 1024
+priv const MAX_ANSWER: usize = 16 * 1024 * 1024
+priv const MAX_EDITS: usize = 512
+priv const MAX_STATE: usize = 65536
+
+/// A command that a tool adds to Studio's menu.
+#[deny_unknown_fields]
+struct ToolCommand : Clone, Debug, Serialize, Deserialize {
+    id: String,
+    label: String,
+}
+
+/// One tool, as `studio/tools.json` describes it.
+#[deny_unknown_fields]
+struct ToolSpec : Clone, Debug, Serialize, Deserialize {
+    /// Letters, digits, `-` and `_`.
+    id: String,
+    title: String,
+    /// The tool's package below `studio/`. Empty for the ID.
+    #[default] package: String,
+    /// The files it reads and changes, from the game's folder: files, or folders ending
+    /// in `/`. Only below `assets/`, `data/`, `languages/` and `screens/`.
+    #[default] files: List<String>,
+    #[default] menu: List<ToolCommand>,
+    /// The views whose clicks it takes: `2d` and `3d`.
+    #[default] views: List<String>,
+    /// The component and data types that it shows fields for in the Inspector.
+    #[default] inspects: List<String>,
+    /// The folder with its code: the game's, or a plugin's. Set when the list is read.
+    #[default] home: String,
+}
+ToolSpec {
+    fn folder(&self): String {
+        let name = if self.package.is_empty() { self.id.as_str() } else { self.package.as_str() }
+        format("studio/{}", name)
+    }
+    /// Whether the tool may read and change this file.
+    fn owns(&self, path: str): bool {
+        self.files
+            .iter()
+            .any(
+                |one| if one.ends_with("/") { path.starts_with(one.as_str()) } else { one.as_str() == path },
+            )
+    }
+}
+
+#[deny_unknown_fields]
+priv struct ToolList : Deserialize {
+    tools: List<ToolSpec>,
+}
+
+priv fn trouble(why: str): CommandError {
+    CommandError {
+        code: "studio_tool".to_string(),
+        location: "/studio".to_string(),
+        message: why.to_string(),
+        suggestion: "Check studio/tools.json and the tool's code.".to_string(),
+    }
+}
+
+priv fn name_ok(name: str): bool {
+    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+priv fn label_ok(label: str): bool {
+    !label.trim().is_empty() && label.len() <= 128 && !label.chars().any(|c| c < ' ')
+}
+
+// A file or folder of the data that a tool may be given.
+priv fn data_path(path: str): bool {
+    let mut parts = path.split("/")
+    let Option.Some(first) = parts.next() else {
+        return false
+    }
+    let below = path.strip_suffix("/") orelse path
+    FOLDERS.split(" ").any(|folder| folder == first) && below.len() > first.len()
+        || path == format("{}/", first) && FOLDERS.split(" ").any(|folder| folder == first)
+}
+
+priv fn checked(spec: &ToolSpec): Result<(), String> {
+    if !name_ok(spec.id.as_str()) || !label_ok(spec.title.as_str()) {
+        return Result.Err(format("Tool {:?} needs an id of letters, digits, - and _, and a title.", spec.id))
+    }
+    if !spec.package.is_empty() && !name_ok(spec.package.as_str()) {
+        return Result.Err(format("The package of tool {} is not the name of a folder in studio/.", spec.id))
+    }
+    if spec.files.len() > MAX_FILES || spec.menu.len() > MAX_MENU {
+        return Result.Err(format("Tool {} names too many files or commands.", spec.id))
+    }
+    for file in spec.files.iter() {
+        let below = file.strip_suffix("/") orelse file.as_str()
+        if !data_path(file.as_str()) || below.contains("\\") || below.split("/").any(|p| p.is_empty() || p == "..") {
+            return Result.Err(
+                format("Tool {} names {:?}, which is not below assets, data, languages or screens.", spec.id, file),
+            )
+        }
+    }
+    if spec.menu.iter().any(|one| !name_ok(one.id.as_str()) || !label_ok(one.label.as_str())) {
+        return Result.Err(format("A command of tool {} needs an id and a label.", spec.id))
+    }
+    if spec.views.iter().any(|view| view.as_str() != "2d" && view.as_str() != "3d") {
+        return Result.Err(format("The views of tool {} are \"2d\" and \"3d\".", spec.id))
+    }
+    Result.Ok(())
+}
+
+// The tools that the list in `home` names.
+priv fn listed(home: str): Result<List<ToolSpec>, CommandError> {
+    let Option.Some(bytes) = read_project_file(home, TOOL_LIST, 262144)? else {
+        return Result.Ok(.new())
+    }
+    let place = Path.new(home).join(TOOL_LIST).as_str().to_string()
+    let text = String.from_utf8(bytes).map_err(|_| trouble("studio/tools.json is not UTF-8."))?
+    let read = place.clone()
+    let list = json.from_str<ToolList>(text.as_str()).map_err(|why| trouble(format("Read {}: {}", read, why).as_str()))?
+    if list.tools.len() > MAX_TOOLS {
+        return Result.Err(trouble(format("{} lists more than {} tools.", place, MAX_TOOLS).as_str()))
+    }
+    let mut ids = Set<String>.new()
+    let mut out = List<ToolSpec>.new()
+    for spec in list.tools.into_iter() {
+        checked(&spec).map_err(|why| trouble(why.as_str()))?
+        if !ids.insert(spec.id.clone()) {
+            return Result.Err(trouble(format("Two tools have the id {}.", spec.id).as_str()))
+        }
+        let mut spec = spec
+        spec.home = home.to_string()
+        out.push(spec)
+    }
+    Result.Ok(out)
+}
+
+/// The tools of the game at `root` and of its plugins, given by package name and folder.
+/// A plugin's tool is known as `plugin-id`. None when there is no `studio/tools.json`.
+fn studio_tools(root: str, plugins: [(String, String)]): Result<List<ToolSpec>, CommandError> {
+    let mut out = listed(root)?
+    for (name, folder) in plugins.iter() {
+        for spec in listed(folder.as_str())?.into_iter() {
+            let mut spec = spec
+            if spec.package.is_empty() {
+                spec.package = spec.id.clone()
+            }
+            spec.id = format("{}-{}", name, spec.id)
+            if !name_ok(spec.id.as_str()) || out.iter().any(|one| one.id == spec.id) {
+                return Result.Err(trouble(format("The tool {} of plugin {} needs another id.", spec.id, name).as_str()))
+            }
+            out.push(spec)
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Identifies the tool's source. A changed number means that it has to be built again.
+/// Reads the files, so call it away from the drawing thread.
+fn tool_stamp(spec: &ToolSpec): u64 {
+    let package = Path.new(spec.home.as_str()).join(spec.folder().as_str())
+    let source = package.join("src")
+    let mut files = [package.join("carrot.toml").as_str().to_string()].to_list()
+    for name in (source.walk() orelse List<String>.new()).iter() {
+        files.push(source.join(name.as_str()).as_str().to_string())
+    }
+    files.sort()
+    let mut hash = Hasher.new()
+    hash.write_u64(TOOL_PROTOCOL as u64)
+    for file in files.iter() {
+        hash.write_str(file.as_str())
+        let bytes = fs.read(file.as_str()) orelse continue
+        hash.write_u64(bytes.len() as u64)
+        hash.write_str(recovery_digest(encoding.base64_encode(bytes.as_slice()).as_str()).as_str())
+    }
+    hash.finish()
+}
+
+/// The program of the tool as its source is now, built if it is not built yet. `carrot`
+/// must be on PATH. The error gives the compiler's diagnostics. Blocks, so call it away
+/// from the drawing thread.
+fn build_studio_tool(root: str, spec: &ToolSpec): Result<String, CommandError> {
+    // Built below the game, also when the code is a plugin's.
+    let home = fs.canonicalize(root).map_err(|e| trouble(format("Open the project: {}", e).as_str()))?
+    let code = fs.canonicalize(spec.home.as_str()).map_err(|e| trouble(format("Open the tool's code: {}", e).as_str()))?
+    let package = Path.new(code.as_str()).join(spec.folder().as_str())
+    if !fs.exists(package.join("carrot.toml").as_str()) {
+        return Result.Err(trouble(format("{} has no carrot.toml.", spec.folder()).as_str()))
+    }
+    let built = Path.new(home.as_str()).join("target").join("studio-tools").join(spec.id.as_str())
+    let stamp = format("{:016x}", tool_stamp(spec))
+    let folder = built.join(stamp.as_str())
+    let program = folder.join(if target.os == target.Os.Windows { "tool.exe" } else { "tool" })
+    if !fs.exists(program.as_str()) {
+        fs.create_dir_all(folder.as_str()).map_err(|e| trouble(format("Make {}: {}", folder, e).as_str()))?
+        let mut carrot = std.process.Command.new("carrot")
+        carrot.arg("build")
+        carrot.arg(package.as_str())
+        carrot.arg("--offline")
+        carrot.arg("-o")
+        carrot.arg(program.as_str())
+        carrot.stdin(Stdio.Null)
+        let done = carrot.output().map_err(|e| trouble(format("Run carrot: {}", e).as_str()))?
+        if !done.status.success() || !fs.exists(program.as_str()) {
+            let text = done.stderr.trim()
+            let text = if text.is_empty() { done.stdout.trim() } else { text }
+            return Result.Err(trouble(format("The tool {} does not build:\n{}", spec.title, text).as_str()))
+        }
+        // Older builds are of no use. One that is still running stays.
+        for name in (fs.read_dir(built.as_str()) orelse List<String>.new()).iter() {
+            if name.as_str() != stamp.as_str() {
+                let _ = fs.remove_dir_all(built.join(name.as_str()).as_str())
+            }
+        }
+    }
+    fs.canonicalize(program.as_str()).map_err(|e| trouble(format("Open the built tool: {}", e).as_str()))
+}
+
+/// A request, and what the project held when it was made.
+struct ToolTurn : Clone {
+    call: ToolCall,
+    revision: u64,
+    digest: String,
+}
+ToolTurn {
+    priv fn held(&self, path: str): Option<List<u8>> {
+        self.call.bytes(path)
+    }
+}
+
+// The files of the project that the tool reads, in the order of its list.
+priv fn tool_files(root: str, spec: &ToolSpec): Result<List<ToolFile>, CommandError> {
+    let mut names = List<String>.new()
+    for one in spec.files.iter() {
+        if let Option.Some(folder) = one.strip_suffix("/") {
+            let at = Path.new(root).join(folder)
+            let mut found = at.walk() orelse List<String>.new()
+            found.sort()
+            for name in found.iter() {
+                let path = format("{}/{}", folder, name.replace("\\", "/"))
+                if fs.metadata(Path.new(root).join(path.as_str()).as_str()).is_ok_and(|m| m.is_file()) {
+                    names.push(path)
+                }
+            }
+        } else {
+            names.push(one.clone())
+        }
+    }
+    if names.len() > MAX_FILES {
+        return Result.Err(trouble(format("Tool {} has more than {} files.", spec.title, MAX_FILES).as_str()))
+    }
+    let mut out = List<ToolFile>.new()
+    let mut total: usize = 0
+    let mut seen = Set<String>.new()
+    for path in names.into_iter() {
+        if !seen.insert(path.clone()) {
+            continue
+        }
+        let bytes = read_project_file(root, path.as_str(), MAX_FILE)? orelse continue
+        total += bytes.len()
+        if total > MAX_ALL_FILES {
+            return Result.Err(trouble(format("The files of tool {} are too large.", spec.title).as_str()))
+        }
+        out.push(ToolFile { path, content: Content.of(bytes.as_slice()) })
+    }
+    Result.Ok(out)
+}
+
+/// The request for a tool from the project as it is now.
+fn prepare_studio_call(
+    model: &EditorModel,
+    root: str,
+    spec: &ToolSpec,
+    ask: ToolAsk,
+    inspected: Option<Inspected>,
+    state: str,
+): Result<ToolTurn, CommandError> {
+    let scene = model.snapshot()?
+    let digest = recovery_digest(scene.as_str())
+    let mut entities = List<SceneEntity>.new()
+    for one in model.visible(0, model.scene().count()).iter() {
+        entities.push(
+            SceneEntity {
+                id: one.id.clone(),
+                name: one.name.clone(),
+                parent: one.parent.clone(),
+                x: one.position.x as f64,
+                y: one.position.y as f64,
+                z: one.position.z as f64,
+            },
+        )
+    }
+    Result.Ok(
+        ToolTurn {
+            call: ToolCall {
+                protocol: TOOL_PROTOCOL,
+                ask,
+                inspected,
+                selection: model.selection().to_list(),
+                entities,
+                scene,
+                files: tool_files(root, spec)?,
+                state: state.to_string(),
+            },
+            revision: model.version(),
+            digest,
+        },
+    )
+}
+
+/// Start the built tool with one request. Blocks until it answers, fails or runs out of
+/// time, so call it away from the drawing thread.
+fn run_studio_tool(program: str, turn: &ToolTurn, timeout_ms: u64 = 5000): Result<ToolAnswer, CommandError> {
+    let request = json.to_string(&turn.call).map_err(|why| trouble(format("Write the request: {}", why).as_str()))?
+    let text = run_trusted_tool(program, request.as_str(), timeout_ms, most: MAX_ANSWER)?
+    let answer = json
+        .from_str<ToolAnswer>(text.as_str())
+        .map_err(|why| trouble(format("Read the tool's answer: {}", why).as_str()))?
+    if answer.protocol != TOOL_PROTOCOL {
+        return Result.Err(trouble("The tool answered in another version of the protocol. Build it again."))
+    }
+    if answer.edits.len() > MAX_EDITS || answer.state.len() > MAX_STATE || answer.message.len() > 2000 {
+        return Result.Err(trouble("The tool's answer is larger than Studio takes."))
+    }
+    if let Option.Some(screen) = answer.screen.clone() {
+        if let Option.Some(why) = screen.problem() {
+            return Result.Err(trouble(format("The tool's screen cannot be drawn: {}", why).as_str()))
+        }
+    }
+    Result.Ok(answer)
+}
+
+/// What a tool's answer changed.
+struct ToolChange : Clone, Debug {
+    edits: usize,
+    files: List<String>,
+}
+
+// The file steps of an answer. Nothing is written yet.
+priv fn steps(root: str, spec: &ToolSpec, turn: &ToolTurn, writes: [FileWrite]): Result<
+    List<FileStep>,
+    CommandError,
+> {
+    if writes.len() > MAX_FILES {
+        return Result.Err(trouble("The tool writes too many files."))
+    }
+    let mut out = List<FileStep>.new()
+    let mut seen = Set<String>.new()
+    let mut total: usize = 0
+    for write in writes.iter() {
+        let path = write.path.as_str()
+        if !spec.owns(path) || !seen.insert(write.path.clone()) {
+            return Result.Err(
+                trouble(
+                    format(
+                        "Tool {} writes {:?}, which its list does not name, or writes it twice.",
+                        spec.title,
+                        path,
+                    ).as_str(),
+                ),
+            )
+        }
+        let after = match write.content.clone() {
+            Option.Some(content) => Option.Some(
+                content.bytes().ok_or(trouble(format("{} is not base64.", path).as_str()))?,
+            ),
+            Option.None => Option.None,
+        }
+        if let Option.Some(bytes) = after.clone() {
+            total += bytes.len()
+            if bytes.len() > MAX_FILE || total > MAX_ALL_FILES {
+                return Result.Err(trouble(format("{} is too large.", path).as_str()))
+            }
+        }
+        // What the tool saw, which the file must still hold when it is written.
+        let before = turn.held(path)
+        if read_project_file(root, path, MAX_FILE)? != before {
+            return Result.Err(trouble(format("{} changed while the tool was working.", path).as_str()))
+        }
+        if before != after {
+            out.push(FileStep { path: write.path.clone(), before, after })
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Apply the edits and files of an answer as one step of Undo. Nothing changes when a
+/// part of it is refused, or the project changed since the request was made.
+fn apply_studio_answer(
+    model: &mut EditorModel,
+    root: str,
+    spec: &ToolSpec,
+    turn: &ToolTurn,
+    answer: &ToolAnswer,
+): Result<ToolChange, CommandError> {
+    let mut commands = List<Command>.new()
+    for edit in answer.edits.iter() {
+        commands.push(decode_command(edit.command.as_str(), edit.params_json.as_str())?)
+    }
+    if !commands.is_empty()
+        && (model.version() != turn.revision || recovery_digest(model.snapshot()?.as_str()) != turn.digest) {
+        return Result.Err(trouble("The scene changed while the tool was working."))
+    }
+    let files = steps(root, spec, turn, answer.writes.as_slice())?
+    let change = ToolChange {
+        edits: commands.len(),
+        files: files.iter().map(|step| step.path.clone()).collect<List<String>>(),
+    }
+    model.apply_with_files(root, commands, files)?
+    Result.Ok(change)
+}
+
+priv fn sample_project(): TempDir {
+    let dir = TempDir.new().unwrap()
+    fs.create_dir_all(dir.join("studio").as_str()).unwrap()
+    fs.create_dir_all(dir.join("data").as_str()).unwrap()
+    let list = r#"{"tools":[{"id":"areas","title":"Areas","files":["data/north.txt","data/more/"]}]}"#
+    fs.write(dir.join("studio/tools.json").as_str(), list.as_bytes()).unwrap()
+    fs.write(dir.join("data/north.txt").as_str(), "grass".as_bytes()).unwrap()
+    dir
+}
+
+test "a tool's answer writes its files and edits the scene as one step that Undo takes back" {
+    let dir = sample_project()
+    let root = dir.path().to_string()
+    let spec = studio_tools(root.as_str(), List<(String, String)>.new().as_slice()).unwrap()[0].clone()
+    let mut model = EditorModel.new("0000000000000001").unwrap()
+    let make = r#"{"id":"0000000000000001","name":"North","parent":null,"position":{"x":0,"y":0,"z":0}}"#
+    model.dispatch("create_entity", make).unwrap()
+    let before = model.snapshot().unwrap()
+    let turn = prepare_studio_call(&model, root.as_str(), &spec, ToolAsk.Open, Option.None, "").unwrap()
+    assert_eq(turn.call.text("data/north.txt"), Option.Some("grass".to_string()))?
+    let answer = ToolAnswer
+        .new()
+        .write("data/north.txt", "sand".as_bytes())
+        .write("data/more/south.txt", "snow".as_bytes())
+        .edit("rename_entity", r#"{"id":"0000000000000001","name":"Dunes"}"#)
+    let change = apply_studio_answer(&mut model, root.as_str(), &spec, &turn, &answer).unwrap()
+    assert_eq((change.edits, change.files.len()), (1, 2))?
+    let north = dir.join("data/north.txt")
+    let south = dir.join("data/more/south.txt")
+    assert_eq(io.read_to_string(north.as_str()).unwrap().as_str(), "sand")?
+    assert(model.snapshot().unwrap().contains("Dunes"))?
+    model.dispatch("undo", r#"{}"#).unwrap()
+    assert_eq(io.read_to_string(north.as_str()).unwrap().as_str(), "grass")?
+    assert(!fs.exists(south.as_str()))?
+    assert_eq(model.snapshot().unwrap(), before)?
+    model.dispatch("redo", r#"{}"#).unwrap()
+    assert_eq(io.read_to_string(south.as_str()).unwrap().as_str(), "snow")?
+    assert(model.snapshot().unwrap().contains("Dunes"))?
+
+    // A step of files alone keeps the scene and its revision, and stands in line with it.
+    let revision = model.version()
+    let turn = prepare_studio_call(&model, root.as_str(), &spec, ToolAsk.Open, Option.None, "").unwrap()
+    let only = ToolAnswer.new().write("data/north.txt", "rock".as_bytes())
+    let _ = apply_studio_answer(&mut model, root.as_str(), &spec, &turn, &only).unwrap()
+    assert_eq(model.version(), revision)?
+    model.dispatch("undo", r#"{}"#).unwrap()
+    assert_eq(io.read_to_string(north.as_str()).unwrap().as_str(), "sand")?
+    assert(model.snapshot().unwrap().contains("Dunes"))?
+    model.dispatch("undo", r#"{}"#).unwrap()
+    assert_eq(model.snapshot().unwrap(), before)?
+
+    // A file changed by hand is left as it is.
+    model.dispatch("redo", r#"{}"#).unwrap()
+    fs.write(north.as_str(), "mine".as_bytes()).unwrap()
+    assert(model.dispatch("undo", r#"{}"#).is_err())?
+    assert_eq(io.read_to_string(north.as_str()).unwrap().as_str(), "mine")?
+    assert(model.snapshot().unwrap().contains("Dunes"))?
+}
+
+test "a tool changes only what its list names, and nothing of an answer that is refused" {
+    let dir = sample_project()
+    let root = dir.path().to_string()
+    let spec = studio_tools(root.as_str(), List<(String, String)>.new().as_slice()).unwrap()[0].clone()
+    let mut model = EditorModel.new("0000000000000001").unwrap()
+    let scene = model.snapshot().unwrap()
+    let turn = prepare_studio_call(&model, root.as_str(), &spec, ToolAsk.Open, Option.None, "").unwrap()
+    for path in ["data/other.txt", "data/more/../north.txt", "src/lib.ct", "carrot.toml"] {
+        let answer = ToolAnswer.new().write("data/north.txt", "sand".as_bytes()).write(path, "x".as_bytes())
+        assert(apply_studio_answer(&mut model, root.as_str(), &spec, &turn, &answer).is_err())?
+    }
+    let bad = ToolAnswer.new().write("data/north.txt", "sand".as_bytes()).edit("scene.load", r#"{}"#)
+    assert(apply_studio_answer(&mut model, root.as_str(), &spec, &turn, &bad).is_err())?
+    assert_eq(io.read_to_string(dir.join("data/north.txt").as_str()).unwrap().as_str(), "grass")?
+    assert_eq(model.snapshot().unwrap(), scene)?
+    // The file changed after the tool read it.
+    fs.write(dir.join("data/north.txt").as_str(), "mine".as_bytes()).unwrap()
+    let late = ToolAnswer.new().write("data/north.txt", "sand".as_bytes())
+    assert(apply_studio_answer(&mut model, root.as_str(), &spec, &turn, &late).is_err())?
+    assert_eq(io.read_to_string(dir.join("data/north.txt").as_str()).unwrap().as_str(), "mine")?
+    for list in [
+        r#"{"tools":[{"id":"a","title":"A","files":["src/"]}]}"#,
+        r#"{"tools":[{"id":"a","title":"A","files":["data/../src/lib.ct"]}]}"#,
+        r#"{"tools":[{"id":"a b","title":"A"}]}"#,
+        r#"{"tools":[{"id":"a","title":"A"},{"id":"a","title":"B"}]}"#,
+    ] {
+        fs.write(dir.join("studio/tools.json").as_str(), list.as_bytes()).unwrap()
+        assert(studio_tools(root.as_str(), List<(String, String)>.new().as_slice()).is_err())?
+    }
+}

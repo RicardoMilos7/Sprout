@@ -987,3 +987,20 @@ python packages/audio/bench/check_file_stream.py file-stream.exe --tail
 - At 8 kHz, FFmpeg 9.1 writes an MP3 header that keeps 529 frames of the encoder at the end.
   Carrot reads as many as FFmpeg does; at 44.1 and 48 kHz the length is exact.
 - Not tried: a physical disk that is slow, and another output device than the default.
+
+## January 1 - Tools that a game or plugin adds to Studio (#154)
+
+A game or plugin lists tools in `studio/tools.json`: a panel, menu commands, clicks in the
+2D and 3D views, and fields in the Inspector and the Data panel, written in Carrot with the
+same `Ui` as game screens. Studio builds each as a program of its own, asks it one thing at
+a time and makes the answer one step of Undo. See [editor-tools.md](editor-tools.md) and
+the sample [`games/lands-demo`](../games/lands-demo).
+
+Run on Windows 11 with toolchain `ad09f0d535b6`: `editor/desktop` 272 passed and 1 ignored
+in release, `editor` 60, `cli` 20 and 1 skipped, `packages/export` 21 and 1 skipped,
+`packages/studio_tool` 3.
+
+- A full debug run of `editor/desktop` on this PC overflows the stack in 108 tests without
+  this change, and in 104 of the same tests with it. Studio has little stack to spare in
+  that build; a larger `Studio` struct overflows the tests that now pass.
+- Not tried: a tool from a plugin fetched from Git, and the tools on Linux and macOS.

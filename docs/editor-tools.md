@@ -1,3 +1,94 @@
+# Tools that a game or plugin adds to Studio
+
+A game, or a plugin it uses, can add tools to Sprout Studio: a panel, fields in the
+Inspector and the Data panel, menu commands, and clicks in the 2D and 3D views. They are
+written in Carrot, and their screens are the same `Ui` as the screens of a game, drawn
+with Radish. [`games/lands-demo`](../games/lands-demo) is a complete one: it paints areas
+on a picture and edits the data file of each.
+
+## Where a tool is
+
+`studio/tools.json` in the game's folder lists them; a plugin has the same file in its
+own package, and its tools are then known as `plugin-id`.
+
+```json
+{
+  "tools": [
+    {
+      "id": "areas",
+      "title": "Areas",
+      "files": ["assets/map.png", "data/areas/"],
+      "menu": [{ "id": "clear", "label": "Clear the chosen area" }],
+      "views": ["2d"],
+      "inspects": ["Region"]
+    }
+  ]
+}
+```
+
+| Key | What it is for |
+| --- | --- |
+| `id`, `title` | Its name. The code is the package `studio/<id>/`, or `studio/<package>/` |
+| `files` | The files it reads and changes, from the game's folder; a name ending in `/` is a folder. Only below `assets/`, `data/`, `languages/` and `screens/` |
+| `menu` | Commands, in the tool's card and the command palette (Ctrl P) |
+| `views` | `2d`, `3d`: the views whose clicks it can take |
+| `inspects` | Component and data types that it shows its own fields for |
+
+The package is an ordinary program whose only dependency it needs is
+[`sprout_studio_tool`](../packages/studio_tool):
+
+```carrot,no_run
+use sprout_studio_tool.{ToolAnswer, ToolAsk, ToolCall, Ui, on, run}
+
+fn answer(call: ToolCall): Result<ToolAnswer, String> {
+    let screen = Ui.column([on(Ui.button("More"), "more")])
+    Result.Ok(ToolAnswer.show(screen))
+}
+
+fn main() {
+    run(answer)
+}
+```
+
+## What happens
+
+Studio builds the tool with `carrot build --offline` when it is first used and again when
+its source changes, and shows the compiler's words when it does not build. For each thing
+the player does, Studio starts the program, writes one `ToolCall` to its standard input
+and reads one `ToolAnswer` from its standard output. Nothing of the tool stays running in
+between; what it has to remember it gives back in `keep`.
+
+The call holds what was asked (`Open`, an `Event` of its screen, a `Menu` command or a
+`View` click), the files that the list names, the scene, its entities, the selection and,
+for fields, what is inspected. The answer can hold a new screen, new contents for files,
+scene commands (those of the headless scene API) and a line for the player.
+
+- A tool gets no handle to the project. Studio writes only the files its entry names,
+  checks that none changed since the call, and runs the scene commands itself.
+- All of one answer is one step of **Undo**, files and scene together.
+- A tool that crashes, runs longer than 5 seconds or answers something that does not hold
+  together changes nothing; its message is shown in the panel, and Studio and unsaved
+  work go on.
+- The program runs with your rights, as the game's own code does when it plays. This
+  keeps a mistake from doing harm; it is not a sandbox against a program that means to.
+- Exported games do not contain `studio/`.
+
+In Studio the tools are under **World → Tools of this game**. Views give their clicks to a
+tool only while **Clicks in the view go to the tool** is on.
+
+## Without a window
+
+```sh
+sprout game tool PROJECT                       # list the tools
+sprout game tool PROJECT --tool areas --press paint --entered '{"x":10,"y":10}'
+sprout game tool PROJECT --tool areas --menu clear --apply
+sprout game tool PROJECT --tool areas --click 2,1 --apply
+```
+
+Without `--apply` it says what it would change. `--json` gives the whole answer with the
+screen, `--inspect Region:north` asks for the fields, and `--state` passes what the last
+answer kept.
+
 # Editor tool command protocol
 
 `sprout_editor` provides the headless boundary for editor tools. The host can
@@ -22,8 +113,8 @@ In Studio, open **World → Plugins → Editor tool**, enter the exact absolute
 path to a trusted tool and the action name, then choose **Run and preview
 edits**. Review the proposed commands before choosing **Apply edits**.
 You can discard the proposal without changing the scene. The same boundary
-is available to custom hosts; it does not yet discover Studio panels,
-viewport tools or inspector editors automatically.
+is available to custom hosts; tools that Studio finds by itself, with panels,
+view clicks and Inspector fields, are the ones above.
 
 ## Author an ordinary custom panel
 
@@ -118,7 +209,6 @@ against the captured snapshot. Apply checks the original receipt and current
 revision again, so stale previews cannot silently edit a newer scene.
 
 This is an ordinary hosted custom panel and command-authoring capability, not
-an in-process arbitrary Radish plugin. Automatic panel discovery, arbitrary
-widget code, custom viewport input tools, and automatic Inspector editor
-registration still require their own extension contracts. Run only native
-tool executables you trust, as in protocol 1.
+an in-process arbitrary Radish plugin. For panels that Studio finds and builds
+by itself, use a tool of the game or a plugin, above. Run only native tool
+executables you trust, as in protocol 1.

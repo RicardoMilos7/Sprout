@@ -1,0 +1,806 @@
+//! The tools that a game adds to Studio: their panel in the World panel, their fields
+//! in the Inspector, their menu commands and their clicks in the views. Each tool is a
+//! program of the game, built here when its source changes and started for one request
+//! at a time away from the drawing thread. What it answers is one step of Undo.
+priv use std.hash.Hasher
+priv use std.path.Path
+priv use std.time.Instant
+
+priv use radish
+priv use radish.{Effect, Element, Program, Style, stack_of}
+priv use sprout_commands.CommandError
+priv use sprout_editor.{
+    PaletteEntry,
+    TOOL_LIST,
+    ToolSpec,
+    ToolTurn,
+    apply_studio_answer,
+    build_studio_tool,
+    prepare_studio_call,
+    run_studio_tool,
+    studio_tools,
+    tool_stamp,
+}
+priv use sprout_game.{ScreenNews, Ui, compare}
+priv use sprout_player.art.Art
+priv use sprout_player.screens.{GameScreens, ScreenUse}
+priv use sprout_studio_tool.{Inspected, ToolAnswer, ToolAsk, ViewClick}
+
+priv use kit.Kit
+priv use part_cards.{fold, note}
+priv use studio.{Msg, Studio}
+
+priv const CARD: str = "card:studio-tools"
+/// How the screens of tools are told apart from the ones of the screen designer.
+const TOOL_SCREEN: str = "studio-tool:"
+const FIELDS_SCREEN: str = "studio-fields:"
+const ENTRY_SCREEN: str = "studio-entry:"
+// How high the screens are, and how wide until their pane was measured.
+priv const PANEL_SIZE: (f64, f64) = (300.0, 520.0)
+priv const FIELDS_SIZE: (f64, f64) = (260.0, 140.0)
+// Empty rows as wide as the pane around a tool's screen.
+priv const PANEL_RULER: str = "tool-screen-width"
+priv const FIELDS_RULER: str = "tool-fields-width"
+priv const ENTRY_RULER: str = "tool-entry-width"
+
+/// Where a tool's screen is shown.
+enum ToolSlot : Copy, Clone, Eq, Debug {
+    /// The World panel.
+    Panel,
+    /// The Inspector, for a component of the selected object.
+    Fields,
+    /// The Data panel, for the picked entry.
+    Entry,
+}
+ToolSlot {
+    priv fn screens(self): str {
+        match self {
+            ToolSlot.Panel => TOOL_SCREEN,
+            ToolSlot.Fields => FIELDS_SCREEN,
+            ToolSlot.Entry => ENTRY_SCREEN,
+        }
+    }
+    // The widget its screen is drawn in, the empty row that measures the room, and the size.
+    priv fn widget(self): (str, str, (f64, f64)) {
+        match self {
+            ToolSlot.Panel => ("tool-screen", PANEL_RULER, PANEL_SIZE),
+            ToolSlot.Fields => ("tool-fields", FIELDS_RULER, FIELDS_SIZE),
+            ToolSlot.Entry => ("tool-entry", ENTRY_RULER, FIELDS_SIZE),
+        }
+    }
+}
+
+struct ToolReply : Clone {
+    program: String,
+    stamp: u64,
+    turn: ToolTurn,
+    answer: ToolAnswer,
+}
+
+enum ToolDeskAction : Clone {
+    Open(String),
+    Close,
+    /// A command of a tool's menu.
+    Command(String, String),
+    Use(ScreenUse),
+    /// A click in a view while the tool takes them.
+    Click(ViewClick),
+    ViewClicks(bool),
+    /// Shared, so that a message of Studio stays small: a reply holds whole screens.
+    Answered(ToolSlot, u64, Shared<Result<ToolReply, CommandError>>),
+    Tick,
+}
+
+/// A tool whose screen is shown.
+struct ToolSession {
+    spec: ToolSpec,
+    inspected: Option<Inspected>,
+    program: String,
+    stamp: u64,
+    state: String,
+    runtime: GameScreens,
+    view: Option<Ui>,
+    /// How wide its screen is laid out.
+    wide: f64,
+    run: u32,
+    launch: u64,
+    busy: bool,
+    /// What was asked while the tool was working; only the latest is kept.
+    next: Option<ToolAsk>,
+    /// What the project held when the screen was made.
+    saw: u64,
+    problem: String,
+    message: String,
+}
+ToolSession {
+    fn new(spec: ToolSpec, inspected: Option<Inspected>): ToolSession {
+        ToolSession {
+            spec,
+            inspected,
+            program: .new(),
+            stamp: 0,
+            state: .new(),
+            runtime: GameScreens.new(),
+            view: Option.None,
+            wide: 0.0,
+            run: 1,
+            launch: 0,
+            busy: false,
+            next: Option.None,
+            saw: 0,
+            problem: .new(),
+            message: .new(),
+        }
+    }
+    priv fn screen_name(&self, slot: ToolSlot): String {
+        format("{}{}", slot.screens(), self.spec.id)
+    }
+    priv fn show(&mut self, slot: ToolSlot, view: Ui, art: &Art) {
+        let name = self.screen_name(slot)
+        let (_, _, size) = slot.widget()
+        let news = if let Option.Some(before) = self.view.clone() {
+            ScreenNews.Change { name, changes: compare(&before, &view) }
+        } else {
+            ScreenNews.Open { name, layer: 0, view: view.clone() }
+        }
+        self.view = Option.Some(view)
+        if self.wide <= 0.0 {
+            self.wide = size.0
+        }
+        self.runtime.layout(0.0, 0.0, self.wide, size.1)
+        let _ = self.runtime.sync_skin(art)
+        let _ = self.runtime.take(self.run, [news].to_list(), art)
+    }
+    priv fn redraw(&mut self) {
+        self.run = self.run.wrapping_add(1)
+        self.view = Option.None
+    }
+}
+
+struct ToolDesk {
+    root: String,
+    tools: List<ToolSpec>,
+    problem: String,
+    /// The list file as it was read, and when it was looked at.
+    priv listed: u64,
+    priv looked: Option<Instant>,
+    /// At most one each.
+    panel: List<ToolSession>,
+    fields: List<ToolSession>,
+    entry: List<ToolSession>,
+    view_clicks: bool,
+    priv ticking: bool,
+    priv art: Art,
+    priv launches: u64,
+    priv registered: List<String>,
+}
+
+ToolDesk {
+    fn new(): ToolDesk {
+        ToolDesk {
+            root: .new(),
+            tools: .new(),
+            problem: .new(),
+            listed: 0,
+            looked: Option.None,
+            panel: .new(),
+            fields: .new(),
+            entry: .new(),
+            view_clicks: false,
+            ticking: false,
+            art: Art.new(""),
+            launches: 0,
+            registered: .new(),
+        }
+    }
+    priv fn session(&self, slot: ToolSlot): Option<&ToolSession> {
+        match slot {
+            ToolSlot.Panel => self.panel.get(0),
+            ToolSlot.Fields => self.fields.get(0),
+            ToolSlot.Entry => self.entry.get(0),
+        }
+    }
+    priv fn take_session(&mut self, slot: ToolSlot): Option<ToolSession> {
+        match slot {
+            ToolSlot.Panel => self.panel.pop(),
+            ToolSlot.Fields => self.fields.pop(),
+            ToolSlot.Entry => self.entry.pop(),
+        }
+    }
+    priv fn put_session(&mut self, slot: ToolSlot, session: ToolSession) {
+        match slot {
+            ToolSlot.Panel => {
+                self.panel.clear()
+                self.panel.push(session)
+            }
+            ToolSlot.Fields => {
+                self.fields.clear()
+                self.fields.push(session)
+            }
+            ToolSlot.Entry => {
+                self.entry.clear()
+                self.entry.push(session)
+            }
+        }
+    }
+    priv fn spec(&self, id: str): Option<ToolSpec> {
+        self.tools.iter().find(|one| one.id.as_str() == id).map(|one| (*one).clone())
+    }
+    /// Whether the tool on show takes the clicks of this view.
+    fn takes_view(&self, spatial: bool): bool {
+        let view = if spatial { "3d" } else { "2d" }
+        self.view_clicks && self.panel.iter().any(|one| one.spec.views.iter().any(|v| v.as_str() == view))
+    }
+    /// A tool is being built or is working.
+    fn busy(&self): bool {
+        self.panel.iter().chain(self.fields.iter()).chain(self.entry.iter()).any(|one| one.busy)
+    }
+}
+
+// The plugins of the game, by name and folder.
+priv fn plugins(ui: &Studio): List<(String, String)> {
+    let mut out = List<(String, String)>.new()
+    for one in ui.code.game.plugins.iter() {
+        out.push((one.name.clone(), one.root.clone()))
+    }
+    out
+}
+
+// The plugins and the list files by their sizes and times, zero when there is no list.
+priv fn listing(root: str, plugins: [(String, String)]): u64 {
+    let mut homes = [root.to_string()].to_list()
+    let mut hash = Hasher.new()
+    for (name, folder) in plugins.iter() {
+        hash.write_str(name.as_str())
+        homes.push(folder.clone())
+    }
+    let mut found = false
+    for home in homes.iter() {
+        let about = fs.metadata(Path.new(home.as_str()).join(TOOL_LIST).as_str()) orelse continue
+        found = true
+        hash.write_str(home.as_str())
+        hash.write_u64(about.size)
+        hash.write_u64(about.modified as u64)
+    }
+    if found {
+        hash.finish()
+    } else {
+        0
+    }
+}
+
+// Names, sizes and times of the files a tool reads, and small ones by what they hold,
+// so that Undo or an edit elsewhere shows on the tool's screen.
+priv fn holds(root: str, spec: &ToolSpec, revision: u64): u64 {
+    let mut names = List<String>.new()
+    for one in spec.files.iter() {
+        if let Option.Some(folder) = one.strip_suffix("/") {
+            let mut below = Path.new(root).join(folder).walk() orelse List<String>.new()
+            below.sort()
+            for name in below.iter() {
+                names.push(format("{}/{}", folder, name))
+            }
+        } else {
+            names.push(one.clone())
+        }
+    }
+    let mut hash = Hasher.new()
+    hash.write_u64(revision)
+    for name in names.iter() {
+        let at = Path.new(root).join(name.as_str())
+        let about = fs.metadata(at.as_str()) orelse continue
+        hash.write_str(name.as_str())
+        hash.write_u64(about.size)
+        if about.size <= 262144 {
+            let bytes = fs.read(at.as_str()) orelse continue
+            hash.write_str(encoding.base64_encode(bytes.as_slice()).as_str())
+        } else {
+            hash.write_u64(about.modified as u64)
+        }
+    }
+    hash.finish()
+}
+
+// Read the list again when it changed, and keep the menu commands in the palette.
+priv fn read_list(ui: &mut Studio) {
+    let root = ui.project.root.clone()
+    let used = plugins(&*ui)
+    let listed = listing(root.as_str(), used.as_slice())
+    if listed == ui.tool_desk[0].listed {
+        return
+    }
+    ui.tool_desk[0].listed = listed
+    match studio_tools(root.as_str(), used.as_slice()) {
+        Result.Ok(tools) => {
+            ui.tool_desk[0].tools = tools
+            ui.tool_desk[0].problem.clear()
+        }
+        Result.Err(why) => {
+            ui.tool_desk[0].tools.clear()
+            ui.tool_desk[0].problem = why.message.clone()
+            ui.fail(why.message)
+        }
+    }
+    for id in mem.take(&mut ui.tool_desk[0].registered) {
+        let _ = ui.palette.unregister(id.as_str())
+    }
+    let mut entries = List<PaletteEntry>.new()
+    for spec in ui.tool_desk[0].tools.iter() {
+        entries.push(
+            PaletteEntry {
+                id: format("tool:{}", spec.id),
+                label: format("Open {}", spec.title),
+                category: "Tools".to_string(),
+                shortcut: Option.None,
+            },
+        )
+        for one in spec.menu.iter() {
+            entries.push(
+                PaletteEntry {
+                    id: format("tool:{}:{}", spec.id, one.id),
+                    label: format("{}: {}", spec.title, one.label),
+                    category: "Tools".to_string(),
+                    shortcut: Option.None,
+                },
+            )
+        }
+    }
+    for entry in entries.into_iter() {
+        let id = entry.id.clone()
+        if ui.palette.register(entry).is_ok() {
+            ui.tool_desk[0].registered.push(id)
+        }
+    }
+}
+
+/// A command of the palette that begins with `tool:`.
+fn palette_command(ui: &mut Studio, rest: str): Effect<Msg> {
+    let parts = rest.split(":").to_list()
+    if parts.len() == 1 {
+        handle(ui, ToolDeskAction.Open(parts[0].to_string()))
+    } else {
+        handle(ui, ToolDeskAction.Command(parts[0].to_string(), parts[1].to_string()))
+    }
+}
+
+// The picked data entry, if a tool has fields for its type.
+priv fn picked_entry(ui: &Studio): Option<(ToolSpec, Inspected)> {
+    if ui.data.picked.len() != 1 {
+        return Option.None
+    }
+    for spec in ui.tool_desk[0].tools.iter() {
+        for type_name in spec.inspects.iter() {
+            if ui.data.kind == type_name {
+                return Option.Some(
+                    (
+                        spec.clone(),
+                        Inspected { type_name: type_name.clone(), target: ui.data.picked[0].clone(), fields: .new() },
+                    ),
+                )
+            }
+        }
+    }
+    Option.None
+}
+
+// A component of the one selected object, if a tool has fields for its type.
+priv fn picked_part(ui: &Studio): Option<(ToolSpec, Inspected)> {
+    let selection = ui.editor.selection()
+    if selection.len() != 1 {
+        return Option.None
+    }
+    let id = selection[0].as_str()
+    let parts = ui.editor.scene().game_components(id).ok()?
+    for spec in ui.tool_desk[0].tools.iter() {
+        for part in parts.iter() {
+            if spec.inspects.iter().any(|one| *one == part.name) {
+                let mut fields = Map<String, String>.new()
+                for setting in part.settings.iter() {
+                    let _ = fields.insert(setting.name.clone(), setting.value.clone())
+                }
+                return Option.Some(
+                    (
+                        spec.clone(),
+                        Inspected { type_name: part.name.clone(), target: id.to_string(), fields },
+                    ),
+                )
+            }
+        }
+    }
+    Option.None
+}
+
+// Keep a slot of fields on what is picked now.
+priv fn aim(ui: &mut Studio, slot: ToolSlot, wanted: Option<(ToolSpec, Inspected)>): Effect<Msg> {
+    let Option.Some((spec, target)) = wanted else {
+        let _ = ui.tool_desk[0].take_session(slot)
+        return Effect<Msg>.none()
+    }
+    if let Option.Some(shown) = ui.tool_desk[0].session(slot) {
+        if shown.spec.id == spec.id && shown.inspected == Option.Some(target.clone()) {
+            return Effect<Msg>.none()
+        }
+    }
+    ui.tool_desk[0].put_session(slot, ToolSession.new(spec, Option.Some(target)))
+    launch(ui, slot, ToolAsk.Open)
+}
+
+/// Keep the tools with the project after anything happened in Studio.
+fn follow(ui: &mut Studio, effect: Effect<Msg>): Effect<Msg> {
+    if ui.in_hub {
+        return effect
+    }
+    if ui.tool_desk[0].root != ui.project.root {
+        ui.tool_desk[0].root = ui.project.root.clone()
+        ui.tool_desk[0].panel.clear()
+        ui.tool_desk[0].fields.clear()
+        ui.tool_desk[0].entry.clear()
+        ui.tool_desk[0].view_clicks = false
+        ui.tool_desk[0].looked = Option.None
+        ui.tool_desk[0].listed = 0
+        ui.tool_desk[0].tools.clear()
+        ui.tool_desk[0].problem.clear()
+        ui.tool_desk[0].art = Art.new(ui.project.root.as_str())
+    }
+    let fresh = match ui.tool_desk[0].looked {
+        Option.Some(at) => at.elapsed().as_millis() < 900,
+        Option.None => false,
+    }
+    if !fresh {
+        ui.tool_desk[0].looked = Option.Some(Instant.now())
+        read_list(ui)
+    }
+    let mut out = effect
+    let part = picked_part(&*ui)
+    let asked = aim(ui, ToolSlot.Fields, part)
+    out = Effect<Msg>.batch([out, asked])
+    let entry = picked_entry(&*ui)
+    let asked = aim(ui, ToolSlot.Entry, entry)
+    out = Effect<Msg>.batch([out, asked])
+    if !ui.tool_desk[0].ticking && !ui.tool_desk[0].tools.is_empty() {
+        ui.tool_desk[0].ticking = true
+        out = Effect<Msg>.batch([out, Effect<Msg>.after(1000, Msg.StudioTool(ToolDeskAction.Tick))])
+    }
+    out
+}
+
+// Build the tool if its source changed, and ask it.
+priv fn build_and_run(
+    root: str,
+    spec: &ToolSpec,
+    program: String,
+    known: u64,
+    turn: ToolTurn,
+): Result<ToolReply, CommandError> {
+    let stamp = tool_stamp(spec)
+    let program = if stamp != known || program.is_empty() { build_studio_tool(root, spec)? } else { program }
+    let answer = run_studio_tool(program.as_str(), &turn)?
+    Result.Ok(ToolReply { program, stamp, turn, answer })
+}
+
+// Ask the tool of a slot. The tool is built first when its source changed.
+priv fn launch(ui: &mut Studio, slot: ToolSlot, ask: ToolAsk): Effect<Msg> {
+    let Option.Some(mut session) = ui.tool_desk[0].take_session(slot) else {
+        return Effect<Msg>.none()
+    }
+    if session.busy {
+        session.next = Option.Some(ask)
+        ui.tool_desk[0].put_session(slot, session)
+        return Effect<Msg>.none()
+    }
+    let root = ui.project.root.clone()
+    let turn = match prepare_studio_call(
+        &ui.editor,
+        root.as_str(),
+        &session.spec,
+        ask,
+        session.inspected.clone(),
+        session.state.as_str(),
+    ) {
+        Result.Ok(turn) => turn,
+        Result.Err(why) => {
+            session.problem = why.message.clone()
+            ui.tool_desk[0].put_session(slot, session)
+            ui.fail(why.message)
+            return Effect<Msg>.none()
+        }
+    }
+    ui.tool_desk[0].launches += 1
+    let number = ui.tool_desk[0].launches
+    session.launch = number
+    session.busy = true
+    session.saw = holds(root.as_str(), &session.spec, ui.editor.version())
+    let spec = session.spec.clone()
+    let program = session.program.clone()
+    let known = session.stamp
+    ui.tool_desk[0].put_session(slot, session)
+    Effect<Msg>.perform(|| {
+        // A screen and the project as the tool is told them are deep values, and an
+        // unoptimised build needs more stack for them than a task starts with.
+        let result = task
+            .spawn_with_stack(4 * 1024 * 1024, || { build_and_run(root.as_str(), &spec, program, known, turn) })
+            .join()
+        Msg.StudioTool(ToolDeskAction.Answered(slot, number, Shared.new(result)))
+    })
+}
+
+priv fn answered(ui: &mut Studio, slot: ToolSlot, number: u64, result: &Result<ToolReply, CommandError>): Effect<Msg> {
+    let Option.Some(mut session) = ui.tool_desk[0].take_session(slot) else {
+        return Effect<Msg>.none()
+    }
+    // An answer to a tool that was since closed or replaced.
+    if session.launch != number || !session.busy {
+        ui.tool_desk[0].put_session(slot, session)
+        return Effect<Msg>.none()
+    }
+    session.busy = false
+    let reply = match (*result).clone() {
+        Result.Ok(reply) => reply,
+        Result.Err(why) => {
+            session.problem = why.message.clone()
+            session.next = Option.None
+            ui.tool_desk[0].put_session(slot, session)
+            ui.fail(why.message)
+            return Effect<Msg>.none()
+        }
+    }
+    session.problem.clear()
+    session.program = reply.program.clone()
+    session.stamp = reply.stamp
+    let answer = reply.answer
+    let changes = !answer.edits.is_empty() || !answer.writes.is_empty()
+    let mut pictures = false
+    if changes {
+        if ui.saving || ui.recovery.pending_decision() {
+            session.problem = "Finish saving or recovering the scene, then try again.".to_string()
+            ui.tool_desk[0].put_session(slot, session)
+            return Effect<Msg>.none()
+        }
+        let started = Instant.now()
+        ui.commit_draft()
+        let root = ui.project.root.clone()
+        match apply_studio_answer(&mut ui.editor, root.as_str(), &session.spec, &reply.turn, &answer) {
+            Result.Ok(change) => {
+                pictures = change.files.iter().any(|file| !file.ends_with(".json"))
+                if change.edits > 0 || !change.files.is_empty() {
+                    let label = if answer.label.is_empty() { session.spec.title.clone() } else { answer.label.clone() }
+                    ui.record(Result.Ok(()), label.as_str(), started)
+                }
+            }
+            Result.Err(why) => {
+                session.problem = why.message.clone()
+                ui.tool_desk[0].put_session(slot, session)
+                ui.fail(why.message)
+                return Effect<Msg>.none()
+            }
+        }
+    }
+    if pictures {
+        ui.tool_desk[0].art = Art.new(ui.project.root.as_str())
+        session.redraw()
+    }
+    session.state = answer.state.clone()
+    session.message = answer.message.clone()
+    if let Option.Some(view) = answer.screen.clone() {
+        session.show(slot, view, &ui.tool_desk[0].art)
+    }
+    session.saw = holds(ui.project.root.as_str(), &session.spec, ui.editor.version())
+    let next = session.next.take()
+    ui.tool_desk[0].put_session(slot, session)
+    if let Option.Some(ask) = next {
+        return launch(ui, slot, ask)
+    }
+    Effect<Msg>.none()
+}
+
+// Show again what changed under a tool: its source, its files or the scene.
+priv fn tick(ui: &mut Studio): Effect<Msg> {
+    ui.tool_desk[0].ticking = false
+    ui.tool_desk[0].looked = Option.None
+    let mut out = Effect<Msg>.none()
+    for slot in [ToolSlot.Panel, ToolSlot.Fields, ToolSlot.Entry] {
+        let Option.Some(session) = ui.tool_desk[0].session(slot) else {
+            continue
+        }
+        if session.busy || session.saw == 0 {
+            continue
+        }
+        let root = ui.project.root.clone()
+        let built = session.stamp != 0 && tool_stamp(&session.spec) != session.stamp
+        let moved = holds(root.as_str(), &session.spec, ui.editor.version()) != session.saw
+        if built || moved {
+            let asked = launch(ui, slot, ToolAsk.Open)
+            out = Effect<Msg>.batch([out, asked])
+        }
+    }
+    out
+}
+
+fn handle(ui: &mut Studio, action: ToolDeskAction): Effect<Msg> {
+    match action {
+        ToolDeskAction.Open(id) => {
+            read_list(ui)
+            if let Option.Some(spec) = ui.tool_desk[0].spec(id.as_str()) {
+                ui.tool_desk[0].view_clicks = false
+                ui.tool_desk[0].put_session(ToolSlot.Panel, ToolSession.new(spec, Option.None))
+                let _ = ui.folded.insert(CARD.to_string())
+                return launch(ui, ToolSlot.Panel, ToolAsk.Open)
+            }
+        }
+        ToolDeskAction.Close => {
+            ui.tool_desk[0].panel.clear()
+            ui.tool_desk[0].view_clicks = false
+        }
+        ToolDeskAction.Command(id, command) => {
+            let open = ui.tool_desk[0].panel.iter().any(|one| one.spec.id == id)
+            if !open {
+                let Option.Some(spec) = ui.tool_desk[0].spec(id.as_str()) else {
+                    return Effect<Msg>.none()
+                }
+                ui.tool_desk[0].view_clicks = false
+                ui.tool_desk[0].put_session(ToolSlot.Panel, ToolSession.new(spec, Option.None))
+                let _ = ui.folded.insert(CARD.to_string())
+            }
+            return launch(ui, ToolSlot.Panel, ToolAsk.Menu { id: command })
+        }
+        ToolDeskAction.Use(used) => {
+            let slot = if used.screen.starts_with(FIELDS_SCREEN) {
+                ToolSlot.Fields
+            } else if used.screen.starts_with(ENTRY_SCREEN) {
+                ToolSlot.Entry
+            } else {
+                ToolSlot.Panel
+            }
+            let Option.Some(mut session) = ui.tool_desk[0].take_session(slot) else {
+                return Effect<Msg>.none()
+            }
+            let told = session.runtime.accept(&used)
+            ui.tool_desk[0].put_session(slot, session)
+            if let Option.Some(event) = told {
+                if !event.note.event.is_empty() {
+                    let ask = ToolAsk.Event { name: event.note.event.clone(), entered: event.entered.clone() }
+                    return launch(ui, slot, ask)
+                }
+            }
+        }
+        ToolDeskAction.Click(click) => return launch(ui, ToolSlot.Panel, ToolAsk.View { click }),
+        ToolDeskAction.ViewClicks(on) => ui.tool_desk[0].view_clicks = on,
+        ToolDeskAction.Answered(slot, number, result) => return answered(ui, slot, number, result.get()),
+        ToolDeskAction.Tick => return tick(ui),
+    }
+    Effect<Msg>.none()
+}
+
+priv fn screen(session: &ToolSession, slot: ToolSlot, kit: &Kit, out: &mut List<Element<Msg>>) {
+    let (key, ruler, size) = slot.widget()
+    out.push(radish.spacer<Msg>().height(0.0).shrink(0.0).key(ruler))
+    if !session.problem.is_empty() {
+        out.push(note(kit, session.problem.as_str()))
+    }
+    if !session.message.is_empty() {
+        out.push(kit.caption(session.message.as_str()))
+    }
+    if session.busy && session.view.is_none() {
+        out.push(kit.caption("Building and starting the tool…"))
+    }
+    if session.view.is_some() {
+        let mut widgets = List<Element<Msg>>.new()
+        session.runtime.widgets(&mut widgets)
+        out.push(
+            stack_of(widgets)
+                .key(key)
+                .width(session.wide)
+                .height(size.1)
+                .shrink(0.0)
+                .styled(Style.new().background(kit.skin.raised)),
+        )
+    }
+}
+
+/// Lay the screens of the tools out as wide as their panes are. Called after Studio laid
+/// out its widgets; true when they have to be drawn again.
+fn measure(app: &mut Program<Studio, Msg>): bool {
+    let mut changed = false
+    for slot in [ToolSlot.Panel, ToolSlot.Fields, ToolSlot.Entry] {
+        let (screen, ruler, size) = slot.widget()
+        let Option.Some(i) = app.tree.find_key(ruler) else {
+            continue
+        }
+        let wide = app.tree.nodes[i].bounds.width
+        let Option.Some(mut session) = app.model.tool_desk[0].take_session(slot) else {
+            continue
+        }
+        if wide >= 80.0 && (wide - session.wide).abs() > 0.5 {
+            session.wide = wide
+            session.runtime.layout(0.0, 0.0, wide, size.1)
+            changed = true
+        }
+        if let Option.Some(under) = app.tree.find_key(screen) {
+            changed = session.runtime.fit_within(&app.tree, under) || changed
+        }
+        app.model.tool_desk[0].put_session(slot, session)
+    }
+    if changed {
+        app.view_dirty = true
+    }
+    changed
+}
+
+// "2D", "3D" or "2D or 3D".
+priv fn view_names(spec: &ToolSpec): String {
+    let mut names = List<String>.new()
+    for view in spec.views.iter() {
+        names.push(if view.as_str() == "2d" { "2D".to_string() } else { "3D".to_string() })
+    }
+    names.join(" or ")
+}
+
+/// The card of the game's tools in the World panel.
+fn tool_rows(ui: &Studio, kit: &Kit, out: &mut List<Element<Msg>>) {
+    let desk = &ui.tool_desk[0]
+    if desk.tools.is_empty() && desk.problem.is_empty() {
+        return
+    }
+    let open = ui.folded.contains(&CARD.to_string())
+    out.push(kit.labelled("code", "Tools of this game", fold(CARD), CARD, false, true, open))
+    if !open {
+        return
+    }
+    if !desk.problem.is_empty() {
+        out.push(note(kit, desk.problem.as_str()))
+    }
+    for spec in desk.tools.iter() {
+        let id = spec.id.clone()
+        out.push(
+            kit.labelled(
+                "play",
+                format("Open {}", spec.title).as_str(),
+                Msg.StudioTool(ToolDeskAction.Open(id.clone())),
+                format("tool-open:{}", spec.id).as_str(),
+                false,
+                true,
+            ),
+        )
+        for one in spec.menu.iter() {
+            out.push(
+                kit.labelled(
+                    "code",
+                    one.label.as_str(),
+                    Msg.StudioTool(ToolDeskAction.Command(id.clone(), one.id.clone())),
+                    format("tool-menu:{}:{}", spec.id, one.id).as_str(),
+                    true,
+                    true,
+                ),
+            )
+        }
+    }
+    let Option.Some(session) = desk.panel.get(0) else {
+        return
+    }
+    out.push(kit.heading(session.spec.title.as_str()))
+    if !session.spec.views.is_empty() {
+        out.push(
+            kit.choice(
+                format("Clicks in the {} view go to the tool", view_names(&session.spec)).as_str(),
+                Msg.StudioTool(ToolDeskAction.ViewClicks(!desk.view_clicks)),
+                "tool-view-clicks",
+                desk.view_clicks,
+                true,
+            ),
+        )
+    }
+    out.push(
+        kit.labelled("close", "Close the tool", Msg.StudioTool(ToolDeskAction.Close), "tool-close", true, true),
+    )
+    screen(session, ToolSlot.Panel, kit, out)
+}
+
+/// A tool's fields for what the Inspector shows, or with `data` the Data panel.
+fn tool_fields(ui: &Studio, kit: &Kit, data: bool, out: &mut List<Element<Msg>>) {
+    let slot = if data { ToolSlot.Entry } else { ToolSlot.Fields }
+    let Option.Some(session) = ui.tool_desk[0].session(slot) else {
+        return
+    }
+    out.push(kit.heading(session.spec.title.as_str()))
+    screen(session, slot, kit, out)
+}

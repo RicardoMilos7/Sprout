@@ -1,0 +1,191 @@
+//! `sprout game tool`: use a tool that a game adds to Studio, without a window.
+priv use std.path.Path
+
+priv use json
+priv use sprout_commands.CommandError
+priv use sprout_editor.{
+    EditorModel,
+    apply_studio_answer,
+    build_studio_tool,
+    prepare_studio_call,
+    run_studio_tool,
+    studio_tools,
+}
+priv use sprout_script_host.{find_plugins, script_folder}
+priv use sprout_studio_tool.{Inspected, ToolAsk, Ui, ViewClick, ViewKind}
+priv use tempfile.TempFile
+
+priv use scaffold.{io_problem, problem}
+
+/// What to ask the tool. At most one of `press`, `menu` and `click`; none opens it.
+struct ToolRequest {
+    project: String,
+    tool: Option<String>,
+    press: Option<String>,
+    entered: Option<String>,
+    menu: Option<String>,
+    /// `X,Y` in the 2D view, or `X,Y,Z` in the 3D view.
+    click: Option<String>,
+    /// `Type:name` of what the Inspector shows.
+    inspect: Option<String>,
+    select: List<String>,
+    state: Option<String>,
+    apply: bool,
+}
+
+struct ToolReport : Serialize {
+    tool: String,
+    message: String,
+    state: String,
+    /// The files it writes, and how many edits of the scene.
+    files: List<String>,
+    edits: usize,
+    applied: bool,
+    screen: Option<Ui>,
+}
+
+struct ToolEntry : Serialize {
+    id: String,
+    title: String,
+    menu: List<String>,
+}
+
+fn misuse(why: str): CommandError {
+    problem("usage", "/", why, "run sprout game --help")
+}
+
+fn ask_of(request: &ToolRequest): Result<ToolAsk, CommandError> {
+    let chosen = request.press.is_some() as usize + request.menu.is_some() as usize + request.click.is_some() as usize
+    if chosen > 1 {
+        return Result.Err(misuse("use one of --press, --menu and --click"))
+    }
+    if request.entered.is_some() && request.press.is_none() {
+        return Result.Err(misuse("--entered goes with --press"))
+    }
+    if let Option.Some(name) = request.press.clone() {
+        return Result.Ok(ToolAsk.Event { name, entered: request.entered.clone() orelse String.new() })
+    }
+    if let Option.Some(id) = request.menu.clone() {
+        return Result.Ok(ToolAsk.Menu { id })
+    }
+    let Option.Some(at) = request.click.clone() else {
+        return Result.Ok(ToolAsk.Open)
+    }
+    let mut numbers = List<f64>.new()
+    for part in at.split(",") {
+        numbers.push(f64.parse(part.trim()).map_err(|_| misuse("--click takes X,Y or X,Y,Z"))?)
+    }
+    if numbers.len() < 2 || numbers.len() > 3 {
+        return Result.Err(misuse("--click takes X,Y or X,Y,Z"))
+    }
+    let view = if numbers.len() == 2 { ViewKind.Flat } else { ViewKind.Spatial }
+    let z = numbers.get(2).map(|n| *n) orelse 0.0
+    Result.Ok(ToolAsk.View { click: ViewClick { view, x: numbers[0], y: numbers[1], z } })
+}
+
+// The plugins of the game, by name and folder. None when it has no code.
+priv fn plugins(root: str): Result<List<(String, String)>, CommandError> {
+    let mut out = List<(String, String)>.new()
+    if let Option.Some(game) = script_folder(root) {
+        let found = find_plugins(game.as_str()).map_err(|why| misuse(format("{}", why).as_str()))?
+        for one in found.iter() {
+            out.push((one.name.clone(), one.root.clone()))
+        }
+    }
+    Result.Ok(out)
+}
+
+fn use_tool(request: &ToolRequest, machine: bool): Result<(), CommandError> {
+    let home = fs.canonicalize(request.project.as_str()).map_err(|e| io_problem("/project", &e))?
+    let root = home.as_str()
+    let used = plugins(root)?
+    let tools = studio_tools(root, used.as_slice())?
+    let Option.Some(id) = request.tool.clone() else {
+        for spec in tools.iter() {
+            let menu = spec.menu.iter().map(|one| one.id.clone()).collect<List<String>>()
+            if machine {
+                print_json(&ToolEntry { id: spec.id.clone(), title: spec.title.clone(), menu })?
+            } else {
+                println("{}  {}  {}", spec.id, spec.title, menu.join(" "))
+            }
+        }
+        if tools.is_empty() && !machine {
+            println("This game has no tools. List them in studio/tools.json.")
+        }
+        return Result.Ok(())
+    }
+    let spec = tools
+        .iter()
+        .find(|one| one.id == id)
+        .map(|one| (*one).clone())
+        .ok_or(misuse(format("the game has no tool {}", id).as_str()))?
+    let inspected = match request.inspect.clone() {
+        Option.Some(text) => {
+            let parts = text.split(":").to_list()
+            if parts.len() != 2 {
+                return Result.Err(misuse("--inspect takes Type:name"))
+            }
+            Option.Some(
+                Inspected { type_name: parts[0].to_string(), target: parts[1].to_string(), fields: .new() },
+            )
+        }
+        Option.None => Option.None,
+    }
+    let scene_file = Path.new(root).join("scene.sprout.json")
+    let mut model = EditorModel.open_snapshot(
+        io.read_to_string(scene_file.as_str()).map_err(|e| io_problem("/scene", &e))?.as_str(),
+    )?
+    for (i, entity) in request.select.iter().enumerate() {
+        model.select(entity.as_str(), i > 0)?
+    }
+    let ask = ask_of(request)?
+    let program = build_studio_tool(root, &spec)?
+    let state = request.state.clone() orelse String.new()
+    let turn = prepare_studio_call(&model, root, &spec, ask, inspected, state.as_str())?
+    let answer = run_studio_tool(program.as_str(), &turn)?
+    let mut report = ToolReport {
+        tool: spec.id.clone(),
+        message: answer.message.clone(),
+        state: answer.state.clone(),
+        files: answer.writes.iter().map(|one| one.path.clone()).collect<List<String>>(),
+        edits: answer.edits.len(),
+        applied: false,
+        screen: answer.screen.clone(),
+    }
+    if request.apply {
+        let change = apply_studio_answer(&mut model, root, &spec, &turn, &answer)?
+        if change.edits > 0 {
+            let mut next = TempFile.new_in(root).map_err(|e| io_problem("/scene", &e))?
+            next.write_all(model.snapshot()?.as_bytes()).map_err(|e| io_problem("/scene", &e))?
+            next.persist_closed(scene_file.as_str()).map_err(|e| io_problem("/scene", &e))?
+        }
+        report.files = change.files
+        report.applied = true
+    }
+    if machine {
+        return print_json(&report)
+    }
+    if !report.message.is_empty() {
+        println("{}", report.message)
+    }
+    let done = if report.applied { "Wrote" } else { "Would write" }
+    for file in report.files.iter() {
+        println("{} {}", done, file)
+    }
+    if report.edits > 0 {
+        println("{} to the scene: {}", done, report.edits)
+    }
+    if !report.applied && (report.edits > 0 || !report.files.is_empty()) {
+        println("Add --apply to do it.")
+    }
+    if !report.applied && report.edits == 0 && report.files.is_empty() && report.message.is_empty() {
+        println("It changes nothing. Add --json to see its screen.")
+    }
+    Result.Ok(())
+}
+
+fn print_json<T: Serialize>(value: &T): Result<(), CommandError> {
+    let text = json.to_string(value).map_err(|why| misuse(format("{}", why).as_str()))?
+    println("{}", text)
+    Result.Ok(())
+}
