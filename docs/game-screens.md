@@ -4,7 +4,8 @@ A menu, a shop, a ledger, a map legend: anything with lists, forms and text is a
 It lies over the 2D or 3D picture. For a few fixed controls, such as a health bar, the
 [`Screen…` nodes of a scene](game-hud.md) are simpler. Both can be open at the same time.
 
-Open `games/screens-demo` in Studio and press **Play** to see both kinds of screen below, and
+Open `games/screens-demo` in Studio and press **Play** to see both kinds of screen below,
+`games/menu-demo` for a menu, settings and a sortable ledger that are only files, and
 `games/realm-demo` for tables with thousands of rows.
 
 ## Made by a function
