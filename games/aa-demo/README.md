@@ -132,6 +132,18 @@ new pose to the finished picture:
 carrot run games/aa-demo --release --locked -- --crowd 1,100,500 --size 1920x1080
 ```
 
+At 1920x1080 with Direct3D 12 on the same card, two runs, on a PC with OBS open:
+
+| characters | motion pass | all passes | new pose to finished picture |
+| --- | --- | --- | --- |
+| 1 | 0.05 to 0.08 ms | 0.19 to 0.26 ms | 0.6 to 0.8 ms |
+| 100 | 0.12 to 0.16 ms | 0.40 to 0.43 ms | 7 to 10 ms |
+| 500 | 0.76 to 0.92 ms | 1.5 to 1.7 ms | 36 to 50 ms |
+
+The motion pass stays under 1 ms. The last column is mostly the work of posing: every
+character with its own pose is posed and sent to the card by itself, so 500 of them do
+not fit in a frame of 60 FPS. Characters that share a pose are posed once.
+
 ## What it costs
 
 Milliseconds on the RX 7800 XT for the whole yard, and until the picture is finished,
