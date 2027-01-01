@@ -5,7 +5,8 @@ Run:   python packages/audio/bench/check_file_stream.py ./file-stream
        optionally --tail to decode across the final source frame (long
        compressed seeks replay codec history and may take substantial CPU).
 Every fixture is generated local 8 kHz mono silence, not a recording or song.
-Linux wait4 reports peak child RSS in KiB. Timings are observations, not a
+Linux wait4 reports peak child RSS in KiB; Windows reports the peak working set
+of the child. Timings are observations, not a
 real-time disk/device gap or hardware playback guarantee.
 """
 import argparse
@@ -46,11 +47,34 @@ int main(int argc, char **argv) {
 """
 
 
+def peak_working_set(process):
+    """The peak working set in KiB of a Windows child that has ended."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t)
+            for name in ("peak", "now", "peak_paged", "paged", "peak_nonpaged", "nonpaged", "file", "peak_file")
+        ]
+
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    query = ctypes.windll.psapi.GetProcessMemoryInfo
+    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    if not query(int(process._handle), ctypes.byref(counters), counters.cb):
+        raise ctypes.WinError()
+    return counters.peak // 1024
+
+
 def run_sample(runner, executable, path, tail):
-    receipt = subprocess.check_output(
-        [runner, executable, path, *(["tail"] if tail else [])],
-        stderr=subprocess.STDOUT, text=True,
-    ).strip()
+    arguments = [executable, path, *(["tail"] if tail else [])]
+    if os.name == "nt":
+        with subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
+            printed = child.communicate()[0].strip()
+            if child.returncode:
+                raise RuntimeError(f"decoder failed with {child.returncode}: {printed}")
+            return printed, peak_working_set(child)
+    receipt = subprocess.check_output([runner, *arguments], stderr=subprocess.STDOUT, text=True).strip()
     match = re.search(r"^RSS_KIB (\d+)$", receipt, re.MULTILINE)
     if not match:
         raise RuntimeError(f"missing isolated-process RSS: {receipt}")
@@ -69,8 +93,9 @@ def main():
         root = Path(directory)
         source = root / "waitrss.c"
         runner = root / "waitrss"
-        source.write_text(LAUNCHER)
-        subprocess.run(["cc", "-O2", source, "-o", runner], check=True)
+        if os.name != "nt":
+            source.write_text(LAUNCHER)
+            subprocess.run(["cc", "-O2", source, "-o", runner], check=True)
         for seconds in (60, 3600):
             for extension in args.format or CODECS:
                 path = root / f"{seconds}.{extension}"
@@ -82,7 +107,12 @@ def main():
                 receipt, rss = run_sample(runner, binary, path, args.tail)
                 fields = dict(re.findall(r"(\w+)=([^ ]+)", receipt))
                 frames = int(fields["source_frames"])
-                assert frames == seconds * 8000, (path, receipt)
+                # As long as FFmpeg itself decodes it: some versions of it write an MP3
+                # header that keeps a few hundred frames of the encoder at the end.
+                decoded = subprocess.check_output(
+                    ["ffmpeg", "-loglevel", "error", "-nostdin", "-i", str(path), "-f", "s16le", "-"])
+                assert frames == len(decoded) // 2, (path, len(decoded) // 2, receipt)
+                assert 0 <= frames - seconds * 8000 < 1152, (path, receipt)
                 assert int(fields["output_frames"]) == 8192, receipt
                 assert float(fields["sum"]) == 0.0, receipt
                 expected = ((frames - 1) * 48000 if args.tail else 0) + 8192 * 8000

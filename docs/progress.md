@@ -934,3 +934,32 @@ was not kept, and compared with the text of Windows.
 - Also seen: Thai lines can break inside a word, Hebrew is drawn with the spaced letters of
   Carrot Mono, and `.width()` of an element in a column is not kept, because a column stretches
   what it holds. In a row it is kept.
+
+## January 1 - Long sounds on the reference PC (#179)
+
+Windows 11, toolchain `ad09f0d535b6`, which has the indexed seek of
+[carrot#2337](https://github.com/RicardoMilos7/carrot/issues/2337). `packages/audio` 43/43 in
+release, among them the test of a blocked disk, the mixing that allocates nothing and the loops
+of an hour.
+
+```sh
+carrot build packages/audio --example file_stream --release -o file-stream.exe
+python packages/audio/bench/check_file_stream.py file-stream.exe --tail
+```
+
+| Reaching the last frame of an hour | 8 kHz mono | 48 kHz stereo |
+| --- | --- | --- |
+| WAV | under 1 ms | under 1 ms |
+| MP3 | 17 ms (opening 251 ms) | 54 ms (opening 566 ms) |
+| FLAC | 336 ms | 3.1 s |
+| Ogg Vorbis | 344 ms | 3.2 s |
+
+- The peak working set was 7.7 to 8.3 MiB for every file and length.
+- A test that was not kept played an hour of each format, silence at 48 kHz stereo, through the
+  real output device: started 5 s before the end once the place was reached, it ran 20 s, over
+  the seam, with no missing frame.
+- The seek is on the thread that reads, so it does not stop the frame. A save at the end of an
+  hour of FLAC or Ogg Vorbis takes about 3 s until its sound is there.
+- At 8 kHz, FFmpeg 9.1 writes an MP3 header that keeps 529 frames of the encoder at the end.
+  Carrot reads as many as FFmpeg does; at 44.1 and 48 kHz the length is exact.
+- Not tried: a physical disk that is slow, and another output device than the default.
