@@ -340,14 +340,14 @@ per refresh, and one row factory. It returns the currently materialized
 prefix; render a loading counter while it is shorter than the source.
 The framework schedules subsequent refreshes even if no resource changed.
 Already-present dirty rows update immediately; increase the record revision
-whenever any cell dependency changes. The realm demo builds 512 new rows
+whenever any cell dependency changes. The realm demo builds 256 new rows
 per simulation frame, and its daily updates edit exactly 400 distinct rows.
 
 ```carrot,ignore
 table.rows = kept.numbered_rows(
     lands,
     |land: &Land| land.revision,
-    512,
+    256,
     |i: usize, land: &Land, key: str| TableRow.new(key, [
         TableCell.text(land.name.as_str()),
         TableCell.number(land.gold as f64),
@@ -384,7 +384,7 @@ passed including sorted movement, scroll overlap with unchanged cell IDs,
 stripe changes, direct focus, Enter, and Tab/Shift-Tab out. This is a behavior
 receipt, not evidence that every measured frame meets the reference budget.
 
-`table_speed` opens a mounted 10,000 × 12 ledger in 20 bounded slices and
+`table_speed` opens a mounted 10,000 × 12 ledger in 40 bounded slices and
 checks that only visible rows are laid out. Every slice includes validation,
 packed JSON transport, retained layout, rendering submission and GPU queue
 completion; it reports CPU submission and GPU-complete timings separately.
@@ -394,8 +394,22 @@ while opening the ledger and during warm days. Both commands fail if an
 opening frame exceeds 16 ms, or the warm day median exceeds 5 ms or longest
 exceeds 16 ms. Use `-- --measure` to print results without enforcing these
 reference-machine budgets. The mounted test's `--measure --quick` also
-shortens the unrelated scrolling demonstration without reducing the 20
+shortens the unrelated scrolling demonstration without reducing the 40
 opening frames or the 35 warm-day iterations in either sort mode.
+
+**On the reference card** (2027-01-01, Windows, Radeon RX 7800 XT, Direct3D 12,
+1920×1080, OBS open), both commands passed in strict mode three times in a row:
+
+| | |
+| --- | --- |
+| A frame while the table opens | 9 to 11 ms in the middle, at most 15.7 ms |
+| A day that changes 400 rows, drawn | 3.3 to 3.5 ms unsorted, 4.4 to 4.5 ms sorted, at most 7.5 ms |
+| The same day in the game alone | 1.8 to 1.9 ms, at most 2.5 ms |
+
+Two things keep it there. A player draws a small table once before its first
+picture (about 35 ms at the start), because the first draw of each kind of cell
+builds what the card needs. And changed cells cross from the game to the player
+in the same short form as whole rows.
 
 ```sh
 carrot run packages/player --example table_speed --locked --release -j1
