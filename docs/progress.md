@@ -2,6 +2,36 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## January 1 - Reference PC timings (#146, #149, #164, #165, #189, #198)
+
+Measured on the [reference PC](reference-hardware.md) with Carrot
+`ad09f0d535b6`, Release builds, while a browser and a music player also ran
+(about 18% CPU). Two budgets failed as first measured and were fixed here.
+
+| Issue | Budget | Measured |
+| --- | --- | --- |
+| #146 charts, 20 lines × 4,800 months | 60 FPS (16.7 ms) | **Was 183 ms** a frame with new data. Now median 5.8 ms, worst 8.0 ms with new data in every frame; 2.7 ms to paint again unchanged |
+| #149 10,000 objects | point 0.1 ms, box 1 ms | Prepared picture: point 0.8–1.1 µs (p99 2.3 µs), box 54–72 µs (p99 142 µs). **The first query after the world or camera changes prepares for 9–12 ms** |
+| #164 50,000 texts | load 500 ms | 46–57 ms; two languages of 50,000 each 93–104 ms |
+| #165 300,000 entities | save costs under 16 ms | **Every tick cost 220 ms** with saves enabled and all rows changing. Now 1.26 ms, as without saves; asking for the save 2.1–2.6 ms; worst tick while it writes 2.7 ms |
+| #189 a field of 10,000 entries in Studio | 0.3 s | 240–257 ms; undo 227 ms |
+| #198 10 systems, 10,000 rows | measured | Unused and read-only `ResMut`: no comparisons, 3.3–3.5 µs a frame. One edit of tracked rows: 2 µs of comparison, against 7–8 ms comparing whole resources |
+
+Repeat them with, from the root:
+
+```sh
+carrot test packages/player --release --locked --ignored "400 years of months" -v
+carrot test packages/render3d --release --locked --ignored "screen selection index" -v
+carrot test packages/player --release --locked --ignored "screen query 10000" -v
+carrot test packages/l10n --release --locked --ignored "50,000 texts load" -v
+carrot run packages/save_io --example busy_world --release --locked
+carrot run packages/save_io --example campaign --release --locked -- 300000
+carrot test editor/desktop --release --locked --ignored "10,000 entries" -v
+carrot run packages/game --example resource_cost --release --locked
+```
+
+The chart benchmark needs `CARROT_WGPU_LIBRARY` to name the graphics library.
+
 ## December 31 - Game screen themes, menus, shortcuts, touch and pointer-free play (#145, #172-#175)
 
 Focused automated tests were added or strengthened for these issues and the Studio
