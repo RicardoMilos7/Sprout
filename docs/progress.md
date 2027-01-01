@@ -2,6 +2,30 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## January 1 - Screen designer (#169)
+
+Radeon RX 7800 XT (DX12), Release, Carrot `ad09f0d535b6`.
+
+- A screen file links `{Hero.Health.hp}` (a component of the entity named `Hero`)
+  and `{Crop.wheat.price}` (a data entry) as it did `{Purse.coins}`, and `Each`
+  over a data type has a row for every entry. They update when the component or
+  the data file changes. `packages/game` 212 passed.
+- Studio offers those links, lists broken ones with their element, sets the
+  columns of tables, charts, windows, tooltips, rich markup, anchors and the
+  game's theme file. `editor/desktop` 268 passed, 1 ignored.
+- `games/menu-demo` is a menu, a settings screen and a ledger in a window made
+  with `sprout game edit-screen`. Its code opens the menu and applies the two
+  settings; nothing else. A Player test clicks the ledger's column headers.
+- `live_screen_refresh`: a saved screen reaches a paused native game in 152 ms,
+  a piece in 216 ms; a bad file keeps the previous one.
+
+```sh
+carrot test games/menu-demo --release --locked
+carrot test packages/player --release --locked "demo ledger"
+carrot test editor/desktop --release --locked screen
+carrot run packages/editor_play --example live_screen_refresh --release --locked -- packages/game
+```
+
 ## January 1 - Lights of 2D scenes on the graphics card (#187)
 
 Radeon RX 7800 XT (DX12), Release. `day_night_lamp` shows a room by day and by
