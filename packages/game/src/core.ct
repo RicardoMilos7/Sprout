@@ -2,7 +2,7 @@
 priv use std.mem
 
 priv use sprout_core.{RuntimeHandle, WorldId}
-priv use sprout_ecs.World
+priv use sprout_ecs.{Edit, World}
 
 priv use changes.{ByValue, Changes, Lens, Presence, Probe, Touch}
 priv use commands.Order
@@ -100,13 +100,30 @@ Core {
             self.lost_logs += 1
             return
         }
-        let mut end = text.len().min(MAX_LOG_BYTES)
-        while !text.is_char_boundary(end) {
-            end -= 1
+        self.logs.push(log_line(level, self.frame, self.system.clone(), text))
+    }
+    /// Add what a system that ran beside others recorded, as if it had recorded
+    /// it here while it ran.
+    fn take_in(&mut self, from: &mut Outbox) {
+        self.world.append_edits(&mut from.edits)
+        for line in mem.replace(&mut from.logs, List<LogLine>.new()).into_iter() {
+            if self.logs.len() >= MAX_LOGS_PER_FRAME {
+                self.lost_logs += 1
+            } else {
+                self.logs.push(line)
+            }
         }
-        self.logs.push(
-            LogLine { level, frame: self.frame, system: self.system.clone(), text: text[0..end].to_string() },
-        )
+        self.lost_logs += from.lost_logs
+        from.lost_logs = 0
+        for (seat, seen) in from.read.iter() {
+            self.read.insert(*seat, *seen)
+        }
+        from.read.clear()
+        for (seat, owner) in from.consumed.iter() {
+            let seen = self.books[owner].seen
+            self.changes.consume(seat, seen)
+        }
+        from.consumed.clear()
     }
     /// Make the queued changes, with those they queue themselves.
     fn settle(&mut self) {
@@ -122,6 +139,43 @@ Core {
                 }
             }
             rounds += 1
+        }
+    }
+}
+
+priv fn log_line(level: LogLevel, frame: u64, system: String, text: str): LogLine {
+    let mut end = text.len().min(MAX_LOG_BYTES)
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    LogLine { level, frame, system, text: text[0..end].to_string() }
+}
+
+/// What a system that runs beside others records for itself. The stage adds it
+/// to the game in schedule order, so the number of threads changes nothing.
+struct Outbox {
+    system: String,
+    logs: List<LogLine>,
+    lost_logs: u32,
+    /// Lent components and resources that somebody watches.
+    edits: List<Edit>,
+    reader_index: u64,
+    /// How far its readers of events have read now.
+    read: Map<u64, u64>,
+    /// Its readers of removals that have asked, and the book of each.
+    consumed: List<(u64, usize)>,
+}
+
+Outbox {
+    fn new(): Outbox {
+        Outbox {
+            system: .new(),
+            logs: .new(),
+            lost_logs: 0,
+            edits: .new(),
+            reader_index: 0,
+            read: .new(),
+            consumed: .new(),
         }
     }
 }
@@ -182,20 +236,108 @@ struct Cell {
     priv at: CPtr<Core>,
     /// Tells this parameter of this system from every other.
     priv seat: u64,
+    /// Where a system that runs beside others records; null when it runs alone.
+    priv out: CPtr<Outbox>,
 }
 
 Cell {
     /// The caller keeps the game at `at` alive and lets one system run at a time.
     unsafe fn new(at: CPtr<Core>, seat: u64): Cell {
-        Cell { at, seat }
+        Cell { at, seat, out: CPtr<Outbox>.null() }
+    }
+    /// For a system that runs beside others. The caller keeps the game at `at`
+    /// and `out` alive until the system returns, runs beside it only systems
+    /// whose `Access` does not conflict with its own, and lets at most one of
+    /// them ask for changes to the game.
+    unsafe fn beside_others(at: CPtr<Core>, seat: u64, out: CPtr<Outbox>): Cell {
+        Cell { at, seat, out }
     }
     fn core(&self): &mut Core {
         unsafe {
-            // SAFETY: `App` runs one system at a time on one thread while it holds the
-            // game exclusively, and `Access` made sure at the start that no two
-            // parameters of a system reach the same data when one changes it. The
+            // SAFETY: the stage holds the game exclusively while systems run, and
+            // `Access` made sure at the start that no two parameters of a system
+            // reach the same data when one changes it. Systems that run at the
+            // same time also do not conflict: they change different columns and
+            // resources, and what every system would share (the log, lent
+            // values that are watched, event cursors) goes to its `Outbox`. The
             // raw pointer keeps every parameter from leaving its thread.
             &mut *self.at
+        }
+    }
+    priv fn own(&self): Option<&mut Outbox> {
+        unsafe {
+            // SAFETY: `beside_others` has the caller keep it alive, and it
+            // belongs to this one system.
+            if self.out.is_null() {
+                Option.None
+            } else {
+                Option.Some(&mut *self.out)
+            }
+        }
+    }
+    /// Write to the log, in the name of the running system.
+    fn write(&self, level: LogLevel, text: str) {
+        match self.own() {
+            Option.Some(out) => {
+                if out.logs.len() >= MAX_LOGS_PER_FRAME {
+                    out.lost_logs += 1
+                } else {
+                    out.logs.push(log_line(level, self.core().frame, out.system.clone(), text))
+                }
+            }
+            Option.None => self.core().write(level, text),
+        }
+    }
+    /// The system that is running.
+    fn system_name(&self): String {
+        match self.own() {
+            Option.Some(out) => out.system.clone(),
+            Option.None => self.core().system.clone(),
+        }
+    }
+    /// A component of one row, lent for a change.
+    fn row_mut<T>(&self, key: usize, table: usize, row: usize): Option<&mut T> {
+        match self.own() {
+            Option.Some(out) => self.core().world.row_mut_into<T>(key, table, row, &mut out.edits),
+            Option.None => self.core().world.row_mut<T>(key, table, row),
+        }
+    }
+    fn resource_mut<T>(&self): Option<&mut T> {
+        match self.own() {
+            Option.Some(out) => self.core().world.resource_mut_into<T>(&mut out.edits),
+            Option.None => self.core().world.resource_mut<T>(),
+        }
+    }
+    /// The entities that lost a `T` since this reader last asked.
+    fn removals<T>(&self): List<Entity> {
+        let (owner, seat) = (self.owner(), self.seat)
+        let since = self.core().books[owner].seen
+        let Option.Some(out) = self.own() else {
+            return self.core().changes.removals<T>(since, seat)
+        }
+        if out.consumed.iter().any(|c| c.0 == seat) {
+            return .new()
+        }
+        out.consumed.push((seat, owner))
+        self.core().changes.lost_since<T>(since)
+    }
+    /// The number of the next event this reader has not heard.
+    fn heard(&self): u64 {
+        if let Option.Some(out) = self.own() {
+            if let Option.Some(n) = out.read.get(&self.seat) {
+                return *n
+            }
+        }
+        match self.core().read.get(&self.seat) {
+            Option.Some(n) => *n,
+            Option.None => 0,
+        }
+    }
+    fn hear(&self, upto: u64) {
+        let seat = self.seat
+        match self.own() {
+            Option.Some(out) => { out.read.insert(seat, upto) }
+            Option.None => { self.core().read.insert(seat, upto) }
         }
     }
     fn share(&self): Cell {
@@ -204,19 +346,27 @@ Cell {
     /// The way in for the parameter `n` places further.
     fn beside(&self, n: u64): Cell {
         // SAFETY: the same live world as this cell, on the same thread.
-        unsafe { Cell { at: self.at, seat: self.seat + n } }
+        unsafe { Cell { at: self.at, seat: self.seat + n, out: self.out } }
     }
     fn owner(&self): usize {
         ((self.seat >> 32) - 1) as usize
     }
     /// Readers nested in parameter bundles get independent stable cursors, too.
     fn reader(&self): Cell {
-        let core = self.core()
-        core.reader_index += 1
-        if core.reader_index > 0xffffffff {
+        let ix = match self.own() {
+            Option.Some(out) => {
+                out.reader_index += 1
+                out.reader_index
+            }
+            Option.None => {
+                let core = self.core()
+                core.reader_index += 1
+                core.reader_index
+            }
+        }
+        if ix > 0xffffffff {
             panic("too many event readers")
         }
-        let ix = core.reader_index
         let mut next = self.share()
         next.seat = (self.seat & 0xffffffff00000000) | ix
         next
@@ -224,12 +374,17 @@ Cell {
     fn seat(&self): u64 {
         self.seat
     }
+    /// Where the game is, for a cell that is made again on another thread.
+    unsafe fn game(&self): CPtr<Core> {
+        self.at
+    }
 }
 
 /// Something a system can ask for by naming its type as a parameter.
 interface SystemParam {
     /// Say what is read and what is changed.
     fn access(out: &mut Access) {
+        out.bundle()
         for f in Self.fields {
             declare_member<f.Type>(out)
         }
@@ -282,6 +437,14 @@ struct Access {
     priv open: bool,
     // Inside an `Or`, where no filter holds for certain.
     priv unsure: usize,
+    // Parameters that can work beside other systems, and the bundles that only
+    // hold parameters. Together they are `arity` when every parameter can.
+    priv lent: usize,
+    priv bundles: usize,
+    // A value that cannot be moved to or shared with another thread.
+    priv held_back: bool,
+    // What is read or changed without a claim, such as by `Changed<T>`.
+    priv hazards: List<(String, bool)>,
 }
 
 Access {
@@ -304,7 +467,34 @@ Access {
             ban: .new(),
             open: false,
             unsure: 0,
+            lent: 0,
+            bundles: 0,
+            held_back: false,
+            hazards: .new(),
         }
+    }
+    /// A parameter that reaches nothing another system could change while it runs,
+    /// but what it claims.
+    fn lend(&mut self) {
+        self.lent += 1
+    }
+    /// The same, for one that hands values of `T` to the system.
+    fn lend_of<T>(&mut self) {
+        self.guard<T>()
+        self.lend()
+    }
+    priv fn guard<T>(&mut self) {
+        if !implements<T, Send>() || !implements<T, Sync>() {
+            self.held_back = true
+        }
+    }
+    /// A struct of parameters, which holds nothing of its own.
+    fn bundle(&mut self) {
+        self.bundles += 1
+    }
+    /// Whether a system with these parameters can run on another thread.
+    fn shareable(&self): bool {
+        !self.exclusive && !self.held_back && self.lent + self.bundles == self.arity
     }
     fn begin_query(&mut self) {
         self.need.push(.new())
@@ -326,6 +516,7 @@ Access {
         )
     }
     fn component<T>(&mut self, change: bool, always: bool) {
+        self.guard<T>()
         self.claim<T>("component", change)
         self.watch<T>()
         if always {
@@ -374,12 +565,16 @@ Access {
     }
     fn track<T>(&mut self, res: bool, values: bool, removed: bool) {
         self.window = self.window || !res
+        if values {
+            self.hazards.push((format("{} {}", if res { "resource" } else { "component" }, T.path), false))
+        }
         self.probes.push(Lens<T> { res, values, removed })
         if removed {
             self.named.push(format("component {}", T.path))
         }
     }
     fn by_value<T>(&mut self) {
+        self.hazards.push((format("component {}", T.path), false))
         self.probes.push(ByValue<T> {})
         self.watch<T>()
         self.named.push(format("component {}", T.path))
@@ -424,6 +619,8 @@ Access {
         self.look<Mark>()
     }
     fn state<T>(&mut self) {
+        // It can ask for another state, and the last request wins.
+        self.hazards.push((format("state {}", T.path), true))
         self.named.push(format("state {}", T.path))
     }
     /// Makes and changes textures, meshes and buffers.
@@ -445,12 +642,23 @@ Access {
         }
         out
     }
-    /// Cross-system hazard for owned kernels. Unlike the same-system alias
-    /// checker this errs on the side of sequential execution for any overlap.
+    /// Cross-system hazard. Unlike the same-system alias checker this errs on
+    /// the side of sequential execution for any overlap.
     fn conflicts_with(&self, other: &Access): bool {
         self.exclusive
             || other.exclusive
-            || self.claims.iter().any(|a| { other.claims.iter().any(|b| a.what == b.what && (a.change || b.change)) })
+            // Every system has its own `Local`.
+            || self.claims.iter().any(|a| { !a.what.starts_with("local ") && other.touches(a.what.as_str(), a.change) })
+            || self.hazards.iter().any(|h| other.touches(h.0.as_str(), h.1))
+    }
+    // Whether it reads `what`, or changes it when `change` is false.
+    priv fn touches(&self, what: str, change: bool): bool {
+        self.claims.iter().any(|c| c.what.as_str() == what && (c.change || change))
+            || self.hazards.iter().any(|h| h.0.as_str() == what && (h.1 || change))
+    }
+    // Whether it changes one of these claims.
+    fn changes_any(&self, these: [String]): bool {
+        self.claims.iter().any(|c| c.change && these.iter().any(|t| *t == c.what))
     }
     /// Whether it changes anything that it names.
     fn writes(&self): bool {

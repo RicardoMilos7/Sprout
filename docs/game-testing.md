@@ -73,6 +73,57 @@ image mappings* in that test, not all forms of retained heap memory.
 
 ## Parallel game systems
 
+### Systems that share no data run at the same time
+
+Systems of one phase run on several threads by themselves; nothing has to be
+written for it. The game does the same as on one thread: saved games and logs
+are identical for every number of threads.
+
+What a system shares comes from its parameters. Two systems that only read a
+component or a resource can run together. One that changes it (`&mut`,
+`ResMut`, `EventWriter`, `State`) does not run beside another that uses it, and
+`Changed<T>` and `Index<T>` count as reading `T`.
+
+Systems run together only when they follow each other in schedule order, the
+order of their files and lines. Such a group ends:
+
+- before a system that shares data with one already in it;
+- before a system that follows one changing a relation, because a relation that
+  breaks is removed and that changes the order in which queries see entities;
+- after a system with `Commands`, because what it asks for is done before the
+  next system runs, and after one whose events or relations can set off an
+  observer;
+- between two systems that `after` or `before` puts in order, and between groups
+  that are ordered;
+- at a system that a condition (`run_if`) decides on.
+
+A system with `Exclusive`, `Screens`, `Graphics`, `Tiles`, `PhysicsQueries` or
+`KeptRows` runs alone, as before, and so do observers. A system also runs alone
+when its function or a value it is given cannot move to another thread. In a
+game with such a component or resource, systems with `Commands` run alone too.
+
+There is a thread for each processor, up to 8. `app.set_workers(n)` changes the
+number, from `#[app_setup]` for example; 0 or 1 runs everything on one thread,
+as browser and WASI builds always do. Waking the threads costs time, so a group
+that would gain less than 60 µs, judged by what its systems took last time, runs
+on one thread. `app.set_batch_floor(0.0)` always uses the threads.
+
+Systems that run together have no order between them, so do not rely on the
+order of effects outside the game's data, such as `println` or a counter of your
+own. Write `after` or `before` where that matters. The profile in World → Cost
+shows which threads ran each system and how long the tick waited for them.
+
+```sh
+carrot run packages/game --example parallel_systems --locked --release
+```
+
+On Windows 11 with a Ryzen 7 5800X3D and 8 threads, four systems that each
+work through 100,000 entities took a median 38.5 ms per tick on one thread and
+10.3 ms by default, with the same saved game. 32 small systems over 100
+entities took 0.35 ms either way.
+
+### Row maps
+
 In an ordinary Studio or CLI game, annotate an owned row function. The game
 build discovers it and generates the registration; no handwritten App or glue
 file is needed. The first parameter and return are the same component, the
@@ -123,9 +174,8 @@ app.parallel_rows<Growth, Sun>(SystemNote.new("grow"), |g, sun| Growth { n: g.n 
 ```
 
 These two maps can overlap: both read Sun, but each writes a different type.
-A later map that reads Heat waits for `warm`. Explicit dependencies, groups,
-state gates, conditions, ordinary callbacks with arbitrary game parameters,
-and observer delivery stay serial. Browser targets and apps without a usable
+A later map that reads Heat waits for `warm`. Maps follow the rules above for
+which systems run together. Browser targets and apps without a usable
 worker pool keep the inline path. `Stage.parallel_stats()` reports completed
 parallel batches and the worker bitmask, not an estimated speedup. Copying
 and publishing rows has a cost, so use the ordinary query API for cheap work.
@@ -252,9 +302,9 @@ checks the declared access metadata. Independent systems in the same phase
 enter persistent workers with owned snapshots, never a shared Stage, Cell
 or World. Changed flags describe the original call window; a worker only
 publishes a mutable resource if its normal `write()` accessor was used.
-Publish order is independent of completion order. Access conflicts, explicit
-ordering, gates, observers, and browser builds remain serial barriers. The
-same handler directly accesses the live world on a serial fallback.
+Publish order is independent of completion order. The rules above say which
+systems run together, and browser builds run them all on one thread. The same
+handler directly accesses the live world on a serial fallback.
 
 This lane copies inputs once per parallel dispatch, so reserve it for systems
 whose calculation outweighs their snapshot cost; it is not an allocation-free

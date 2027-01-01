@@ -10,6 +10,7 @@ qualification.
 
 ### Added
 
+- Systems of one phase that share no data now run on several threads by themselves, with the same saves and logs as on one thread. By default there is a thread for each processor, up to 8 (`App.set_workers`). Systems that run together have no order for effects outside the game's data, such as `println`; state one with `after` or `before` where that matters (#157).
 - Independent ordinary list-resource systems can opt in to persistent native workers with `#[system, parallel_resources]` and the regular `ResMut<W>, Res<R>` signature. Workers own their inputs, publish changes in serial schedule order, and use the same direct serial handler in the browser or at barriers (#157).
 
 - Game screens can show made textures, embed 2D and 3D cameras, and draw a named custom element from simple marks. Unchanged captures and drawing geometry are retained; pointer presses report the original drawing coordinates (#196). See [game drawing](docs/game-drawing.md#textures-in-game-screens).

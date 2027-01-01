@@ -228,9 +228,9 @@ always world-space; hosts must not apply the parent a second time.
 `Phase.First`, `Phase.Update` (the usual one) and `Phase.Last`. In a phase, systems run
 in the order of their files and lines; `after("walk")` and `before("walk")` change
 that: `#[system, after("walk")]`. Marks such as `after` are imported from `sprout_game`
-like everything else. Systems run one after another. One that
-goes through many entities can use several threads with
-[`parallel_rows`](../../docs/game-testing.md#parallel-game-systems).
+like everything else. Systems that share no data
+[run at the same time](../../docs/game-testing.md#parallel-game-systems), with the
+same result as one after another.
 
 ## Already there
 

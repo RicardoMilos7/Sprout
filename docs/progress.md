@@ -828,8 +828,8 @@ result 18 and the named-tick result 9. The real Stage smoke on this host took **
 (0.717 ms queued), while the owner completed 1,000 nonblocking polls in
 **0.490 ms** without changing the last committed logical state. It then
 received the new transform exactly once. This measures a headless CPU
-path, not display latency. Ordinary Cell-based systems still run serially;
-the pre-existing access-checked row-kernel pool is a separate path.
+path, not display latency. (Ordinary systems that share no data have since
+been made to run at the same time; see the end of this section.)
 
 Normal native exports use the background Stage owner. While it runs, input
 edges are retained until a job is accepted, the existing last frame is
@@ -875,6 +875,17 @@ Windows x64, Apple Silicon macOS and WASI; those are not native timings.
 
 ```sh
 carrot run packages/game --example ordered_query --locked -j1
+```
+
+Ordinary systems that share no data run at the same time, each recording its
+logs, event positions and lent values for itself until they are added to the
+game in schedule order. On Windows x86-64 (Ryzen 7 5800X3D), the `sprout_game`
+tests compare the saves and logs of 30 ticks of a game with queries, events,
+locals, commands, change filters and observers on 1, 2 and 8 threads.
+
+```sh
+carrot test packages/game "parallel" --locked
+carrot run packages/game --example parallel_systems --locked --release
 ```
 
 ## Evidence conventions

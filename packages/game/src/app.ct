@@ -473,8 +473,19 @@ priv fn declare<P: SystemParam>(access: &mut Access) {
 priv fn fetch<P: SystemParam>(cell: &Cell): P {
     P.fetch(cell)
 }
+// A worker for each processor, up to 8: game systems of one batch are few.
+priv fn processors(): usize {
+    if target.os == target.Os.Browser || target.os == target.Os.Wasi {
+        1
+    } else {
+        thread.available_parallelism().min(8)
+    }
+}
 struct App {
     priv worker_limit: usize,
+    // Some component or resource cannot be moved to another thread.
+    tied: bool,
+    batch_floor: f32,
     priv live_limit: usize,
     turn_protocol: Option<turns.Protocol>,
     priv setup_problem: Option<String>,
@@ -591,8 +602,10 @@ App {
         })
     }
 
-    /// Number of persistent native workers allowed for pure component kernels.
-    /// Zero or one uses the owner thread; browser/WASI always execute inline.
+    /// Number of persistent native workers that systems without a conflict can
+    /// run on: by default one for each processor, up to 8. Zero or one uses the
+    /// owner thread; browser/WASI always execute inline. What a game does is the
+    /// same for every number.
     fn set_workers(&mut self, workers: usize): Result<()> {
         if workers > 64 {
             return refuse(StageError.Field("worker count must be 0..64".to_string()))
@@ -603,6 +616,12 @@ App {
     fn worker_count(&self): usize {
         self.worker_limit
     }
+    /// Waking the workers costs time. A batch of ordinary systems runs on the
+    /// owner thread when, as they last ran, workers would have saved less than
+    /// this many microseconds: by default 60. Zero always uses the workers.
+    fn set_batch_floor(&mut self, micros: f32) {
+        self.batch_floor = micros
+    }
     /// Install a native or alternate physics adapter before constructing the stage.
     fn install_physics(&mut self, backend: any PhysicsBackend) {
         self.physics_backend = Option.Some(backend)
@@ -611,7 +630,9 @@ App {
     /// A game with only what every game has.
     fn new(): App {
         let mut app = App {
-            worker_limit: 2,
+            worker_limit: processors(),
+            batch_floor: kernels.WORTH_MICROS,
+            tied: false,
             live_limit: wire.DEFAULT_LIVE_ENTITIES,
             turn_protocol: Option.None,
             setup_problem: Option.None,
@@ -743,7 +764,15 @@ App {
         self.known.push(format("data {}", T.path))
         self.tables.push(TableOf<T> { name: name.to_string() })
     }
+    // Values of a type that cannot leave its thread are only made and handed
+    // over on the owner thread: see `kernels.widths`.
+    priv fn note_type<T>(&mut self) {
+        if !implements<T, Send>() {
+            self.tied = true
+        }
+    }
     fn component<T: Component>(&mut self, name: str) {
+        self.note_type<T>()
         self.names.insert(T.path.to_string(), name.to_string())
         self.known.push(format("component {}", T.path))
         self.kind_names.push(name.to_string())
@@ -772,6 +801,7 @@ App {
             }))
     }
     fn resource<T: Component>(&mut self, name: str) {
+        self.note_type<T>()
         self.known.push(format("resource {}", T.path))
         self.shelf_names.push(name.to_string())
         self.shelves.push(ShelfOf<T> { name: name.to_string() })
@@ -829,6 +859,23 @@ App {
     priv fn enlist(&mut self, note: SystemNote, access: Access, run: FnMut(&Cell)) {
         self.systems.push(System { note, access, run, group: Option.None, condition: Option.None, work: Option.None })
     }
+    // `run` captures nothing but the `F` that it calls, so it can move to
+    // another thread where `F` can.
+    priv fn place<F>(&mut self, note: SystemNote, access: Access, run: FnMut(&Cell)) {
+        if implements<F, Send>() && access.shareable() {
+            let lane = kernels.system_lane(run)
+            self.systems.push(System {
+                note,
+                access,
+                run: |_| {},
+                group: Option.None,
+                condition: Option.None,
+                work: Option.Some(lane),
+            })
+        } else {
+            self.enlist(note, access, run)
+        }
+    }
     /// Register a named group. Its ordering is independent of declaration order.
     fn group(&mut self, group: SystemGroup) {
         self.groups.push(group)
@@ -842,7 +889,7 @@ App {
         for p in F.params {
             declare<p.Type>(&mut access)
         }
-        self.enlist(note, access, |cell: &Cell| {
+        self.place<F>(note, access, |cell: &Cell| {
             let _ = handler(for p in F.params { fetch<p.Type>(&cell.beside(p.index as u64)) })
         })
     }
@@ -911,13 +958,13 @@ App {
     }
     fn system0<Run: FnMut()>(&mut self, note: SystemNote, system: Run) {
         let mut go = system
-        self.enlist(note, Access.new(), |_: &Cell| { go() })
+        self.place<Run>(note, Access.new(), |_: &Cell| { go() })
     }
     fn system1<A: SystemParam, Run: FnMut(A)>(&mut self, note: SystemNote, system: Run) {
         let mut access = Access.new()
         declare<A>(&mut access)
         let mut go = system
-        self.enlist(note, access, |cell: &Cell| {
+        self.place<Run>(note, access, |cell: &Cell| {
             let a_cell = cell.beside(0)
             let a = A.fetch(&a_cell)
             go(a)
@@ -928,7 +975,7 @@ App {
         declare<A>(&mut access)
         declare<B>(&mut access)
         let mut go = system
-        self.enlist(note, access, |cell: &Cell| {
+        self.place<Run>(note, access, |cell: &Cell| {
             let a_cell = cell.beside(0)
             let a = A.fetch(&a_cell)
             let b_cell = cell.beside(1)
@@ -946,7 +993,7 @@ App {
         declare<B>(&mut access)
         declare<C>(&mut access)
         let mut go = system
-        self.enlist(note, access, |cell: &Cell| {
+        self.place<Run>(note, access, |cell: &Cell| {
             let a_cell = cell.beside(0)
             let a = A.fetch(&a_cell)
             let b_cell = cell.beside(1)
@@ -967,7 +1014,7 @@ App {
         declare<C>(&mut access)
         declare<D>(&mut access)
         let mut go = system
-        self.enlist(note, access, |cell: &Cell| {
+        self.place<Run>(note, access, |cell: &Cell| {
             let a_cell = cell.beside(0)
             let a = A.fetch(&a_cell)
             let b_cell = cell.beside(1)
@@ -994,7 +1041,7 @@ App {
         declare<D>(&mut access)
         declare<E>(&mut access)
         let mut go = system
-        self.enlist(note, access, |cell: &Cell| {
+        self.place<Run>(note, access, |cell: &Cell| {
             let a_cell = cell.beside(0)
             let a = A.fetch(&a_cell)
             let b_cell = cell.beside(1)
@@ -1025,7 +1072,7 @@ App {
         declare<E>(&mut access)
         declare<F>(&mut access)
         let mut go = system
-        self.enlist(note, access, |cell: &Cell| {
+        self.place<Run>(note, access, |cell: &Cell| {
             let a_cell = cell.beside(0)
             let a = A.fetch(&a_cell)
             let b_cell = cell.beside(1)
@@ -1060,7 +1107,7 @@ App {
         declare<F>(&mut access)
         declare<G>(&mut access)
         let mut go = system
-        self.enlist(note, access, |cell: &Cell| {
+        self.place<Run>(note, access, |cell: &Cell| {
             let a_cell = cell.beside(0)
             let a = A.fetch(&a_cell)
             let b_cell = cell.beside(1)
@@ -1099,7 +1146,7 @@ App {
         declare<G>(&mut access)
         declare<H>(&mut access)
         let mut go = system
-        self.enlist(note, access, |cell: &Cell| {
+        self.place<Run>(note, access, |cell: &Cell| {
             let a_cell = cell.beside(0)
             let a = A.fetch(&a_cell)
             let b_cell = cell.beside(1)

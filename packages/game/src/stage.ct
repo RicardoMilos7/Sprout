@@ -197,6 +197,9 @@ struct Stage {
     priv phases: [(usize, usize); 5],
     priv batch_width: List<usize>,
     priv runner: Option<kernels.Runner>,
+    // Reused for each batch: the systems of it that run, and what they took last.
+    priv members: List<usize>,
+    priv costs: List<Option<f32>>,
     priv worker_stats: (u64, u64),
     // Only while a saved game is taken over.
     priv losses: List<Loss>,
@@ -510,7 +513,36 @@ Stage {
             group_cache.push(Option.None)
             group_keys.push(format("group:{}", g.name))
         }
-        let batch_width = kernels.widths(app.systems.as_slice(), app.observers.is_empty() && app.worker_count() >= 2)
+        // With observers, an event sent to one and a relation that changes are
+        // delivered before the next system runs.
+        let mut telling = List<String>.new()
+        if !app.observers.is_empty() {
+            for observer in app.observers.iter() {
+                for trigger in observer.access.triggers.iter() {
+                    if trigger.kind == TriggerKind.Event {
+                        telling.push(format("events {}", trigger.path))
+                    }
+                }
+            }
+            for lane in home.get().relations.iter() {
+                telling.push(format("component {}", lane.path))
+            }
+        }
+        let relations: List<String> = home
+            .get()
+            .relations
+            .iter()
+            .map(|lane| format("component {}", lane.path))
+            .collect()
+        let batch_width = kernels.widths(
+            app.systems.as_slice(),
+            app.groups.as_slice(),
+            app.group_checks.as_slice(),
+            telling.as_slice(),
+            relations.as_slice(),
+            app.tied,
+            app.worker_count() >= 2,
+        )
         let mut max_width: usize = 1
         for width in batch_width.iter() {
             max_width = max_width.max(width)
@@ -548,6 +580,8 @@ Stage {
                 phases,
                 batch_width,
                 runner,
+                members: .new(),
+                costs: .new(),
                 worker_stats: (0, 0),
                 losses: .new(),
                 watched,
@@ -1614,49 +1648,71 @@ Stage {
         while at < end {
             let i = at
             let width = self.batch_width[i]
-            if width > 1 && self.runner.is_some() && self.batch_enabled(i, width) {
+            if width > 1 && self.runner.is_some() {
                 self.run_batch(i, width)
                 at += width
                 continue
             }
             at += 1
-            let note = &self.app.systems[i].note
-            if let Option.Some(gate) = note.gate {
-                if gate.moment != StateMoment.During
-                    || !self.home.get().states.iter().any(|s| s.name == gate.of && s.active == gate.choice) {
-                    continue
-                }
+            if self.gate_open(i) {
+                self.run_system(i)
             }
-            self.run_system(i)
         }
     }
-    priv fn batch_enabled(&self, first: usize, count: usize): bool {
-        if self.off.is_empty() {
+    // Whether the state that a system of a phase waits for, if any, is the active one.
+    priv fn gate_open(&self, i: usize): bool {
+        let Option.Some(gate) = self.app.systems[i].note.gate.as_ref() else {
             return true
         }
-        for i in first..first + count {
-            if self.is_off(self.app.systems[i].note.name.as_str()) {
-                return false
-            }
-        }
-        true
+        gate.moment == StateMoment.During
+            && self.home.get().states.iter().any(|s| s.name == gate.of && s.active == gate.choice)
+    }
+    // Whether a system of a batch is to run: nothing that a batch does can change this.
+    priv fn due(&self, i: usize): bool {
+        let system = &self.app.systems[i]
+        !self.is_off(system.note.name.as_str())
+            && (system.group.is_none() || !self.off.contains(&self.group_keys[system.group.unwrap()]))
+            && self.gate_open(i)
     }
     /// The published order never depends on which worker finished first.
     /// These callbacks receive owned data only, not a Cell or World.
     priv fn run_batch(&mut self, first: usize, count: usize) {
+        let mut members = mem.replace(&mut self.members, .new())
+        let mut costs = mem.replace(&mut self.costs, .new())
+        members.clear()
+        costs.clear()
+        for i in first..first + count {
+            if self.due(i) {
+                members.push(i)
+                costs.push(self.app.systems[i].work.as_ref().unwrap().cost())
+            }
+        }
+        if members.len() < 2 || !kernels.worth(costs.as_slice(), self.app.batch_floor) {
+            for i in members.iter() {
+                self.run_system(i)
+            }
+        } else {
+            self.run_together(members.as_slice())
+        }
+        self.members = members
+        self.costs = costs
+    }
+    priv fn run_together(&mut self, members: [usize]) {
         self.home.get_mut().flush_changes()
         let mut runner = self.runner.take().unwrap()
         runner.begin()
-        for i in first..first + count {
+        for i in members {
             let mut work = self.app.systems[i].work.take().unwrap()
-            work.prepare(self.home.get(), i)
+            self.home.get_mut().system = self.app.systems[i].note.name.clone()
+            let cell = self.home.cell((i as u64 + 1) << 32)
+            work.prepare(&cell, i)
             runner.submit(work)
         }
         let waiting = time.Instant.now()
         runner.execute()
         self.parallel_wait_ns = self.parallel_wait_ns.saturating_add(waiting.elapsed().as_nanos())
-        for j in 0..count {
-            let i = first + j
+        for j in 0..members.len() {
+            let i = members[j]
             self.worker_lanes[i] = self.worker_lanes[i] | (1 << runner.worker_at(j))
             let mut work = runner.take(j)
             // Recreate the serial reader cutoff and edit order even when work
@@ -1665,12 +1721,22 @@ Stage {
             // this system's next change window and saved reader receipt.
             self.home.get_mut().flush_changes()
             let cutoff = self.home.get().changes.serial
-            work.publish(&mut self.home.get_mut().world)
+            self.home.get_mut().system = self.app.systems[i].note.name.clone()
+            work.publish(self.home.get_mut())
             self.micros[i] += work.elapsed()
             self.app.systems[i].work = Option.Some(work)
             self.dirty_after(i, false)
             self.home.get_mut().books[i].seen = cutoff
+            // Only the last system of a batch can have asked for changes or
+            // told an observer something.
+            let last = j + 1 == members.len()
+            if last {
+                self.drain_world_orders()
+            }
             self.home.get_mut().refresh_relations()
+            if last {
+                self.notify()
+            }
         }
         self.worker_stats = (runner.batches, runner.mask)
         self.runner = Option.Some(runner)
