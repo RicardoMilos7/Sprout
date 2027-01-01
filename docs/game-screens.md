@@ -86,12 +86,23 @@ A system can also make a screen itself, with `screens.show("note", Ui.text("Save
 }
 ```
 
-`{Purse.coins}` is a field of a resource and needs no code. Everything else is given by a
-system: `screens.set("welcome", "wares", "Seeds, Pots")` a value, and
-`screens.fill("ledger", "accounts", &rows)` a list. An element with `Each` is there once for
-each row of that list, and the fields of the row are its values. `ValueFrom`, `OnFrom`,
-`EnabledIf` and `VisibleIf` take the name of a value. Open a screen with
-`screens.open("welcome")`; a value is set after that.
+Three kinds of names need no code, and the screen changes when what they name changes:
+
+| Name | Is |
+| --- | --- |
+| `{Purse.coins}` | A field of a resource |
+| `{Hero.Health.hp}` | A field of a component of the entity named `Hero` |
+| `{Crop.wheat.price}` | A field of the [data entry](game-data.md) `wheat` of type `Crop` |
+
+An element with `Each` is there once for each row of a list, and the fields of the row are its
+values. A list named after a data type, such as `"Each": "Crop"`, has a row for every entry;
+`{entry}` is the entry's name and makes a good `key`. Give an entity that a screen names a name
+of its own: of several with one name, one is taken.
+
+Everything else is given by a system: `screens.set("welcome", "wares", "Seeds, Pots")` a value,
+and `screens.fill("ledger", "accounts", &rows)` a list. `ValueFrom`, `OnFrom`, `EnabledIf` and
+`VisibleIf` take the name of a value. Open a screen with `screens.open("welcome")`; a value is
+set after that.
 Studio's **Repeat from example lists** creates the same `Each`/table `each`
 settings from actual loaded sample rows. Choose a stable field that has a unique,
 nonempty value in each example row. An authored table has only one template row:
@@ -116,9 +127,12 @@ emits only a retained `Change`; unchanged files stay mounted, deleted file-backe
 screens close, and malformed edits leave the previous accepted book running with
 an error in Studio's console. This also works while paused, without a simulation
 step, restart, or change to the frame counter. The separate unsaved designer
-preview is not a running-game edit until Save publishes it. Arbitrary component
-and data-definition picker links and the full physical GUI gates remain tracked
-in [#169](https://github.com/RicardoMilos7/Sprout/issues/169).
+preview is not a running-game edit until Save publishes it.
+
+**Link to game values** offers the fields of resources, of the components of named entities
+in the saved scenes and prefabs, and of data entries, and shows only what fits the element.
+The preview shows the values of the data files, and repeats over a data type without example
+input. After a change to a scene, **Refresh files** reads it again.
 
 The development shared-library screen-refresh request uses Stage ABI **16**;
 rebuild old game libraries. The ordinary packaged runtime does not watch developer
