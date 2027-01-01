@@ -137,8 +137,14 @@ input. After a change to a scene, **Refresh files** reads it again.
 
 The settings of the chosen element follow it: its tooltip; whether a window blocks the rest and
 can be closed; the title, kind and series of a chart; and for a table its columns (title,
-width, what the template row shows, whether the player sorts by it), search tools and wrapping.
-**Properties JSON** holds every other setting.
+width, what the template row shows, whether the player sorts by it), search tools and wrapping;
+and for a text its rich markup. The root of a screen can be anchored to any side, corner or the
+middle. **Properties JSON** holds every other setting.
+
+**Broken links** lists every linked field that the game no longer has, or that has a type the
+element cannot show, with the element's place in the tree; choose one to go to it.
+**Game theme** sets `data/ui/game-theme.json` (palette, font, high contrast, reduced motion,
+scale and tokens). It is saved at once, and only when the game can load the result.
 
 The development shared-library screen-refresh request uses Stage ABI **16**;
 rebuild old game libraries. The ordinary packaged runtime does not watch developer
