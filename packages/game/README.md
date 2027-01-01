@@ -791,6 +791,11 @@ must be enabled first; the larger pretty JSON still obeys the game's selected
 byte limit. The native background writer performs either serialization after
 the immutable snapshot is taken.
 
+Asking for a save copies the kept values, and ticks pay nothing in between. A
+kept type is copied field by field, so give a struct that is a field of a large
+kept component or resource `: Clone`; without it that type is written out on the
+game's thread as the save is asked for ([measured](../save_io/README.md#campaign-saves)).
+
 ```carrot
 use sprout_game.{Commands, Param, SlotNotes, SlotPicture}
 

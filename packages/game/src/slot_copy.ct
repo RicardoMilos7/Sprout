@@ -1,0 +1,320 @@
+//! What a campaign save keeps, copied out of the world when it is asked for. The
+//! copies are turned into the document on the save thread, so a running game
+//! pays for a save when it makes one, and not in any other tick.
+priv use sprout_ecs.World
+
+priv use save_pack.{SlotAudio, SlotLimit, SlotMod, SlotMoment, SlotPack, SlotParents}
+priv use slots.{SaveArea, SlotData, SlotEntity}
+priv use value.{Component, copyable, duplicate, fields_of}
+priv use wire.Part
+
+/// The values of one kept type, as they were.
+interface Held requires Send {
+    fn len(&self): usize
+    /// The entity that has the value at `at`; 0 for a resource.
+    fn id(&self, at: usize): u64
+    fn part(&self, at: usize): Part
+}
+
+// Copies of the values, still to be written out.
+priv struct Values<T> {
+    name: String,
+    ids: List<u64>,
+    values: List<T>,
+}
+Values<T> : Held where T: Component + Send {
+    fn len(&self): usize {
+        self.values.len()
+    }
+    fn id(&self, at: usize): u64 {
+        self.ids[at]
+    }
+    fn part(&self, at: usize): Part {
+        Part { name: self.name.clone(), fields: fields_of(&self.values[at]) }
+    }
+}
+
+// Values written out at once, because their type cannot be copied.
+priv struct Written {
+    ids: List<u64>,
+    parts: List<Part>,
+}
+Written : Held {
+    fn len(&self): usize {
+        self.parts.len()
+    }
+    fn id(&self, at: usize): u64 {
+        self.ids[at]
+    }
+    fn part(&self, at: usize): Part {
+        self.parts[at].clone()
+    }
+}
+
+/// A resource that was written out at once.
+fn written_resource(part: Part): any Held {
+    Written { ids: [0 as u64].to_list(), parts: [part].to_list() }
+}
+
+/// Every component of type `T` there is, dense or sparse.
+fn held_components<T: Component>(world: &World, name: str): any Held {
+    if implements<T, Send>() {
+        if copyable<T>() {
+            let mut ids = List<u64>.new()
+            let mut values = List<T>.new()
+            if let Option.Some(column) = world.sparse_column<T>() {
+                ids.reserve(column.len())
+                values.reserve(column.len())
+                for at in 0..column.len() {
+                    if let Option.Some(id) = world.sparse_id<T>(at) {
+                        ids.push(id.object())
+                        // The copy is what a save is.
+                        // lint: allow(large_copy_in_loop)
+                        values.push(duplicate(&column[at]))
+                    }
+                }
+            } else {
+                for table in 0..world.archetype_count() {
+                    let Option.Some(column) = world.read_column<T>(table) else {
+                        continue
+                    }
+                    let holders = world.table_ids(table)
+                    ids.reserve(column.len())
+                    values.reserve(column.len())
+                    for at in 0..column.len() {
+                        ids.push(holders[at].object())
+                        // The copy is what a save is.
+                        // lint: allow(large_copy_in_loop)
+                        values.push(duplicate(&column[at]))
+                    }
+                }
+            }
+            return Values<T> { name: name.to_string(), ids, values }
+        }
+    }
+    let mut ids = List<u64>.new()
+    let mut parts = List<Part>.new()
+    if let Option.Some(column) = world.sparse_column<T>() {
+        for at in 0..column.len() {
+            if let Option.Some(id) = world.sparse_id<T>(at) {
+                ids.push(id.object())
+                parts.push(Part { name: name.to_string(), fields: fields_of(&column[at]) })
+            }
+        }
+    } else {
+        for table in 0..world.archetype_count() {
+            let Option.Some(column) = world.read_column<T>(table) else {
+                continue
+            }
+            let holders = world.table_ids(table)
+            for at in 0..column.len() {
+                ids.push(holders[at].object())
+                parts.push(Part { name: name.to_string(), fields: fields_of(&column[at]) })
+            }
+        }
+    }
+    Written { ids, parts }
+}
+
+/// One resource, copied if it can be.
+fn held_resource<T: Component>(value: &T, name: str): any Held {
+    if implements<T, Send>() {
+        if copyable<T>() {
+            let mut values = List<T>.with_capacity(1)
+            values.push(duplicate(value))
+            return Values<T> { name: name.to_string(), ids: [0 as u64].to_list(), values }
+        }
+    }
+    written_resource(Part { name: name.to_string(), fields: fields_of(value) })
+}
+
+/// A kept type's values and the number of fields each of them has to write.
+struct Kept {
+    fields: usize,
+    values: any Held,
+}
+Kept {
+    // A value that cannot be written would be lost without anybody knowing.
+    priv fn part(&self, at: usize): Result<Part, String> {
+        let part = self.values.part(at)
+        if part.fields.len() != self.fields {
+            return Result.Err(format("not all fields of {} could be saved", part.name))
+        }
+        Result.Ok(part)
+    }
+}
+
+/// Which entities there were and which was whose parent.
+struct Family {
+    ids: List<u64>,
+    links: List<(u64, u64)>,
+}
+
+/// Immutable sendable input to a disk or encoding worker. `document` is
+/// deliberately not called on the simulation thread by a native save host.
+struct SlotFreeze {
+    game: String,
+    schema: u32,
+    components: List<Kept>,
+    resources: List<Kept>,
+    family: Option<Family>,
+    clock: Option<SlotMoment>,
+    mods: Option<Shared<List<SlotMod>>>,
+    audio: List<SlotAudio>,
+    limit: SlotLimit,
+}
+SlotFreeze {
+    /// How many entities the save has.
+    fn entity_count(&self): usize {
+        if let Option.Some(family) = self.family.as_ref() {
+            return family.ids.len()
+        }
+        let mut ids = List<u64>.new()
+        for kept in self.components.iter() {
+            ids.reserve(kept.values.len())
+            for at in 0..kept.values.len() {
+                ids.push(kept.values.id(at))
+            }
+        }
+        ids.sort()
+        let mut count: usize = 0
+        for i in 0..ids.len() {
+            if i == 0 || ids[i] != ids[i - 1] {
+                count += 1
+            }
+        }
+        count
+    }
+    /// Attach only bounded host metadata.
+    fn with_audio(self, receipts: List<SlotAudio>): SlotFreeze {
+        let mut out = self
+        out.audio = receipts
+        out
+    }
+    fn document(&self): Result<SlotPack, String> {
+        // Where each entity's values are, in the order of the ids and then of
+        // the kept types.
+        let mut places = List<(u64, usize, usize)>.new()
+        for (kind, kept) in self.components.iter().enumerate() {
+            places.reserve(kept.values.len())
+            for at in 0..kept.values.len() {
+                places.push((kept.values.id(at), kind, at))
+            }
+        }
+        places.sort()
+        let ids = match self.family.as_ref() {
+            Option.Some(family) => {
+                let mut ids = family.ids.clone()
+                ids.sort()
+                ids
+            }
+            Option.None => {
+                let mut ids = List<u64>.new()
+                for place in places.iter() {
+                    if ids.is_empty() || ids[ids.len() - 1] != place.0 {
+                        ids.push(place.0)
+                    }
+                }
+                ids
+            }
+        }
+        let mut parent_of = Map<u64, u64>.new()
+        if let Option.Some(family) = self.family.as_ref() {
+            for (child, parent) in family.links.iter() {
+                let _ = parent_of.insert(child, parent)
+            }
+        }
+        let mut entities = List<SlotEntity>.with_capacity(ids.len())
+        let mut edges = List<(u64, u64)>.new()
+        let mut next: usize = 0
+        for id in ids.iter() {
+            let mut parts = List<Part>.new()
+            while next < places.len() && places[next].0 == id {
+                let (_, kind, at) = places[next]
+                parts.push(self.components[kind].part(at)?)
+                next += 1
+            }
+            entities.push(SlotEntity { id, parts })
+            if self.family.is_some() {
+                edges.push((id, parent_of.get(&id).map(|p| *p) orelse 0))
+            }
+        }
+        let mut resources = List<Part>.with_capacity(self.resources.len())
+        for kept in self.resources.iter() {
+            resources.push(kept.part(0)?)
+        }
+        // The Stage may have changed a sound since the host's mixer block.
+        // Match against the copied values, not against mutable live state.
+        let mut audio = List<SlotAudio>.with_capacity(self.audio.len().min(128))
+        for cursor in self.audio.iter() {
+            if !cursor.valid() || audio.len() >= 128 || audio.iter().any(|a| a.id == cursor.id) {
+                continue
+            }
+            let mut first: usize = 0
+            let mut end = entities.len()
+            while first < end {
+                let mid = first + (end - first) / 2
+                if entities[mid].id < cursor.id {
+                    first = mid + 1
+                } else {
+                    end = mid
+                }
+            }
+            if first < entities.len()
+                && entities[first].id == cursor.id
+                && cursor.matches(entities[first].parts.as_slice()) {
+                audio.push(cursor.clone())
+            }
+        }
+        Result.Ok(
+            SlotPack {
+                audio,
+                state: SlotData {
+                    format: 2,
+                    game: self.game.clone(),
+                    schema: self.schema,
+                    area: SaveArea.Progress,
+                    entities,
+                    resources,
+                },
+                parents: if self.family.is_some() { Option.Some(SlotParents { edges }) } else { Option.None },
+                clock: self.clock,
+                mods: self.mods.clone().map(|one| (*one.get()).clone()) orelse List<SlotMod>.new(),
+            },
+        )
+    }
+}
+
+test "background audio receipts attach only when the copied entity start still matches" {
+    let freeze = |starts: str|: SlotFreeze {
+        let player = Part.new("AudioPlayer").with("sound", "rain.ogg").with("starts", starts)
+        let mut components = List<Kept>.new()
+        components.push(Kept { fields: 2, values: Written { ids: [1 as u64].to_list(), parts: [player].to_list() } })
+        SlotFreeze {
+            game: "realm".to_string(),
+            schema: 1,
+            components,
+            resources: .new(),
+            family: Option.None,
+            clock: Option.None,
+            mods: Option.None,
+            audio: .new(),
+            limit: SlotLimit.new(1_000_000, 10).unwrap(),
+        }
+    }
+    let cursor = SlotAudio {
+        id: 1,
+        sound: "rain.ogg".to_string(),
+        starts: 7,
+        start_bits: 0,
+        looping: true,
+        rate: 48000,
+        frame: 16,
+        fraction_bits: (0.75 as f32).to_bits(),
+        ended: false,
+    }
+    let kept = freeze("7").with_audio([cursor.clone()].to_list())
+    assert_eq(kept.document().unwrap().audio, [cursor.clone()].to_list())?
+    let stale = freeze("8").with_audio([cursor].to_list())
+    assert(stale.document().unwrap().audio.is_empty())?
+}

@@ -42,10 +42,13 @@ For web games, see the [browser SlotStore and fresh-instance test](../../spikes/
 ## Campaign saves
 
 Native player and script hosts use `DiskSlots` for file names, menu operations,
-and verified loads. One stage-owned background writer keeps the immutable
-page snapshot, builds and compresses the complete campaign payload on the
-worker, and publishes a complete file atomically. The frame retains only immutable page references; a dirty page is
-copied before a previously submitted save can see any change. Unlike old JSON
+and verified loads. A save copies the kept values and the entity ids out of the
+world when it is asked for, and one stage-owned background writer turns the
+copies into the campaign, compresses it and publishes a complete file
+atomically. A tick without a save pays nothing for saves. A value is copied
+field by field; a type with a saved field that does not implement `Clone` is
+written out as the save is asked for, which takes about a hundred times as long,
+so give the types inside large kept components and resources `: Clone`. Unlike old JSON
 saves, campaign limits are chosen by the game and hard-capped at 256 MiB of
 uncompressed content and 1,000,000 live rows. Unchanged custom stores can
 continue to read/write the plain text form. `SlotPack` also reads the original
@@ -96,17 +99,22 @@ state in the saved campaign:
 carrot run packages/save_io --example campaign --release --locked --offline -j1 -- 300000
 ```
 
-Reported `dirty_submit_ns` includes refreshing the changed page and queuing a
-write. `publish_ns` is elapsed through worker completion, not a held frame.
+`submit_ns` is the request on the game's thread: copying and queuing.
+`publish_ns` is elapsed through worker completion, not a held frame.
 `reload_verify_ns` includes rebuilding the Stage and verifying all 300,000 rows.
-Measure on your own reference PC before claiming a frame-budget guarantee.
+[`busy_world`](examples/busy_world.ct) measures the ticks of a world in which
+all 300,000 rows change in every tick:
 
-On Linux x86-64, a Release run pinned to Carrot `21d84931de7f` verified a
-3,880,236-byte archive with trace digest `2076524115594857955`. The slowest of
-nine clean freezes was **14.742 µs**, dirty-page refresh and enqueue took
-**868.777 µs**, worker publication completed after **717.869 ms**, and a fresh
-load with the full oracle took **2.308 s**. These measurements do not certify
-16 ms on other hardware or on frames that replace every campaign page.
+```sh
+carrot run packages/save_io --example busy_world --release --locked --offline -j1
+```
+
+On the [reference PC](../../docs/reference-hardware.md) (January 1, 2027, Carrot
+`ad09f0d535b6`, a browser and a music player also running): the request to save
+took **2.1 ms** with every row changed since the last one and 2.6 ms in
+`campaign`; a tick took 1.26 ms with saves enabled and 1.27 ms without; the worst
+tick while the file was written was **2.7 ms**; publication took 0.63 s and a
+fresh load with the full check 1.2 s. The file is 3,880,236 bytes.
 
 ### Save-menu and readable-format gate
 
