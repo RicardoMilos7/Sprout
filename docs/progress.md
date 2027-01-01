@@ -2,6 +2,36 @@
 
 The roadmap and acceptance gates are in [ENGINE.md](../ENGINE.md). Start each session by checking [blocked work](blocked.md) and the [friction log](friction-log.md). Only tested features count as implemented; a closed issue is not a substitute for its gate.
 
+## January 1 - Graphics and physics checks on the reference PC (#177, #180, #186)
+
+Carrot `ad09f0d535b6`, Release builds, native Jolt, Radeon RX 7800 XT (DX12).
+
+- **#177 colliders and #180 animation:** `packages/game_physics` 16/16, with
+  the convex hull of a mesh, 3D tiles and imported root motion moving a
+  collision-aware `CharacterController` across a reload. `packages/physics`
+  36/36, `packages/physics3d` 13/13, `packages/animation` 42/42 and
+  `games/room-demo` 2/2.
+- **#186 partial meshes:** changing 1 % of 200,000 triangles sends 288,000
+  bytes instead of 28,800,000. Median of nine samples in each of two runs:
+  40.6-41.3 ms of processor time before and 2.3 ms after; submitting the upload
+  10.3 ms before and 0.04 ms after.
+- **#186 cut-out shadows:** a shader that discards half a rectangle gives the
+  same pixels as a rectangle that is really cut, in sun shadows, lamp shadows
+  and contact shading, with and without packed depth (no pixel differs).
+- **#186 numeric textures:** the residency and readback test passes on the
+  graphics card.
+
+```sh
+carrot test packages/game_physics --release --locked
+carrot test packages/player --release --locked --ignored "200000 triangle mesh" -v --timeout 0
+carrot test packages/player --release --locked --include-ignored "numeric textures are single-resident"
+SPROUT_SHADER_CUTOUT_ONLY=1 carrot run games/mesh-demo --release --locked
+SPROUT_SHADER_CUTOUT_ONLY=1 SPROUT_TEST_PACKED_DEPTH=1 carrot run games/mesh-demo --release --locked
+```
+
+The player and physics commands need the graphics and Jolt libraries that
+`CARROT_WGPU_LIBRARY` and the linker's search path name.
+
 ## January 1 - Reference PC timings (#146, #149, #164, #165, #189, #198)
 
 Measured on the [reference PC](reference-hardware.md) with Carrot
