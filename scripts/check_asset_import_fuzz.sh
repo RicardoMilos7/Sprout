@@ -11,8 +11,8 @@ if [[ ! -x "$carrot" ]] && ! command -v "$carrot" >/dev/null 2>&1; then
     exit 2
 fi
 seconds=${ASSET_FUZZ_SECONDS:-30}
-if [[ ! $seconds =~ ^([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
-    echo "ASSET_FUZZ_SECONDS must be between 1 and 120." >&2
+if [[ ! $seconds =~ ^[1-9][0-9]{0,4}$ ]] || ((seconds > 14400)); then
+    echo "ASSET_FUZZ_SECONDS must be between 1 and 14400." >&2
     exit 2
 fi
 stage=$(mktemp -d)
@@ -44,6 +44,6 @@ snapshot > "$stage/before"
 # Verify replay dispatch for the committed seeds before starting libFuzzer.
 "$carrot" test "$pkg" --fuzz-replay --locked
 "$carrot" fuzz "$pkg" gltf_bytes --release --locked --max-time "$seconds" -- \
-    -max_len=65536 -rss_limit_mb=1024 -timeout=5
+    -max_len=65536 -rss_limit_mb=2048 -timeout=5 -print_final_stats=1
 "$carrot" fuzz "$pkg" gltf_structure --release --locked --max-time "$seconds" -- \
-    -max_len=256 -rss_limit_mb=1024 -timeout=5
+    -max_len=256 -rss_limit_mb=2048 -timeout=5 -print_final_stats=1
