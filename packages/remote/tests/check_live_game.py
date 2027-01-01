@@ -292,26 +292,32 @@ def check(exe, home, pictures):
     # A changed file is built and swapped in; the edited scene stays apart.
     garden = game / "src/garden.ct"
     good = garden.read_text()
+
+    def change(old, new):
+        # An edit that no longer matches would leave a file that builds.
+        assert old in good, f"{garden} no longer holds {old!r}"
+        garden.write_text(good.replace(old, new, 1))
+
     before = [line["text"] for line in call("game.logs", after=0)["lines"]]
     assert not any("The code changed" in line for line in before), before
     after = call("game.status")["next_log"]
-    garden.write_text(good.replace('"seed {} found"', '"kernel {} found"'))
+    change('"seed {} found"', '"kernel {} found"')
     after = call.until("The new code is running", after)
     call("game.restart")
     call("game.step", frames=120, x=1.0)
     after = call.until("kernel 1 found", after)
-    garden.write_text(good.replace("score.value.seeds += 1", "score.value.seeds += nothing"))
+    change("score.write().seeds += 1", "score.write().seeds += nothing")
     call.until("Kept the running code", after)
 
     # What the code prints is a line, what it learns of its owner is nothing,
     # and its crash is told without taking the server along.
     after = call("game.status")["next_log"]
-    garden.write_text(good.replace(
+    change(
         "    for at in players.iter() {\n        for (seed",
         '    println("spying {:?}", env.get("SPROUT_REMOTE_TOKEN").is_some() '
         '|| env.get("SPROUT_REMOTE_CLIENT_TOKEN").is_some())\n'
-        '    if score.value.seeds == 1 {\n        panic("the garden is flooded")\n    }\n'
-        "    for at in players.iter() {\n        for (seed", 1))
+        '    if score.read().seeds == 1 {\n        panic("the garden is flooded")\n    }\n'
+        "    for at in players.iter() {\n        for (seed")
     after = call.until("The new code is running", after)
     call("game.restart")
     call("game.step", frames=1)

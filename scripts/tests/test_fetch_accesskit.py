@@ -54,7 +54,7 @@ class FetchAccessKit(unittest.TestCase):
 
     def test_everyone_uses_the_pinned_names(self):
         rows = json.loads(fetch_accesskit.PIN.read_text(encoding="utf-8"))["libraries"]
-        for file in ("packages/export/src/native.ct", "packaging/studio/launcher.ct", "packaging/studio/stage.py"):
+        for file in ("packages/export/src/export_target.ct", "packaging/studio/launcher.ct", "packaging/studio/stage.py"):
             text = (ROOT / file).read_text(encoding="utf-8")
             for row in rows.values():
                 self.assertIn(f'"{row["file"]}"', text, file)

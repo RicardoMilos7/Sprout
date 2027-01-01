@@ -1,8 +1,10 @@
 """The clean-machine export gate requires exact upstream notice bytes."""
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -12,6 +14,14 @@ SPEC.loader.exec_module(CHECK)
 
 
 class ExportNotices(unittest.TestCase):
+    def setUp(self):
+        # Hosted jobs select a Draco provider for real exports. The packages
+        # made here hold none, so the selection must not reach the checker.
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('SPROUT_DRACO_REDIST_DIR', None)
+
     def test_notice_check_rejects_missing_or_changed_bytes(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

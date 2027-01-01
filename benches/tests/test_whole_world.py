@@ -49,7 +49,13 @@ class WholeWorldTests(unittest.TestCase):
                 (root / "toolchain/carrot.json").write_bytes(b"pin\n")
             report = temp / "report.json"
 
+            real_run = subprocess.run
+
             def fake_run(cmd, **kwargs):
+                # Patching the module's run also catches what the standard library
+                # runs for itself, such as `uname -p` for platform.processor().
+                if "cwd" not in kwargs:
+                    return real_run(cmd, **kwargs)
                 if "build" in cmd:
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 root = Path(kwargs["cwd"]).resolve()
