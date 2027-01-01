@@ -290,8 +290,10 @@ full Studio scene replay on an older Linux desktop remain open.
   Linux x86-64: native Game Debug and Release each 115 passed (8 existing
   ignores), Studio field/inspector tests 8 passed, exact-pin Studio all-target
   source check passed, and 9 independent Python receipt/trace tests passed.
-  [Commands and simulation rules](guide/deterministic-games.md). Other native hosts
-  must produce the same receipt; a local Linux run is not evidence for them.
+  [Commands and simulation rules](guide/deterministic-games.md).
+- At the current pin `ad09f0d535b6`, revision a83938f, all four hosts (Linux x86-64 and ARM,
+  Windows x86-64, macOS ARM) agreed on all 100,000 ticks:
+  `15486172965225692437` ([run 53163201000](https://github.com/RicardoMilos7/Sprout/actions/runs/53163201000)).
 
 ## December 29 — Two players over a bad network (#58)
 
@@ -757,7 +759,14 @@ Python tests exercise `main()` end to end with mocked builds: a reproducible
 slowdown writes the report and exits nonzero with the offending metric, while
 exactly 10% and faster runs pass. The workflow also writes a summary of
 measurements and regressions to the job summary and uploads the JSON report
-even when the benchmark step fails. The hosted run receipt remains pending.
+even when the benchmark step fails.
+
+Hosted on Ubuntu at `ad09f0d535b6`, revision a83938f
+([run 53163200993](https://github.com/RicardoMilos7/Sprout/actions/runs/53163200993)): the
+300,000-object scene parsed in 481 ms, projected in 156 ms and started in 115 ms, 300,001 was
+refused, a fixed tick took 0.97 ms at the median and an entity 200 bytes. An earlier push
+([run 53077707297](https://github.com/RicardoMilos7/Sprout/actions/runs/53077707297)) compared
+three pairs of builds before and after, and found no slowdown above 10%.
 
 The authored fixture read and mounted all **300,000** objects at the same
 compiler, profile and host. Its 26,700,069-byte scene took **971 ms** to parse,
