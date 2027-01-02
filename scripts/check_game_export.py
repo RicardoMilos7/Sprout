@@ -163,11 +163,6 @@ def system_only(package, manifest):
             words = subprocess.run(tool, capture_output=True, text=True, check=True).stdout
             needs = re.findall(r"^\t(\S+) \(", words, re.M) if sys.platform == "darwin" else \
                 re.findall(r"NEEDED.*\[(.*)\]", words)
-            if sys.platform == "darwin" and file.endswith(".dylib"):
-                # BLOCKED(carrot#2273): the first line of a library is its own name, and
-                # that of the graphics library is where it was built.
-                own = subprocess.run(["otool", "-D", file], capture_output=True, text=True, check=True).stdout
-                needs = [n for n in needs if n not in own.splitlines()[1:]]
             print(f"{Path(file).name} needs {', '.join(needs)}")
             odd = [n for n in needs if re.search(r"homebrew|/usr/local|runner|ssl|crypto|jolt", n, re.I)]
             assert not odd, odd

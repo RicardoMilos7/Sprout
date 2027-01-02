@@ -805,9 +805,6 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
   keyboard or a controller reach a world place, mirror it in a focusable screen element as
   [Atlas](games/atlas-demo/README.md) does with its selected land.
 - Native touch gestures have packet tests; physical touchscreen behavior still needs a device run.
-- A text that is exactly as wide as its box can wrap one word too early
-  ([carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286)). A `width` with some room
-  avoids it.
 - A table has at most 100,000 rows and 64 columns. A text has at most 2,000 pieces.
 - **Chinese, Japanese, Korean, Arabic, Hindi and Thai** come from the fonts of the system. On
   Windows, Chinese and Japanese commas and full stops sit at the top of the line, and vowel and

@@ -8,6 +8,11 @@ qualification.
 
 ## Unreleased — 0.1.0 development
 
+### Changed
+
+- Sprout builds with Carrot 0.15.0; project manifests name it.
+- Small edits of a numeric texture made by a game no longer create a second, full-size copy of it on the graphics card.
+
 ### Added
 
 - Systems of one phase that share no data now run on several threads by themselves, with the same saves and logs as on one thread. By default there is a thread for each processor, up to 8 (`App.set_workers`). Systems that run together have no order for effects outside the game's data, such as `println`; state one with `after` or `before` where that matters (#157).

@@ -8,18 +8,24 @@ These were the blockers at the earlier pin (`21d84931de7f`, a `main` build of 0.
 Read this list at every new pin: run the case of the issue first, then undo the
 workaround, then remove the line.
 
-At the pin of the open-issue branch (`ad09f0d535b6`, January 1, 2027) only #2264, #2347 and
-#2349 are open in Carrot. The other rows have their fix in the pin and still need the step on the right.
+The pin is Carrot 0.15.0 (`fbc3ac7eb7d5`, January 2, 2027). #2264 is open in Carrot. #2349,
+#2350 and #2351 were fixed after 0.15.0 was released, so their rows wait for the next pin.
 
 | Issue | What is wrong | Come back and do this |
 | --- | --- | --- |
 | [carrot#2264](https://github.com/RicardoMilos7/carrot/issues/2264) | A shader that writes `sample_mask` crashes AMD's Vulkan driver. | Remove the test for Vulkan in `color_pipes` of `packages/render3d/src/forward.ct` and both in `games/aa-demo/src/check.ct`, then run `games/aa-demo --check --backend vulkan`. |
-| [carrot#2273](https://github.com/RicardoMilos7/carrot/issues/2273) | On macOS the graphics library has its build folder as its name, so an exported game contains a path of its developer. | Remove `otool -D` from `system_only` in `scripts/check_game_export.py`: the name must then hold no path. |
 | [carrot#2351](https://github.com/RicardoMilos7/carrot/issues/2351) | A PNG whose header names a bit depth that its colour type lacks panics the `images` decoder. The glTF fuzzer found it. | Delete `packages/core/src/picture.ct` and its calls before every decode. |
-| [carrot#2286](https://github.com/RicardoMilos7/carrot/issues/2286) | A paragraph that is as wide as its text wraps at many positions. | Nothing to undo. Take the picture `--run point:640/400` of `games/atlas-demo` again: the tooltip and the texts below the map must be on one line each, and remove the limit from `docs/game-screens.md`. |
-| [carrot#2347](https://github.com/RicardoMilos7/carrot/issues/2347) | `?` on a view into a value without a name frees the value before the view is used. | Read the snapshot in place in `counted` and `row_number` of `packages/player/src/table_tests.ct`. |
 | [carrot#2350](https://github.com/RicardoMilos7/carrot/issues/2350) | The built-in shaper of the system fonts draws Chinese and Japanese punctuation in its vertical forms, and puts Thai and Hindi marks over the wrong letters. | Nothing to undo. Draw the four texts of the issue in a screen, compare them with a Windows text field, remove the limit from `docs/game-screens.md` and `games/realm-demo/README.md`, and close #144. |
 | [carrot#2349](https://github.com/RicardoMilos7/carrot/issues/2349) | On macOS, `build -g -o` of a shared library leaves its `.dSYM` beside the staged copy, not beside the output. | Remove `keep_dsym` and `copy_file` from `packages/script_host/src/project.ct` and check that the Apple Silicon debugger check passes. |
+
+Done at 0.15.0: a text exactly as wide as its box stays on one line
+([#2286](https://github.com/RicardoMilos7/carrot/issues/2286), checked in the picture of
+`games/atlas-demo`), `?` on a view of a value without a name is safe
+([#2347](https://github.com/RicardoMilos7/carrot/issues/2347)), the macOS graphics library no
+longer names its build folder ([#2273](https://github.com/RicardoMilos7/carrot/issues/2273), not
+yet run on macOS), `carrot add` keeps a manifest that is saved while it runs
+([#2345](https://github.com/RicardoMilos7/carrot/issues/2345)), and small edits of a numeric
+texture need no second copy of it ([#2343](https://github.com/RicardoMilos7/carrot/issues/2343)).
 
 Undone at `ad09f0d535b6`: data errors follow the path and the position of the reader
 ([#2274](https://github.com/RicardoMilos7/carrot/issues/2274),
@@ -133,7 +139,7 @@ passes with the new pin. See [integration status](open-issue-integration-2026-12
 
 - [carrot#2342](https://github.com/RicardoMilos7/carrot/issues/2342): bounded WebTransport fleet capacity. The current native H3 provider caps active sessions at 64; the 200-seat Sprout scale acceptance needs an explicit supported capacity or coordinated multi-endpoint admission.
 
-- [carrot#2343](https://github.com/RicardoMilos7/carrot/issues/2343): public checked partial R32 texture uploads and buffer-to-texture regions. Whole numeric texture updates now avoid a second persistent padded buffer; sparse edits or explicit storage binding still require the stable duplicate backing. Native GPU parity for the new path is queued.
+- [carrot#2343](https://github.com/RicardoMilos7/carrot/issues/2343) (done): numeric textures are updated whole or place by place. Only a storage binding, or an edit of more than 256 separate places, makes the padded backing buffer. The GPU test of `packages/player/src/made_gpu.ct` compares the pixels.
 
 - [carrot#2344](https://github.com/RicardoMilos7/carrot/issues/2344): capability-gated write-only R32Uint/R32Float storage bindings for GPU-side sparse scatter. Separate from #2343's CPU and buffer-region upload APIs. Until supported, keep the storage-buffer-to-sampled-image fallback.
-- [carrot#2345](https://github.com/RicardoMilos7/carrot/issues/2345): concurrent manifest edits can be lost when a Git dependency resolver finishes. Exact-pin local Git test paused the resolver after its manifest read; an intervening editor comment was lost despite exit 0. Sprout validates project/manifest identity immediately before the action; noncooperating edits during the upstream dependency transaction still require a compiler/CLI fix.
+- [carrot#2345](https://github.com/RicardoMilos7/carrot/issues/2345): concurrent manifest edits can be lost when a Git dependency resolver finishes. Exact-pin local Git test paused the resolver after its manifest read; an intervening editor comment was lost despite exit 0. Sprout validates project/manifest identity immediately before the action. Fixed since: `carrot add` keeps an edit saved while it runs.
