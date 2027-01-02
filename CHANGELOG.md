@@ -10,7 +10,8 @@ qualification.
 
 ### Changed
 
-- Sprout builds with Carrot 0.15.0; project manifests name it.
+- Sprout builds with a Carrot `main` build after 0.15.0 (`840bea164698`); project manifests name `0.14.0-dev`, which is what that build calls itself.
+- Chinese and Japanese punctuation and Thai and Hindi marks are now placed correctly in screens of games on Windows.
 - Small edits of a numeric texture made by a game no longer create a second, full-size copy of it on the graphics card.
 
 ### Added

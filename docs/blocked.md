@@ -8,16 +8,21 @@ These were the blockers at the earlier pin (`21d84931de7f`, a `main` build of 0.
 Read this list at every new pin: run the case of the issue first, then undo the
 workaround, then remove the line.
 
-The pin is Carrot 0.15.0 (`fbc3ac7eb7d5`, January 2, 2027). #2264 is open in Carrot. #2349,
-#2350 and #2351 were fixed after 0.15.0 was released, so their rows wait for the next pin.
+The pin is `840bea164698` (January 2, 2027), a `main` build of Carrot with the fixes that
+came after 0.15.0. It calls itself 0.14.0-dev, so the manifests name that. #2264 is open in
+Carrot.
 
 | Issue | What is wrong | Come back and do this |
 | --- | --- | --- |
 | [carrot#2264](https://github.com/RicardoMilos7/carrot/issues/2264) | A shader that writes `sample_mask` crashes AMD's Vulkan driver. | Remove the test for Vulkan in `color_pipes` of `packages/render3d/src/forward.ct` and both in `games/aa-demo/src/check.ct`, then run `games/aa-demo --check --backend vulkan`. |
-| [carrot#2356](https://github.com/RicardoMilos7/carrot/issues/2356) | A `Mutex` that is fought over, or any channel, starts a thread per processor that nothing can stop. A reloaded game library left them behind and could crash the host. | Make `packages/jobs/src/batch.ct` wait on Carrot's locks again and delete `gate.ct`. Until then, save slots and `FrameLane` use channels, so a reloaded game that uses either still leaves the threads behind. |
-| [carrot#2351](https://github.com/RicardoMilos7/carrot/issues/2351) | A PNG whose header names a bit depth that its colour type lacks panics the `images` decoder. The glTF fuzzer found it. | Delete `packages/core/src/picture.ct` and its calls before every decode. |
-| [carrot#2350](https://github.com/RicardoMilos7/carrot/issues/2350) | The built-in shaper of the system fonts draws Chinese and Japanese punctuation in its vertical forms, and puts Thai and Hindi marks over the wrong letters. | Nothing to undo. Draw the four texts of the issue in a screen, compare them with a Windows text field, remove the limit from `docs/game-screens.md` and `games/realm-demo/README.md`, and close #144. |
-| [carrot#2349](https://github.com/RicardoMilos7/carrot/issues/2349) | On macOS, `build -g -o` of a shared library leaves its `.dSYM` beside the staged copy, not beside the output. | Remove `keep_dsym` and `copy_file` from `packages/script_host/src/project.ct` and check that the Apple Silicon debugger check passes. |
+
+Done at `840bea164698`: a fought-over `Mutex` or a channel starts no task threads, so the job
+pool waits on Carrot's locks again ([#2356](https://github.com/RicardoMilos7/carrot/issues/2356)),
+the images package refuses a PNG whose bit depth its colour type lacks
+([#2351](https://github.com/RicardoMilos7/carrot/issues/2351)), other scripts are shaped as
+Windows shapes them ([#2350](https://github.com/RicardoMilos7/carrot/issues/2350)), and `-g -o`
+puts the `.dSYM` of a library beside it on macOS
+([#2349](https://github.com/RicardoMilos7/carrot/issues/2349), confirmed by the macOS jobs only).
 
 Done at 0.15.0: a text exactly as wide as its box stays on one line
 ([#2286](https://github.com/RicardoMilos7/carrot/issues/2286), checked in the picture of
@@ -34,8 +39,7 @@ Undone at `ad09f0d535b6`: data errors follow the path and the position of the re
 and say their rows ([#2278](https://github.com/RicardoMilos7/carrot/issues/2278),
 [#2281](https://github.com/RicardoMilos7/carrot/issues/2281)), and rich text has one face with
 the letters of the system ([#2283](https://github.com/RicardoMilos7/carrot/issues/2283); their
-pictures found [#2350](https://github.com/RicardoMilos7/carrot/issues/2350), which #144 waits
-for).
+pictures found [#2350](https://github.com/RicardoMilos7/carrot/issues/2350)).
 
 Done at the earlier pin (December 30, 2026): windows open on Windows with Carrot's own graphics
 library ([#2262](https://github.com/RicardoMilos7/carrot/issues/2262)), Studio's event loop

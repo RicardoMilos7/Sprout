@@ -971,6 +971,17 @@ was not kept, and compared with the text of Windows.
   Carrot Mono, and `.width()` of an element in a column is not kept, because a column stretches
   what it holds. In a row it is kept.
 
+## January 2 - The shaping of other scripts on Windows is right (#144)
+
+Windows 11, toolchain `840bea164698`. The four texts of carrot#2350 and Hebrew, as plain and as
+rich texts of a game window, drawn into a picture by a test that was not kept and compared with
+the text of Windows.
+
+- Chinese and Japanese commas and full stops sit on the line, and the vowel and tone marks of Thai
+  and Hindi stand where Windows puts them.
+- Rich texts wrap at their width in a row, and Hebrew and Arabic stand at the right.
+- Hebrew is now drawn with proportional letters.
+
 ## January 1 - Long sounds on the reference PC (#179)
 
 Windows 11, toolchain `ad09f0d535b6`, which has the indexed seek of

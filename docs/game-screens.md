@@ -806,11 +806,8 @@ with their keyed elements, `game.step` presses one with `"press": ["market/Rake"
   [Atlas](games/atlas-demo/README.md) does with its selected land.
 - Native touch gestures have packet tests; physical touchscreen behavior still needs a device run.
 - A table has at most 100,000 rows and 64 columns. A text has at most 2,000 pieces.
-- **Chinese, Japanese, Korean, Arabic, Hindi and Thai** come from the fonts of the system. On
-  Windows, Chinese and Japanese commas and full stops sit at the top of the line, and vowel and
-  tone marks of Thai and Hindi can stand over the wrong letter
-  ([carrot#2350](https://github.com/RicardoMilos7/carrot/issues/2350)). Thai has no spaces
-  between words, and a line can break inside one. Hebrew letters are spaced like those of code.
+- **Chinese, Japanese, Korean, Arabic, Hindi and Thai** come from the fonts of the system.
+  Thai has no spaces between words, and a line can break inside one.
 - Screen files and `screens/text.markup.json` are read when the game starts.
 
 ## How screens cross to the host

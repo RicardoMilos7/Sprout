@@ -9,7 +9,6 @@ second. Open this folder in Sprout Studio and press **Play**.
 - **Who rules whom** is a tree. Choose a realm, and the list beside it has its provinces.
 - **Chronicle** has 5,000 deeds as text with icons, colours and links, in five languages. A link
   looks up its province. The names of the guests are full of markup signs, and stay as they are.
-  On Windows, Japanese commas and full stops sit too high for now (carrot#2350).
 - The note at the lower right is [a file](screens/notice.screen.json), and
   [text.markup.json](screens/text.markup.json) names the icons and styles.
 - **Tooltips** explain names, realms, gold, the titles of columns and the links of the chronicle.
