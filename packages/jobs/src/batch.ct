@@ -1,3 +1,5 @@
+priv use gate.Gate
+
 /// Observable dispatch counts, independent of OS thread IDs. Steals count jobs
 /// removed from another worker's queue; serial batches have no steals.
 struct JobStats : Copy, Clone, Eq, Debug {
@@ -197,6 +199,9 @@ priv enum WorkGroup<I> {
 // Values cross into the lock through these preallocated one-owner slots. A lock
 // callback that captured the value itself would box a new closure every call;
 // a callback that captures nothing, or is built once and lent, allocates nothing.
+// Everything the caller and the workers share is read and written inside `gate`,
+// so the mutex that holds the frame is never contended and they sleep on the
+// gate instead (see gate.ct).
 priv struct Frame<I, O> {
     batch: Batch<I, O>,
     inbox: Shared<MpmcQueue<Batch<I, O>>>,
@@ -315,7 +320,7 @@ Frame<I, O> {
 
 priv fn work_loop<I: Send, O: Send, G: Fn(I): O + Send + Sync>(
     frame: Shared<Mutex<Frame<I, O>>>,
-    changed: Shared<Condvar>,
+    gate: Shared<Gate>,
     outbox: Shared<MpmcQueue<Group<O>>>,
     op: Shared<G>,
     worker: usize,
@@ -324,7 +329,7 @@ priv fn work_loop<I: Send, O: Send, G: Fn(I): O + Send + Sync>(
     let claim = |state: &mut Frame<I, O>| state.claim_group(worker)
     let finish = |state: &mut Frame<I, O>| state.finish_staged(worker)
     loop {
-        let work = changed.get().wait_until(frame.get(), &claim)
+        let work = gate.get().wait_for(frame.get(), &claim)
         match work {
             WorkGroup.Stop => { return }
             WorkGroup.Run(group) => {
@@ -341,9 +346,9 @@ priv fn work_loop<I: Send, O: Send, G: Fn(I): O + Send + Sync>(
                 // This worker is the outbox's only producer and it is emptied
                 // before the next claim, so the push cannot find it full.
                 assert(outbox.get().push(results).is_ok())
-                let last = frame.get().lock(&finish)
+                let last = gate.get().enter(frame.get(), &finish)
                 if last {
-                    changed.get().notify_all()
+                    gate.get().wake_all()
                 }
             }
         }
@@ -351,11 +356,11 @@ priv fn work_loop<I: Send, O: Send, G: Fn(I): O + Send + Sync>(
 }
 
 /// A persistent native worker pool. No job-queue node allocations and no
-/// thread creation during a frame; one lock serializes short queue operations.
+/// thread creation during a frame; one gate serializes short queue operations.
 /// Worker handles are joined on destruction instead of detaching.
 struct JobPool<I: Send, O: Send> {
     priv frame: Shared<Mutex<Frame<I, O>>>,
-    priv changed: Shared<Condvar>,
+    priv gate: Shared<Gate>,
     priv inbox: Shared<MpmcQueue<Batch<I, O>>>,
     priv threads: List<thread.Thread<()>>,
 }
@@ -377,17 +382,17 @@ JobPool<I, O> {
             let inbox = first.inbox.clone()
             let outboxes = first.outboxes.clone()
             let frame = Shared.new(Mutex.new(first))
-            let changed = Shared.new(Condvar.new())
+            let gate = Shared.new(Gate.new())
             let op = Shared.new(operation)
             let mut threads = List<thread.Thread<()>>.with_capacity(workers)
             for worker in 0..workers {
                 let state = frame.clone()
-                let signal = changed.clone()
+                let door = gate.clone()
                 let outbox = outboxes[worker].clone()
                 let handler = op.clone()
-                threads.push(thread.spawn(|| work_loop(state, signal, outbox, handler, worker)))
+                threads.push(thread.spawn(|| work_loop(state, door, outbox, handler, worker)))
             }
-            Result.Ok(JobPool { frame: frame, changed: changed, inbox: inbox, threads: threads })
+            Result.Ok(JobPool { frame: frame, gate: gate, inbox: inbox, threads: threads })
         }
     }
 
@@ -407,9 +412,10 @@ JobPool<I, O> {
         } else {
             // `&mut self` makes this the only producer; begin_staged empties it.
             assert(self.inbox.get().push(batch).is_ok())
-            self.frame.get().lock(|state| state.begin_staged())
-            self.changed.get().notify_all()
-            self.changed.get().wait_until(self.frame.get(), |state| state.take_completed())
+            let completed = |state: &mut Frame<I, O>| state.take_completed()
+            self.gate.get().enter(self.frame.get(), |state| state.begin_staged())
+            self.gate.get().wake_all()
+            self.gate.get().wait_for(self.frame.get(), &completed)
         }
     }
 }
@@ -417,8 +423,8 @@ JobPool<I, O> {
 JobPool<I, O> : Drop {
     fn drop(&mut self) {
         if target.os != target.Os.Browser && target.os != target.Os.Wasi {
-            self.frame.get().lock(|state| { state.closed = true })
-            self.changed.get().notify_all()
+            self.gate.get().enter(self.frame.get(), |state| { state.closed = true })
+            self.gate.get().wake_all()
             while let Option.Some(handle) = self.threads.pop() {
                 handle.join()
             }

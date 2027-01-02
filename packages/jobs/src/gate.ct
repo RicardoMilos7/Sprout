@@ -1,0 +1,145 @@
+//! A lock with a wake signal, made by the operating system itself.
+//!
+//! The first time a `std.sync.Mutex` is fought over, or a channel is used, Carrot
+//! starts its task scheduler: a thread per processor that nothing can stop. In a
+//! game that is reloaded, each copy of the library would leave those threads
+//! behind, running code that has been unloaded. The job pool waits here instead.
+//! BLOCKED(carrot#2356): delete this once those threads can be stopped.
+priv use std.target.{Os, os}
+
+// The first half of the words holds the lock and the second the signal. Both are
+// larger than any of these systems need: 64 bytes is the most, on Darwin.
+priv const WORDS: usize = 32
+priv const SIGNAL: usize = 16
+// The systems with POSIX locks. The web has neither these nor threads.
+priv const POSIX: bool = os == Os.Linux || os == Os.MacOs || os == Os.Android || os == Os.Ios
+
+c {
+    priv fn AcquireSRWLockExclusive(lock: CPtr<u64>)
+    priv fn ReleaseSRWLockExclusive(lock: CPtr<u64>)
+    priv fn SleepConditionVariableSRW(signal: CPtr<u64>, lock: CPtr<u64>, milliseconds: u32, flags: u32): i32
+    priv fn WakeAllConditionVariable(signal: CPtr<u64>)
+    priv fn pthread_mutex_init(lock: CPtr<u64>, attributes: CPtr<u64>): i32
+    priv fn pthread_mutex_lock(lock: CPtr<u64>): i32
+    priv fn pthread_mutex_unlock(lock: CPtr<u64>): i32
+    priv fn pthread_mutex_destroy(lock: CPtr<u64>): i32
+    priv fn pthread_cond_init(signal: CPtr<u64>, attributes: CPtr<u64>): i32
+    priv fn pthread_cond_wait(signal: CPtr<u64>, lock: CPtr<u64>): i32
+    priv fn pthread_cond_broadcast(signal: CPtr<u64>): i32
+    priv fn pthread_cond_destroy(signal: CPtr<u64>): i32
+}
+
+/// Native targets only: the web has no threads to hold back.
+struct Gate {
+    // Never grown or read as a list, so the system's records stay where they are.
+    priv words: List<u64>,
+    priv lock: CPtr<u64>,
+    priv signal: CPtr<u64>,
+}
+
+// SAFETY: the pointers lead into `words`, which the gate owns, and the system
+// lets any thread use its locks and signals.
+unsafe Gate : Send {}
+
+// SAFETY: every use of the records goes through the system calls made for sharing them.
+unsafe Gate : Sync {}
+
+Gate {
+    fn new(): Gate {
+        let mut words = List<u64>.with_capacity(WORDS)
+        for _ in 0..WORDS {
+            words.push(0)
+        }
+        // Windows takes the records as they are: all zeros is a free lock and an
+        // unused signal.
+        // SAFETY: both are inside `words`, zeroed, unused and with room to spare.
+        unsafe {
+            let lock = &mut words[0] as CPtr<u64>
+            let signal = &mut words[SIGNAL] as CPtr<u64>
+            if POSIX {
+                assert(pthread_mutex_init(lock, CPtr.null()) == 0)
+                assert(pthread_cond_init(signal, CPtr.null()) == 0)
+            }
+            Gate { words: words, lock: lock, signal: signal }
+        }
+    }
+
+    // The shared value is only locked in here, so its mutex is never contended.
+    // Neither method takes a closure that captures: one would be boxed each call.
+
+    /// Run `f` on the value while no other thread is inside this gate.
+    fn enter<T, R, F: Fn(&mut T): R>(&self, held: &Mutex<T>, f: F): R {
+        self.take()
+        let result = held.lock(&f)
+        self.release()
+        result
+    }
+
+    /// Ask the value inside the gate until it has an answer, sleeping outside
+    /// it between tries until somebody calls `wake_all`.
+    fn wait_for<T, R, F: Fn(&mut T): Option<R>>(&self, held: &Mutex<T>, ask: &F): R {
+        self.take()
+        loop {
+            match held.lock(ask) {
+                Option.Some(result) => {
+                    self.release()
+                    return result
+                }
+                Option.None => { self.sleep() }
+            }
+        }
+    }
+
+    /// Wake every sleeper. What they wait for must have changed inside `enter`.
+    fn wake_all(&self) {
+        if os == Os.Windows {
+            // SAFETY: the signal this gate made.
+            unsafe { WakeAllConditionVariable(self.signal) }
+        } else if POSIX {
+            // SAFETY: the signal this gate made.
+            unsafe { assert(pthread_cond_broadcast(self.signal) == 0) }
+        }
+    }
+
+    priv fn take(&self) {
+        if os == Os.Windows {
+            // SAFETY: the lock this gate made; no path takes it twice.
+            unsafe { AcquireSRWLockExclusive(self.lock) }
+        } else if POSIX {
+            // SAFETY: the lock this gate made; no path takes it twice.
+            unsafe { assert(pthread_mutex_lock(self.lock) == 0) }
+        }
+    }
+
+    priv fn release(&self) {
+        if os == Os.Windows {
+            // SAFETY: only called by the thread that holds the lock.
+            unsafe { ReleaseSRWLockExclusive(self.lock) }
+        } else if POSIX {
+            // SAFETY: only called by the thread that holds the lock.
+            unsafe { assert(pthread_mutex_unlock(self.lock) == 0) }
+        }
+    }
+
+    priv fn sleep(&self) {
+        if os == Os.Windows {
+            // SAFETY: called with the lock held, which the system gives back before returning.
+            unsafe { assert(SleepConditionVariableSRW(self.signal, self.lock, u32.MAX, 0) != 0) }
+        } else if POSIX {
+            // SAFETY: called with the lock held, which the system gives back before returning.
+            unsafe { assert(pthread_cond_wait(self.signal, self.lock) == 0) }
+        }
+    }
+}
+
+Gate : Drop {
+    fn drop(&mut self) {
+        if POSIX {
+            // SAFETY: the last owner is here, so nothing holds the lock or sleeps.
+            unsafe {
+                let _ = pthread_cond_destroy(self.signal)
+                let _ = pthread_mutex_destroy(self.lock)
+            }
+        }
+    }
+}
